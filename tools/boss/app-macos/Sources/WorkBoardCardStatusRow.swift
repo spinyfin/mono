@@ -408,6 +408,12 @@ struct WorkCardMergeNextStep: View {
         handlers.willConfirmMergeRequest?()
     }
 
+    private func dismissUnansweredConfirmation() {
+        guard confirmingMergeRequest else { return }
+        confirmingMergeRequest = false
+        record("confirmation_dismissed", ["dialog": "merge_when_ready"])
+    }
+
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
         var fields = extra
         fields["click_id"] = mergeClickID
@@ -453,6 +459,10 @@ struct WorkCardMergeNextStep: View {
                         .accessibilityAction { beginMergeConfirmation(input: "accessibility") }
                 }
             }
+        }
+        .onDisappear { dismissUnansweredConfirmation() }
+        .onChange(of: status.mergeAction) { _, action in
+            if action != .requestMerge { dismissUnansweredConfirmation() }
         }
     }
 }

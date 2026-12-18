@@ -39,6 +39,8 @@ struct LegacyLine {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct LegacyEvent {
+    click_id: Option<String>,
+    pr_url: Option<String>,
     ts_epoch_ms: i64,
     event: String,
     request_id: Option<String>,
@@ -55,10 +57,6 @@ pub(crate) fn load(
     coverage: &mut MergeClickCoverage,
 ) -> Vec<MergeClick> {
     let Some(dir) = dir else { return Vec::new() };
-    let journal_start = coverage.journal_starts_at_epoch_ms;
-    if journal_start.is_some_and(|start| window.since_ms.is_some_and(|since| since >= start)) {
-        return Vec::new();
-    }
     let files = match day_files(dir, LEGACY_IPC_FILE_PREFIX) {
         Ok(files) => files,
         Err(error) => {
@@ -79,20 +77,19 @@ pub(crate) fn load(
         coverage.legacy_files_scanned += 1;
         read_events(path, &mut events, coverage);
     }
-    events.retain(|event| journal_start.is_none_or(|start| event.ts_epoch_ms < start));
     events.sort_by_key(|event| event.ts_epoch_ms);
 
     let clicks: Vec<MergeClick> = group(events)
         .into_iter()
         .filter(|click| {
-            window.contains(click.pressed_at_epoch_ms) && scope.matches(click.work_item_id.as_deref(), None)
+            window.contains(click.pressed_at_epoch_ms)
+                && scope.matches(click.work_item_id.as_deref(), click.pr_url.as_deref())
         })
         .collect();
     if !clicks.is_empty() {
         coverage.gaps.push(
             MergeClickCoverageGap::builder()
                 .kind("legacy_inferred")
-                .maybe_until_epoch_ms(journal_start)
                 .detail(
                     "Clicks marked legacy_ipc were reconstructed from the app's older merge diagnostics. Those \
                      records have no click id, so grouping events into one press is inferred; presses on \
@@ -143,6 +140,8 @@ fn read_events(path: &Path, events: &mut Vec<LegacyEvent>, coverage: &mut MergeC
         };
         events.push(
             LegacyEvent::builder()
+                .maybe_click_id(field("click_id"))
+                .maybe_pr_url(field("pr_url"))
                 .ts_epoch_ms(parsed.ts_epoch_ms)
                 .event(event)
                 .maybe_request_id(parsed.request_id.filter(|id| !id.is_empty()))
@@ -166,7 +165,12 @@ fn group(events: Vec<LegacyEvent>) -> Vec<MergeClick> {
             };
             drafts.push(
                 MergeClick::builder()
-                    .click_id(format!("legacy:{}:{item}:{}", event.ts_epoch_ms, drafts.len()))
+                    .click_id(
+                        event
+                            .click_id
+                            .clone()
+                            .unwrap_or_else(|| format!("legacy:{}:{item}:{}", event.ts_epoch_ms, drafts.len())),
+                    )
                     .source("legacy_ipc")
                     .certainty("inferred")
                     .kind("press")
@@ -193,7 +197,12 @@ fn group(events: Vec<LegacyEvent>) -> Vec<MergeClick> {
                 };
                 drafts.push(
                     MergeClick::builder()
-                        .click_id(format!("legacy:{}:{item}:{}", event.ts_epoch_ms, drafts.len()))
+                        .click_id(
+                            event
+                                .click_id
+                                .clone()
+                                .unwrap_or_else(|| format!("legacy:{}:{item}:{}", event.ts_epoch_ms, drafts.len())),
+                        )
                         .source("legacy_ipc")
                         .certainty("press_missing")
                         .kind("orphan_events")
@@ -210,6 +219,9 @@ fn group(events: Vec<LegacyEvent>) -> Vec<MergeClick> {
             by_request.entry(id.clone()).or_insert(index);
         }
         let click = &mut drafts[index];
+        if click.pr_url.is_none() {
+            click.pr_url = event.pr_url.clone();
+        }
         if click.surface.is_none() {
             click.surface = event.surface.clone();
         }

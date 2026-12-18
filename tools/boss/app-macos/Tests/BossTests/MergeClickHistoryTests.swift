@@ -29,6 +29,7 @@ final class MergeClickHistoryTests: XCTestCase {
         ledger.itemContext = nil
         ledger.recordingFailure = nil
         try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(atPath: dir.path + ".merge-click-failures")
         super.tearDown()
     }
 
@@ -300,6 +301,109 @@ final class MergeClickHistoryTests: XCTestCase {
             XCTAssertEqual(presses.count, 2)
             XCTAssertEqual(Set(presses.map(\.clickID)).count, 2)
             XCTAssertTrue(presses.allSatisfy { $0.input == "accessibility" })
+        }
+    }
+
+    func testWriteFailureSurvivesRestartWithoutReplayingMerge() throws {
+        let model = makeModel()
+        var sends = 0
+        model.engine.outboundRecorder = { _ in sends += 1 }
+        ledger.recordBlockedPress(workItemID: "restart-gap", surface: "board_card", reason: "disabled")
+        journal.failWritesForTesting = true
+        ledger.recordBlockedPress(workItemID: "restart-gap", surface: "board_card", reason: "disabled")
+        let failures = URL(fileURLWithPath: dir.path + ".merge-click-failures")
+        defer { try? FileManager.default.removeItem(at: failures) }
+        let paths = try FileManager.default.contentsOfDirectory(at: failures, includingPropertiesForKeys: nil)
+        let evidence = try String(contentsOf: XCTUnwrap(paths.first), encoding: .utf8)
+        XCTAssertTrue(evidence.contains("recording_gap"))
+        ledger.reset(journal: MergeClickJournal(directory: dir.path))
+        let restarted = makeModel()
+        restarted.engine.outboundRecorder = { _ in sends += 1 }
+        ledger.recordBlockedPress(workItemID: "restart-gap", surface: "board_card", reason: "disabled")
+        XCTAssertEqual(sends, 0)
+        XCTAssertEqual(try fileRecords().filter { $0.event == "blocked_press" }.count, 2)
+        XCTAssertTrue(try String(contentsOf: XCTUnwrap(paths.first), encoding: .utf8).contains("recording_gap"))
+    }
+
+    func testLateConfirmationReplyCannotStealAcceptedDialog() throws {
+        let model = makeModel()
+        let task = makeTask(id: "late-confirmation")
+        model.engine.simulateConnectedForTesting = true
+        pressAndConfirm(model, task)
+        let first = try XCTUnwrap(model.mergeRequestIDsByTaskID[task.id])
+        model.expireMergeRequest(for: task.id, startedAt: try XCTUnwrap(model.mergeRequestStartedAt[task.id]))
+        pressAndConfirm(model, task)
+        let second = try XCTUnwrap(model.mergeRequestIDsByTaskID[task.id])
+        let revisions = [OpenMergeRevision(id: "r", label: "revision", status: "open")]
+        reply(model, task, requestID: second, type: "merge_confirmation_required")
+        model.handleMergeConfirmation(workItemID: task.id, requestID: second, revisions: revisions)
+        let accepted = try XCTUnwrap(model.pendingMergeRevisionConfirmation)
+        reply(model, task, requestID: first, type: "merge_confirmation_required")
+        model.handleMergeConfirmation(workItemID: task.id, requestID: first, revisions: revisions)
+        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.id, accepted.id)
+        model.confirmMergeRevision(workItemID: task.id, confirmationID: accepted.id)
+        let scheduled = records().filter { $0.event == "scheduled" }
+        XCTAssertEqual(scheduled.count, 3)
+        XCTAssertEqual(scheduled[1].clickID, scheduled[2].clickID)
+        XCTAssertNotEqual(scheduled[0].clickID, scheduled[2].clickID)
+        XCTAssertEqual(records().last { $0.event == "confirmation_confirmed" }?.clickID, scheduled[1].clickID)
+    }
+
+    func testLateIntentSettlesSendingClickAfterDroppedRepeatAndTimeout() throws {
+        let model = makeModel()
+        var task = makeTask(id: "late-intent")
+        model.engine.simulateConnectedForTesting = true
+        pressAndConfirm(model, task)
+        let request = try XCTUnwrap(model.mergeRequestIDsByTaskID[task.id])
+        // Supply the same task baseline the board would resolve.
+        model.mergeRequestBaselines[task.id] = MergeRequestBaseline(prURL: task.prURL, intentID: nil, requestID: request)
+        pressWhileRequesting(model, task)
+        model.expireMergeRequest(for: task.id, startedAt: try XCTUnwrap(model.mergeRequestStartedAt[task.id]))
+        task.status = "done"
+        model.reconcileMergeRequest(from: task)
+        let presses = records().filter { $0.event == "press" }
+        XCTAssertEqual(records().last { $0.event == "settled" }?.clickID, presses[0].clickID)
+        XCTAssertEqual(events(for: presses[1].clickID).last, "dropped")
+        XCTAssertEqual(records().last { $0.event == "settled" }?.requestID, request)
+    }
+
+    func testInlineConfirmationDisappearanceRecordsOneDismissalAndNoRequest() throws {
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            var task = makeTask(id: "popover-dismissal")
+            task.mergePopoverStatus = WorkMergePopoverStatus.parse([
+                "summary": "Merge: review needed", "tone": "attention",
+                "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
+            ])
+            let status = try XCTUnwrap(WorkCardSnapshot.build(task: task, context: .init(column: .review))
+                .statuses.first { $0.id == .merge })
+            var sends = 0
+            let host = NSHostingView(rootView: AnyView(WorkCardMergeNextStep(status: status,
+                handlers: WorkMergeActionHandlers(workItemID: task.id, requestMerge: { sends += 1 }))
+                .frame(width: 320, height: 200)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.close() }
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let button = try XCTUnwrap(AccessibilityTestHelpers.findFirst(in: host) {
+                AccessibilityTestHelpers.role(of: $0) == NSAccessibility.Role.button.rawValue
+            })
+            XCTAssertTrue((button as? NSButton)?.accessibilityPerformPress() ?? AccessibilityTestHelpers.performPress(button))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(records().filter { $0.event == "confirmation_shown" }.count, 1)
+            host.rootView = AnyView(EmptyView())
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(records().filter { $0.event == "press" }.count, 1)
+            XCTAssertEqual(records().filter { $0.event == "confirmation_dismissed" }.count, 1)
+            XCTAssertEqual(sends, 0)
+            XCTAssertFalse(records().contains { $0.event == "scheduled" })
+            MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id])
+            XCTAssertEqual(records().last?.event, "requested")
+            XCTAssertNotEqual(records().last?.clickID, records().first { $0.event == "press" }?.clickID,
+                              "dismissal clears pending press ownership")
         }
     }
 

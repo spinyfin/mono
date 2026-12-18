@@ -99,6 +99,7 @@ final class MergeClickJournal: @unchecked Sendable {
     private var failingSinceMs: Int64?
     private var lostCount = 0
     private var failureCount = 0
+    var failWritesForTesting = false
 
     private static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -128,8 +129,8 @@ final class MergeClickJournal: @unchecked Sendable {
             ring.append(record)
             if ring.count > 2048 { ring.removeFirst(ring.count - 2048) }
             guard directory != nil else { return true }
-            if failingSinceMs == nil, write(record) { return true }
-            if failingSinceMs != nil, recover(now: record.tsEpochMs), write(record) { return true }
+            if failingSinceMs == nil, checkpoint(record) { return true }
+            if failingSinceMs != nil, recover(now: record.tsEpochMs), checkpoint(record) { return true }
             noteFailure(record)
             return false
         }
@@ -145,6 +146,27 @@ final class MergeClickJournal: @unchecked Sendable {
         failureCount += 1
         if failingSinceMs == nil {
             failingSinceMs = record.tsEpochMs
+            // Independent sibling destination: preserve failure evidence even
+            // when the journal directory itself has become unwritable.
+            if let directory {
+                let failures = directory + ".merge-click-failures"
+                let gap = MergeClickRecord(tsEpochMs: record.tsEpochMs, eventID: UUID().uuidString,
+                    clickID: "", event: "recording_gap", appSession: record.appSession, seq: record.seq,
+                    detail: "Journal write failed; records may have been lost across restart.",
+                    gapStartedEpochMs: record.tsEpochMs)
+                do {
+                    try FileManager.default.createDirectory(atPath: failures, withIntermediateDirectories: true)
+                    let path = (failures as NSString).appendingPathComponent("merge-click-failure-\(Self.utcDay(record.tsEpochMs)).jsonl")
+                    let data = try Self.encoder.encode(gap) + Data([0x0A])
+                    if let handle = DiagnosticWrite.openForAppending(atPath: path) {
+                        var warned = false
+                        _ = DiagnosticWrite.append(data, to: handle, site: "MergeClickFailure", warned: &warned)
+                        DiagnosticWrite.closeQuietly(handle)
+                    }
+                } catch {
+                    mergeClickLog.error("Could not preserve independent click failure evidence; session tail remains unverified")
+                }
+            }
             mergeClickLog.error("merge click journal write failed; holding records until the journal is writable (dir=\(self.directory ?? "", privacy: .public))")
         }
         pending.append(record)
@@ -174,7 +196,15 @@ final class MergeClickJournal: @unchecked Sendable {
         return true
     }
 
+    private func checkpoint(_ record: MergeClickRecord) -> Bool {
+        guard write(record) else { return false }
+        let checkpoint = MergeClickRecord(tsEpochMs: record.tsEpochMs, eventID: UUID().uuidString,
+            clickID: "", event: "session_checkpoint", appSession: record.appSession, seq: record.seq)
+        return write(checkpoint)
+    }
+
     private func write(_ record: MergeClickRecord) -> Bool {
+        if failWritesForTesting { return false }
         guard let directory, let json = try? Self.encoder.encode(record) else { return false }
         let day = Self.utcDay(record.tsEpochMs)
         if day != currentDay || handle == nil {
@@ -373,17 +403,26 @@ final class MergeClickLedger: @unchecked Sendable {
             dialogClicks[dialogKey] = click
             writeLocked(event: "press", click: click, item: item, pr: context?.prURL, head: context?.headSHA,
                         surface: body["surface"] as? String, input: input)
+        case "confirmation_accepted":
+            guard let request, let click = clickByRequest[request] else { return }
+            revisionClick[item] = click
+            writeLocked(event: "confirmation_shown", click: click, item: item, request: request, reason: "open_revisions")
         case "confirmation_shown", "confirmation_dismissed":
             let dialog = body["dialog"] as? String
             guard let click = dialog == "open_revisions" ? revisionClick[item] : explicitClick ?? dialogClicks[dialogKey] ?? owner[item] else { return }
             writeLocked(event: event, click: click, item: item, reason: dialog)
+            if event == "confirmation_dismissed" {
+                if pendingPress[item] == click { pendingPress.removeValue(forKey: item) }
+                if dialogClicks[dialogKey] == click { dialogClicks.removeValue(forKey: dialogKey) }
+                if owner[item] == click { owner.removeValue(forKey: item) }
+            }
         case "confirmation_answer":
             let dialog = body["dialog"] as? String
             let confirmed = body["answer"] as? String == "confirm"
             let stale = body["matches_pending"] as? Bool == false
             let click: String?
             if dialog == "open_revisions" {
-                click = revisionClick[item]
+                click = request.flatMap { clickByRequest[$0] } ?? revisionClick[item]
                 if !stale {
                     revisionClick.removeValue(forKey: item)
                     if confirmed, let click { owner[item] = click }
@@ -447,7 +486,6 @@ final class MergeClickLedger: @unchecked Sendable {
             case "merge_when_ready_accepted": reason = "accepted"
             case "merge_confirmation_required":
                 reason = "confirmation_required"
-                revisionClick[item.isEmpty ? clickItem[click] ?? "" : item] = click
             case "work_error", "error": reason = "error"
             default: reason = type
             }
@@ -458,7 +496,7 @@ final class MergeClickLedger: @unchecked Sendable {
             inFlight.removeValue(forKey: request)
             writeLocked(event: "timed_out", click: click, item: item, request: request)
         case "settled_from_intent":
-            guard let click = request.flatMap({ clickByRequest[$0] }) ?? owner[item] else { return }
+            guard let click = request.flatMap({ clickByRequest[$0] }) else { return }
             if let request { inFlight.removeValue(forKey: request) }
             writeLocked(event: "settled", click: click, item: item, request: request, detail: body["intent_id"] as? String)
         default:

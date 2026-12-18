@@ -77,6 +77,11 @@ impl Scope {
         if self.is_unscoped() {
             return true;
         }
+        if !self.prs.is_empty()
+            && let Some(label) = pr_url.and_then(pr_label)
+        {
+            return self.prs.contains(&label);
+        }
         work_item_id.is_some_and(|id| self.work_item_ids.contains(id))
             || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
     }
@@ -115,12 +120,37 @@ impl LoadedClicks {
     }
 }
 
-/// Read the journal and, for the period before it starts, the legacy merge
-/// diagnostics. Blocking file I/O; call it off the async runtime.
+/// Read and reconcile journal and surviving merge IPC evidence throughout
+/// the requested period. Blocking file I/O; call it off the async runtime.
 pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks {
     let mut coverage = MergeClickCoverage::default();
     let mut clicks = journal::load(sources.journal_dir, window, scope, &mut coverage);
-    clicks.extend(legacy::load(sources.legacy_ipc_dir, window, scope, &mut coverage));
+    for legacy in legacy::load(sources.legacy_ipc_dir, window, scope, &mut coverage) {
+        let matched = clicks.iter_mut().find(|click| {
+            click.click_id == legacy.click_id
+                || legacy
+                    .events
+                    .iter()
+                    .filter_map(|e| e.request_id.as_ref())
+                    .any(|id| click.events.iter().any(|event| event.request_id.as_ref() == Some(id)))
+        });
+        if let Some(click) = matched {
+            for id in legacy.request_ids {
+                if !click.request_ids.contains(&id) {
+                    click.request_ids.push(id);
+                }
+            }
+            // Preserve independent evidence without treating a duplicate IPC
+            // event as another press or overwriting the journal's outcome.
+            click.events.extend(legacy.events.into_iter().map(|mut event| {
+                event.event = format!("legacy_{}", event.event);
+                event
+            }));
+            click.events.sort_by_key(|event| event.ts_epoch_ms);
+        } else {
+            clicks.push(legacy);
+        }
+    }
     clicks.sort_by(|a, b| {
         a.pressed_at_epoch_ms
             .cmp(&b.pressed_at_epoch_ms)
