@@ -103,6 +103,7 @@ async fn a_repair_run_again_after_its_attempt_was_retired_is_compared_and_merged
     f.probe(PUSHED_AGAIN, "success");
     let review = comparing(PUSHED_AGAIN, Decision::Equivalent("Same approved behavior".into()));
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    capture_repair_detail(&f);
 
     assert_eq!(
         review.calls.load(Ordering::SeqCst),
@@ -126,6 +127,7 @@ async fn a_repair_run_again_is_not_merged_when_the_comparison_does_not_accept_it
         Decision::NeedsReview("src/feature.rs changes enrollment".into()),
     );
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    capture_repair_detail(&f);
 
     assert_eq!(review.calls.load(Ordering::SeqCst), 1);
     assert!(f.github.merges().is_empty());
@@ -139,6 +141,7 @@ async fn with_the_kill_switch_off_a_repair_run_again_ends_the_request_as_it_did_
     fix.push_again(&f);
     f.probe(PUSHED_AGAIN, "success");
     f.settle().await;
+    capture_repair_detail(&f);
 
     assert!(f.github.merges().is_empty());
     assert!(f.standing().is_none());
@@ -162,6 +165,7 @@ async fn a_push_from_outside_after_the_repair_ends_the_request_and_names_the_las
     f.probe(OUTSIDE, "success");
     let review = comparing(OUTSIDE, Decision::Equivalent("Same approved behavior".into()));
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    capture_repair_detail(&f);
 
     assert_eq!(
         review.calls.load(Ordering::SeqCst),
@@ -195,6 +199,7 @@ async fn a_repair_with_no_recorded_starting_commit_ends_the_request_and_says_so(
     f.finish_pushing(&fix.second_run, &fix.revision, PUSHED_AGAIN);
     f.probe(PUSHED_AGAIN, "success");
     f.settle().await;
+    capture_repair_detail(&f);
 
     assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
@@ -225,6 +230,7 @@ async fn an_orphaned_repair_that_recorded_no_commit_ends_the_request_and_counts_
     fix.archive(&f);
     f.probe(PUSHED_AGAIN, "success");
     f.settle().await;
+    capture_repair_detail(&f);
 
     assert!(f.github.merges().is_empty());
     assert_eq!(
@@ -252,6 +258,7 @@ async fn a_failed_attempt_does_not_account_for_an_outside_push() {
     // Someone outside the engine pushes; the review of that head is clean.
     f.probe(OUTSIDE, "success");
     f.settle().await;
+    capture_repair_detail(&f);
 
     assert!(f.github.merges().is_empty(), "the approval was for different content");
     let shown = f.on_card().unwrap();
@@ -272,6 +279,7 @@ async fn a_repair_receipt_does_not_authorize_an_unrelated_push() {
     f.db.mark_conflict_resolution_succeeded(&attempt, Some(FIXED)).unwrap();
     f.probe(OUTSIDE, "success");
     f.settle().await;
+    capture_repair_detail(&f);
 
     assert!(f.github.merges().is_empty());
     let shown = f.on_card().unwrap();
@@ -285,4 +293,43 @@ async fn a_repair_receipt_does_not_authorize_an_unrelated_push() {
             .unwrap()
             .contains("beyond what the automatic fixes account for")
     );
+}
+
+#[tokio::test]
+async fn an_outside_push_before_retry_keeps_review_even_for_an_equivalent_patch() {
+    let f = fixture(APPROVED);
+    let fix = ci_fix_running_again(&f);
+    f.db.set_execution_pr_head_before(&fix.second_run.id, OUTSIDE).unwrap();
+    f.finish_pushing(&fix.second_run, &fix.revision, PUSHED_AGAIN);
+    fix.archive(&f);
+    f.probe(PUSHED_AGAIN, "success");
+    let review = comparing(PUSHED_AGAIN, Decision::Equivalent("Same approved behavior".into()));
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    capture_repair_detail(&f);
+
+    assert_eq!(review.calls.load(Ordering::SeqCst), 0);
+    assert!(f.github.merges().is_empty());
+    assert!(f.standing().is_none());
+    let shown = f.on_card().unwrap();
+    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
+    assert_eq!(
+        shown.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
+    );
+    assert_eq!(shown.detail.as_deref(), Some(format!(
+        "{ENDED_BEFORE_THE_MISSING_LINK} Missing link: a repair run finished at eeeeeee, but its starting commit ddddddd is not connected to the approved commit by recorded automatic fixes."
+    ).as_str()));
+}
+
+/// Preserve real settle output for the headless card/popover harness.
+fn capture_repair_detail(f: &Fixture) {
+    if let Ok(directory) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("repair-detail").replace("::", "-");
+        std::fs::write(
+            std::path::Path::new(&directory).join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&serde_json::json!({"task": f.task()})).unwrap(),
+        )
+        .unwrap();
+    }
 }

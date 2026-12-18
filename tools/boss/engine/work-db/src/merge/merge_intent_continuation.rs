@@ -1294,7 +1294,14 @@ fn merge_intent_review_fix_head_accounted_in(conn: &Connection, intent: &MergeIn
 }
 
 pub(crate) fn merge_intent_repaired_head_in(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
-    let mut repaired = crate::merge_intent_repair_evidence::run_pushed_head(conn, intent, head)?;
+    Ok(
+        crate::merge_intent_repair_evidence::run_pushed_head(conn, intent, head)?
+            || attempt_recorded_head(conn, intent, head)?,
+    )
+}
+
+pub(crate) fn attempt_recorded_head(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    let mut repaired = false;
     for table in ["conflict_resolutions", "ci_remediations"] {
         repaired |= conn.query_row(
             &format!(

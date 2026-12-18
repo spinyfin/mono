@@ -11,7 +11,8 @@
 //!
 //! This module reads the run's own record instead. A run accounts for a commit
 //! only when it completed and its record shows the PR moving from a different
-//! starting commit to that one. Nothing here reads `tasks`, so archiving the
+//! starting commit to that one, and that start connects to approval through
+//! durable repair receipts or other verified runs. Nothing here reads `tasks`, so archiving the
 //! repair revision afterwards does not hide what it pushed.
 //! Timing, branch names and the mere existence of a repair prove nothing: a
 //! run that cannot show its own push leaves the review gate in place and
@@ -78,6 +79,8 @@ pub enum MergeIntentRepairEvidenceGap {
     /// A completed repair run finished at the commit and recorded no commit
     /// it started from.
     RunStartMissing,
+    /// The run started at a commit outside the approved repair chain.
+    RunStartUnaccounted { start: String },
     /// A completed repair run finished at the commit, which its record says
     /// the PR was already at when the run started.
     RunDidNotMoveHead,
@@ -103,6 +106,7 @@ impl MergeIntentRepairEvidenceGap {
         match self {
             Self::RunStartReplaced => "run_start_replaced",
             Self::RunStartMissing => "run_start_missing",
+            Self::RunStartUnaccounted { .. } => "run_start_unaccounted",
             Self::RunDidNotMoveHead => "run_did_not_move_head",
             Self::RecordOutdated => "record_outdated",
             Self::RunNotCompleted => "run_not_completed",
@@ -118,6 +122,10 @@ impl MergeIntentRepairEvidenceGap {
         match self {
             Self::RunStartReplaced => format!(
                 "Missing link: a repair run finished at {head}, but a push from outside that run arrived while it was working, so its record no longer covers every commit up to {head}."
+            ),
+            Self::RunStartUnaccounted { start } => format!(
+                "Missing link: a repair run finished at {head}, but its starting commit {} is not connected to the approved commit by recorded automatic fixes.",
+                short(start)
             ),
             Self::RunStartMissing => format!(
                 "Missing link: a repair run finished at {head} but recorded no starting commit, so nothing shows that the run pushed it."
@@ -171,9 +179,44 @@ pub(crate) fn run_pushed_head(conn: &Connection, intent: &MergeIntent, head: &st
     if !enabled(conn)? {
         return Ok(false);
     }
-    Ok(runs_naming(conn, intent, head)?
-        .iter()
-        .any(|run| run.missing().is_none()))
+    for run in runs_naming(conn, intent, head)? {
+        if run.missing().is_none()
+            && connected(
+                conn,
+                intent,
+                run.start.as_deref().unwrap(),
+                &mut std::collections::HashSet::new(),
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Walk durable links backwards; cycles cannot manufacture an approved root.
+fn connected(
+    conn: &Connection,
+    intent: &MergeIntent,
+    head: &str,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<bool> {
+    if intent.approved_head_sha.as_deref() == Some(head)
+        || crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
+    {
+        return Ok(true);
+    }
+    if !visiting.insert(head.to_owned()) {
+        return Ok(false);
+    }
+    for run in runs_naming(conn, intent, head)? {
+        if run.missing().is_none() && connected(conn, intent, run.start.as_deref().unwrap(), visiting)? {
+            visiting.remove(head);
+            return Ok(true);
+        }
+    }
+    visiting.remove(head);
+    Ok(false)
 }
 
 /// What one run of a repair revision recorded about the commit it left the
@@ -259,11 +302,17 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
 }
 
 fn gap(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Option<MergeIntentRepairEvidenceGap>> {
-    if let Some(closest) = runs_naming(conn, intent, head)?
-        .iter()
-        .filter_map(RunRecord::missing)
-        .min()
-    {
+    let mut missing = Vec::new();
+    for run in runs_naming(conn, intent, head)? {
+        if let Some(reason) = run.missing() {
+            missing.push(reason);
+        } else if let Some(start) = run.start
+            && !connected(conn, intent, &start, &mut std::collections::HashSet::new())?
+        {
+            missing.push(MergeIntentRepairEvidenceGap::RunStartUnaccounted { start });
+        }
+    }
+    if let Some(closest) = missing.into_iter().min() {
         return Ok(Some(closest));
     }
     let scope = params![intent.work_item_id, intent.pr_url, intent.requested_at];

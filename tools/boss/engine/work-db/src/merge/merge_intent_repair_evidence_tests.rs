@@ -602,3 +602,45 @@ fn a_missing_link_is_a_sentence_about_short_commits() {
         "Missing link: a repair run finished at c38128a but recorded no starting commit, so nothing shows that the run pushed it."
     );
 }
+
+#[test]
+fn an_outside_start_before_retry_does_not_join_the_approved_chain() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.retire_on(&fix, FIX_1);
+    f.run(&fix, OUTSIDE, FIX_2);
+    f.archive(&fix);
+
+    assert!(!f.accounts_for(FIX_2));
+    assert_eq!(f.gap(FIX_2), Some(Gap::RunStartUnaccounted { start: OUTSIDE.into() }));
+}
+
+#[test]
+fn later_runs_must_connect_through_every_intermediate_run() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.retire_on(&fix, FIX_1);
+    f.run(&fix, FIX_1, FIX_2);
+    f.run(&fix, FIX_2, FIX_3);
+    assert!(f.accounts_for(FIX_3));
+
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET pr_head_before = ?1 WHERE pr_head_after = ?2",
+            [OUTSIDE, FIX_2],
+        )
+        .unwrap();
+    assert!(!f.accounts_for(FIX_3));
+    assert_eq!(f.gap(FIX_3), Some(Gap::RunStartUnaccounted { start: FIX_2.into() }));
+}
+
+#[test]
+fn cyclic_run_records_do_not_manufacture_an_approved_start() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.retire_on(&fix, FIX_1);
+    f.run(&fix, FIX_3, FIX_2);
+    f.run(&fix, FIX_2, FIX_3);
+    assert!(!f.accounts_for(FIX_3));
+}
