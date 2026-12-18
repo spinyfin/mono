@@ -806,9 +806,10 @@ http_archive(
 http_archive(
     name = "swift_tree_sitter",
     build_file = "//third_party/tree_sitter:swift_tree_sitter.BUILD",
-    sha256 = "1c7a9ff4c5b5c7b1e7eb210f8a597f3695febbffb708070162873d6384c95fda",
-    strip_prefix = "swift-tree-sitter-0.25.0",
-    urls = ["https://github.com/tree-sitter/swift-tree-sitter/archive/refs/tags/0.25.0.tar.gz"],
+    sha256 = "7d5f1894b9cb99071e9ab601686231066825a14a365e1d57212d03a11962d2f1",
+    # Commit of release 0.25.0, fetched by id because the upstream tag no longer exists.
+    strip_prefix = "swift-tree-sitter-08ef81eb8620617b55b08868126707ad72bf754f",
+    urls = ["https://github.com/tree-sitter/swift-tree-sitter/archive/08ef81eb8620617b55b08868126707ad72bf754f.tar.gz"],
 )
 
 # Queries and licence only: TypeScript and TSX combine their highlight query
