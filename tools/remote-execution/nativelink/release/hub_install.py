@@ -690,6 +690,28 @@ class IsolatedHubRuntime:
         return True
 
 
+def sync_alerts_monotonically(root, runtime, candidate_path, dest_path, version):
+    """Serialize Grafana alert sync on .hub-alerts.lock and refuse older-build downgrades."""
+    build_number, _commit = _parse_build_number(version)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    state_path = root / "release-alerts-state.json"
+    with (root / ".hub-alerts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = json.loads(state_path.read_text()) if state_path.exists() else {}
+        existing_build = int(existing.get("build_number") or 0)
+        if existing_build > build_number:
+            print(
+                f"Skipping Grafana hub alert sync for build {build_number}: "
+                f"newer build {existing_build} already synced",
+                flush=True,
+            )
+            return False
+        updated = runtime.sync_alerts(candidate_path, dest_path)
+        save(state_path, {"version": version, "build_number": build_number})
+        return updated
+
+
 class HubInstallation:
     """Transactional hub release installer reusing worker snapshot/pending patterns."""
 
@@ -1172,11 +1194,13 @@ class HubInstallation:
             releases.append(str(release))
         state["owned_releases"] = sorted(releases)
 
-    def _sync_alerts_if_present(self):
+    def _sync_alerts_if_present(self, version):
         alerts_cand = self._candidate_dir() / "nativelink-hub-alerts.yaml"
         alerts_dest = self.hub.get("alerts_dest")
         if alerts_cand.is_file() and alerts_dest:
-            updated = self.runtime.sync_alerts(alerts_cand, alerts_dest)
+            updated = sync_alerts_monotonically(
+                self.root, self.runtime, alerts_cand, alerts_dest, version
+            )
             if updated:
                 print(f"Updated Grafana hub alert rules at {alerts_dest}", flush=True)
             else:
@@ -1250,7 +1274,7 @@ class HubInstallation:
                 flush=True,
             )
             try:
-                self._sync_alerts_if_present()
+                self._sync_alerts_if_present(manifest["version"])
             except Exception as error:
                 raise AlertsSyncFailed(str(error)) from error
             return
@@ -1319,7 +1343,7 @@ class HubInstallation:
             )
 
         try:
-            self._sync_alerts_if_present()
+            self._sync_alerts_if_present(manifest["version"])
         except Exception as error:
             raise AlertsSyncFailed(str(error)) from error
 
@@ -1455,22 +1479,28 @@ def main(argv=None):
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     root = Path(hub_cfg["install_dir"])
     root.mkdir(parents=True, exist_ok=True)
+
+    def interrupted(signum, _frame):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        raise RuntimeError(f"Interrupted by signal {signum}; cleaning up interrupted hub command")
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+
+    if args.command == "sync-alerts":
+        manifest = verify(release)
+        sync_alerts_monotonically(
+            root,
+            SystemdHubRuntime(hub_cfg),
+            release / "hub/nativelink-hub-alerts.yaml",
+            hub_cfg["alerts_dest"],
+            manifest["version"],
+        )
+        return
+
     with (root / ".hub-release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-        def interrupted(signum, _frame):
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                signal.signal(sig, signal.SIG_IGN)
-            raise RuntimeError(f"Interrupted by signal {signum}; cleaning up interrupted hub command")
-
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, interrupted)
-
-        if args.command == "sync-alerts":
-            verify(release)
-            SystemdHubRuntime(hub_cfg).sync_alerts(
-                release / "hub/nativelink-hub-alerts.yaml", hub_cfg["alerts_dest"])
-            return
         pending_release = args.pending_release.resolve() if args.pending_release else None
         hub_inst = HubInstallation(
             release,

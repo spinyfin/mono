@@ -2,15 +2,21 @@
 
 import contextlib
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
+import runpy
 import shlex
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
+import urllib.parse
 
 import controller
 import hub_install
@@ -164,7 +170,7 @@ class WorkerPolicyTests(unittest.TestCase):
               patch.object(hub_install.Path, "home", return_value=self.root),
               patch.object(hub_install.os, "getuid", return_value=1000),
               patch.object(hub_install.signal, "signal"),
-              patch.object(hub_install, "verify") as verify,
+              patch.object(hub_install, "verify", return_value={"version": version(3)}) as verify,
               patch.object(hub_install, "SystemdHubRuntime", return_value=runtime),
               patch.object(hub_install, "HubInstallation") as deployment):
             hub_install.main(["sync-alerts", str(release)])
@@ -178,25 +184,306 @@ class WorkerPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Grafana unavailable"):
                 hub_install.main(["sync-alerts", str(release)])
 
-    def test_snapshot_reuses_installed_reader_and_returns_only_selection_fields(self):
+    def test_alert_sync_is_monotonic_and_coexists_with_held_hub_release_lock(self):
+        release = self.root / "release"
+        (release / "hub").mkdir(parents=True)
+        (release / "hub/hub.json5").write_text('{}')
+        cfg = {"host": "fixture", "home": str(self.root), "install_dir": str(self.root),
+               "alerts_dest": str(self.root / "alerts.yaml")}
+        runtime = Mock()
+        runtime.sync_alerts.return_value = True
+        with (self.root / ".hub-release.lock").open("a") as held_hub_lock:
+            fcntl.flock(held_hub_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (patch.object(hub_install, "hub_config", return_value=cfg),
+                  patch.object(hub_install, "inventory", return_value={}),
+                  patch.object(hub_install.socket, "gethostname", return_value="fixture"),
+                  patch.object(hub_install.platform, "system", return_value="Linux"),
+                  patch.object(hub_install.Path, "home", return_value=self.root),
+                  patch.object(hub_install.os, "getuid", return_value=1000),
+                  patch.object(hub_install.signal, "signal"),
+                  patch.object(hub_install, "SystemdHubRuntime", return_value=runtime)):
+                with patch.object(hub_install, "verify", return_value={"version": version(5)}):
+                    hub_install.main(["sync-alerts", str(release)])
+                self.assertEqual(runtime.sync_alerts.call_count, 1)
+                self.assertEqual(
+                    json.loads((self.root / "release-alerts-state.json").read_text())["build_number"],
+                    5,
+                )
+                # Older out-of-order build must be skipped and must not downgrade alerts.
+                with patch.object(hub_install, "verify", return_value={"version": version(4)}):
+                    hub_install.main(["sync-alerts", str(release)])
+                self.assertEqual(runtime.sync_alerts.call_count, 1)
+                self.assertEqual(
+                    json.loads((self.root / "release-alerts-state.json").read_text())["build_number"],
+                    5,
+                )
+                # Failing newer build must not record itself as synced.
+                runtime.sync_alerts.side_effect = RuntimeError("Grafana restart failed")
+                with patch.object(hub_install, "verify", return_value={"version": version(6)}):
+                    with self.assertRaisesRegex(RuntimeError, "Grafana restart failed"):
+                        hub_install.main(["sync-alerts", str(release)])
+                self.assertEqual(
+                    json.loads((self.root / "release-alerts-state.json").read_text())["build_number"],
+                    5,
+                )
+
+    def test_worker_deploy_waits_for_hub_fleet_lock_without_burning_failure(self):
+        lock_file = (self.root / "fleet.lock").open("a")
+        self.addCleanup(lock_file.close)
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        released = threading.Event()
+
+        def release_soon():
+            time.sleep(0.05)
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            released.set()
+
+        holder = threading.Thread(target=release_soon)
+        holder.start()
+        try:
+            def runner(command, env):
+                self.assertTrue(released.is_set(), "runner started before fleet.lock was released")
+                return subprocess.CompletedProcess(command, 0)
+
+            self.assertEqual(policy.run(self.root, True, ["fixture"], runner=runner), 0)
+        finally:
+            holder.join()
+        self.assertEqual(json.loads((self.root / "automatic-workers.json").read_text())["failures"], 0)
+
+        # controller.main deploy --ci-policy also waits on fleet.lock instead of failing.
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        released.clear()
+        holder2 = threading.Thread(target=release_soon)
+        holder2.start()
+        try:
+            transport = Mock()
+            transport.release_builds.return_value = [build(2), build(3)]
+            with (patch.object(controller, "controller_state_dir", return_value=self.root),
+                  patch.object(controller, "Transport", return_value=transport)):
+                with self.assertRaises(SystemExit) as result:
+                    controller.main(["deploy", "--ci-policy", "--artifacts", str(self.root / version(2)),
+                                     "--identity", "fixture", "--known-hosts", "fixture",
+                                     "--team", "AAAAAAAAAA"])
+                self.assertEqual(result.exception.code, policy.SKIPPED)
+                self.assertTrue(released.is_set())
+        finally:
+            holder2.join()
+
+    def test_snapshot_reuses_installed_reader_and_paginates_with_early_stop(self):
+        token_file = self.root / "buildkite-metrics/api-token"
+        token_file.parent.mkdir()
+        token_file.write_text("fixture-ro-token\n")
         reader = self.root / "buildkite-metrics/buildkite-builds-exporter.py"
-        reader.parent.mkdir()
-        reader.write_text(
-            "def api(url):\n"
-            "    assert url == 'https://api.buildkite.com/v2/organizations/flunge/pipelines/mono/builds?branch=main&per_page=100'\n"
-            "    return [{'number': 3, 'env': {'private': 'not-returned'}, "
-            "'jobs': [{'step_key': 'nativelink-build-linux', 'state': 'running'}]}]\n")
+        reader.write_text(f"TOKEN_FILE = {str(token_file)!r}\n")
+
+        pages_by_request = {}
+        requested_paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                assert self.headers.get("Authorization") == "Bearer fixture-ro-token"
+                requested_paths.append(self.path)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                page_num = int(query.get("page", ["1"])[0])
+                body, has_next = pages_by_request[page_num]
+                payload = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if has_next:
+                    next_url = f"http://127.0.0.1:{self.server.server_port}/organizations/flunge/pipelines/mono/builds?branch=main&per_page=100&page={page_num + 1}"
+                    self.send_header("Link", f'<{next_url}>; rel="next"')
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
         real_run = subprocess.run
+
         def local_reader(args, **kwargs):
             self.assertEqual(args[0], "ssh")
             self.assertIn("StrictHostKeyChecking=yes", args)
             return real_run(shlex.split(args[-1]), **kwargs)
-        with (patch.dict(os.environ, {"BUILDKITE_PIPELINE_SLUG": "mono",
-                                      "BUILDKITE_ORGANIZATION_SLUG": "flunge"}),
-              patch.object(controller.subprocess, "run", side_effect=local_reader)):
-            result = controller.Transport("fixture-key", "fixture-hosts").release_builds(
-                {"host": "fixture", "user": "fixture", "home": str(self.root)})
-        self.assertEqual(result, [build(3)])
+
+        def run_snippet_in_process(args, **kwargs):
+            self.assertEqual(args[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            cmd = shlex.split(args[-1])
+            self.assertEqual(cmd[:2], ["python3", "-c"])
+            buf = io.StringIO()
+            old_argv = sys.argv
+            sys.argv = ["-c", *cmd[3:]]
+            try:
+                with contextlib.redirect_stdout(buf):
+                    exec(compile(cmd[2], "<remote-snippet>", "exec"), {})
+            except SystemExit as exc:
+                if exc.code not in (None, 0):
+                    raise subprocess.CalledProcessError(int(exc.code), cmd) from exc
+            except Exception as exc:
+                raise subprocess.CalledProcessError(1, cmd) from exc
+            finally:
+                sys.argv = old_argv
+            out = buf.getvalue()
+            if not kwargs.get("text"):
+                out = out.encode("utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout=out)
+
+        transport = controller.Transport("fixture-key", "fixture-hosts")
+        self.assertEqual(transport.api_base, "https://api.buildkite.com/v2")
+        transport.api_base = f"http://127.0.0.1:{server.server_port}"
+        hub_cfg = {"host": "fixture", "user": "fixture", "home": str(self.root)}
+
+        with patch.dict(os.environ, {"BUILDKITE_PIPELINE_SLUG": "mono",
+                                     "BUILDKITE_ORGANIZATION_SLUG": "flunge"}):
+            # Case 1: real subprocess verifies the full SSH python3 -c command end-to-end;
+            # current build is on page 1 -> stops after 1 request despite rel="next".
+            pages_by_request.clear()
+            requested_paths.clear()
+            pages_by_request[1] = (
+                [{"number": 3, "env": {"private": "not-returned"},
+                  "jobs": [{"step_key": "nativelink-build-linux", "state": "running"}]}],
+                True,
+            )
+            pages_by_request[2] = ([build(2)], False)
+            with patch.object(controller.subprocess, "run", side_effect=local_reader):
+                result = transport.release_builds(hub_cfg, current_build=3)
+            self.assertEqual(result, [build(3)])
+            self.assertEqual(len(requested_paths), 1)
+
+            with patch.object(controller.subprocess, "run", side_effect=run_snippet_in_process):
+                # Case 2: newer release build on page 1 -> stops after 1 request even before reaching current_build.
+                pages_by_request.clear()
+                requested_paths.clear()
+                pages_by_request[1] = ([build(10, True)], True)
+                pages_by_request[2] = ([build(5, True)], False)
+                result = transport.release_builds(hub_cfg, current_build=5)
+                self.assertEqual(result, [build(10)])
+                self.assertEqual(len(requested_paths), 1)
+
+                # Case 3: page 1 has only non-release builds > current -> fetches page 2 and stops there (not page 3).
+                pages_by_request.clear()
+                requested_paths.clear()
+                pages_by_request[1] = ([build(8, False), build(7, False)], True)
+                pages_by_request[2] = ([build(6, False), build(5, True)], True)
+                pages_by_request[3] = ([build(4, True)], False)
+                result = transport.release_builds(hub_cfg, current_build=5)
+                self.assertEqual(result, [build(8, False), build(7, False), build(6, False), build(5, True)])
+                self.assertEqual(len(requested_paths), 2)
+
+    def test_installed_version_handles_imported_and_fails_closed(self):
+        real_run = subprocess.run
+
+        def local_ssh_subproc(args, **kwargs):
+            self.assertEqual(args[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            return real_run(shlex.split(args[-1]), **kwargs)
+
+        def local_ssh(args, **kwargs):
+            self.assertEqual(args[0], "ssh")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            cmd = shlex.split(args[-1])
+            self.assertEqual(cmd[:2], ["python3", "-c"])
+            buf = io.StringIO()
+            old_argv = sys.argv
+            sys.argv = ["-c", *cmd[3:]]
+            try:
+                with contextlib.redirect_stdout(buf):
+                    exec(compile(cmd[2], "<remote-snippet>", "exec"), {})
+            except SystemExit as exc:
+                if exc.code not in (None, 0):
+                    raise subprocess.CalledProcessError(int(exc.code), cmd) from exc
+            except Exception as exc:
+                raise subprocess.CalledProcessError(1, cmd) from exc
+            finally:
+                sys.argv = old_argv
+            out = buf.getvalue()
+            if not kwargs.get("text"):
+                out = out.encode("utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout=out)
+
+        transport = controller.Transport("fixture-key", "fixture-hosts")
+        host = {"name": "fixture", "user": "fixture", "home": str(self.root)}
+        nl_dir = self.root / "nativelink"
+
+        with patch.object(controller.subprocess, "run", side_effect=local_ssh):
+            # Missing nativelink directory fails closed.
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.installed_version(host)
+
+            nl_dir.mkdir()
+            # Absent release-state.json under existing nativelink dir -> imported (verified via real subprocess too).
+            with patch.object(controller.subprocess, "run", side_effect=local_ssh_subproc):
+                self.assertEqual(transport.installed_version(host), "imported")
+
+            # Bootstrap-rollback state without version/release -> imported.
+            state = nl_dir / "release-state.json"
+            state.write_text(json.dumps({"owned_snapshots": [], "bootstrap_rollback": {"directory": "/tmp/s"}}))
+            self.assertEqual(transport.installed_version(host), "imported")
+
+            # Normal versioned state -> returns version.
+            state.write_text(json.dumps({"version": version(7), "release": str(nl_dir / "releases" / version(7))}))
+            self.assertEqual(transport.installed_version(host), version(7))
+
+            # Release set without version -> fails closed.
+            state.write_text(json.dumps({"release": str(nl_dir / "releases" / version(7))}))
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.installed_version(host)
+
+            # Malformed version string -> fails closed.
+            state.write_text(json.dumps({"version": "not-a-valid-version"}))
+            with self.assertRaises(ValueError):
+                transport.installed_version(host)
+
+            # Corrupt JSON -> fails closed.
+            state.write_text("{corrupt")
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.installed_version(host)
+
+            # Symlink release-state.json -> fails closed.
+            target = self.root / "target.json"
+            target.write_text(json.dumps({"version": version(7)}))
+            state.unlink()
+            state.symlink_to(target)
+            with self.assertRaises(subprocess.CalledProcessError):
+                transport.installed_version(host)
+
+            # Unreadable release-state.json -> fails closed.
+            state.unlink()
+            state.write_text(json.dumps({"version": version(7)}))
+            state.chmod(0o000)
+            try:
+                if os.getuid() != 0:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        transport.installed_version(host)
+            finally:
+                state.chmod(0o644)
+
+    def test_sync_worker_alerts_cleanup_failure_does_not_mask_primary_error(self):
+        transport = controller.Transport("fixture", "fixture")
+        cfg = {"host": "fixture", "user": "fixture", "install_dir": str(self.root)}
+        with (patch.object(transport, "stage_hub"),
+              patch.object(transport, "hub_install", side_effect=RuntimeError("primary sync error")),
+              patch.object(transport, "command", side_effect=subprocess.CalledProcessError(255, "ssh"))):
+            with self.assertRaisesRegex(RuntimeError, "primary sync error"):
+                transport.sync_worker_alerts(cfg, Path("archive"), version(3), Path("bootstrap"))
+
+    def test_cli_rejects_invalid_auto_rollout_values(self):
+        self.assertFalse(policy.parse_auto_rollout("0"))
+        self.assertTrue(policy.parse_auto_rollout("1"))
+        script = str(ROOT / "tools/remote-execution/nativelink/release/worker_policy.py")
+        for bad in ("", "true", "yes", "2"):
+            with self.assertRaises(ValueError):
+                policy.parse_auto_rollout(bad)
+            with (patch.dict(os.environ, {"NATIVELINK_WORKER_AUTO_ROLLOUT": bad}),
+                  patch.object(sys, "argv", [script, "clear-failures"])):
+                with self.assertRaisesRegex(ValueError, "NATIVELINK_WORKER_AUTO_ROLLOUT must be 0 or 1"):
+                    runpy.run_path(script, run_name="__main__")
 
     def test_alert_staging_is_cleaned_on_success_and_failure(self):
         transport = controller.Transport("fixture", "fixture")

@@ -48,6 +48,12 @@ def skip_reason(version, builds, installed):
     return None
 
 
+def parse_auto_rollout(value):
+    if value not in ("0", "1"):
+        raise ValueError("NATIVELINK_WORKER_AUTO_ROLLOUT must be 0 or 1")
+    return value == "1"
+
+
 def run(state_dir, automatic, command, runner=subprocess.run):
     state_dir.mkdir(exist_ok=True)
     path = state_dir / "automatic-workers.json"
@@ -71,6 +77,10 @@ def run(state_dir, automatic, command, runner=subprocess.run):
                 "manual rollout clears the stop. Then restore the setting to 1. Alternatively, "
                 "after repair run python3 worker_policy.py clear-failures as "
                 "nativelink-publisher on headcrash.")
+        # Wait for any active hub rollout to release fleet.lock before counting
+        # an automatic failure attempt against this worker deploy.
+        with (state_dir / "fleet.lock").open("a") as fleet_lock:
+            fcntl.flock(fleet_lock, fcntl.LOCK_EX)
         # Persist before launching: even SIGKILL or agent loss counts as failure.
         save(path, {"failures": failures + int(automatic)})
         with tempfile.TemporaryDirectory(dir=state_dir) as temp:
@@ -86,9 +96,8 @@ def run(state_dir, automatic, command, runner=subprocess.run):
 
 
 def render_pipeline(template, automatic):
-    if automatic not in ("0", "1"):
-        raise ValueError("NATIVELINK_WORKER_AUTO_ROLLOUT must be 0 or 1")
-    if automatic == "0":
+    auto = parse_auto_rollout(automatic)
+    if not auto:
         gate = """  - block: "Roll out NativeLink ${NATIVELINK_RELEASE_VERSION}?"
     key: "nativelink-approve"
     prompt: "Deploy this signed release to every worker, one host at a time; restore and stop on failure."
@@ -110,14 +119,13 @@ def render_pipeline(template, automatic):
 
 
 if __name__ == "__main__":
+    raw_auto = os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1")
     if sys.argv[1] == "pipeline":
-        print(render_pipeline(Path(sys.argv[2]).read_text(),
-                              os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1")), end="")
+        print(render_pipeline(Path(sys.argv[2]).read_text(), raw_auto), end="")
     else:
+        automatic = parse_auto_rollout(raw_auto)
         # Import lazily so pipeline selection never checks the controller account.
         from config import inventory
         from controller import controller_state_dir
         fleet = inventory(Path(__file__).with_name("hosts.json"))
-        sys.exit(run(controller_state_dir(fleet),
-                     os.environ.get("NATIVELINK_WORKER_AUTO_ROLLOUT", "1") == "1",
-                     sys.argv[1:]))
+        sys.exit(run(controller_state_dir(fleet), automatic, sys.argv[1:]))

@@ -495,6 +495,8 @@ assert "omit=(\"nativelink_hub_expected_workers\",)" in preview_text
 assert "node_textfile_mtime_seconds=\"time() - 180\"" in preview_text
 assert "nativelink_hub_start_time_seconds_changes" in preview_text
 assert "nl-hub-version-drift" in preview_text
+assert "nl-worker-rollout-failed" in preview_text
+assert "buildkite_jobs_finished_total" in preview_text
 for path in Path(dash_path).parent.glob("*.json"):
     other = json.loads(path.read_text())
     assert other["uid"] and other["panels"], path
@@ -555,6 +557,7 @@ for uid in (
     "nl-hub-restart-loop",
     "nl-hub-monitoring-unavailable",
     "nl-hub-version-drift",
+    "nl-worker-rollout-failed",
 ):
     assert f"uid: {uid}" in alert_text, f"missing alert rule uid {uid}"
 rule_uids = re.findall(r"^\s+- uid: (\S+)", alert_text, re.M)

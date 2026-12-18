@@ -836,7 +836,7 @@ groups:
             datasourceUid: PBFA97CFB590B2093
             model:
               expr: >-
-                sum(increase(buildkite_jobs_finished_total{step="nativelink-deploy",state=~"failed|timed_out|canceled|expired|broken"}[24h])) or vector(0)
+                sum(increase(buildkite_jobs_finished_total{step=~"nativelink-deploy|nativelink-record-release",state=~"failed|timed_out|canceled|expired|broken"}[24h])) or vector(0)
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -877,11 +877,13 @@ groups:
         annotations:
           summary: A NativeLink worker rollout failed or was interrupted in the last 24 hours
           description: >-
-            Inspect the nativelink-deploy job in Buildkite. Worker rollouts stop
-            after two failed or interrupted automatic attempts. Recover any
-            pending.json host and fix the cause before clearing the stop with
-            worker_policy.py clear-failures as nativelink-publisher on headcrash.
-            See tools/remote-execution/nativelink/release/README.md.
+            Inspect the failing nativelink-deploy or nativelink-record-release job in
+            Buildkite. If nativelink-record-release failed, alert provisioning or
+            release metadata recording blocked worker rollout. If nativelink-deploy
+            failed, automatic worker rollouts stop after two failed or interrupted
+            attempts; recover any pending.json host and fix the cause before clearing
+            the stop with worker_policy.py clear-failures as nativelink-publisher on
+            headcrash. See tools/remote-execution/nativelink/release/README.md.
         labels:
           severity: critical
           service: nativelink-hub

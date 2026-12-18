@@ -36,6 +36,9 @@ class HubAlertsSyncFailed(RuntimeError):
 
 
 class Transport:
+    api_base = "https://api.buildkite.com/v2"
+    release_builds_max_pages = 5
+
     def __init__(self, identity, known_hosts):
         self.options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                         "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes",
@@ -69,27 +72,80 @@ class Transport:
                         result.stdout if mac else b"")[0]
 
     def installed_version(self, host):
-        path = Path(host["home"]) / "nativelink/release-state.json"
+        root = str(Path(host["home"]) / "nativelink")
+        code = (
+            "import json, os, stat, sys\n"
+            "root = sys.argv[1]\n"
+            "if os.path.islink(root) or not os.path.isdir(root):\n"
+            "    raise RuntimeError(f'missing nativelink directory: {root}')\n"
+            "path = os.path.join(root, 'release-state.json')\n"
+            "try:\n"
+            "    st = os.lstat(path)\n"
+            "except FileNotFoundError:\n"
+            "    print('imported')\n"
+            "    sys.exit(0)\n"
+            "if not stat.S_ISREG(st.st_mode):\n"
+            "    raise RuntimeError(f'unsafe release-state.json: {path}')\n"
+            "fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))\n"
+            "with os.fdopen(fd, 'r', encoding='utf-8') as f:\n"
+            "    state = json.load(f)\n"
+            "if not isinstance(state, dict):\n"
+            "    raise ValueError('release-state.json must be a JSON object')\n"
+            "version, release = state.get('version'), state.get('release')\n"
+            "if not version and not release:\n"
+            "    print('imported')\n"
+            "elif isinstance(version, str) and version:\n"
+            "    print(version)\n"
+            "else:\n"
+            "    raise ValueError('release-state.json has release set without a valid version')\n"
+        )
         result = subprocess.run(
-            ["ssh", *self.options, self.address(host), shlex.join(["cat", str(path)])],
-            check=True, stdout=subprocess.PIPE)
-        return json.loads(result.stdout)["version"]
+            ["ssh", *self.options, self.address(host),
+             shlex.join(["python3", "-c", code, root])],
+            check=True, stdout=subprocess.PIPE, text=True)
+        version = result.stdout.strip()
+        from worker_policy import build_number
+        build_number(version)
+        return version
 
-    def release_builds(self, hub_cfg):
-        # Reuse the installed metrics API reader and its read-only credential on
-        # bduff's account; never copy that token to the publisher or job logs.
+    def release_builds(self, hub_cfg, current_build):
+        # Reuse the installed metrics API reader's TOKEN_FILE on bduff's account;
+        # never copy that token to the publisher or job logs. Paginate one page
+        # at a time and stop as soon as a newer release build is found or we
+        # reach current_build.
         from urllib.parse import quote
         pipeline = quote(os.environ["BUILDKITE_PIPELINE_SLUG"], safe="")
         org = quote(os.environ["BUILDKITE_ORGANIZATION_SLUG"], safe="")
-        url = f"https://api.buildkite.com/v2/organizations/{org}/pipelines/{pipeline}/builds?branch=main&per_page=100"
+        url = f"{self.api_base}/organizations/{org}/pipelines/{pipeline}/builds?branch=main&per_page=100"
         reader = str(Path(hub_cfg["home"]) / "buildkite-metrics/buildkite-builds-exporter.py")
-        code = ("import json,runpy,sys; reader=runpy.run_path(sys.argv[1]); "
-                "print(json.dumps([{'number': b['number'], 'jobs': "
-                "[{'step_key': j.get('step_key')} for j in b.get('jobs', [])]} "
-                "for b in reader['api'](sys.argv[2])]))")
+        code = (
+            "import json, re, runpy, sys, urllib.request\n"
+            "reader = runpy.run_path(sys.argv[1])\n"
+            "token = open(reader['TOKEN_FILE'], encoding='utf-8').read().strip()\n"
+            "url, current, max_pages = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])\n"
+            "items, pages = [], 0\n"
+            "while url and pages < max_pages:\n"
+            "    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})\n"
+            "    with urllib.request.urlopen(req, timeout=30) as r:\n"
+            "        page = json.load(r)\n"
+            "        link = r.headers.get('Link') or ''\n"
+            "    if not page:\n"
+            "        break\n"
+            "    for b in page:\n"
+            "        items.append({'number': b['number'], 'jobs': [{'step_key': j.get('step_key')} for j in b.get('jobs', [])]})\n"
+            "    if any(b['number'] > current and any(j.get('step_key') == 'nativelink-build-linux' for j in b.get('jobs', [])) for b in page):\n"
+            "        break\n"
+            "    if any(b['number'] <= current for b in page):\n"
+            "        break\n"
+            "    m = re.search(r'<([^>]+)>;\\s*rel=\"next\"', link)\n"
+            "    url = m.group(1) if m else None\n"
+            "    pages += 1\n"
+            "print(json.dumps(items))\n"
+        )
         result = subprocess.run(
             ["ssh", *self.options, self.address(self._hub_target(hub_cfg)),
-             shlex.join(["python3", "-c", code, reader, url])],
+             shlex.join(["python3", "-c", code, reader, url,
+                         str(int(current_build)), str(int(self.release_builds_max_pages))])],
             check=True, stdout=subprocess.PIPE)
         return json.loads(result.stdout)
 
@@ -136,7 +192,15 @@ class Transport:
         finally:
             # Worker releases must not accumulate unowned hub release trees.
             # Only this invocation's randomly named staging tree is removed.
-            self.command(self._hub_target(hub_cfg), ["rm", "-rf", "--", destination])
+            try:
+                self.command(self._hub_target(hub_cfg), ["rm", "-rf", "--", destination])
+            except Exception as error:
+                print(
+                    f"WARNING: failed to clean up temporary alert staging directory "
+                    f"{destination}: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def record_latest(self, hub_cfg, kind, version, bootstrap, binary_version="",
                       binary_sha256="", source=""):
@@ -519,7 +583,8 @@ def main(argv=None):
             )
         return
     with (state_dir / "fleet.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_mode = fcntl.LOCK_EX if (args.command == "deploy" and args.ci_policy) else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, lock_mode)
         transport = Transport(args.identity, args.known_hosts)
         if args.command == "rollback-hub":
             rollback_hub(_load_hub_cfg(), args, transport, hub_state_path)
@@ -571,8 +636,8 @@ def main(argv=None):
         if hub_state_path.exists():
             raise RuntimeError("Recover pending hub rollout before staging another release")
         if args.ci_policy:
-            from worker_policy import SKIPPED, newer_release_reason, skip_reason
-            builds = transport.release_builds(_load_hub_cfg())
+            from worker_policy import SKIPPED, build_number, newer_release_reason, skip_reason
+            builds = transport.release_builds(_load_hub_cfg(), build_number(args.artifacts.name))
             reason = newer_release_reason(args.artifacts.name, builds)
             if reason is None:
                 reason = skip_reason(args.artifacts.name, builds,
