@@ -1636,11 +1636,7 @@ impl WorkDb {
                             if deferral.required_by_original_brief
                                 && !explanation.contains("The original brief required this.")
                             {
-                                explanation = if let Some(rest) = explanation.strip_prefix("Context:\n") {
-                                    format!("Context:\nThe original brief required this. {rest}")
-                                } else {
-                                    format!("The original brief required this.\n\n{explanation}")
-                                };
+                                explanation = crate::forwarded_question::with_required_scope_notice(&explanation);
                             }
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }

@@ -456,7 +456,7 @@ struct OperatorQuestionPresentation: Equatable {
 
     /// The reason is the recorded completion summary, never inferred from card prose.
     var stoppedReason: String? {
-        guard questionID.hasPrefix("oq_incomplete_") else { return nil }
+        guard questionID.hasPrefix("oq_incomplete_"), provenance?.forwardedRewrite != true else { return nil }
         guard let reason = runSummary, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return "The worker gave no reason" }
         return reason
@@ -542,6 +542,7 @@ struct OperatorQuestionProvenance: Hashable {
     let origin: Origin
     var decisionSummary: String? = nil
     var originalQuestion: OriginalQuestion? = nil
+    var forwardedRewrite = false
 
     static func parse(_ value: Any?) -> Self? {
         guard let dict = value as? [String: Any],
@@ -555,6 +556,7 @@ struct OperatorQuestionProvenance: Hashable {
             original = OriginalQuestion(text: text, explanation: explanation, runSummary: snapshot["run_summary"] as? String)
         }
         return Self(gatekeeperEventID: eventID, origin: origin,
-                    decisionSummary: dict["decision_summary"] as? String, originalQuestion: original)
+                    decisionSummary: dict["decision_summary"] as? String, originalQuestion: original,
+                    forwardedRewrite: dict["forwarded_rewrite"] as? Bool ?? false)
     }
 }

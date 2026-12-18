@@ -441,7 +441,7 @@ struct OperatorQuestionFullView: View {
                     )
                     if let provenance = question.provenance {
                         if let original = provenance.originalQuestion {
-                            DisclosureGroup("Worker's original question", isExpanded: $showingOriginalQuestion) {
+                            DisclosureGroup(provenance.forwardedRewrite ? "Worker’s raw report" : "Worker's original question", isExpanded: $showingOriginalQuestion) {
                                 VStack(alignment: .leading, spacing: 10) {
                                     section("Question", original.text, markdown: true)
                                     section("Explanation", original.explanation, markdown: true)
@@ -469,6 +469,10 @@ struct OperatorQuestionFullView: View {
                                     section("Proposed task", proposed.name)
                                     section("Proposed brief", proposed.brief, markdown: true)
                                 }
+                            }
+                            if question.provenance?.forwardedRewrite == true,
+                               let notes = question.provenance?.decisionSummary {
+                                section("Internal notes", notes, markdown: true)
                             }
                             if let summary = question.runSummary {
                                 section("Run summary", summary, markdown: true)
