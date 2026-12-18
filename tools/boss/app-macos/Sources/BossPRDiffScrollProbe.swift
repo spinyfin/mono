@@ -21,7 +21,15 @@ enum BossPRDiffScrollProbe {
               let wheel = NSEvent(cgEvent: event) else {
             throw failure("could not construct a wheel event")
         }
-        scroll.scrollWheel(with: wheel)
+        let center = NSPoint(x: scroll.visibleRect.midX, y: scroll.visibleRect.midY)
+        let point = scroll.convert(center, to: window.contentView)
+        guard let hit = window.contentView?.hitTest(point) else {
+            throw failure("no view at the scroll viewport")
+        }
+        guard hit === view || hit.isDescendant(of: view) else {
+            throw failure("wheel target is not the native diff view")
+        }
+        hit.scrollWheel(with: wheel)
         window.contentView?.layoutSubtreeIfNeeded()
         let after = scroll.documentVisibleRect.origin
         guard after.y > before.y, after.x > before.x else {

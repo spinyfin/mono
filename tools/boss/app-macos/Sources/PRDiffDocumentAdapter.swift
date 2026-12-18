@@ -7,6 +7,15 @@ enum PRDiffDocumentAdapter {
         DiffDocument(files: snapshot.files.map(input))
     }
 
+    static func fileID(_ file: PRDiffFile) -> DiffFileID {
+        let mapped = input(file)
+        return DiffFileID(oldPath: mapped.oldPath, newPath: mapped.newPath)
+    }
+
+    static func path(for id: DiffFileID, in files: [PRDiffFile]) -> String? {
+        files.first { fileID($0) == id }?.path
+    }
+
     static func input(_ file: PRDiffFile) -> DiffFileInput {
         let status: DiffFileStatus = switch file.status {
         case "added": .added

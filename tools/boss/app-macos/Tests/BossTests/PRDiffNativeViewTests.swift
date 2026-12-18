@@ -25,6 +25,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                               previousPath: "old.swift")
         let document = PRDiffDocumentAdapter.document(snapshot([file]))
         let parsed = try XCTUnwrap(document.files.first)
+        XCTAssertEqual(PRDiffDocumentAdapter.fileID(file), parsed.id)
         XCTAssertEqual(parsed.id, DiffFileID(oldPath: "old.swift", newPath: "new.swift"))
         XCTAssertEqual(parsed.status, .renamed)
         XCTAssertNil(parsed.error)
@@ -51,6 +52,7 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertEqual(parsed.status, .deleted)
         XCTAssertNil(parsed.id.newPath)
         XCTAssertNil(parsed.error)
+        XCTAssertEqual(PRDiffDocumentAdapter.path(for: parsed.id, in: [removed]), removed.path)
     }
 
     func testOpenSurfacesSwitchBothWaysAndRememberLayoutWithoutReloading() async throws {
@@ -79,6 +81,11 @@ final class PRDiffNativeViewTests: XCTestCase {
         reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
         try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) != nil } }
         XCTAssertTrue(windows.allSatisfy { nativeView($0.contentView)?.mode == .sideBySide })
+        XCTAssertTrue(windows.allSatisfy { nativeView($0.contentView)?.document?.files.count == diff.files.count })
+        let highlighters = windows.compactMap { nativeView($0.contentView)?.highlighter.map { $0 as AnyObject } }
+        XCTAssertEqual(highlighters.count, 2)
+        XCTAssertTrue(highlighters[0] === highlighters[1])
+        XCTAssertTrue(highlighters[0] === (PRDiffHighlighter.shared as AnyObject))
         let initialFetches = fetches
         model.setFeatureFlag(name: "native_diff_viewer", enabled: false)
         try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) == nil } }
@@ -107,6 +114,37 @@ final class PRDiffNativeViewTests: XCTestCase {
         }
     }
 
+    func testSelectingAFileScrollsTheSharedDocumentAndScrollingUpdatesSelection() async throws {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.engine.simulateConnectedForTesting = true
+        model.featureFlags = [flag(true)]
+        let first = tallFile("first.swift")
+        let second = tallFile("second.swift")
+        let diff = snapshot([first, second])
+        let reader = model.prDiffs.reader(for: diff.prUrl)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
+        defer { window.close() }
+        try await waitUntil { reader.requestID != nil }
+        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
+        try await waitUntil {
+            self.nativeView(window.contentView)?.document?.files.count == 2
+        }
+        let firstID = PRDiffDocumentAdapter.fileID(first)
+        let secondID = PRDiffDocumentAdapter.fileID(second)
+        XCTAssertEqual(nativeView(window.contentView)?.visibleFile, firstID)
+
+        try pressFileRow(in: window, path: second.path)
+        try await waitUntil { self.nativeView(window.contentView)?.visibleFile == secondID }
+        XCTAssertEqual(selectedFilePath(in: window), second.path)
+
+        try XCTUnwrap(nativeView(window.contentView)).scroll(to: firstID)
+        try await waitUntil { self.nativeView(window.contentView)?.visibleFile == firstID }
+        try await waitUntil { self.selectedFilePath(in: window) == first.path }
+    }
+
     private func flag(_ enabled: Bool) -> FeatureFlag {
         FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
                     defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
@@ -127,6 +165,35 @@ final class PRDiffNativeViewTests: XCTestCase {
         let deadline = Date().addingTimeInterval(10)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(condition(), "Diff surface did not settle")
+    }
+
+    private func tallFile(_ path: String) -> PRDiffFile {
+        var lines = ["@@ -1,40 +1,40 @@"]
+        for index in 1...40 { lines.append(" line \(index)") }
+        return PRDiffFile(path: path, additions: 0, deletions: 0, status: "modified",
+                          omissionReason: nil, patch: lines.joined(separator: "\n"), previousPath: nil)
+    }
+
+    private func pressFileRow(in window: NSWindow, path: String) throws {
+        let identifier = "pr-diff-file:\(path)"
+        let pressed = AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView,
+                  let row = AccessibilityTestHelpers.findIdentifier(identifier, in: root) else {
+                return false
+            }
+            return AccessibilityTestHelpers.performPress(row)
+        }
+        XCTAssertTrue(pressed, "Could not press file row \(path)")
+    }
+
+    private func selectedFilePath(in window: NSWindow) -> String? {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView else { return nil }
+            return AccessibilityTestHelpers.findFirst(in: root) {
+                AccessibilityTestHelpers.identifier(of: $0)?.hasPrefix("pr-diff-file:") == true
+                    && AccessibilityTestHelpers.isSelected($0)
+            }.flatMap { AccessibilityTestHelpers.identifier(of: $0)?.split(separator: ":").last.map(String.init) }
+        }
     }
     #endif
 }

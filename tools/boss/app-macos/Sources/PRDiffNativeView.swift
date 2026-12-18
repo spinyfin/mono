@@ -12,38 +12,46 @@ import DiffHighlighting
 import DiffModel
 import DiffViewer
 
-/// Parse only when the selected file changes, away from the main actor.
-/// Ordinary model updates and layout changes reuse the immutable document.
+/// One compiled-query cache for every open Boss diff surface.
+enum PRDiffHighlighter {
+    static let shared = DiffHighlighter()
+}
+
+/// Parse the whole snapshot off the main actor. File clicks scroll this document
+/// instead of replacing it.
 struct PRDiffNativeView: View {
-    let file: PRDiffFile
+    let snapshot: PRDiffSnapshot
     let layout: PRDiffLayout
+    @Binding var scrollTarget: DiffFileID?
+    let onVisibleFileChange: (DiffFileID) -> Void
     @State private var prepared: Prepared?
-    @State private var highlighter = DiffHighlighter()
 
     private struct Prepared {
-        let file: PRDiffFile
+        let snapshot: PRDiffSnapshot
         let document: DiffDocument
     }
 
     var body: some View {
         Group {
-            if let prepared, prepared.file == file {
+            if let prepared, prepared.snapshot == snapshot {
                 DiffView(document: prepared.document,
                          mode: layout == .sideBySide ? .sideBySide : .unified,
-                         highlighter: highlighter)
+                         highlighter: PRDiffHighlighter.shared,
+                         scrollTarget: $scrollTarget,
+                         onVisibleFileChange: onVisibleFileChange)
                     .accessibilityIdentifier("pr-diff-native")
             } else {
                 ProgressView("Preparing diff…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: file) {
-            let input = file
+        .task(id: snapshot) {
+            let snapshot = snapshot
             let document = await Task.detached(priority: .userInitiated) {
-                DiffDocument(files: [PRDiffDocumentAdapter.input(input)])
+                PRDiffDocumentAdapter.document(snapshot)
             }.value
             guard !Task.isCancelled else { return }
-            prepared = Prepared(file: input, document: document)
+            prepared = Prepared(snapshot: snapshot, document: document)
         }
     }
 }

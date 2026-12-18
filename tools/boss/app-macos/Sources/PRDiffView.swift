@@ -1,20 +1,33 @@
+import Combine
 import SwiftUI
+#if canImport(DiffViewer)
+import DiffModel
+#endif
 
 /// Shared by the navigator tab and the value-keyed PR window.
 struct PRDiffView: View {
-    @ObservedObject var model: ChatViewModel
+    let model: ChatViewModel
     @StateObject private var reader: PRDiffReader
+    @State private var nativeViewerEnabled: Bool
 
     init(model: ChatViewModel, url: String) {
         self.model = model
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
+        _nativeViewerEnabled = State(initialValue: model.isNativeDiffViewerEnabled)
     }
 
     var body: some View {
-        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: model.isNativeDiffViewerEnabled) {
+        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled) {
             load(refresh: true)
         }
             .onAppear { load(refresh: false) }
+            .onReceive(model.$featureFlags.map { flags in
+                #if canImport(DiffViewer)
+                flags.first(where: { $0.name == "native_diff_viewer" })?.enabled ?? true
+                #else
+                false
+                #endif
+            }.removeDuplicates()) { nativeViewerEnabled = $0 }
     }
 
     private func load(refresh: Bool) {
@@ -31,6 +44,9 @@ struct PRDiffContent: View {
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     @State private var selectedPath: String?
+    #if canImport(DiffViewer)
+    @State private var scrollTarget: DiffFileID?
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -49,7 +65,7 @@ struct PRDiffContent: View {
                                            description: Text("This pull request has no file changes."))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    files(diff.files)
+                    files(diff)
                 }
             }
         }
@@ -80,20 +96,22 @@ struct PRDiffContent: View {
         }
     }
 
-    private func files(_ files: [PRDiffFile]) -> some View {
+    private func files(_ snapshot: PRDiffSnapshot) -> some View {
+        let files = snapshot.files
         let selected = files.first { $0.path == selectedPath } ?? files[0]
         let listHeight = min(240, max(70, CGFloat(files.count) * 26))
         return VSplitView {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(files) { file in
-                        Button { selectedPath = file.path } label: {
+                        Button { select(file) } label: {
                             fileRow(file)
                                 .padding(.horizontal, 12).padding(.vertical, 5)
                                 .background(file.path == selected.path ? Color.accentColor.opacity(0.14) : .clear)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("pr-diff-file:\(file.path)")
                         .accessibilityAddTraits(file.path == selected.path ? [.isSelected] : [])
                     }
                 }
@@ -101,8 +119,10 @@ struct PRDiffContent: View {
             .frame(minHeight: 70, idealHeight: min(150, listHeight), maxHeight: listHeight)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
-                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    if !nativeViewerEnabled {
+                        Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
+                            .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
                     Spacer(minLength: 8)
                     if nativeViewerEnabled {
                         Picker("Diff layout", selection: $layout) {
@@ -116,22 +136,35 @@ struct PRDiffContent: View {
                 }
                 .padding(10)
                 Divider()
-                patch(selected).id(selected.path)
+                patch(selected, snapshot: snapshot)
             }
             .frame(minHeight: 120, maxHeight: .infinity)
         }
     }
 
-    @ViewBuilder
-    private func patch(_ file: PRDiffFile) -> some View {
+    private func select(_ file: PRDiffFile) {
+        selectedPath = file.path
         #if canImport(DiffViewer)
         if nativeViewerEnabled {
-            PRDiffNativeView(file: file, layout: layout)
+            scrollTarget = PRDiffDocumentAdapter.fileID(file)
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func patch(_ file: PRDiffFile, snapshot: PRDiffSnapshot) -> some View {
+        #if canImport(DiffViewer)
+        if nativeViewerEnabled {
+            PRDiffNativeView(snapshot: snapshot, layout: layout, scrollTarget: $scrollTarget) { id in
+                if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
+                    selectedPath = path
+                }
+            }
         } else {
-            PRDiffPatch(file: file)
+            PRDiffPatch(file: file).id(file.path)
         }
         #else
-        PRDiffPatch(file: file)
+        PRDiffPatch(file: file).id(file.path)
         #endif
     }
 
