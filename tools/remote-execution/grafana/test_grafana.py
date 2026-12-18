@@ -502,6 +502,16 @@ class DashboardsTest(unittest.TestCase):
         self.assertIn("concurrency: 1", force_text)
         self.assertIn('if: build.branch == "main" && build.pull_request.id == null', force_text)
 
+    def test_pipeline_publish_reports_commit_status(self):
+        for name in ("pipeline.yml", "pipeline-force.yml"):
+            text = (HERE / name).read_text()
+            self.assertIn(
+                'notify:\n'
+                '      - github_commit_status:\n'
+                '          context: "buildkite/mono/publish-nativelink-grafana"',
+                text,
+            )
+
 
 class PublisherTest(unittest.TestCase):
     def setUp(self):

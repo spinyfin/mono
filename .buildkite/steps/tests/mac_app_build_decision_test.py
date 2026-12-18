@@ -684,6 +684,8 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('NATIVELINK_GRAFANA_PUBLISH") == "1"', condition(bootstrap[1]))
         self.assertIn('pipeline-force.yml', '\n'.join(bootstrap[1]))
         self.assertNotIn('pipeline-force.yml', '\n'.join(bootstrap[0]))
+        self.assertIn('nativelink_grafana_publish.py select', '\n'.join(bootstrap[0]))
+        self.assertIn('buildkite/mono/nativelink-grafana-selection', '\n'.join(bootstrap[0]))
         self.assertTrue(
             any(':mag: select capture feasibility probe' in line for line in bootstrap[2]),
             bootstrap[2][:3],
