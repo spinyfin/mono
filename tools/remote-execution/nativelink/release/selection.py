@@ -5,7 +5,7 @@ import sys
 PREFIX = "tools/remote-execution/nativelink/"
 CONFIG_INPUTS = {
     PREFIX + name for name in (
-        "release/hosts.json", "release/config.py", "release/managed_files.py", "release/log_service.py",
+        "release/hosts.json", "release/managed_files.py", "release/log_service.py",
         "release/log_writer.py", "com.brianduff.nativelink.plist",
         "worker-macos.json5", "headcrash-worker/worker.json5", "action-env.sh",
     )
@@ -19,12 +19,20 @@ RELEASE_INPUTS = {
 }
 
 
+def never_ships(path):
+    """Tests and NativeLink docs are not part of any release payload."""
+    return path.startswith("tools/remote-execution/tests/") or (
+        path.startswith(PREFIX) and path.endswith(".md"))
+
+
 def select(paths):
     relevant = {p for p in paths if p.startswith((PREFIX, "tools/remote-execution/tests/"))
                 or p in RELEASE_INPUTS}
     if not relevant:
         return "none"
-    return "config" if relevant <= CONFIG_INPUTS else "binary"
+    # Non-shipping files may accompany config inputs; alone they stay binary.
+    shipped = {p for p in relevant if not never_ships(p)}
+    return "config" if shipped and shipped <= CONFIG_INPUTS else "binary"
 
 
 if __name__ == "__main__":

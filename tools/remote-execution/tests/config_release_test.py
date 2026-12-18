@@ -62,6 +62,20 @@ class ConfigReleaseMixin:
             self.assertEqual(prepared["files"][name], manifest["files"][name])
         return candidate
 
+    def test_non_shipping_files_do_not_force_a_binary_release(self):
+        hosts = selection.PREFIX + "release/hosts.json"
+        test = "tools/remote-execution/tests/release_test.py"
+        docs = selection.PREFIX + "release/README.md"
+        runbook = "tools/remote-execution/runbooks/ci-worker-runbook.md"
+        self.assertEqual(selection.select([hosts, test, runbook]), "config")
+        self.assertEqual(selection.select([hosts, docs]), "config")
+        self.assertEqual(selection.select([test, docs]), "binary")
+        self.assertEqual(selection.select([hosts, test, selection.PREFIX + "hub.json5"]), "binary")
+
+    def test_hub_rendering_changes_select_binary_release(self):
+        # config.py renders hub.env and validates the hub rollout.
+        self.assertEqual(selection.select([selection.PREFIX + "release/config.py"]), "binary")
+
     def test_slots_only_selects_config_and_only_changed_host(self):
         self.assertEqual(selection.select([selection.PREFIX + "release/hosts.json"]), "config")
         source = Path(config.__file__).parent.parent
