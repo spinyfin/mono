@@ -15,7 +15,7 @@
 //! checks therefore walk the DAG: concurrent merges are safe only when every
 //! branch reaches the checked head, without reaching abandoned history.
 //!
-//! Collection also never rebuilds the live `.jj/repo/index`. That is
+//! `util gc` also never rebuilds the live `.jj/repo/index`. That is
 //! deliberate and costs nothing: neither jj 0.26 nor 0.32's `util gc` prunes the
 //! default index store (tested against repos with abandoned operations:
 //! all index file paths and contents, including operation links and segments,
@@ -28,6 +28,15 @@
 //! unreachable. A rewrite itself orphans the old operation links; reclaiming
 //! them is a `jj debug reindex` of the live store, which is a manual step, not
 //! part of this pass.
+//!
+//! The one thing a pass adds to the live index is [`GcIndex::install`]. A
+//! converging pass publishes its rewritten head with the commit index of the
+//! head it replaces, which still lists every commit of the abandoned
+//! operations, and `util gc` keeps whatever the loaded index lists. After the
+//! mandatory verification has rebuilt an index for the current head from
+//! nothing, and only while that head is still the store's head, the pass
+//! makes that verified index the head's index, so the collection that follows
+//! drops the `refs/jj/keep` refs and objects only abandoned operations named.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -273,6 +282,70 @@ impl GcIndex {
                     self.source.display()
                 ))
             })
+    }
+
+    /// Make the index [`Self::verify`] last rebuilt, which must have been for
+    /// `head`, the index the live store loads at `head`. `false` when the
+    /// rebuild left no entry for `head`, and then nothing was changed.
+    ///
+    /// That index is what jj itself builds for `head` from nothing: every
+    /// commit reachable from the operations still in the log. Files are only
+    /// added to the live index, each by rename, and the one replaced is the
+    /// small file naming `head`'s index, last: a command that already loaded
+    /// the previous index keeps reading files that are still there.
+    pub(super) fn install(&self, head: &str) -> Result<bool> {
+        let fresh = self.scratch.join(".jj/repo/index");
+        let live = self.source.join(".jj/repo/index");
+        let mut associations = Vec::new();
+        let mut segments = Vec::new();
+        let mut pending = vec![fresh.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).map_err(CubeError::Io)? {
+                let entry = entry.map_err(CubeError::Io)?;
+                let kind = entry.file_type().map_err(CubeError::Io)?;
+                let path = entry.path();
+                if kind.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let Ok(relative) = path.strip_prefix(&fresh).map(Path::to_path_buf) else {
+                    continue;
+                };
+                if !kind.is_file() || relative == Path::new("type") {
+                    continue;
+                }
+                if entry.file_name() == head {
+                    associations.push(relative);
+                } else {
+                    segments.push(relative);
+                }
+            }
+        }
+        if associations.is_empty() {
+            return Ok(false);
+        }
+        let add = |relative: &Path, replace: bool| -> Result<()> {
+            let to = live.join(relative);
+            if !replace && to.exists() {
+                return Ok(());
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(CubeError::Io)?;
+            }
+            let mut staged = to.clone().into_os_string();
+            staged.push(".cube-tmp");
+            let staged = PathBuf::from(staged);
+            fs::copy(fresh.join(relative), &staged).map_err(CubeError::Io)?;
+            fs::rename(&staged, &to).map_err(CubeError::Io)
+        };
+        // What the entry names first, so it never names a missing file.
+        for relative in &segments {
+            add(relative, false)?;
+        }
+        for relative in &associations {
+            add(relative, true)?;
+        }
+        Ok(true)
     }
 }
 

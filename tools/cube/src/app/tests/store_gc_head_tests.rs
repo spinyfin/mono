@@ -1,6 +1,7 @@
 //! Phase-accurate head and ancestry-walk failures in the audited GC pass.
 use super::store_gc_tests::{
-    gc_index_command, mono_record, op_log, op_log_command, pr_ref_commands, ps_command, seed_store_files, source_of,
+    gc_index_command, mono_record, op_log, op_log_command, pr_ref_commands, ps_command, run_host_quiet_gc,
+    seed_store_files, source_of,
 };
 use super::support::{ExpectedCommand, FakeRunner, audit_events, seed_mono_repo, with_database_path};
 use crate::app::dispatch::run_with_dependencies;
@@ -111,8 +112,7 @@ fn gc_with_concurrent_head(abandonable: bool) -> (tempfile::TempDir, std::path::
     };
     expected.extend(pr_ref_commands(&source, "", ""));
     let fake = FakeRunner::new(expected);
-    let result =
-        run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).map(|_| ());
+    let result = run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).map(|_| ());
     fake.assert_exhausted();
     (tempdir, database, result)
 }
@@ -199,6 +199,7 @@ fn collect_then_publish_a_head(descends: bool) -> (tempfile::TempDir, Result<Col
         crate::app::store_gc::DEFAULT_KEEP,
         std::time::Duration::from_millis(200),
         false,
+        None,
     )
     .map(|report| report.collection);
     fake.assert_exhausted();
@@ -248,7 +249,7 @@ fn an_abandon_raced_by_a_second_head_still_asks_for_repair() {
         ps_command(&source, ""),
         super::store_gc_tests::abandon_command(&source).creating_dir(heads.join("interrupted")),
     ]);
-    let error = run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
+    let error = run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
         .expect_err("raced abandon");
     fake.assert_exhausted();
     let text = error.to_string();
@@ -262,9 +263,8 @@ fn the_oldest_client_declaration_is_stored_per_repo() {
     seed_mono_repo(&tempdir.path().join("workspaces"), &database);
     let source = seed_store_files(&source_of(&database));
     let version = |text: &str| ExpectedCommand::ok(source.clone(), "jj", &["--version"], text);
-    let run_gc = |fake: &FakeRunner| {
-        run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), fake)
-    };
+    let run_gc =
+        |fake: &FakeRunner| run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), fake);
 
     // Without a declaration a newer jj is refused, and the message says where to declare.
     let fake = FakeRunner::new(vec![version("jj 0.34.0\n")]);

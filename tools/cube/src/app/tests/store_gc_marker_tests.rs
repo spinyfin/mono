@@ -33,6 +33,7 @@ fn run_pass(runner: &FakeRunner, database: &Path, quiescence: Duration) -> Resul
         DEFAULT_KEEP,
         quiescence,
         false,
+        None,
     )
     .map(|report| report.collection)
 }
@@ -249,6 +250,7 @@ fn foreign_marker_published_after_listing_stops_the_pass() {
         DEFAULT_KEEP,
         Duration::from_secs(1),
         false,
+        None,
     )
     .unwrap_err();
     assert!(error.to_string().contains("another store"), "{error}");

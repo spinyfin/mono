@@ -653,6 +653,14 @@ fn run_pool_gc_background(
     // so a slow child is never doubled by the next lease, and the child
     // itself takes the repo's store-gc lock.
     if let (Ok(now), Ok(repos)) = (current_epoch_s(), store.list_repos()) {
+        // Each child starts a little after the one before it, so the passes
+        // do not all reach the host-wide gate at the same instant.
+        let stagger = if crate::app::store_gc_quiet::converge_enabled() {
+            crate::app::store_gc_quiet::STAGGER_SECS
+        } else {
+            0
+        };
+        let mut delay = 0;
         // A repo whose source store is missing has nothing to maintain; it is
         // reported as "repo source missing", not as a failed upkeep run.
         for record in repos
@@ -660,7 +668,8 @@ fn run_pool_gc_background(
             .filter(|r| r.source.is_some() && !crate::app::repo_source::source_store_missing(r))
         {
             if store_gc_due(&store, &record.repo, now) {
-                spawn_detached_store_gc(runner, &store, database_path.as_deref(), &record.repo, now);
+                spawn_detached_store_gc(runner, &store, database_path.as_deref(), &record.repo, now, delay);
+                delay += stagger;
             }
         }
     }

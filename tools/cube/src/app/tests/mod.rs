@@ -35,6 +35,7 @@ mod repo_reclone_tests;
 mod repo_source_tests;
 mod repo_tests;
 mod setup_tests;
+mod store_gc_busy_tests;
 mod store_gc_head_tests;
 mod store_gc_integrity_tests;
 mod store_gc_marker_tests;

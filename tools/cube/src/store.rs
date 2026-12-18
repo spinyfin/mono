@@ -927,6 +927,7 @@ impl Store {
             crate::app::store_gc::store_gc_last_at_key(repo),
             crate::app::store_gc::store_gc_outcome_key(repo),
             crate::app::store_gc::store_gc_failures_key(repo),
+            crate::app::store_gc::store_gc_busy_key(repo),
         ] {
             self.connection
                 .execute("DELETE FROM pool_metadata WHERE key = ?1", params![key])

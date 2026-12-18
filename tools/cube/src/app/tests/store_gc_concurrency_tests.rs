@@ -21,6 +21,9 @@ mod fixture;
 #[path = "store_gc_upgrade_tests.rs"]
 mod upgrade;
 
+#[path = "store_gc_converge_tests.rs"]
+mod converge;
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Runner {
@@ -467,6 +470,9 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     gc_runner.resume = Some(resume_rx);
     let gc_database = database.clone();
     let gc = std::thread::spawn(move || {
+        // The pass as production runs it: it looks for jj on this store
+        // only, and catches up with the leases that run meanwhile.
+        let processes = no_processes();
         gc_repo_store(
             &gc_runner,
             Some(&gc_database),
@@ -474,6 +480,7 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
             crate::app::store_gc::DEFAULT_KEEP,
             Duration::from_millis(100),
             false,
+            Some(crate::app::store_gc::Converge::new(&processes, false, 0)),
         )
     });
     if let Err(error) = collect_rx.recv_timeout(Duration::from_secs(30 * 60)) {
@@ -563,6 +570,10 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
         report.before.operations, report.after.operations
     );
     assert_eq!(report.collection, Collection::Immediate);
+    assert!(
+        report.index_refreshed,
+        "the collection must run on an index rebuilt for the rewritten log"
+    );
     // Every lease above fetched during the collection. Git's maintenance after
     // a fetch packs loose refs, which would have cost the commits those leases
     // wrote their protection from `--expire now`; the pass turned it off.
@@ -713,6 +724,7 @@ fn staged_collect(
         Duration::ZERO,
         Duration::from_millis(100),
         false,
+        None,
     )
 }
 

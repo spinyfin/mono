@@ -164,6 +164,38 @@ A free workspace that stays quarantined, dirty, or conflicted for 48 hours, or w
 
 The pass runs in the detached `periodic-cleanup` process (spawned from pool GC when candidates exist, retried every five minutes while they remain) and from `cube workspace gc`. It is not on the lease path. Turn it off with `prune-stuck-workspaces = false` under `[pool]`, or `CUBE_POOL_PRUNE_STUCK=0` (also `false`/`off`). Thresholds are `stuck-prune-unhealthy-hours` / `CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS` (default 48) and `stuck-prune-probe-fail-hours` / `CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS` (default 6). Every prune is audited as `workspace.stuck_pruned` with the reason and age.
 
+## Shared-store upkeep
+
+Every workspace of a repo shares one jj store, so its operation log grows with
+every command any worker runs. `cube repo gc <repo>` abandons operations older
+than three days and collects what nothing references. The periodic pool pass
+starts it in the background once a day per repo, and again within the hour when
+the store was too busy to maintain.
+
+Rewriting the log gives every kept operation a new id, so the rewrite can only
+be published at an instant with no `jj` at work on that store. The pass prepares
+the rewrite while the store is in use, catches it up when the head has moved,
+and publishes with a compare-and-swap of the head. Only `jj` processes in that
+store's workspaces count as busy. When a store is busy two passes in a row, or
+its log reaches 40,000 operations, the pass holds new `cube workspace lease`
+calls on that repo for at most 60 seconds to get its window. A lease that meets
+the hold waits up to 45 seconds and then proceeds: a hold delays leases and
+never refuses one, and no running worker is touched.
+
+Each pass writes a `repo.store_gc` audit row. `collection` is `immediate` when
+the store was maintained, and `skipped` or `concurrent` when it was too busy;
+`catch_ups`, `lease_hold_ms`, `index_refreshed` and `unpublished_removed` say
+how the pass got there. A lease that waited writes `lease.store_gc_hold_wait`.
+
+Two environment switches turn this off without a rebuild. Both are on unless
+set to `0`, `false`, `off` or `no` in the environment cube runs in:
+
+- `CUBE_STORE_GC_CONVERGE=0` restores the earlier pass, which waits for the
+  whole host to be free of `jj` and prepares the rewrite again at most three
+  times.
+- `CUBE_STORE_GC_LEASE_HOLD=0` keeps the converging pass and never holds
+  leases.
+
 ## Recovering a damaged store
 
 To recover a damaged shared jj store, run `cube repo reclone <repo>` after
