@@ -354,12 +354,24 @@ fn reap_with_term_then_kill(child: &mut std::process::Child, kill_group: bool, t
 
 #[cfg(unix)]
 fn exited_without_reaping(child: &mut std::process::Child) -> std::io::Result<bool> {
+    child_exited_without_reaping(child.id())
+}
+
+/// Whether the direct child `pid` has exited, leaving it unreaped.
+///
+/// An unreaped child keeps its PID, and so the process group it leads, from
+/// being reused. A caller that owns the child through another API (for example
+/// `tokio::process::Child`) can therefore learn that it exited and still signal
+/// its group safely before reaping it. `pid` must be a child of this process
+/// that has not been waited on.
+#[cfg(unix)]
+pub fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     // SAFETY: info is writable and waitid only inspects our unreaped child.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let result = unsafe {
         libc::waitid(
             libc::P_PID,
-            child.id(),
+            pid,
             &mut info,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         )
@@ -385,6 +397,28 @@ mod tests {
     fn process_alive(pid: i32) -> bool {
         // SAFETY: signal 0 only probes for existence.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn exit_check_by_pid_sees_the_exit_and_leaves_the_status_collectable() {
+        let mut child = Command::new("/bin/sh").arg("-c").arg("exit 7").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !child_exited_without_reaping(child.id()).unwrap() {
+            assert!(Instant::now() < deadline, "child never reported as exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Asking again still answers: the check did not consume the exit.
+        assert!(child_exited_without_reaping(child.id()).unwrap());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn exit_check_by_pid_reports_a_running_child_as_running() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let running = child_exited_without_reaping(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!running.unwrap());
     }
 
     #[test]

@@ -69,7 +69,13 @@ pub fn production_probes(flags: Arc<boss_feature_flags::FeatureFlagsStore>) -> Q
         Arc::new(boss_engine_driver::kiro::quota::KiroQuotaProbe),
         auth_path.clone(),
         Arc::new(GrokCliCredentialRefresher::new(auth_path)),
-        Arc::new(move || flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG)),
+        boss_engine_driver_quota::probes::claude::ClaudeProbePolicy {
+            credits: Arc::new({
+                let flags = flags.clone();
+                move || flags.is_enabled(boss_feature_flags::CLAUDE_CREDIT_AWARE_FLAG)
+            }),
+            phased: Arc::new(move || flags.is_enabled(boss_feature_flags::CLAUDE_QUOTA_PHASED_PROBE_FLAG)),
+        },
     )
 }
 
@@ -142,6 +148,38 @@ mod tests {
             REFRESH_BUDGET + Duration::from_secs(5) <= boss_engine_driver_quota::DEFAULT_PROBE_TIMEOUT,
             "a refresh that uses its whole budget must still leave time for the billing request"
         );
+    }
+
+    /// The Claude probe's kill switch is read from the live flag store on
+    /// every probe, so turning it off hands the deadline back to the cache
+    /// (the plain run) and turning it on restores the phased run, with no
+    /// new probe set.
+    #[test]
+    fn the_claude_phased_probe_switch_reaches_the_production_probe_at_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            tmp.path().join("flags.toml"),
+        ));
+        let probes = production_probes(flags.clone());
+        let claude = probes
+            .iter()
+            .find(|probe| probe.driver() == boss_protocol::DRIVER_SLUG_CLAUDE)
+            .expect("the production set has a Claude probe");
+        let phased = claude.timeout();
+        assert!(
+            phased.is_some_and(|deadline| deadline >= boss_engine_driver_quota::DEFAULT_PROBE_TIMEOUT),
+            "on by default, and never a shorter answer deadline: {phased:?}"
+        );
+
+        flags
+            .set(boss_feature_flags::CLAUDE_QUOTA_PHASED_PROBE_FLAG, false)
+            .unwrap();
+        assert_eq!(claude.timeout(), None, "off: the cache's own deadline applies");
+
+        flags
+            .set(boss_feature_flags::CLAUDE_QUOTA_PHASED_PROBE_FLAG, true)
+            .unwrap();
+        assert_eq!(claude.timeout(), phased);
     }
 
     #[tokio::test]

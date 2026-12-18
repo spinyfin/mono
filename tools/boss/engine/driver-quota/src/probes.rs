@@ -15,41 +15,90 @@
 pub mod claude {
     mod admission;
     mod credits;
+    #[cfg(test)]
+    mod phased_tests;
+    mod usage_run;
     pub use credits::parse_usage_credits;
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
-    use boss_protocol::{DRIVER_SLUG_CLAUDE, DriverQuotaFailureKind, DriverQuotaOutcome};
+    use boss_protocol::{DRIVER_SLUG_CLAUDE, DriverCreditState, DriverQuotaFailureKind, DriverQuotaOutcome};
 
     use crate::DriverQuotaProbe;
     use crate::parse::{parse_claude_usage_json, unavailable};
+
+    /// A runtime switch, read on every probe so a flag flip takes effect
+    /// without a restart.
+    pub type ClaudeProbeSwitch = Arc<dyn Fn() -> bool + Send + Sync>;
+
+    /// The runtime switches of the Claude quota probe.
+    #[derive(Clone)]
+    pub struct ClaudeProbePolicy {
+        /// Read usage-credit state alongside the plan windows.
+        pub credits: ClaudeProbeSwitch,
+        /// Run `/usage` phase-aware and without the user's hooks and MCP
+        /// servers. Off restores the plain run that waits for the CLI to exit
+        /// and close its output.
+        pub phased: ClaudeProbeSwitch,
+    }
+
+    /// Source of the credit observation; tests substitute a fixture so no
+    /// credential or network read happens.
+    type CreditReader =
+        Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = DriverCreditState> + Send>> + Send + Sync>;
+
+    /// How long the cache's own timer waits past the answer deadline of a
+    /// phased run. The run enforces the deadline itself; this only leaves it
+    /// room to stop the process group and report which phase stalled.
+    const CLEANUP_BACKSTOP: Duration = Duration::from_secs(2);
 
     /// Probe for the `claude` driver.
     pub struct ClaudeQuotaProbe {
         /// Executable to run. Defaults to `claude` resolved off `PATH`, which is
         /// how every other Boss call site invokes it.
         program: PathBuf,
-        credit_policy: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        policy: ClaudeProbePolicy,
         /// Working directory for the child. A directory with no project config
         /// keeps the probe from picking up a repo's settings; `/` is always
         /// present and never a Boss workspace.
         cwd: PathBuf,
+        /// Deadline and graces of the phased run.
+        limits: usage_run::Limits,
+        credit_reader: CreditReader,
     }
 
     impl Default for ClaudeQuotaProbe {
         fn default() -> Self {
             Self {
                 program: PathBuf::from("claude"),
-                credit_policy: std::sync::Arc::new(|| false),
+                policy: ClaudeProbePolicy {
+                    credits: Arc::new(|| false),
+                    phased: Arc::new(|| true),
+                },
                 cwd: PathBuf::from("/"),
+                limits: usage_run::Limits::default(),
+                credit_reader: Arc::new(|| Box::pin(credits::read())),
             }
         }
     }
 
     /// Arguments passed to `claude` for a local, non-interactive `/usage` probe.
     pub const CLAUDE_USAGE_ARGS: &[&str] = &["-p", "/usage", "--output-format", "json"];
+
+    /// Extra arguments of the phased probe, which keep the user's hooks and
+    /// MCP servers out of the cold start.
+    ///
+    /// Print mode runs start-up hooks to completion and connects configured
+    /// MCP servers before it executes `/usage`; neither can change the
+    /// provider's figures, and an interactive session has paid for both long
+    /// before anyone types `/usage`. User settings themselves stay loaded:
+    /// they decide which account the CLI meters.
+    pub const CLAUDE_USAGE_ISOLATION_ARGS: &[&str] =
+        &["--settings", r#"{"disableAllHooks":true}"#, "--strict-mcp-config"];
 
     /// Environment variables every `claude` child Boss starts must not
     /// inherit. Kept in lockstep with `ClaudeDriver::spawn_invocation`
@@ -74,8 +123,8 @@ pub mod claude {
     }
 
     impl ClaudeQuotaProbe {
-        pub fn with_credit_policy(mut self, enabled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
-            self.credit_policy = enabled;
+        pub fn with_policy(mut self, policy: ClaudeProbePolicy) -> Self {
+            self.policy = policy;
             self
         }
 
@@ -115,53 +164,103 @@ pub mod claude {
             false
         }
 
+        /// A phased run enforces the answer deadline itself, so that a timeout
+        /// can say which phase stalled; the cache's timer then only backstops
+        /// its cleanup. The time allowed for an answer is the same either way.
+        fn timeout(&self) -> Option<Duration> {
+            (self.policy.phased)().then(|| self.limits.answer_deadline + CLEANUP_BACKSTOP)
+        }
+
         async fn probe(&self) -> DriverQuotaOutcome {
-            credits::with_plan(self.probe_plan(), credits::read(), &*self.credit_policy).await
+            let plan = async {
+                if (self.policy.phased)() {
+                    self.probe_plan_phased().await
+                } else {
+                    self.probe_plan().await
+                }
+            };
+            credits::with_plan(
+                plan,
+                (self.credit_reader)(),
+                &*self.policy.credits,
+                credits::READ_BUDGET.min(self.limits.answer_deadline),
+            )
+            .await
         }
     }
 
     impl ClaudeQuotaProbe {
+        /// The plain run: wait for the CLI to exit and close its output.
         async fn probe_plan(&self) -> DriverQuotaOutcome {
             // Remaining environment is inherited so the CLI can resolve
             // OAuth credentials from the macOS keychain / `~/.claude`.
             // `ANTHROPIC_API_KEY` is the exception — see
             // [`CLAUDE_UNSET_ENV_VARS`].
-            let output = match self.usage_command().output().await {
-                Ok(output) => output,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return unavailable(
-                        DriverQuotaFailureKind::NotInstalled,
-                        format!("`{}` is not installed or not on PATH", self.program.display()),
-                    );
-                }
-                Err(err) => {
-                    return unavailable(
-                        DriverQuotaFailureKind::ProbeFailed,
-                        format!("could not run `claude -p /usage`: {err}"),
-                    );
-                }
-            };
-
-            if !output.status.success() {
-                // stderr can carry an auth prompt but never a token; still, only
-                // the first line is surfaced so a verbose failure cannot spill
-                // an unexpected payload into the UI.
-                let detail = String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("no stderr")
-                    .trim()
-                    .to_owned();
-                let kind = if detail.contains("login") || detail.contains("authenticat") {
-                    DriverQuotaFailureKind::NotAuthenticated
-                } else {
-                    DriverQuotaFailureKind::ProbeFailed
-                };
-                return unavailable(kind, format!("`claude -p /usage` exited non-zero: {detail}"));
+            match self.usage_command().output().await {
+                Ok(output) => classify_exit(output.status, &output.stdout, &output.stderr),
+                Err(err) => self.could_not_run(&err),
             }
-
-            parse_claude_usage_json(&String::from_utf8_lossy(&output.stdout), crate::now_epoch_s())
         }
+
+        /// The phased run: see [`usage_run`].
+        async fn probe_plan_phased(&self) -> DriverQuotaOutcome {
+            let mut command = self.usage_command();
+            command.args(CLAUDE_USAGE_ISOLATION_ARGS);
+            match usage_run::run(command, self.limits).await {
+                Ok(usage_run::UsageRun::Exited { status, stdout, stderr }) => classify_exit(status, &stdout, &stderr),
+                // The CLI was stopped after answering, so there is no exit
+                // status to read; the envelope carries its own error flag.
+                Ok(usage_run::UsageRun::Answered { stdout }) => {
+                    parse_claude_usage_json(&String::from_utf8_lossy(&stdout), crate::now_epoch_s())
+                }
+                Ok(usage_run::UsageRun::TimedOut { stall }) => unavailable(
+                    DriverQuotaFailureKind::Timeout,
+                    format!(
+                        "no answer within {}s: {}",
+                        self.limits.answer_deadline.as_secs(),
+                        stall.describe()
+                    ),
+                ),
+                Err(err) => self.could_not_run(&err),
+            }
+        }
+
+        fn could_not_run(&self, err: &std::io::Error) -> DriverQuotaOutcome {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                unavailable(
+                    DriverQuotaFailureKind::NotInstalled,
+                    format!("`{}` is not installed or not on PATH", self.program.display()),
+                )
+            } else {
+                unavailable(
+                    DriverQuotaFailureKind::ProbeFailed,
+                    format!("could not run `claude -p /usage`: {err}"),
+                )
+            }
+        }
+    }
+
+    /// Turn a finished `/usage` run into an outcome, exit status first.
+    fn classify_exit(status: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> DriverQuotaOutcome {
+        if !status.success() {
+            // stderr can carry an auth prompt but never a token; still, only
+            // the first line is surfaced so a verbose failure cannot spill
+            // an unexpected payload into the UI.
+            let detail = String::from_utf8_lossy(stderr)
+                .lines()
+                .next()
+                .unwrap_or("no stderr")
+                .trim()
+                .to_owned();
+            let kind = if detail.contains("login") || detail.contains("authenticat") {
+                DriverQuotaFailureKind::NotAuthenticated
+            } else {
+                DriverQuotaFailureKind::ProbeFailed
+            };
+            return unavailable(kind, format!("`claude -p /usage` exited non-zero: {detail}"));
+        }
+
+        parse_claude_usage_json(&String::from_utf8_lossy(stdout), crate::now_epoch_s())
     }
 
     #[cfg(test)]

@@ -31,7 +31,7 @@ KIND_ARGUMENT = {
 }
 TOKEN = re.compile(
     r"'(?:\\.|[^'\\])'|"
-    r'//[^\n]*|/\*.*?\*/|r(?P<hashes>\#*)".*?"(?P=hashes)|'
+    r'//[^\n]*|/\*.*?\*/|(?:br|r)(?P<hashes>\#*)".*?"(?P=hashes)|'
     r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]', re.S
 )
 
@@ -114,7 +114,12 @@ def violations(sources):
     registry = sources["storage-values/src/attention_kinds.rs"]
     declared = set(re.findall(r'\b\w+\s*=\s*"([a-z_0-9]+)"\s*,\s*ClearedBy::', registry))
     assert declared, "Missing attention registry declarations"
-    parsed = {path: tokens(source) for path, source in sources.items()}
+    parsed = {}
+    for path, source in sources.items():
+        try:
+            parsed[path] = tokens(source)
+        except AssertionError as error:
+            raise AssertionError(f"{path}: {error}") from error
     constants = {}
     for ts in parsed.values():
         for name, values in bindings(ts).items():
@@ -181,6 +186,16 @@ def violations(sources):
 
 
 def verify_scanner(sources):
+    # Raw byte strings can intentionally contain incomplete JSON. Their
+    # delimiters must not hide the production write after a test module.
+    prefix = r'''
+        #[cfg(test)]
+        mod tests {
+            const PARTIAL: &[u8] = br#"{"unclosed": ["#;
+            const QUOTED: &[u8] = br##""# } ])"##;
+        }
+        const PAYLOAD: &[u8] = br#"["#;
+    '''
     # Negative controls must detect both new literals and constants, across
     # create, upsert, re-raise and resolve, without changing the registry.
     for call in (
@@ -195,7 +210,7 @@ def verify_scanner(sources):
         'resolve_work_attention_kind_in_tx(conn, None, "new_unknown");',
     ):
         mutated = {"storage-values/src/attention_kinds.rs": sources["storage-values/src/attention_kinds.rs"]}
-        mutated["core/src/regression.rs"] = 'const NEW_KIND: &str = "new_unknown"; fn regression() {' + call + '}'
+        mutated["core/src/regression.rs"] = prefix + 'const NEW_KIND: &str = "new_unknown"; fn regression() {' + call + '}'
         errors, _ = violations(mutated)
         assert any("new_unknown" in error for error in errors), call
 

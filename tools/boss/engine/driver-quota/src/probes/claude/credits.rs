@@ -4,16 +4,30 @@ use boss_protocol::{ClaudeUsageCredits, DriverCreditState};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Longest a credit read may take, counted from the start of the probe.
+pub(super) const READ_BUDGET: Duration = Duration::from_secs(10);
+
 /// Plan and optional credits share the cache deadline without serial latency.
-/// A slow or unreadable credit endpoint must not discard a successful plan read.
+/// A slow or unreadable credit endpoint must not discard a successful plan read:
+/// the credit read is cut off at `budget` whatever its source does, and a read
+/// that is cut off is reported as unreadable credit state beside the plan
+/// reading. The caller keeps `budget` within the plan read's own deadline, so
+/// waiting for credits never outlasts the probe.
 pub(super) async fn with_plan(
     plan: impl std::future::Future<Output = boss_protocol::DriverQuotaOutcome>,
     credits: impl std::future::Future<Output = DriverCreditState>,
     enabled: &(dyn Fn() -> bool + Send + Sync),
+    budget: Duration,
 ) -> boss_protocol::DriverQuotaOutcome {
     if !enabled() {
         return plan.await;
     }
+    let credits = async {
+        match tokio::time::timeout(budget, credits).await {
+            Ok(credits) => credits,
+            Err(_) => observation(Err("credit probe timed out")),
+        }
+    };
     let (mut outcome, credits) = tokio::join!(plan, credits);
     if enabled()
         && let boss_protocol::DriverQuotaOutcome::Reading(reading) = &mut outcome
@@ -23,11 +37,10 @@ pub(super) async fn with_plan(
     outcome
 }
 
+/// One credit observation. Unbounded on its own: [`with_plan`] applies the
+/// deadline, so the bound holds for any source.
 pub(super) async fn read() -> DriverCreditState {
-    let result = tokio::time::timeout(Duration::from_secs(10), fetch())
-        .await
-        .unwrap_or(Err("credit probe timed out"));
-    match result {
+    match fetch().await {
         Ok(body) => parse_usage_credits(&body),
         Err(reason) => observation(Err(reason)),
     }
@@ -295,7 +308,7 @@ mod deadline_tests {
             barrier.wait().await;
             observation(Err("credit probe timed out"))
         };
-        let outcome = tokio::time::timeout(Duration::from_secs(1), with_plan(plan, credit, &|| true))
+        let outcome = tokio::time::timeout(Duration::from_secs(1), with_plan(plan, credit, &|| true, READ_BUDGET))
             .await
             .expect("plan and credit probes must run concurrently");
         let DriverQuotaOutcome::Reading(reading) = outcome else {
@@ -317,7 +330,8 @@ mod deadline_tests {
             )
         };
         let policy = || enabled.load(std::sync::atomic::Ordering::SeqCst);
-        let outcome = with_plan(plan(), async { panic!("flag off must not poll credit IO") }, &policy).await;
+        let credit = async { panic!("flag off must not poll credit IO") };
+        let outcome = with_plan(plan(), credit, &policy, READ_BUDGET).await;
         let DriverQuotaOutcome::Reading(reading) = outcome else {
             panic!()
         };
@@ -327,10 +341,92 @@ mod deadline_tests {
             enabled.store(false, std::sync::atomic::Ordering::SeqCst);
             observation(Err("fixture"))
         };
-        let outcome = with_plan(plan(), credit, &policy).await;
+        let outcome = with_plan(plan(), credit, &policy, READ_BUDGET).await;
         let DriverQuotaOutcome::Reading(reading) = outcome else {
             panic!()
         };
         assert!(reading.credits.is_none());
+    }
+
+    fn reading(used_percent: f64) -> DriverQuotaOutcome {
+        DriverQuotaOutcome::Reading(
+            DriverQuotaReading::builder()
+                .used_percent(used_percent)
+                .window(boss_protocol::DriverQuotaWindow::Weekly)
+                .source("fixture")
+                .build(),
+        )
+    }
+
+    /// The credit source never answers at all. The plan reading must still be
+    /// returned, inside the probe deadline, with credits marked unreadable
+    /// rather than the whole probe timing out.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_read_that_never_answers_cannot_discard_the_plan_reading() {
+        let started = tokio::time::Instant::now();
+        let plan = async { reading(31.0) };
+        let outcome = tokio::time::timeout(
+            crate::DEFAULT_PROBE_TIMEOUT,
+            with_plan(plan, std::future::pending(), &|| true, READ_BUDGET),
+        )
+        .await
+        .expect("a stuck credit read must not consume the probe deadline");
+        let waited = started.elapsed();
+        assert!(
+            waited >= READ_BUDGET && waited < READ_BUDGET + Duration::from_secs(1),
+            "the credit wait ends at its own budget, not the probe deadline: {waited:?}"
+        );
+        let DriverQuotaOutcome::Reading(reading) = outcome else {
+            panic!("retain the plan reading")
+        };
+        assert_eq!(reading.used_percent, 31.0);
+        let credits = reading.credits.expect("a failed credit read is still an observation");
+        assert!(
+            !credits.claude_available(),
+            "an unanswered credit read grants no capacity"
+        );
+    }
+
+    /// A plan read that lands late, after the credit budget has already run
+    /// out, is returned as soon as it lands: the two waits overlap, they do
+    /// not add up.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_plan_reading_does_not_wait_for_credits_a_second_time() {
+        let started = tokio::time::Instant::now();
+        let late = crate::DEFAULT_PROBE_TIMEOUT - Duration::from_secs(1);
+        let plan = async {
+            tokio::time::sleep(late).await;
+            reading(47.0)
+        };
+        let outcome = tokio::time::timeout(
+            crate::DEFAULT_PROBE_TIMEOUT,
+            with_plan(plan, std::future::pending(), &|| true, READ_BUDGET),
+        )
+        .await
+        .expect("a plan reading inside the deadline must be returned");
+        let waited = started.elapsed();
+        assert!(waited >= late && waited < crate::DEFAULT_PROBE_TIMEOUT, "{waited:?}");
+        assert!(matches!(outcome, DriverQuotaOutcome::Reading(reading) if reading.used_percent == 47.0));
+    }
+
+    /// A plan failure stays a failure: a healthy credit read cannot turn it
+    /// into a reading.
+    #[tokio::test]
+    async fn a_failed_plan_read_is_reported_as_failed_whatever_credits_say() {
+        let plan = async {
+            crate::parse::unavailable(
+                boss_protocol::DriverQuotaFailureKind::Timeout,
+                "no answer within 25s: claude started but printed nothing",
+            )
+        };
+        let credit = async { observation(Err("fixture")) };
+        let outcome = with_plan(plan, credit, &|| true, READ_BUDGET).await;
+        assert!(matches!(
+            outcome,
+            DriverQuotaOutcome::Unavailable {
+                kind: boss_protocol::DriverQuotaFailureKind::Timeout,
+                ..
+            }
+        ));
     }
 }

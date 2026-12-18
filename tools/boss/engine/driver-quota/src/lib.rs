@@ -10,7 +10,7 @@
 //!
 //! | driver | mechanism | why |
 //! |--------|-----------|-----|
-//! | `claude` | `claude -p "/usage" --output-format json` | `/usage` is a **local** slash command: in print mode Claude Code executes it without a model turn (`num_turns: 0`, `total_cost_usd: 0`) and prints the provider's report in the JSON envelope's `result`. With credit awareness enabled, a separate read of the same OAuth usage endpoint obtains extra-usage headroom; the bearer stays in memory and is never logged. |
+//! | `claude` | `claude -p "/usage" --output-format json` | `/usage` is a **local** slash command: in print mode Claude Code executes it without a model turn (`num_turns: 0`, `total_cost_usd: 0`) and prints the provider's report in the JSON envelope's `result`. With credit awareness enabled, a separate read of the same OAuth usage endpoint obtains extra-usage headroom; the bearer stays in memory and is never logged. By default the run is phase-aware and leaves out the user's hooks and MCP servers: see `tools/boss/docs/claude-driver-quota.md`. |
 //! | `codex` | `codex app-server` stdio JSON-RPC → `account/rateLimits/read` (via the shared client in `boss-engine-codex-hook-trust`) | Codex exposes no `usage`/`status` subcommand, but its app-server protocol has a first-class, machine-readable method for exactly this. One handshake, no thread started, no model turn. Again no credential passes through Boss: the child reads `$CODEX_HOME/auth.json` itself. |
 //! | `grok` | HTTPS GET of the CLI's own billing/credits endpoint | Grok's `/usage` is an in-TUI extension with no CLI equivalent, and headless `grok -p "/usage"` treats the text as a *prompt to the model* — it would burn tokens and answer with prose. The endpoint the extension itself calls is the only non-interactive route, so this probe handles a bearer token, as does the Claude credit read. It is read from the same `auth.json` the driver reads, held in memory for one request, and never logged, echoed, or persisted. The CLI stores a short-lived access token (observed: six hours) beside a refresh token and renews it lazily, so when the stored token has expired the probe asks the CLI to refresh it through its own non-interactive path (`grok models`, via a [`GrokCredentialRefresher`]) and re-reads the file the CLI rewrote — Boss never writes the credential, and never opens a login flow. |
 //!
@@ -578,6 +578,9 @@ use boss_protocol::DriverQuotaOutcome;
 /// laptop, short enough that concurrent probes in parallel cannot make the
 /// Preferences pane feel hung. A probe that exceeds it is reported as
 /// [`boss_protocol::DriverQuotaFailureKind::Timeout`], never left pending.
+///
+/// It is counted from before the CLI is launched, so it covers the whole cold
+/// start and not only the provider request an interactive session would make.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Reads one driver's provider-reported quota.
@@ -658,11 +661,11 @@ pub fn default_probes(
     kiro_probe: std::sync::Arc<dyn DriverQuotaProbe>,
     grok_auth_path: std::path::PathBuf,
     grok_refresher: std::sync::Arc<dyn GrokCredentialRefresher>,
-    claude_credit_policy: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    claude_policy: probes::claude::ClaudeProbePolicy,
 ) -> QuotaProbeSet {
     vec![
         agy_probe,
-        std::sync::Arc::new(probes::claude::ClaudeQuotaProbe::default().with_credit_policy(claude_credit_policy)),
+        std::sync::Arc::new(probes::claude::ClaudeQuotaProbe::default().with_policy(claude_policy)),
         std::sync::Arc::new(probes::codex::CodexQuotaProbe::default()),
         std::sync::Arc::new(probes::grok::GrokQuotaProbe::new(grok_auth_path, grok_refresher)),
         kiro_probe,
@@ -709,7 +712,10 @@ mod tests {
             std::sync::Arc::new(StubProbe("kiro")),
             std::path::PathBuf::from("/tmp/auth.json"),
             std::sync::Arc::new(NoRefresh),
-            std::sync::Arc::new(|| false),
+            probes::claude::ClaudeProbePolicy {
+                credits: std::sync::Arc::new(|| false),
+                phased: std::sync::Arc::new(|| true),
+            },
         );
         let slugs: Vec<&str> = probes.iter().map(|p| p.driver()).collect();
         let unique: std::collections::BTreeSet<&str> = slugs.iter().copied().collect();
