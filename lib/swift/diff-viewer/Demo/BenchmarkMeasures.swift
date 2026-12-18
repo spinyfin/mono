@@ -61,6 +61,8 @@ struct BenchmarkReport: Encodable {
         let addedWithLayersMB: Double
     }
 
+    let syntaxPhasesMS: [String: Double]
+    let syntaxSpanBytes: Int
     let environment: Environment
     let viewport: Viewport
     let patch: Patch

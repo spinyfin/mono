@@ -38,7 +38,7 @@ final class SyntaxStore {
     private struct Record {
         /// A snapshot holding only this file.
         var document: DiffDocument
-        var spans: [DiffLineAddress: [SyntaxSpan]] = [:]
+        var colored = false
         /// Waiting for a turn.
         var job: Job?
         /// The request or job in flight.
@@ -52,10 +52,13 @@ final class SyntaxStore {
     private let highlighter: (any SyntaxHighlighting)?
     private let contents: (any DiffContentProvider)?
     private var records: [Int: Record] = [:]
+    private let colors = SyntaxSpanCache()
     /// The files wanted now, most urgent first.
     private var wanted: [Int] = []
     private var runningJobs = 0
     var onUpdate: ((Update) -> Void)?
+
+    var spanBytes: Int { colors.spanBytes }
 
     var isIdle: Bool {
         records.values.allSatisfy { $0.task == nil } && !wanted.contains { records[$0]?.job != nil }
@@ -72,23 +75,33 @@ final class SyntaxStore {
         wanted = []
         for record in records.values { record.task?.cancel() }
         records = [:]
+        colors.removeAll()
     }
 
     /// Starts whatever the files need that has not been started. Work for files
     /// no longer listed waits until they are listed again.
     func need(_ files: [Int]) {
         wanted = files
-        for file in files where records[file] == nil {
-            plan(file)
+        colors.need(files)
+        for file in files {
+            if records[file] == nil {
+                plan(file)
+            } else if let record = records[file], record.colored, colors[file] == nil,
+                      record.task == nil, record.job == nil {
+                // Recreate evicted colour from the retained document. Computed
+                // diffs keep their geometry and do not request contents again.
+                records[file]?.colored = false
+                records[file]?.job = record.document.files[0].hasCompleteContents ? .complete : .hunks
+            }
         }
         startJobs()
     }
 
     func spans(for line: DiffLine, inFile file: Int) -> [SyntaxSpan] {
-        guard let record = records[file], !record.spans.isEmpty,
+        guard let record = records[file], let spans = colors[file], !spans.isEmpty,
               let address = line.address(in: record.document.files[0].id,
                                          side: line.kind == .deletion ? .old : .new) else { return [] }
-        return record.spans[address] ?? []
+        return spans[address] ?? []
     }
 
     // MARK: Steps
@@ -151,10 +164,10 @@ final class SyntaxStore {
         records[file]?.task = nil
         switch outcome {
         case let .colors(highlights):
-            if !highlights.lines.isEmpty || records[file]?.spans.isEmpty == false {
-                records[file]?.spans = highlights.lines
-                onUpdate?(.colored(file: file))
-            }
+            let hadColor = colors[file]?.isEmpty == false
+            colors.insert(highlights.lines, for: file)
+            records[file]?.colored = true
+            if !highlights.lines.isEmpty || hadColor { onUpdate?(.colored(file: file)) }
             if case .hunks = job, Self.canUseBase(highlights), wantsBase(forFile: file) {
                 request(.old, forFile: file)
             }

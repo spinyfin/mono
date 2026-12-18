@@ -132,8 +132,10 @@ final class LineCache {
         if let cached = lines[key] { return cached }
         misses += 1
         let text = LineText(bytes())
-        let colors = text.colored(spans())
-        let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval, colors: colors)
+        let colors = SyntaxProfile.measure("attributes.ranges") { text.colored(spans()) }
+        let line = SyntaxProfile.measure("attributes.layout") {
+            LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval, colors: colors)
+        }
         let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let laidOut = LaidOutLine(text: text, line: line, width: width, top: top, isColored: !colors.isEmpty)
         lines[key] = laidOut

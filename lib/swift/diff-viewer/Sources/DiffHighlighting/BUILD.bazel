@@ -61,6 +61,7 @@ tree_sitter_embedded_swift(
 
 swift_library(
     name = "DiffHighlighting",
+    package_name = "diff_viewer",
     srcs = glob(["*.swift"]) + [
         ":embedded_tree_sitter_data",
     ],

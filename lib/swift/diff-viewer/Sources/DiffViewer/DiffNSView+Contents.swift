@@ -2,6 +2,8 @@ import AppKit
 import DiffModel
 
 extension DiffNSView {
+    package var syntaxSpanBytes: Int { canvas.syntax?.spanBytes ?? 0 }
+
     /// A store for a new snapshot, when there is anything it could get.
     func contentStore(for document: DiffDocument) -> SyntaxStore? {
         guard highlighter != nil || contents != nil else { return nil }
