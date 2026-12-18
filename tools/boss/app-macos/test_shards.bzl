@@ -23,6 +23,9 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         if ("Tests/BossTests/BossCapturePlanTests.swift" in sources or
             "Tests/BossTests/ComponentCaptureTests.swift" in sources):
             data.append("README.md")
+        if "Tests/BossTests/OperatorQuestionCardRenderTests.swift" in sources:
+            # Read to check every engine question kind has a card renderer.
+            data.append("//tools/boss/protocol:src/types/proposal.rs")
         swift_library(
             name = library,
             testonly = True,

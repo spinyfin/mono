@@ -13,8 +13,14 @@ struct OperatorQuestion: Hashable {
     /// [[optionLabels]] when the engine sent names, Yes / No otherwise), a
     /// multiple-choice question with one button per option; a payload carrying any other kind
     /// is not decoded (see [[parse(_:)]]) because the card has no UI to answer it.
-    enum AnswerType: String, Hashable {
+    /// Every kind the engine defines must have a case here and a
+    /// [[controls]] renderer; `OperatorQuestionCardRenderTests` reads the
+    /// engine's enum and fails for any kind that is missing.
+    enum AnswerType: String, Hashable, CaseIterable {
         case yesNo = "yes_no"
+        /// Yes proceeds now; No adds a step for a person to confirm the
+        /// condition in [[OperatorQuestion.prerequisiteTask]] and waits for it.
+        case yesNoWait = "yes_no_wait"
         /// One button per entry of [[OperatorQuestion.choices]]; the answer is
         /// the chosen string, verbatim.
         case multipleChoice = "multiple_choice"
@@ -27,6 +33,28 @@ struct OperatorQuestion: Hashable {
         /// Wait for an existing open task the worker named by id or PR;
         /// the existing task rides on [[OperatorQuestion.prerequisiteTask]].
         case linkPrerequisiteTask = "link_prerequisite_task"
+
+        /// The answer controls the card and full-question sheet draw for this kind.
+        enum Controls: Equatable {
+            /// Two buttons: Yes / No, or the engine's names for them.
+            case twoAnswers
+            /// One button per entry of [[OperatorQuestion.choices]].
+            case oneButtonPerChoice
+            /// One row of choice buttons per entry of [[OperatorQuestion.choiceItems]].
+            case choicePerItem
+        }
+
+        /// Exhaustive so a new kind cannot compile without a renderer.
+        var controls: Controls {
+            switch self {
+            case .yesNo, .yesNoWait, .createPrerequisiteTask, .linkPrerequisiteTask:
+                return .twoAnswers
+            case .multipleChoice:
+                return .oneButtonPerChoice
+            case .perItemChoice:
+                return .choicePerItem
+            }
+        }
     }
 
     let id: String
@@ -40,8 +68,9 @@ struct OperatorQuestion: Hashable {
     var runSummary: String? = nil
     var isDeclaredIncomplete: Bool { id.hasPrefix("oq_incomplete_") }
     /// The proposed or existing task, present when `answerType` is
-    /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`. The card
-    /// shows it behind "Details".
+    /// `.createPrerequisiteTask` or `.linkPrerequisiteTask`, which the card
+    /// shows behind "Details"; or the condition a person confirms when the
+    /// answer to a `.yesNoWait` question is No, which the card shows inline.
     var prerequisiteTask: PrerequisiteTaskProposal? = nil
     /// The options of a `.multipleChoice` or `.perItemChoice` question, in
     /// the engine's order; empty for every other answer type.
@@ -90,6 +119,16 @@ struct OperatorQuestion: Hashable {
               let askedAt = dict["asked_at"] as? String
         else { return nil }
         var prerequisiteTask: PrerequisiteTaskProposal? = nil
+        if answerType == .yesNoWait {
+            // No creates this step; without its name the card cannot say
+            // what No does, so fall back to the plain blocked card.
+            guard let name = Self.nonEmpty(answerTypeDict["name"]) else { return nil }
+            prerequisiteTask = PrerequisiteTaskProposal(
+                name: name,
+                brief: (answerTypeDict["brief"] as? String) ?? "",
+                confirmedByPerson: true
+            )
+        }
         if answerType == .createPrerequisiteTask {
             // A proposal with nothing to show behind "Details" cannot be
             // displayed; fall back to the plain blocked card.
@@ -296,6 +335,9 @@ struct PrerequisiteTaskProposal: Hashable {
     var pullRequest: String? = nil
     /// `true` when this is an existing task to wait for, not a proposal to create.
     var existing: Bool = false
+    /// `true` for the step a `.yesNoWait` question's No adds: a person
+    /// confirms `name` (how is in `brief`) and the asking work waits for it.
+    var confirmedByPerson: Bool = false
 }
 
 /// The user's answer, shaped by the question's `AnswerType`. Encodes to

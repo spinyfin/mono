@@ -68,3 +68,10 @@ exports_files(
     ["src/types/driver_split.rs"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
 )
+
+# Scanned by the app's question-card tests so every `OperatorAnswerType`
+# kind the engine can raise must have a renderer.
+exports_files(
+    ["src/types/proposal.rs"],
+    visibility = ["//tools/boss/app-macos:__pkg__"],
+)
