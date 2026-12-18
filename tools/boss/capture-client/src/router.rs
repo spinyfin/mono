@@ -6,13 +6,13 @@ use std::sync::{
 };
 
 use anyhow::{Result, ensure};
-use capture_protocol::plan::{Capture, CapturePlan};
+use capture_protocol::plan::{CapturePlan, required_modes};
 use capture_protocol::request::request_hash;
 use capture_protocol::v1::*;
 use tokio::time::Instant;
 use tonic::Code;
 
-use crate::{ConfigFiles, Host, Upload, backoff, bounded, journal::Journal};
+use crate::{ConfigFiles, Host, Upload, backoff, bounded, journal::Journal, request_uuid};
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -53,7 +53,7 @@ pub struct TransferTelemetry {
 pub struct Router {
     pub(crate) config: ConfigFiles,
     pub(crate) journal: Journal,
-    enabled: Arc<AtomicBool>,
+    pub(crate) enabled: Arc<AtomicBool>,
     rotation: AtomicUsize,
     telemetry: Mutex<Telemetry>,
 }
@@ -94,10 +94,11 @@ impl Router {
         update(&mut self.telemetry.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    pub(crate) fn host(&self, id: &str) -> Result<Host> {
+    pub(crate) fn pinned(&self, id: &str) -> Result<(String, Host)> {
+        let id = request_uuid(id)?;
         let mapping = self
             .journal
-            .get(id)?
+            .get(&id)?
             .ok_or_else(|| anyhow::anyhow!("unknown capture request {id}"))?;
         if let Some(code) = mapping.refusal {
             return Err(tonic::Status::new(
@@ -106,22 +107,22 @@ impl Router {
             )
             .into());
         }
-        Ok(mapping.host)
+        Ok((id, mapping.host))
     }
 
     pub async fn status(&self, id: &str, deadline: Instant) -> Result<Job> {
-        let host = self.host(id)?;
+        let (id, host) = self.pinned(id)?;
         let result = async {
             let mut client = self.config.connect(&host, deadline).await?;
             bounded(deadline, async {
-                Ok(client.get_job(reference(id)).await?.into_inner())
+                Ok(client.get_job(reference(&id)).await?.into_inner())
             })
             .await
         }
         .await;
         result.map_err(|cause| {
             OutcomeUnknown {
-                request_id: id.into(),
+                request_id: id,
                 host: host.name,
                 cause,
             }
@@ -130,13 +131,13 @@ impl Router {
     }
 
     pub async fn cancel(&self, id: &str, deadline: Instant) -> Result<Job> {
-        let host = self.host(id)?;
+        let (id, host) = self.pinned(id)?;
         let mut attempt = 0;
         loop {
             let result = async {
                 let mut client = self.config.connect(&host, deadline).await?;
                 bounded(deadline, async {
-                    Ok(client.cancel_job(reference(id)).await?.into_inner())
+                    Ok(client.cancel_job(reference(&id)).await?.into_inner())
                 })
                 .await
             }
@@ -162,7 +163,7 @@ impl Router {
         deadline: Instant,
     ) -> Result<Job> {
         let queued_at = Instant::now();
-        request.request_uuid = uuid::Uuid::parse_str(&request.request_uuid)?.hyphenated().to_string();
+        request.request_uuid = request_uuid(&request.request_uuid)?;
         let plan = CapturePlan::decode(&request.plan_json)?;
         let source = request
             .source
@@ -176,6 +177,7 @@ impl Router {
         if let Some(upload) = upload {
             upload.validate(source)?;
         }
+        let upload_size = upload.map(Upload::size).transpose()?;
         let hash = request_hash(&request);
         if let Some(mapping) = self.journal.get(&request.request_uuid)? {
             ensure!(
@@ -188,13 +190,9 @@ impl Router {
             }
             return result;
         }
-        let required: Vec<String> = plan
-            .states
-            .iter()
-            .map(|state| match state.capture {
-                Capture::AppProduced => "app-produced-capture/1".into(),
-                Capture::Window { .. } => "window-capture/1".into(),
-            })
+        let required: Vec<String> = required_modes(&plan)
+            .into_iter()
+            .map(str::to_string)
             .chain(["capture-api/1".into()])
             .collect();
         let mut attempt = 0;
@@ -205,6 +203,7 @@ impl Router {
                 Instant::now() < deadline,
                 "no eligible capture host before queue deadline"
             );
+            let tls = self.config.load_tls().await?;
             let inventory = self.config.inventory().await?;
             let hosts: Vec<_> = inventory
                 .hosts
@@ -220,11 +219,12 @@ impl Router {
                     let required = required.clone();
                     let config = &self.config;
                     let enabled = &self.enabled;
+                    let tls = tls.clone();
                     async move {
                         if !enabled.load(Ordering::Acquire) {
                             return None;
                         }
-                        let mut client = config.connect(&host, deadline).await.ok()?;
+                        let mut client = config.connect_with(&tls, &host, deadline).await.ok()?;
                         if !enabled.load(Ordering::Acquire) {
                             return None;
                         }
@@ -258,6 +258,13 @@ impl Router {
                             || h.render_profile
                                 .as_ref()
                                 .is_some_and(|p| p.id == request.required_render_profile))
+                        && match upload_size {
+                            Some(size) => h
+                                .limits
+                                .as_ref()
+                                .is_some_and(|l| l.chunk_bytes > 0 && l.upload_bytes >= size),
+                            None => true,
+                        }
                 })
                 .collect();
             // One-slot hosts have equal load when idle. Rotate the stable inventory
@@ -268,7 +275,7 @@ impl Router {
             }
             for (host, health) in eligible {
                 ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
-                let mut client = match self.config.connect(&host, deadline).await {
+                let mut client = match self.config.connect_with(&tls, &host, deadline).await {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
@@ -277,7 +284,7 @@ impl Router {
                     let limits = health
                         .limits
                         .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?;
-                    let handle = match self.upload(&host, upload, &limits, deadline).await {
+                    let handle = match self.upload(&host, upload, &limits, &tls, deadline).await {
                         Ok(handle) => handle,
                         Err(error)
                             if error
@@ -289,6 +296,10 @@ impl Router {
                                 host.endpoint,
                                 Instant::now() + busy_delay(&error).unwrap_or(std::time::Duration::from_secs(1)),
                             );
+                            continue;
+                        }
+                        Err(error) if retryable(&error) => {
+                            cooling.insert(host.endpoint, Instant::now() + std::time::Duration::from_secs(1));
                             continue;
                         }
                         Err(error) => return Err(error),

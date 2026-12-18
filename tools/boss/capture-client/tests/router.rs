@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use capture_client::{ConfigFiles, Host as Endpoint, Inventory, OutcomeUnknown, Router, Upload};
+use capture_client::{ConfigFiles, Host as Endpoint, Inventory, OutcomeUnknown, Router, Upload, request_uuid};
 use capture_protocol::{sha256_hex, source::content_digest, v1::*};
 use capture_service::jobs::Limits;
 use capture_test_support::{
@@ -163,6 +163,188 @@ async fn incompatible_profiles_and_modes_do_not_submit() {
     );
     assert_eq!(root.script.launches(), 0);
     host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_lacking_fixtures_or_app_reuse_are_skipped() {
+    let pki = Pki::new();
+    let fixtures_root = Root::new();
+    let reuse_root = Root::new();
+    let fixtures_host = Host::start(&pki, Some(fixtures_root.open(Limits::default()))).await;
+    let reuse_host = Host::start(
+        &pki,
+        Some(reuse_root.open_with_modes(Limits::default(), vec!["window-capture/1".into()])),
+    )
+    .await;
+    let fixtures_client = Client::new(&pki, &[&fixtures_host]);
+    let fixtures_router = fixtures_client.open();
+    let mut fixtures = request(1);
+    fixtures.plan_json = br#"{"version":1,
+        "build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
+        "fixtures":[{"name":"engine","timeout_ms":1000,"command":{"executable":{"kind":"path","root":"workspace","path":"fixtures/start"},"cwd":"."}}],
+        "states":[{"name":"default",
+            "app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},
+            "capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":5000}]}"#
+        .to_vec();
+    let error = fixtures_router
+        .submit(fixtures.clone(), None, Instant::now() + Duration::from_millis(400))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no eligible capture host"), "{error:#}");
+    assert!(
+        fixtures_router
+            .status(&fixtures.request_uuid, deadline())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown capture request")
+    );
+    assert_eq!(fixtures_root.script.launches(), 0);
+
+    let reuse_client = Client::new(&pki, &[&reuse_host]);
+    let reuse_router = reuse_client.open();
+    let mut reuse = request(2);
+    reuse.plan_json = br#"{"version":1,
+        "build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
+        "states":[
+            {"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},
+             "capture":{"mode":"window","window":{"kind":"exact_title","value":"Main"},"driver":{"executable":{"kind":"path","root":"artifacts","path":"driver"},"cwd":"."}},
+             "output_png":"default.png","timeout_ms":5000},
+            {"name":"again","app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},
+             "capture":{"mode":"window","window":{"kind":"exact_title","value":"Main"},"driver":{"executable":{"kind":"path","root":"artifacts","path":"driver"},"cwd":"."}},
+             "output_png":"again.png","timeout_ms":5000,"reuse_previous_app":true}
+        ]}"#
+        .to_vec();
+    let error = reuse_router
+        .submit(reuse.clone(), None, Instant::now() + Duration::from_millis(400))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no eligible capture host"), "{error:#}");
+    assert_eq!(reuse_root.script.launches(), 0);
+    fixtures_host.stop().await;
+    reuse_host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_stays_on_an_idle_stream_through_a_quiet_build() {
+    let pki = Pki::new();
+    let root = Root::new();
+    root.script.pause_at("build");
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let router = client.open();
+    let job = router.submit(request(1), None, deadline()).await.unwrap();
+    root.script.wait_paused();
+    let watch = router.watch(&job.request_uuid, 0, deadline(), |_| Ok(()));
+    let hold = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(router.telemetry().transfer.watch_reconnects, 0);
+        root.script.release();
+    };
+    let (ended, _) = tokio::join!(watch, hold);
+    assert_eq!(ended.unwrap().state(), JobState::Succeeded);
+    assert_eq!(router.telemetry().transfer.watch_reconnects, 0);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_tls_credentials_fail_before_probing_hosts() {
+    let pki = Pki::new();
+    let root = Root::new();
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    fs::remove_file(&client.config.certificate).unwrap();
+    let router = client.open();
+    let started = Instant::now();
+    let error = router.submit(request(1), None, deadline()).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+    assert!(!error.to_string().contains("no eligible capture host"), "{error:#}");
+    assert_eq!(router.telemetry().routing.health_probes, 0);
+    assert_eq!(root.script.launches(), 0);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn journal_opens_a_single_component_relative_directory() {
+    let pki = Pki::new();
+    let client = Client::new(&pki, &[]);
+    let root = tempfile::tempdir().unwrap();
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(root.path()).unwrap();
+    let opened = Router::open(client.config.clone(), std::path::Path::new("journal"));
+    std::env::set_current_dir(&previous).unwrap();
+    opened.unwrap();
+    assert!(root.path().join("journal").join("requests.sqlite").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follow_up_calls_accept_uppercase_and_unhyphenated_request_ids() {
+    let pki = Pki::new();
+    let root = Root::new();
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let router = client.open();
+    let job = router.submit(request(1), None, deadline()).await.unwrap();
+    let upper = job.request_uuid.to_uppercase();
+    let compact = job.request_uuid.replace('-', "");
+    router.status(&upper, deadline()).await.unwrap();
+    router.status(&compact, deadline()).await.unwrap();
+    assert_eq!(request_uuid(&upper).unwrap(), job.request_uuid);
+    assert_eq!(request_uuid(&compact).unwrap(), job.request_uuid);
+    host.stop().await;
+}
+
+fn overlay(client: &Client, submission: &mut SubmitJobRequest, bytes: &[u8]) -> Upload {
+    let file = client.directory.path().join("overlay");
+    fs::write(&file, bytes).unwrap();
+    let base = submission.source.clone().unwrap();
+    let entries = vec![SourceEntry {
+        path: "source.txt".into(),
+        change: Some(source_entry::Change::File(RegularFile {
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            executable: false,
+        })),
+    }];
+    let digest = content_digest(&base, &entries);
+    submission.source.as_mut().unwrap().tree_digest = digest.clone();
+    Upload {
+        manifest: SourceManifest {
+            base: Some(base),
+            entries,
+            content_digest: digest,
+        },
+        files: BTreeMap::from([("source.txt".into(), file)]),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosts_below_upload_limits_are_skipped_before_transfer() {
+    let pki = Pki::new();
+    let small = Root::new();
+    let free = Root::new();
+    let first = Host::start(
+        &pki,
+        Some(small.open(Limits {
+            upload_bytes: 1,
+            ..Limits::default()
+        })),
+    )
+    .await;
+    let second = Host::start(&pki, Some(free.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&first, &second]);
+    let router = client.open();
+    let mut submission = request(1);
+    let upload = overlay(&client, &mut submission, b"source");
+    let job = router.submit(submission, Some(&upload), deadline()).await.unwrap();
+    router
+        .watch(&job.request_uuid, 0, deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(small.script.launches(), 0);
+    assert_eq!(free.script.launches(), 1);
+    first.stop().await;
+    second.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

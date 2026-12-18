@@ -21,10 +21,11 @@ pub(crate) struct Mapping {
 impl Journal {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
+        let directory = std::fs::canonicalize(directory)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             if let Some(parent) = directory.parent() {
                 File::open(parent)?.sync_all()?;
             }

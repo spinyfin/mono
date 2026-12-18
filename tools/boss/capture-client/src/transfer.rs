@@ -7,11 +7,13 @@ use capture_protocol::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use crate::{
     CHUNK_BYTES, Host, Router, backoff, bounded,
+    config::TlsMaterial,
     router::{reference, retryable, terminal},
 };
 
@@ -50,6 +52,19 @@ impl Upload {
             "upload file mapping differs from manifest"
         );
         Ok(())
+    }
+
+    pub(crate) fn size(&self) -> Result<u64> {
+        self.manifest
+            .entries
+            .iter()
+            .try_fold(0_u64, |sum, entry| {
+                sum.checked_add(match &entry.change {
+                    Some(source_entry::Change::File(file)) => file.size,
+                    _ => 0,
+                })
+            })
+            .ok_or_else(|| anyhow::anyhow!("upload size overflow"))
     }
 
     async fn send(&self, tx: tokio::sync::mpsc::Sender<SourceChunk>, chunk_size: usize, upload_id: &str) -> Result<()> {
@@ -99,19 +114,10 @@ impl Router {
         host: &Host,
         upload: &Upload,
         limits: &Limits,
+        tls: &TlsMaterial,
         deadline: Instant,
     ) -> Result<SourceHandle> {
-        let bytes = upload
-            .manifest
-            .entries
-            .iter()
-            .try_fold(0_u64, |sum, entry| {
-                sum.checked_add(match &entry.change {
-                    Some(source_entry::Change::File(file)) => file.size,
-                    _ => 0,
-                })
-            })
-            .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
+        let bytes = upload.size()?;
         ensure!(
             bytes <= limits.upload_bytes && limits.chunk_bytes > 0,
             "upload exceeds host limits"
@@ -119,8 +125,9 @@ impl Router {
         let chunk_size = CHUNK_BYTES.min(limits.chunk_bytes as usize);
         let mut attempt = 0;
         loop {
+            ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
             let result = async {
-                let mut client = self.config.connect(host, deadline).await?;
+                let mut client = self.config.connect_with(tls, host, deadline).await?;
                 let (tx, rx) = tokio::sync::mpsc::channel(2);
                 let stream = futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|chunk| (chunk, rx)) });
                 let upload_id = uuid::Uuid::new_v4().to_string();
@@ -142,7 +149,7 @@ impl Router {
                     self.count(|t| t.transfer.upload_bytes = t.transfer.upload_bytes.saturating_add(bytes));
                     return Ok(handle);
                 }
-                Err(error) if !retryable(&error) => return Err(error),
+                Err(error) if !retryable(&error) || attempt + 1 >= 2 => return Err(error),
                 Err(_) => {
                     backoff(attempt, deadline).await?;
                     self.count(|t| t.transfer.transfer_reconnects = t.transfer.transfer_reconnects.saturating_add(1));
@@ -162,7 +169,7 @@ impl Router {
         deadline: Instant,
         mut event: impl FnMut(&JobEvent) -> Result<()>,
     ) -> Result<Job> {
-        let host = self.host(id)?;
+        let (id, host) = self.pinned(id)?;
         let mut attempt = 0;
         loop {
             let connected = async {
@@ -170,7 +177,7 @@ impl Router {
                 bounded(deadline, async {
                     Ok(client
                         .watch_job(WatchJobRequest {
-                            job: Some(reference(id)),
+                            job: Some(reference(&id)),
                             after_cursor: cursor,
                         })
                         .await?
@@ -181,8 +188,8 @@ impl Router {
             .await;
             match connected {
                 Ok(mut stream) => loop {
-                    match bounded(deadline, async { Ok(stream.message().await?) }).await {
-                        Ok(Some(next)) => {
+                    match tokio::time::timeout_at(deadline, stream.message()).await {
+                        Ok(Ok(Some(next))) => {
                             ensure!(next.cursor > cursor, "capture event cursor did not advance");
                             event(&next)?;
                             cursor = next.cursor;
@@ -194,18 +201,24 @@ impl Router {
                                 return Ok(job);
                             }
                         }
-                        Ok(None) => {
+                        Ok(Ok(None)) => {
                             // A reconnect at a terminal cursor can legitimately
                             // return no events; ask for the durable result.
-                            if let Ok(job) = self.status(id, deadline).await
+                            if let Ok(job) = self.status(&id, deadline).await
                                 && terminal(&job)
                             {
                                 return Ok(job);
                             }
                             break;
                         }
-                        Err(error) if !retryable(&error) => return Err(error),
-                        Err(_) => break,
+                        Ok(Err(status)) => {
+                            let error = anyhow::Error::from(status);
+                            if !retryable(&error) {
+                                return Err(error);
+                            }
+                            break;
+                        }
+                        Err(_) => anyhow::bail!("capture operation deadline exceeded"),
                     }
                 },
                 Err(error) if !retryable(&error) => return Err(error),
@@ -227,7 +240,7 @@ impl Router {
         file: &mut tokio::fs::File,
         deadline: Instant,
     ) -> Result<()> {
-        let host = self.host(id)?;
+        let (id, host) = self.pinned(id)?;
         let mut offset = file.metadata().await?.len();
         ensure!(offset <= artifact.size, "partial artifact is larger than its manifest");
         ensure!(artifact.sha256.len() == 64, "artifact digest is malformed");
@@ -248,7 +261,7 @@ impl Router {
                 let mut stream = bounded(deadline, async {
                     Ok(client
                         .read_artifact(ReadArtifactRequest {
-                            job: Some(reference(id)),
+                            job: Some(reference(&id)),
                             artifact_name: artifact.name.clone(),
                             offset,
                         })
