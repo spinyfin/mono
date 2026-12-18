@@ -278,11 +278,10 @@ pub async fn disarm_stopped_merge(
     candidate: &crate::work::PendingMergeCheck,
     executor: &dyn DirectMergeExecutor,
 ) {
-    static LOCKS: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<(std::path::PathBuf, String), std::sync::Arc<tokio::sync::Mutex<()>>>,
-        >,
-    > = std::sync::OnceLock::new();
+    type DisarmKey = (std::path::PathBuf, String);
+    type DisarmLock = std::sync::Arc<tokio::sync::Mutex<()>>;
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<DisarmKey, DisarmLock>>> =
+        std::sync::OnceLock::new();
     let lock = LOCKS
         .get_or_init(Default::default)
         .lock()

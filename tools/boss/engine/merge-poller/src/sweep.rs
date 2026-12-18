@@ -213,7 +213,7 @@ pub(crate) async fn reconcile_batch_unlocked(
     handlers: SweepHandlers<'_>,
     pass_state: Option<&crate::PassState>,
     pr_urls: &[String],
-    caller: &str,
+    caller: &'static str,
 ) -> (SweepOutcome, Vec<PollObservation>) {
     let SweepHandlers {
         cube_client,
