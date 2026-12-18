@@ -431,7 +431,15 @@ fn credit_covered_probe_reservations_preserve_expired_raw_refusal() {
             before
         );
         db.set_usage_credit_refusal_recovery(false).unwrap();
-        assert_held(&db, driver, true);
+        // An expired refusal with no reported reset admits one serialized
+        // probe on rollback; the preserved raw refusal must reserve it again.
+        assert!(super::super::reserve_probe(&db.connect().unwrap(), "rollback-probe", driver).unwrap());
+        assert_eq!(
+            db.list_driver_exhaustion().unwrap()[driver]
+                .refusal_probe_execution_id
+                .as_deref(),
+            Some("rollback-probe")
+        );
     }
 }
 
