@@ -438,6 +438,41 @@ For v1, SQLite plus `flock` is the safest local design:
 - SQLite handles indexed lookup and stale lease inspection.
 - `flock` gives simple mutual exclusion around lease acquisition and reset.
 
+### Fetch coalescing
+
+Every workspace of a repo shares one jj repo and Git store, so a `jj git fetch`
+from any of them updates the remote-tracking refs all of them see. Lease,
+release, goto, reset, local-rebase, workspace health checks and bookmark GC
+each fetch, and an engine driving several workspaces runs many of them at
+once: every one paid for its own `git fetch`, pack negotiation and
+connectivity check (`git rev-list`), and the losers of the race for the
+remote-tracking ref lock failed outright.
+
+Cube now runs those fetches through a cross-process single flight
+(`lib/rust/process_single_flight`), keyed by the shared store and the exact
+fetch command, resolved executables, inherited fetch environment and effective
+jj/Git configuration. Remote, refspec and pruning choices never share a run;
+if configuration cannot be inspected, Cube fetches independently. Each caller takes a ticket. Whoever holds the key's
+leadership lock fetches on behalf of every ticket issued before its fetch
+started; a waiter returns once a run that started after it asked has
+succeeded, then reads the refs that run wrote. So:
+
+- a caller never reuses a fetch that started before it asked, and there is no
+  freshness TTL;
+- a failed fetch serves nobody: the next waiter fetches itself;
+- a leader that dies releases its lock with its process, and a waiter takes
+  over;
+- a waiter that outlives the network bound of a wedged leader fetches on its
+  own, and coordination files that cannot be used mean fetching on its own.
+
+The coordination files live under `<store>/cube-fetch-coalesce/`. Set
+`CUBE_FETCH_COALESCING=0` (or `false`, `off`, `no`) to turn coalescing off.
+The Boss engine sets it from its `cube_fetch_coalescing` flag (default on)
+for the cube commands it runs. Local worker panes receive the path to the
+engine's atomically updated flag file, which Cube rereads on each fetch, so
+changing the flag also affects subsequent commands in running panes. An
+unreadable or malformed flag file conservatively disables sharing.
+
 ## Workspace Lifecycle
 
 ### Acquire

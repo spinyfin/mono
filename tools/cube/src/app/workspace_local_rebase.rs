@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::json;
 
 use super::errors::{CubeError, Result, RunResult};
+use super::fetch_coalesce::coalesced_fetch;
 use super::jj::{run_jj, run_jj_network};
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 
@@ -100,11 +101,10 @@ pub(super) fn rebase_at(
             "The PR base branch must not be empty".into(),
         ));
     }
-    run_jj_network(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(cwd, "jj", &["git", "fetch", "--remote", &remote]),
-    )?;
+    let fetch = RealCommandRunner::invocation(cwd, "jj", &["git", "fetch", "--remote", &remote]);
+    coalesced_fetch(database_path, &fetch, None, || {
+        run_jj_network(runner, database_path, &fetch)
+    })?;
     // Quote symbols so branch names are never interpreted as revset operators.
     let destination = format!("{}@{}", serde_json::to_string(base)?, serde_json::to_string(&remote)?);
     let rebase_output = super::jj::rebase_branch_onto(runner, database_path, cwd, "@", &destination)?;

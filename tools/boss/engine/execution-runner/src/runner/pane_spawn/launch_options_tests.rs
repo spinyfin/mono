@@ -150,6 +150,29 @@ fn retired_terse_arms_never_select_a_directive_or_payload() {
 }
 
 #[test]
+fn fetch_coalescing_kill_switch_reaches_the_worker_environment() {
+    use super::{fetch_coalescing_env_directive, render_env_directive};
+    let key = crate::feature_flags::CUBE_FETCH_COALESCING_ENV;
+    for (enabled, expected) in [(true, None), (false, Some("0"))] {
+        let directive = fetch_coalescing_env_directive(enabled);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "{} printf %s \"${{{key}-unset}}\"",
+                render_env_directive(&directive)
+            ))
+            .env(key, "ambient")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected.unwrap_or("unset"),
+            "flag enabled = {enabled}"
+        );
+    }
+}
+
+#[test]
 fn resolve_run_launch_wiring_drops_guard_and_sets_env_only_when_applied() {
     use super::render_env_directive;
     use crate::driver::{CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV, CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_VALUE, EnvDirective};

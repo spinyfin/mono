@@ -40,6 +40,9 @@ pub struct LocalCube {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Extra environment for the `cube` process, such as engine kill
+    /// switches cube reads.
+    pub env: Vec<(String, String)>,
 }
 
 impl LocalCube {
@@ -48,6 +51,7 @@ impl LocalCube {
         let output = tokio::process::Command::new(&self.command)
             .args(&self.args)
             .args(args)
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -673,6 +677,7 @@ mod tests {
             command: "/bin/sh".into(),
             args: vec!["-c".into(), "printf output; printf failure >&2; exit 7".into()],
             cwd: cwd.path().to_path_buf(),
+            env: Vec::new(),
         };
         let error = cube.run(&[]).await.unwrap_err();
         let detail = error.downcast_ref::<CubeCliError>().unwrap();
@@ -681,6 +686,21 @@ mod tests {
         assert_eq!(detail.stdout, "output");
         assert_eq!(detail.stderr, "failure");
         assert_eq!(error.to_string(), "Cube command failed: failure");
+    }
+
+    #[tokio::test]
+    async fn local_cube_passes_its_environment_to_cube() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cube = LocalCube {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '{\"switch\":\"%s\"}' \"$CUBE_FETCH_COALESCING\"".into(),
+            ],
+            cwd: cwd.path().to_path_buf(),
+            env: vec![("CUBE_FETCH_COALESCING".into(), "0".into())],
+        };
+        assert_eq!(cube.run(&[]).await.unwrap(), json!({"switch": "0"}));
     }
 
     // --- CubeCliError::detail() -------------------------------------------

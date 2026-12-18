@@ -8,6 +8,7 @@ use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner}
 use crate::{audit, reuse_guard};
 
 use crate::app::errors::{CubeError, Result};
+use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::jj::{
     budgeted_timeout, jj_needs_colocate_init, jj_update_stale_recovery_kind, network_cmd_timeout,
     run_jj_network_within, run_jj_within,
@@ -308,11 +309,9 @@ pub(super) fn probe_workspace_reuse(
     deadline: Option<Instant>,
 ) -> Result<HeadStatus> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], None);
-    run_jj_network_within(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]),
-        deadline,
-    )?;
+    let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
+    coalesced_fetch(database_path, &fetch, deadline, || {
+        run_jj_network_within(runner, database_path, &fetch, deadline)
+    })?;
     read_head_status_within(runner, database_path, workspace_path, main_branch, deadline)
 }

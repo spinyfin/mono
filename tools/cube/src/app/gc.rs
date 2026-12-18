@@ -14,6 +14,7 @@ use crate::{audit, config, paths};
 use crate::app::cleanup::{any_cleanup_awaiting_retry, any_volume_below_low_water};
 use crate::app::disk::human_bytes;
 use crate::app::errors::Result;
+use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, run_jj, run_jj_network, workspace_path_exists};
 use crate::app::jj_registrations::reconcile_jj_registrations;
@@ -135,11 +136,10 @@ fn sweep_bookmarks(
     deadline: Option<Instant>,
 ) -> Result<Vec<String>> {
     if do_fetch {
-        run_jj_network(
-            runner,
-            database_path,
-            &RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]),
-        )?;
+        let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
+        coalesced_fetch(database_path, &fetch, None, || {
+            run_jj_network(runner, database_path, &fetch)
+        })?;
     }
     if !dry_run {
         pr_head::prune_stale_temp_remotes(runner, database_path, workspace_path);

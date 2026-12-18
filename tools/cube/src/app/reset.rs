@@ -10,6 +10,7 @@ use crate::audit;
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 
 use crate::app::errors::{CubeError, Result};
+use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::health::{audit_jj_op, read_head_status};
 use crate::app::jj::{run_jj, run_jj_network, run_jj_within};
 use crate::app::repo::is_unresolved_remote_target;
@@ -57,11 +58,10 @@ pub(super) fn reset_workspace_guarded(
     prior_expired: Option<&crate::store::ExpiredLease>,
 ) -> Result<()> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], prior_expired);
-    run_jj_network(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]),
-    )?;
+    let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
+    coalesced_fetch(database_path, &fetch, None, || {
+        run_jj_network(runner, database_path, &fetch)
+    })?;
 
     if let Some(prior) = prior_expired {
         let head_status = read_head_status(runner, database_path, workspace_path, main_branch)?;
@@ -150,11 +150,10 @@ pub(super) fn reset_workspace_on_release(
     force_reset: bool,
 ) -> Result<ReleaseResetOutcome> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], None);
-    run_jj_network(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]),
-    )?;
+    let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
+    coalesced_fetch(database_path, &fetch, None, || {
+        run_jj_network(runner, database_path, &fetch)
+    })?;
 
     if !force_reset {
         // The fetch above is what makes this verdict trustworthy: the probe

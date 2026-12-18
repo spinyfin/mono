@@ -21,6 +21,9 @@ use crate::config::RuntimeConfig;
 pub struct CommandCubeClient {
     cfg: Arc<RuntimeConfig>,
     lifecycle: Arc<dyn LifecycleServices>,
+    /// Source of the kill switches passed to cube as environment; `None`
+    /// leaves cube on its own defaults.
+    feature_flags: Option<Arc<crate::feature_flags::FeatureFlagsStore>>,
 }
 
 impl std::fmt::Debug for CommandCubeClient {
@@ -86,10 +89,38 @@ fn parse_rebase_payload(payload: serde_json::Value) -> Result<RebaseOutcome> {
         .build())
 }
 
+/// Environment that carries the engine's cube kill switches: `0` turns
+/// cube's fetch coalescing off, and `1` keeps it on even if the engine's own
+/// environment says otherwise.
+pub fn cube_env(fetch_coalescing: bool) -> Vec<(String, String)> {
+    vec![(
+        crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned(),
+        if fetch_coalescing { "1" } else { "0" }.to_owned(),
+    )]
+}
+
 impl CommandCubeClient {
     /// `lifecycle` supplies the merge-parent deletion tripwire.
     pub fn new(cfg: Arc<RuntimeConfig>, lifecycle: Arc<dyn LifecycleServices>) -> Self {
-        Self { cfg, lifecycle }
+        Self {
+            cfg,
+            lifecycle,
+            feature_flags: None,
+        }
+    }
+
+    /// Pass the engine's cube kill switches to every cube command.
+    #[must_use]
+    pub fn with_feature_flags(mut self, feature_flags: Arc<crate::feature_flags::FeatureFlagsStore>) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+
+    fn cube_env(&self) -> Vec<(String, String)> {
+        self.feature_flags
+            .as_deref()
+            .map(|flags| cube_env(flags.is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG)))
+            .unwrap_or_default()
     }
 
     async fn run_json(&self, args: &[&str]) -> Result<serde_json::Value> {
@@ -107,6 +138,7 @@ impl CommandCubeClient {
             command: agent.cube.command.clone().into(),
             args: agent.cube.args.clone(),
             cwd: cwd.to_path_buf(),
+            env: self.cube_env(),
         }
         .run(args)
         .await

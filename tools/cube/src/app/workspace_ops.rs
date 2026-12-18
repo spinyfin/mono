@@ -10,6 +10,7 @@ use crate::store::Store;
 
 use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
+use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::gh_pr;
 use crate::app::jj::{
     is_bookkeeping_bookmark, rebase_branch_onto, run_jj, run_jj_network, track_untracked_remote_bookmark,
@@ -561,11 +562,8 @@ pub(super) fn workspace_goto(
 
     let (github_remote, owner_repo) = resolve_github_remote_for_workspace(runner, database_path, &cwd)?;
 
-    run_jj(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(&cwd, "jj", &["git", "fetch", "--remote", &github_remote]),
-    )?;
+    let fetch = RealCommandRunner::invocation(&cwd, "jj", &["git", "fetch", "--remote", &github_remote]);
+    coalesced_fetch(database_path, &fetch, None, || run_jj(runner, database_path, &fetch))?;
 
     // `--revision` positions on an arbitrary commit (e.g. a merge SHA) rather
     // than a PR branch head, and deliberately skips the PR-state / bookmark
@@ -871,11 +869,10 @@ pub(super) fn rebase_workspace_branch(
     opts: &RebaseOpts,
 ) -> Result<RunResult> {
     // Fetch latest state — needed for both `main` and the boss branch.
-    run_jj_network(
-        runner,
-        database_path,
-        &RealCommandRunner::invocation(cwd, "jj", &["git", "fetch", "--remote", github_remote]),
-    )?;
+    let fetch = RealCommandRunner::invocation(cwd, "jj", &["git", "fetch", "--remote", github_remote]);
+    coalesced_fetch(database_path, &fetch, None, || {
+        run_jj_network(runner, database_path, &fetch)
+    })?;
 
     let boss_branch = resolve_boss_branch(runner, cwd, owner_repo, opts)?;
     let remote_ref = format!("{boss_branch}@{github_remote}");

@@ -6,6 +6,7 @@ mod checkleft_tests;
 mod cleanup_tests;
 mod dispatch_tests;
 mod excludes_tests;
+mod fetch_coalesce_tests;
 mod gc_tests;
 mod gh_pr_tests;
 mod goto_tests;
