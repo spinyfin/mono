@@ -30,6 +30,24 @@ package final class DiffCanvasView: NSView {
     /// Rows painted by the last draw, so tests can bound the work.
     package private(set) var paintedRows = 0
     package var cachedLines: Int { cache.count }
+    /// Lines laid out so far, so tests and the benchmark can bound each step.
+    package var laidOutLines: Int { cache.misses }
+    /// The area changed words or colour have arrived for since it was last
+    /// taken.
+    private var arrivedArea = CGRect.null
+
+    /// Redraws only the rows that were drawn without what has now arrived, so
+    /// that a scroll step costs what it exposes and not the whole viewport again.
+    func contentArrived(in area: CGRect) {
+        arrivedArea = arrivedArea.union(area)
+        setNeedsDisplay(area)
+    }
+
+    /// A view that is never presented has to draw this itself to count its cost.
+    package func takeArrivedArea() -> CGRect {
+        defer { arrivedArea = .null }
+        return arrivedArea
+    }
 
     package override var isFlipped: Bool { true }
     package override var isOpaque: Bool { true }
@@ -81,7 +99,7 @@ package final class DiffCanvasView: NSView {
                 }
                 let words = lines[index].kind == .context ? []
                     : words?.ranges(file: position.file, hunk: hunk,
-                                    source: layout.source(ofFile: position.file))[index] ?? []
+                                    source: layout.source(ofFile: position.file), drawing: row)[index] ?? []
                 widest = max(widest, paint(lines[index], at: position, in: column, words: words,
                                            row: row, with: painter, in: layout))
             }

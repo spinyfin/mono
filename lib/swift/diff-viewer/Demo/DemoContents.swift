@@ -1,6 +1,7 @@
 import DiffModel
 import DiffViewer
 import Foundation
+import os
 
 /// The file contents a capture hands to the viewer, read from disk.
 enum DemoContents: DiffContentProvider {
@@ -36,11 +37,16 @@ enum DemoContents: DiffContentProvider {
         let patch = options.inputs[0]
         let document = DiffDocument(patch: try Data(contentsOf: patch))
         guard !document.files.isEmpty else { throw DemoError(message: "no files in \(patch.path)") }
+        return (document, try provider(options, for: document))
+    }
+
+    /// The base files the arguments name for a patch, if any.
+    static func provider(_ options: DemoOptions, for document: DiffDocument) throws -> DemoContents? {
         if let base = options.base {
             guard document.files.count == 1 else {
                 throw DemoError.usage("--base takes a patch of one file; use --base-dir for more")
             }
-            return (document, .base(try Data(contentsOf: base)))
+            return .base(try Data(contentsOf: base))
         }
         if let directory = options.baseDirectory {
             var isDirectory: ObjCBool = false
@@ -48,8 +54,26 @@ enum DemoContents: DiffContentProvider {
                   isDirectory.boolValue else {
                 throw DemoError(message: "no directory \(directory.path)")
             }
-            return (document, .directory(directory))
+            return .directory(directory)
         }
-        return (document, nil)
+        return nil
+    }
+}
+
+/// Notes when the first file's contents reach the viewer, for the benchmark.
+final class ArrivalContents: DiffContentProvider {
+    private let contents: DemoContents
+    private let first = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+
+    var arrived: ContinuousClock.Instant? { first.withLock { $0 } }
+
+    init(_ contents: DemoContents) {
+        self.contents = contents
+    }
+
+    func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
+        let supplied = try await contents.contents(for: file, needing: sides)
+        first.withLock { $0 = $0 ?? .now }
+        return supplied
     }
 }

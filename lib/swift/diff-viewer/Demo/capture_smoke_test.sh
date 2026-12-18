@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the real demo binary on a small patch in both appearances and layouts, and with each way
-# of giving it file contents. It must work headless, so this also covers capture from a window
-# that is never presented.
+# of giving it file contents, then benchmarks it. It must work headless, so this also covers a
+# window that is never presented.
 set -euo pipefail
 
 demo="$PWD/$1"
@@ -57,3 +57,17 @@ expect_different light dark
 expect_different light side-by-side
 expect_different base mismatched
 expect_different light computed
+
+# Each section of the report must be there. Its times are not checked.
+expect_keys() {
+    local report=$1
+    shift
+    for key in "$@"; do
+        if [[ $report != *"\"$key\""* ]]; then
+            echo "no $key in the benchmark report: $report" >&2
+            exit 1
+        fi
+    done
+}
+expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch")" firstFrameMS scrollStep jump addedWithLayersMB
+expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch" --base "$TEST_TMPDIR/old.swift")" contentsColouredMS

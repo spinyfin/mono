@@ -13,7 +13,7 @@ struct DemoError: Error {
 
 struct DemoOptions {
     enum Command: String {
-        case capture, time
+        case capture, bench, time
     }
 
     enum Appearance: String {
@@ -26,17 +26,23 @@ struct DemoOptions {
     static let usage = """
     usage: diff_viewer_demo capture <patch> --output <png> [options]
            diff_viewer_demo capture <old> <new> --output <png> [options]
+           diff_viewer_demo bench <patch> [--output <json>] [options]
            diff_viewer_demo time <old> <new> [--runs <n>]
 
     A patch alone is coloured from its hunks. Two files have their diff computed.
 
       --base <file>            the base file of a one-file patch
       --base-dir <dir>         base files at the patch's old paths
+
+    bench takes the two above, --appearance, --highlight, --mode, --size (default
+    1400x1000) and --scale. It prints the report unless --output is given.
+
       --appearance light|dark  default light
       --mode unified|side-by-side
                                default unified
       --size <w>x<h>           view size in points, default 1200x800
       --scale <n>              pixels per point, default 2
+      --highlight on|off       bench only: colour source text, default on
       --collapse <path>        collapse a file; repeatable
       --scroll-to <path>       bring a file to the top
       --scroll-by <x>,<y>      then scroll by this many points
@@ -49,8 +55,10 @@ struct DemoOptions {
     var inputs: [URL] = []
     var base: URL?
     var baseDirectory: URL?
+    var highlight = true
     var runs = 20
-    var output = URL(fileURLWithPath: "")
+    /// Nil only for `bench`, which then prints its report.
+    var output: URL?
     var appearance = Appearance.light
     var mode = DiffMode.unified
     var size = NSSize(width: 1200, height: 800)
@@ -63,9 +71,10 @@ struct DemoOptions {
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
         guard let command = rest.popFirst().flatMap(Command.init(rawValue:)) else {
-            throw DemoError.usage("expected the 'capture' or 'time' command")
+            throw DemoError.usage("expected the 'capture', 'bench' or 'time' command")
         }
         self.command = command
+        if command == .bench { size = NSSize(width: 1400, height: 1000) }
         var output: String?
         func url(_ path: String) -> URL { URL(fileURLWithPath: path, relativeTo: directory) }
         while let argument = rest.popFirst() {
@@ -76,6 +85,11 @@ struct DemoOptions {
             }
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
+            let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
+                              "--size", "--scale"]
+            if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
+                throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
+            }
             switch argument {
             case "--output":
                 output = value
@@ -83,6 +97,9 @@ struct DemoOptions {
                 base = url(value)
             case "--base-dir":
                 baseDirectory = url(value)
+            case "--highlight":
+                guard ["on", "off"].contains(value) else { throw invalid }
+                highlight = value == "on"
             case "--runs":
                 guard let number = Int(value), (1...1_000).contains(number) else { throw invalid }
                 runs = number
@@ -122,12 +139,16 @@ struct DemoOptions {
             guard inputs.count == 2 else { throw DemoError.usage("'time' needs an old and a new file") }
             return
         }
-        guard !inputs.isEmpty, let output else { throw DemoError.usage("an input and --output are required") }
+        if command == .bench {
+            guard inputs.count == 1 else { throw DemoError.usage("'bench' needs one patch") }
+        } else {
+            guard !inputs.isEmpty, output != nil else { throw DemoError.usage("an input and --output are required") }
+        }
         if base != nil || baseDirectory != nil {
             guard inputs.count == 1, base == nil || baseDirectory == nil else {
                 throw DemoError.usage("give a patch with one of --base or --base-dir")
             }
         }
-        self.output = url(output)
+        self.output = output.map(url)
     }
 }

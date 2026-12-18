@@ -1,3 +1,5 @@
+import Dispatch
+
 // Row types are `package`: they are shared by the library's modules, and no
 // public API exposes a row index.
 
@@ -108,10 +110,22 @@ package struct DiffRowProjection: Sendable {
 
     package init(document: DiffDocument, mode: DiffMode, collapsedFiles: Set<Int> = []) {
         self.mode = mode
-        files = document.files.enumerated().map { index, file in
-            DiffFileRows(file: file, mode: mode, isCollapsed: collapsedFiles.contains(index))
-        }
+        files = Self.rows(of: document.files, mode: mode, collapsedFiles: collapsedFiles)
         fileIndices = Dictionary(grouping: document.files.indices) { document.files[$0].id }
+    }
+
+    /// Files are independent, so their rows are built on every core: the
+    /// caller is usually the main thread, waiting to draw the first frame.
+    private static func rows(of files: [DiffFile], mode: DiffMode, collapsedFiles: Set<Int>) -> [DiffFileRows] {
+        [DiffFileRows](unsafeUninitializedCapacity: files.count) { buffer, count in
+            // Each iteration initialises its own element.
+            nonisolated(unsafe) let elements = buffer
+            DispatchQueue.concurrentPerform(iterations: files.count) { index in
+                elements.initializeElement(at: index, to: DiffFileRows(
+                    file: files[index], mode: mode, isCollapsed: collapsedFiles.contains(index)))
+            }
+            count = files.count
+        }
     }
 
     /// Rebuilds one file's rows, to collapse or expand it or to show a new diff

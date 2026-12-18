@@ -96,7 +96,7 @@ bazel test //lib/swift/diff-viewer/...
 
 ### Demo
 
-`diff_viewer_demo` renders a diff, with syntax colour, to PNG from a window that is never presented.
+`diff_viewer_demo` renders a diff, with syntax colour, to PNG, or benchmarks the viewer on a patch, from a window that is never presented.
 
 ```sh
 # A patch, coloured from its hunks alone.
@@ -123,6 +123,14 @@ bazel run -c opt --remote_download_outputs=toplevel //lib/swift/diff-viewer/Demo
 ```
 
 On an Apple M2 Max, 50 runs of that case took a median of 2.4 ms.
+
+`bench` opens a patch, runs a scripted scroll and a jump to every file, and writes timings, row counts and memory as JSON to standard output or `--output`. Measure an optimised build:
+
+```sh
+bazel run -c opt --remote_download_outputs=toplevel //lib/swift/diff-viewer/Demo:diff_viewer_demo -- bench changes.patch
+```
+
+It takes `--mode`, `--size` (default 1400x1000), `--scale` and `--appearance`, colours source text unless given `--highlight off`, and takes `--base` or `--base-dir` as `capture` does, which adds the time from the contents arriving to the visible rows coloured. [Performance](docs/performance.md) records the results against the design's targets and explains how to read them.
 
 ## DiffModel
 
