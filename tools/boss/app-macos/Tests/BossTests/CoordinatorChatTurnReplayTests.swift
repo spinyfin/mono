@@ -4,6 +4,23 @@ import XCTest
 
 final class CoordinatorChatTurnReplayTests: XCTestCase {
     @MainActor
+    func testLiveCaptureOnlyApprovesSingleQuotedHandoffHeredoc() {
+        let prefix = "boss handoff write --authorization [redacted] - <<'HANDOFF'"
+        XCTAssertTrue(BossCoordinatorChatLiveCapture.isIsolatedHandoffWrite(
+            "\(prefix)\nLiteral $(not-executed) handoff text\nHANDOFF"
+        ))
+        for command in [
+            "\(prefix)\ntext\nHANDOFF\ntouch /tmp/unapproved",
+            "\(prefix)\nHANDOFF\ntouch /tmp/unapproved\nHANDOFF",
+            "\(prefix.replacingOccurrences(of: "'HANDOFF'", with: "HANDOFF"))\n$(touch /tmp/unapproved)\nHANDOFF",
+            "\(prefix); touch /tmp/unapproved\ntext\nHANDOFF",
+            "touch /tmp/unapproved",
+        ] {
+            XCTAssertFalse(BossCoordinatorChatLiveCapture.isIsolatedHandoffWrite(command))
+        }
+    }
+
+    @MainActor
     func testCompletionBurstAndLaterTextReconcileWithoutFetching() throws {
         for tailArrivesAsDelta in [false, true] {
             let clock = ManualRefetchClock()

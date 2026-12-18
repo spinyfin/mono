@@ -2,6 +2,8 @@
 
 The interactive coordinator defaults to Claude. Codex is an opt-in interactive driver gated by two engine feature flags: `coordinator_native_chat` and `coordinator_codex` (default off).
 
+Before enabling the owner opt-in, review the [integrated acceptance ledger](../designs/codex-coordinator-acceptance-ledger.md). Its isolated-engine scenarios and quiet app capture plan distinguish integrated evidence from direct adapter qualification. Leave the installed instance's flag off while acceptance remains unverified.
+
 ## Prerequisites
 
 1. Native coordinator chat enabled: **Settings → Feature Flags → `coordinator_native_chat` = ON**.
