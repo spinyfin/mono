@@ -53,7 +53,7 @@ async fn transfer(request: &UploadRequest) -> Result<(), String> {
     let client = builder.build().map_err(|error| error.without_url().to_string())?;
     let started = Instant::now();
     eprintln!(
-        "upload {} started: {total} bytes; HTTP/1.1 overall={} minimum={} B/s over {:.1}s; sent counts bytes handed to HTTP transport",
+        "upload {} started: {total} bytes; HTTP/1.1 overall={} minimum={} B/s {}; sent counts bytes handed to HTTP transport",
         request.url,
         request
             .config
@@ -61,7 +61,11 @@ async fn transfer(request: &UploadRequest) -> Result<(), String> {
             .map(|timeout| format!("{:.1}s", timeout.as_secs_f64()))
             .unwrap_or_else(|| "progress-only".to_owned()),
         request.config.min_bytes_per_second,
-        request.config.low_speed_window.as_secs_f64(),
+        request
+            .config
+            .average_rate_grace
+            .map(|grace| format!("on average after {:.1}s", grace.as_secs_f64()))
+            .unwrap_or_else(|| format!("over {:.1}s", request.config.low_speed_window.as_secs_f64())),
     );
     let send = async {
         let response = client

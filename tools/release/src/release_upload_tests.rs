@@ -76,7 +76,10 @@ impl CommandRunner for InterruptedUpload {
         self.attempts.set(self.attempts.get() + 1);
         if self.attempts.get() == 1
             || (self.requires_progress_only
-                && (request.config.overall_timeout.is_some() || request.config.min_bytes_per_second > 0))
+                && !(request.config.overall_timeout.is_none()
+                    && request.config.average_rate_grace.is_some()
+                    && (1..UploadConfig::default().min_bytes_per_second)
+                        .contains(&request.config.min_bytes_per_second)))
         {
             *self.state.borrow_mut() = Some(self.leftover_state);
             self.published.set(self.publish_after_failure);

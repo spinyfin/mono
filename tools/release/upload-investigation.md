@@ -14,10 +14,10 @@ The historical logs alone cannot establish which transfer phase stalled or
 identify a faulty GitHub edge. The live controls demonstrate
 connection-dependent transfer performance, not a universal repository/account
 bandwidth cap or an HTTP/2-only failure; they cannot distinguish GitHub's
-internal edge behavior from the network path. Both directions now retain a slow final connection
-as long as it makes progress, rather than exhausting every attempt against
-the same fixed throughput floor. No host configuration or real release was
-changed; live probes used an isolated temporary draft.
+internal edge behavior from the network path. The final upload attempt has no
+overall deadline and must average at least 100 kB/s, rather than facing the
+same throughput floor as the earlier attempts. No host configuration or real
+release was changed; live probes used an isolated temporary draft.
 
 ## Live protocol controls
 
@@ -190,32 +190,30 @@ Keep three attempts. The first two uploads retain the 300s ceiling and
 reconnect after 30s below 1 MB/s. That ceiling is over ten times the measured
 27.9s release-sized HTTP/1.1 probe and over six times the 44s slowest healthy
 historical 377 MB POST; it also exceeds the degraded 198s completed POST.
-On the last upload or verification download, remove the overall deadline
-and speed floor, retaining connect and no-progress timeouts. A slow transfer
-can finish even beyond the first attempts' deadline, while a dead connection
-still fails. After the body is handed off, allow 120s for draining socket
+On the last upload, remove the overall deadline and replace the 1 MB/s
+per-window floor with a 100 kB/s floor on the attempt's average rate, checked
+after 300s (about 63 minutes at most for the 377 MB body), retaining connect
+and no-progress timeouts. A slow transfer can finish beyond the first attempts'
+deadline and a brief dip does not end it, while a dead connection or a sustained
+trickle still fails. After the body is handed off, allow 120s for draining socket
 buffers and receiving confirmation, separately from the 30s body window.
 The release-sized probe spent roughly 16s in that phase, leaving over seven
-times that measured wait. Progress logs continue throughout. Earlier download attempts
-retain their existing size-based deadline and reconnect policy.
+times that measured wait. Progress logs continue throughout.
 
-This distinction matters at the observed 71–81 kB/s CI CDN rates: a 377.7 MB
-download takes roughly 78–88 minutes, so repeated 30s minimum-rate aborts
-cannot deliver it. The longer HTTP/1.1 control averaged only 49,540 B/s,
-which projects to 127 minutes for the full ZIP. Set Buildkite's outer
-release-job limit to 210 minutes: 127 minutes, about 6 minutes for building,
-signing and a healthy upload, plus 50% margin is about 200 minutes. The
-margin covers rate variability and earlier reconnection attempts.
-The warm-build limit stays at 90 minutes. This outer bound still protects
-against an indefinitely hung job; no host setting changes.
+> Historical: the download measurements above came from an earlier design that
+> verified by re-downloading the zip. Verification now compares GitHub's size
+> and sha256 digest, so no download occurs and the Buildkite release-job limit
+> stays at 90 minutes.
 
 Validation runs through `bazel test //tools/release:release_lib_test` against
 local fake HTTP endpoints and stateful release fixtures. Coverage includes
 exact bytes and headers, socket backpressure, the speed floor, a missing
 server response, the overall deadline, redirects and error responses,
 successful headers with a stalled unused response body, cleanup on retry,
-and a release published between attempts. Additional tests prove a slow last
-download finishes beyond the earlier deadline and a progressing last upload
-survives multiple windows, while final attempts still abort without data.
+and a release published between attempts. Further tests show that, with no
+overall deadline and a floor of zero, the HTTP layer keeps a paced upload across
+several windows and still aborts one without data; that an average-rate floor
+tolerates a brief dip and ends a sustained trickle; and that the final attempt
+selects that policy with a floor below the default.
 Live draft uploads validate the protocol fix; production release performance
 remains an expectation until deployment.

@@ -1,4 +1,4 @@
-//! Credentials shared by release asset uploads and verification downloads.
+//! Credentials for release asset uploads.
 
 use std::time::Duration;
 
