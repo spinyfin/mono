@@ -498,7 +498,7 @@ async fn unknown_head_defers_via_pre_start_retry_without_failing_reviewer_or_sta
     assert!(updated.started_at.is_none());
     assert!(db.list_runs(&execution.id).unwrap().is_empty());
     assert!(
-        db.list_attention_items_for_execution(&execution.id)
+        db.list_attention_items(&execution.id)
             .unwrap()
             .into_iter()
             .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)
@@ -585,7 +585,7 @@ async fn observation_generation_race_defers_without_failing_reviewer_or_stamping
     assert!(updated.started_at.is_none());
     assert!(db.list_runs(&execution.id).unwrap().is_empty());
     assert!(
-        db.list_attention_items_for_execution(&execution.id)
+        db.list_attention_items(&execution.id)
             .unwrap()
             .into_iter()
             .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)
@@ -708,7 +708,7 @@ async fn resumed_review_launch_closes_active_run_on_moved_head_and_defers_on_unk
         assert_eq!(updated.status, ExecutionStatus::Running);
         assert_eq!(updated.started_at, original_started_at);
         assert!(
-            db.list_attention_items_for_execution(&execution.id)
+            db.list_attention_items(&execution.id)
                 .unwrap()
                 .into_iter()
                 .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)

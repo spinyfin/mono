@@ -821,6 +821,14 @@ declare_attention_kinds! {
          forever. The assembler resolves it on the next successful fetch for that root; a later \
          unrelated run start does not mean GitHub auth, the pointer, or the missing file recovered.";
 
+    /// Filed when pre-start PR head freshness checks for a review execution
+    /// exhaust retries (e.g., GitHub read failures, unknown PR heads, or
+    /// repeated concurrent observation races).
+    REVIEW_HEAD_CHECK_FAILED_ATTENTION_KIND = "review_head_check_failed",
+        ClearedBy::WorkResumed,
+        "Pre-start PR head freshness check failed before a review worker could start. A later run \
+         starting for the item proves live PR head resolution no longer blocks launch.";
+
     /// Filed when a review-remediation execution reaches a terminal write without
     /// a complete structured outcome set. Distinct from a storage failure so
     /// Stop/finalize can record the incomplete remediation instead of retrying.

@@ -131,7 +131,7 @@ async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdic
         pr_url: PR_URL.to_owned(),
         admitted: std::sync::Mutex::new(None),
     };
-    let state = PassState::new();
+    let state = PassState::default();
     run_one_pass_tracked(
         db.as_ref(),
         &probe,
@@ -165,7 +165,7 @@ async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdic
     );
     assert_eq!(
         db.review_batch(&batch_b_id).unwrap().unwrap().status,
-        boss_protocol::ReviewBatchStatus::Collecting,
+        boss_protocol::ReviewBatchStatus::Applying,
         "stale probe for HEAD_A must not retire newer HEAD_B review batch"
     );
     assert_eq!(
