@@ -181,7 +181,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = WorkDb::open(dir.path().join("history.db")).unwrap();
             let product = create_test_product(&db);
-            let task = create_test_chore_manual(&db, product.id, "historical merge");
+            let task = create_test_chore_manual(&db, product.id.clone(), "historical merge");
+            let revision = create_test_chore_manual(&db, product.id, "historical revision");
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET kind = 'revision', parent_task_id = ?1, deleted_at = '1797514295' WHERE id = ?2",
+                    rusqlite::params![task.id, revision.id],
+                )
+                .unwrap();
             let old_pr = "https://github.com/example/repo/pull/42";
             let new_pr = "https://github.com/example/repo/pull/43";
             db.update_work_item(
@@ -235,11 +243,17 @@ mod tests {
             .unwrap();
             let legacy =
                 json!({"ts_epoch_ms": ts + 3, "kind": "merge_button_clicked", "body": {"work_item_id": task.id}});
-            std::fs::write(ipc.join("ipc-2026-12-17.jsonl"), format!("{legacy}\n")).unwrap();
+            let revision_legacy =
+                json!({"ts_epoch_ms": ts + 4, "kind": "merge_button_clicked", "body": {"work_item_id": revision.id}});
+            std::fs::write(
+                ipc.join("ipc-2026-12-17.jsonl"),
+                format!("{legacy}\n{revision_legacy}\n"),
+            )
+            .unwrap();
             let filter = MergeClickHistoryFilter::builder().pr(old_pr).build();
             let report = build(&db, filter, None, &ipc, Some(&journal_dir)).unwrap();
             assert_eq!(report.totals.clicks, 1);
-            assert_eq!(report.totals.legacy_clicks, 1);
+            assert_eq!(report.totals.legacy_clicks, 2);
             assert_eq!(report.totals.engine_requests, 1);
             assert_eq!(report.totals.engine_requests_linked, 1);
             assert_eq!(report.engine_requests[0].request_id.as_deref(), Some("old-request"));
