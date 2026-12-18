@@ -48,6 +48,12 @@ struct TokenUsageExperimentsView: View {
                     if let balance = snapshot.health?.balance {
                         TokenUsageExperimentBalanceView(balance: balance)
                     }
+                    if let readout = snapshot.readout {
+                        TokenUsageExperimentReadoutView(readout: readout)
+                        if let whole = snapshot.wholeFamilyReadout {
+                            TokenUsageExperimentReadoutView(readout: whole)
+                        }
+                    }
                     usageCard(snapshot)
                     outcomeCard(snapshot)
                     if snapshot.target.experimentKey != nil {
@@ -102,11 +108,18 @@ struct TokenUsageExperimentsView: View {
                     }
                 }
 
+                if let description = snapshot.experimentDescription, !description.isEmpty {
+                    Text(description).font(.callout).textSelection(.enabled)
+                }
+                if let timing = snapshot.timing {
+                    TokenUsageExperimentTimingView(timing: timing)
+                }
+
                 if snapshot.target.experimentKey != nil {
                     if let verdict = snapshot.selectedHealthCohort?.verdict {
                         TokenUsageExperimentVerdictView(verdict: verdict)
                     } else {
-                        Text("Verdict unavailable in this report")
+                        Text(snapshot.readout == nil ? "Verdict unavailable in this report" : "Experiment health unavailable in this report")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     if let cohort = snapshot.selectedHealthCohort {
@@ -269,9 +282,9 @@ struct TokenUsageExperimentsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("PR Family Outcomes")
+                        Text(snapshot.readout == nil ? "PR Family Outcomes" : "Additional family statistics · descriptive deltas")
                             .font(.headline)
-                        Text(snapshot.outcomeSubtitle)
+                        Text((snapshot.readout == nil ? "" : (snapshot.reachedStage ? "Population: families that reached the affected stage. " : "Population: whole families · every enrolled family. ")) + snapshot.outcomeSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -546,7 +559,7 @@ struct TokenUsageExperimentsView: View {
 
                     if showDelta {
                         let deltaFigure = row.delta ?? .unknown("unknown")
-                        let tone = row.displayedDeltaTone
+                        let tone: OutcomeDeltaTone = snapshot?.readout == nil ? row.displayedDeltaTone : .neutral
                         figureLabel(deltaFigure, tone: tone)
                             .frame(width: 120, alignment: .trailing)
                             .accessibilityLabel(deltaAccessibilityLabel(figure: deltaFigure, tone: tone))

@@ -87,6 +87,7 @@ enum ComponentCaptureRegistry {
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
+        ExperimentReadoutComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
         DeclaredIncompleteComponentScene.scene,
         CrossProductDependencyComponentScene.scene,

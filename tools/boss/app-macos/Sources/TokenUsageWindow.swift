@@ -887,29 +887,17 @@ struct TokenUsageWindow: View {
     }
 
     private var experimentsTabPicker: some View {
-        Picker(
-            "Experiment",
-            selection: Binding<ExperimentComparisonTarget?>(
+        ExperimentComparisonPicker(
+            options: comparisonOptions,
+            selection: Binding(
                 get: { comparisonOptions.isEmpty ? nil : effectiveComparisonTarget },
                 set: { newTarget in
                     selectedComparisonTarget = newTarget
-                    if let key = newTarget?.experimentKey {
-                        selectedExperiment = key
-                    }
+                    if let key = newTarget?.experimentKey { selectedExperiment = key }
                 }
-            )
-        ) {
-            if comparisonOptions.isEmpty {
-                Text(chatModel.experimentRegistry.error == nil ? "Loading experiments…" : "Experiments unavailable")
-                    .tag(Optional<ExperimentComparisonTarget>.none)
-            }
-            ForEach(comparisonOptions) { option in
-                Text(option.label).tag(Optional(option.target))
-            }
-        }
-        .disabled(comparisonOptions.isEmpty)
-        .frame(maxWidth: 320)
-        .help(chatModel.experimentRegistry.error ?? "Select an experiment (or Sol vs Astra) to compare Treatment vs Control")
+            ),
+            error: chatModel.experimentRegistry.error
+        )
     }
 
     private func primaryStageForTarget(_ target: ExperimentComparisonTarget?) -> String? {

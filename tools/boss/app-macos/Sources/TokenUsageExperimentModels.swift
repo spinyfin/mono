@@ -9,6 +9,7 @@ import Foundation
 
 struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable {
     var key: String
+    var description: String = ""
     /// `off`, `waiting`, `held`, `split`, or `all`.
     var state: String
     var lane: String?
@@ -49,6 +50,7 @@ struct ExperimentListEntry: Codable, Equatable, Hashable, Sendable, Identifiable
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         state = try c.decode(String.self, forKey: .state)
         lane = try c.decodeIfPresent(String.self, forKey: .lane)
         splits = try c.decode(Bool.self, forKey: .splits)
@@ -687,6 +689,10 @@ struct ArmOutcomes: Codable, Equatable, Hashable, Sendable, Identifiable {
 }
 
 struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
+    var experimentDescription: String? = nil
+    var timing: ExperimentTiming? = nil
+    var readout: ExperimentReadout? = nil
+    var wholeFamilyReadout: ExperimentReadout? = nil
     var health: ExperimentHealth? = nil
     var primaryStage: String?
     var runPredicateLabel: String? = nil
@@ -770,6 +776,10 @@ struct ExperimentOutcomes: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         primaryStage = try c.decodeIfPresent(String.self, forKey: .primaryStage)
         health = try c.decodeIfPresent(ExperimentHealth.self, forKey: .health)
+        experimentDescription = try c.decodeIfPresent(String.self, forKey: .experimentDescription)
+        timing = try c.decodeIfPresent(ExperimentTiming.self, forKey: .timing)
+        readout = try c.decodeIfPresent(ExperimentReadout.self, forKey: .readout)
+        wholeFamilyReadout = try c.decodeIfPresent(ExperimentReadout.self, forKey: .wholeFamilyReadout)
         runPredicateLabel = try c.decodeIfPresent(String.self, forKey: .runPredicateLabel)
         reachedStage = try c.decodeIfPresent(Bool.self, forKey: .reachedStage) ?? false
         experiment = try c.decodeIfPresent(String.self, forKey: .experiment)
