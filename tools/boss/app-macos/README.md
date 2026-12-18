@@ -433,3 +433,27 @@ on first run claude shows its interactive workspace-trust prompt
 acceptance is persisted in `~/.claude.json` and won't repeat on
 subsequent app launches. This goes away in Phase 6f, where each worker
 runs in a leased cube workspace the user already trusts.
+
+### Native pull request diffs
+
+Bazel builds use the standalone `lib/swift/diff-viewer` library in both the
+navigator Diff tab and the PR diff window. The `native_diff_viewer` engine
+flag defaults on; turning it off in Feature Flags restores the legacy
+renderer in already-open surfaces. Turning it back on needs no restart or
+refresh. `swift run Boss` keeps the legacy renderer because its package does
+not link the Bazel library.
+
+The Unified / Side by side control remembers its choice across surfaces and
+app launches using the isolation-aware `prDiff.layout` preference. File lists,
+refresh, revision headers, and missing-patch explanations remain shared.
+
+The `pr-diff` component capture scene covers files, single, empty, error,
+loading, omitted, and oversized states. Its arguments accept `--tab`,
+`--legacy`, and `--side-by-side`. For the full isolated app, the existing
+`pr-diff-tab` and `pr-diff-window` capture states accept
+`--capture-diff-legacy` and `--capture-diff-side-by-side`.
+`--capture-diff-scroll-check` briefly presents the isolated capture window,
+sends a two-axis wheel event to the real native scroll view, and fails unless
+both axes move. Supply `--capture-diff-json=<path>` with a patch tall and wide
+enough to scroll. This opt-in check requires `BOSS_SOCKET_PATH` pointing to a
+temporary socket and `BOSS_ENGINE_AUTOSTART=0`; it never needs the live engine.

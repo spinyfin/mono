@@ -81,6 +81,7 @@ struct ComponentCaptureScene {
 @MainActor
 enum ComponentCaptureRegistry {
     static let scenes: [ComponentCaptureScene] = [
+        PRDiffComponentScene.scene,
         WorkNoticeComponentScene.scene,
         EngineMergeComponentScene.scene,
         ReviewGuideHeaderComponentScene.scene,

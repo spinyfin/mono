@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Shared by the navigator tab and the value-keyed PR window.
 struct PRDiffView: View {
-    let model: ChatViewModel
+    @ObservedObject var model: ChatViewModel
     @StateObject private var reader: PRDiffReader
 
     init(model: ChatViewModel, url: String) {
@@ -11,7 +11,9 @@ struct PRDiffView: View {
     }
 
     var body: some View {
-        PRDiffContent(url: reader.url, state: reader.state) { load(refresh: true) }
+        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: model.isNativeDiffViewerEnabled) {
+            load(refresh: true)
+        }
             .onAppear { load(refresh: false) }
     }
 
@@ -25,7 +27,9 @@ struct PRDiffView: View {
 struct PRDiffContent: View {
     let url: String
     let state: PRDiffReader.State
+    var nativeViewerEnabled = false
     let refresh: () -> Void
+    @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     @State private var selectedPath: String?
 
     var body: some View {
@@ -96,14 +100,39 @@ struct PRDiffContent: View {
             }
             .frame(minHeight: 70, idealHeight: min(150, listHeight), maxHeight: listHeight)
             VStack(alignment: .leading, spacing: 0) {
-                Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    .padding(10)
+                HStack {
+                    Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
+                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    if nativeViewerEnabled {
+                        Picker("Diff layout", selection: $layout) {
+                            Text("Unified").tag(PRDiffLayout.unified)
+                            Text("Side by side").tag(PRDiffLayout.sideBySide)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 220)
+                        .accessibilityIdentifier("pr-diff-layout")
+                    }
+                }
+                .padding(10)
                 Divider()
-                PRDiffPatch(file: selected).id(selected.path)
+                patch(selected).id(selected.path)
             }
             .frame(minHeight: 120, maxHeight: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private func patch(_ file: PRDiffFile) -> some View {
+        #if canImport(DiffViewer)
+        if nativeViewerEnabled {
+            PRDiffNativeView(file: file, layout: layout)
+        } else {
+            PRDiffPatch(file: file)
+        }
+        #else
+        PRDiffPatch(file: file)
+        #endif
     }
 
     private func fileRow(_ file: PRDiffFile) -> some View {

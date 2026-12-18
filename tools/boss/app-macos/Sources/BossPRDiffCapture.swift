@@ -43,6 +43,12 @@ enum BossPRDiffCapture {
             let object = try JSONSerialization.jsonObject(with: data)
             let diff = try PRDiffSnapshot.decode(object)
             let model = ChatViewModel(paths: BossEnginePaths.production())
+            model.featureFlags = [FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
+                                              defaultEnabled: true,
+                                              enabled: !CommandLine.arguments.contains("--capture-diff-legacy"),
+                                              capabilityPresent: nil)]
+            BossDefaults.store.set(CommandLine.arguments.contains("--capture-diff-side-by-side") ? "sideBySide" : "unified",
+                                   forKey: PRDiffLayout.preferenceKey)
             model.engine.onEvent = nil
             model.engine.simulateConnectedForTesting = true
             model.isConnected = true
@@ -78,7 +84,11 @@ enum BossPRDiffCapture {
                 ? AnyView(WorkNavigatorView(model: model).environmentObject(model).environmentObject(updateModel))
                 : AnyView(PRDiffView(model: model, url: diff.prUrl))
             captureWindow.contentView = NSHostingView(rootView: content.frame(width: size.width, height: size.height))
+            captureWindow.isReleasedWhenClosed = false
             window = captureWindow
+            if CommandLine.arguments.contains("--capture-diff-scroll-check") {
+                captureWindow.orderFront(nil)
+            }
             captureWindow.contentView?.layoutSubtreeIfNeeded()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 model.isConnected = true
@@ -103,7 +113,11 @@ enum BossPRDiffCapture {
             DispatchQueue.main.asyncAfter(deadline: .now() + max(3, BossCaptureArgs.shared.captureAfter)) {
                 do {
                     captureWindow.contentView?.layoutSubtreeIfNeeded()
+                    if CommandLine.arguments.contains("--capture-diff-scroll-check") {
+                        try BossPRDiffScrollProbe.run(in: captureWindow)
+                    }
                     try BossWindowCapture.captureWindow(captureWindow, to: path)
+                    captureWindow.close()
                     captureNext(updateModel: updateModel)
                 } catch {
                     fputs("diff capture failed: \(error)\n", stderr)

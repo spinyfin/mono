@@ -3,10 +3,18 @@ use crate::app::tests::{make_session_sink, test_server_state};
 
 #[tokio::test]
 async fn cli_kill_switch_changes_reach_the_registered_app_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG).await;
+}
+
+#[tokio::test]
+async fn cli_native_diff_switch_changes_reach_open_surfaces_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG).await;
+}
+
+async fn assert_cli_switch_reaches_app(name: &str) {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();
     state.register_app_session("mac-app".into(), app.clone()).await;
-    let name = boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG;
     for (request, expected) in [
         (
             FrontendRequest::SetFeatureFlag {
