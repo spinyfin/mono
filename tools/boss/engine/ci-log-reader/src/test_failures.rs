@@ -32,6 +32,7 @@ const CONTEXT_TAIL_LINES: usize = 20;
 const CONTEXT_TAIL_CHARS: usize = 2_000;
 const PLAIN_TAIL_CHARS: usize = 6_000;
 /// Room kept for the "lines omitted" notice.
+const BUILD_ERROR_CHARS: usize = 2_000;
 const OMISSION_RESERVE: usize = 80;
 
 struct Finding {
@@ -417,6 +418,12 @@ pub fn brief_log_excerpt(jobs: &[(String, String)]) -> String {
                 out.push_str(&failing);
                 out.push_str(&format!("\n\nLast {CONTEXT_TAIL_LINES} lines of this job's log:\n"));
                 out.push_str(&bounded_tail(log, CONTEXT_TAIL_LINES, CONTEXT_TAIL_CHARS));
+                // A target that failed to build is not a failing test; its
+                // diagnostic is rarely within the tail, so quote it separately.
+                if let Some(errors) = crate::failure_detail::build_error_excerpt(log) {
+                    out.push_str("\n\nTargets that failed to build:\n");
+                    out.push_str(&clip(&errors, BUILD_ERROR_CHARS));
+                }
             }
             None => {
                 out.push_str("No failing test case found; end of this job's log:\n");

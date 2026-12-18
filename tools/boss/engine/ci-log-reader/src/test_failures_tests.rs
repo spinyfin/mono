@@ -238,3 +238,18 @@ Test Case '-[S.BoardTests testMovesCard]' failed (0.010 seconds).
     assert!(selected.contains("XCTAssertEqual failed"), "{selected}");
     assert!(!selected.contains("---- Running tests ----"), "{selected}");
 }
+
+#[test]
+fn brief_excerpt_keeps_a_compile_error_beside_a_failing_test() {
+    let mut log = String::from(
+        "ERROR: /repo/lib/BUILD.bazel:1:1: compiling //lib:lib failed: (Exit 1)\n\
+         error[E0308]: mismatched types\n --> lib/src/lib.rs:9:5\n",
+    );
+    log.push_str(&xctest_shard_log());
+    let jobs = [("buildkite/mono/ci".to_owned(), log)];
+
+    let excerpt = brief_log_excerpt(&jobs);
+
+    assert!(excerpt.contains(ASSERTION), "{excerpt}");
+    assert!(excerpt.contains("error[E0308]: mismatched types"), "{excerpt}");
+}

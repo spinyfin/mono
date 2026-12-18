@@ -576,3 +576,59 @@ async fn pre_populated_attempt_log_excerpt_is_not_overwritten() {
     );
     ci_log_reader_hooks::reset();
 }
+
+struct HangingLog;
+
+#[async_trait::async_trait]
+impl CiLogReader for HangingLog {
+    async fn read_log_tail(&self, _: &str, _: usize) -> anyhow::Result<String> {
+        std::future::pending().await
+    }
+    async fn read_log_full(&self, _: &str) -> anyhow::Result<String> {
+        std::future::pending().await
+    }
+    async fn read_host(&self, _: &str) -> anyhow::Result<(Option<String>, Option<String>)> {
+        std::future::pending().await
+    }
+    async fn retrigger(&self, _: &str) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn worker_cli_invocation_hint(&self, _: &str) -> String {
+        String::new()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_log_read_still_leaves_a_revision_for_the_attempt() {
+    fn hanging(_: crate::CiProvider, _: &str) -> Box<dyn CiLogReader> {
+        Box::new(HangingLog)
+    }
+    ci_log_reader_hooks::set_factory(Some(hanging));
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/9010";
+    let (product, chore) = make_in_review(&db, "cancelled-log-read", pr);
+    let pub_ = Arc::new(RecordingPublisher::default());
+    let candidate = candidate(&product, &chore, pr);
+    let probe = probe(pr, "cancelled-head");
+
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(10),
+        on_ci_failure_detected(&db, pub_.as_ref(), &fix_checker(), &candidate, &probe, &one_failure()),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the hanging log read must have been cancelled");
+
+    // The next probe of the same head selects no new attempt, so the
+    // cancelled one must already have its revision.
+    on_ci_failure_detected(&db, pub_.as_ref(), &fix_checker(), &candidate, &probe, &one_failure()).await;
+    let attempt = db
+        .active_ci_remediation_for_work_item(&chore)
+        .unwrap()
+        .expect("attempt row");
+    assert!(
+        attempt.revision_task_id.is_some(),
+        "cancelled spawn must not strand the attempt without a revision"
+    );
+    ci_log_reader_hooks::reset();
+}

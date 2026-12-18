@@ -455,6 +455,19 @@ fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Opt
     }
 }
 
+/// Diagnostics of the targets in `log` that failed to build, joined. Bounded by
+/// the per-target excerpt size, so it is safe to append to a brief.
+pub(crate) fn build_error_excerpt(log: &str) -> Option<String> {
+    let errors: Vec<String> = parse_targets(log)
+        .0
+        .into_iter()
+        .filter(|target| target.status == "BUILD_ERROR")
+        .filter_map(|target| target.error.map(|error| format!("{}:\n{error}", target.label)))
+        .take(3)
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
 fn first_error_excerpt(log: &str) -> Option<String> {
     let lines: Vec<_> = log.lines().collect();
     let start = lines

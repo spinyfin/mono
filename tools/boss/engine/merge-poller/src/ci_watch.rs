@@ -1054,6 +1054,26 @@ pub(crate) async fn maybe_spawn_ci_revision(
         // chain root's mode.
         ReasoningMode::Standard
     };
+    // The revision is created by this guard after the evidence is gathered, or
+    // on drop if the future is cancelled mid-gather (poller hard timeouts,
+    // shutdown). That keeps the inserted attempt row from stranding as
+    // `pending` with no revision; the evidence is simply whatever was stored.
+    let mut revision_guard = CreateRevisionOnDrop {
+        work_db,
+        pr_checker,
+        attempt_id: attempt.id.clone(),
+        input: Some(
+            CreateRevisionInput::builder()
+                .parent_task_id(candidate.work_item_id.clone())
+                .description(description)
+                .created_via(created_via)
+                .reasoning(reasoning)
+                .ci_fix(true)
+                .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
+                .ci_fix_target_attempt_id(attempt.id.clone())
+                .build(),
+        ),
+    };
     // Gather CI evidence before the revision exists, so no scheduler tick can
     // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
@@ -1135,18 +1155,7 @@ pub(crate) async fn maybe_spawn_ci_revision(
         .await;
     }
 
-    let revision = match work_db.create_revision(
-        CreateRevisionInput::builder()
-            .parent_task_id(candidate.work_item_id.clone())
-            .description(description)
-            .created_via(created_via)
-            .reasoning(reasoning)
-            .ci_fix(true)
-            .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
-            .ci_fix_target_attempt_id(attempt.id.clone())
-            .build(),
-        pr_checker,
-    ) {
+    let revision = match revision_guard.create() {
         Ok(rev) => rev,
         Err(err) => {
             tracing::warn!(
@@ -1156,40 +1165,11 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 error = %format!("{err:#}"),
                 "ci_watch: create_revision failed (parent likely no longer revisable); abandoning attempt",
             );
-            if let Err(abandon_err) = work_db.mark_ci_remediation_abandoned(&attempt.id, "revision_create_failed") {
-                tracing::warn!(
-                    attempt_id = %attempt.id,
-                    ?abandon_err,
-                    "ci_watch: failed to abandon attempt after create_revision failure",
-                );
-            }
             // Spawn refused (parent no longer revisable). Parent stays
             // `blocked: ci_failure` — the human-attention terminal.
             return Err(err);
         }
     };
-
-    // Stamp the reverse link. This is the idempotency latch (repeat probes at
-    // the same head sha find it set and skip) and the marker that tells the
-    // dormant rescue path to leave this row alone.
-    match work_db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            tracing::warn!(
-                attempt_id = %attempt.id,
-                revision_task_id = %revision.id,
-                "ci_watch: attempt row vanished before revision_task_id could be stamped",
-            );
-        }
-        Err(err) => {
-            tracing::warn!(
-                attempt_id = %attempt.id,
-                revision_task_id = %revision.id,
-                ?err,
-                "ci_watch: failed to stamp revision_task_id; revision will still run",
-            );
-        }
-    }
 
     tracing::info!(
         work_item_id = %candidate.work_item_id,
@@ -1205,6 +1185,9 @@ pub(crate) async fn maybe_spawn_ci_revision(
     Ok(revision)
 }
 
+#[path = "ci_watch_revision_guard.rs"]
+mod revision_guard;
+use revision_guard::CreateRevisionOnDrop;
 #[path = "ci_watch_grant.rs"]
 mod grant;
 #[path = "ci_watch_log_excerpt.rs"]
