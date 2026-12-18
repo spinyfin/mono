@@ -1056,6 +1056,7 @@ pub async fn run_one_pass_tracked(
                                     state,
                                     work_db,
                                     &mut parked_ids,
+                                    &mut head_observation_generations,
                                     &parked_scope,
                                     stranded_walk[idx..].iter().copied().chain(pending_open.iter().copied()),
                                 )
