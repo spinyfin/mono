@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::serve;
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 use boss_engine::work::{ClaimPlannerRunInput, INTERRUPTED_SPAWN_REASON, PLANNER_RUN_ENGINE_RESTART_SUMMARY, WorkDb};
 use boss_protocol::{
     CreateChoreInput, CreateProductInput, CreateProjectInput, CreateTaskInput, ExecutionKind, ExecutionStatus,
@@ -57,7 +57,7 @@ async fn serve_fails_unverifiable_local_workers_per_execution_without_holding_di
         .cwd(temp.path().to_path_buf())
         .db_path(db_path)
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let bound_socket = socket_path.clone();
     let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
     let bound = wait_for_socket(socket_path.to_str().unwrap(), STARTUP_TIMEOUT).await;
@@ -128,7 +128,7 @@ async fn serve_discovers_local_capabilities_after_binding_the_socket() -> Result
         .cwd(temp.path().to_path_buf())
         .db_path(db_path.clone())
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let join = tokio::spawn(async move { serve(cfg, socket_path, None, None, None, None).await });
 
     let socket_for_wait = temp.path().join("engine.sock");
@@ -203,7 +203,7 @@ async fn serve_recovers_running_planner_runs_by_the_time_frontend_is_usable() ->
         .cwd(temp.path().to_path_buf())
         .db_path(db_path.clone())
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let join = tokio::spawn(async move { serve(cfg, socket_path.clone(), None, None, None, None).await });
 
     let socket_for_wait = temp.path().join("engine.sock");
@@ -360,7 +360,7 @@ async fn serve_dispatches_a_stranded_queued_review_guide_attempt_on_restart() ->
         .cwd(temp.path().to_path_buf())
         .db_path(db_path.clone())
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let bound_socket = socket_path.clone();
     let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
 
@@ -444,7 +444,7 @@ async fn serve_finishes_a_review_guide_attempt_whose_execution_vanished_before_r
         .cwd(temp.path().to_path_buf())
         .db_path(db_path.clone())
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let bound_socket = socket_path.clone();
     let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
 
@@ -552,7 +552,7 @@ async fn serve_reconciles_overdue_durable_waits_once_across_engine_restarts() ->
             .cwd(temp.path().to_path_buf())
             .db_path(db_path.clone())
             .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
         let bound_socket = socket_path.clone();
         let join = tokio::spawn(async move { serve(cfg, bound_socket, None, None, None, None).await });
 

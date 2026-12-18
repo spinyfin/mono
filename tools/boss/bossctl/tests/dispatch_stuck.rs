@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::{ServeOverrides, serve_with_overrides};
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 use boss_engine::work::WorkDb;
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 
@@ -27,7 +27,7 @@ impl LiveEngine {
             .cwd(temp.path().to_path_buf())
             .db_path(db_path.clone())
             .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work_config, None));
+        let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work_config, None));
         let socket_for_serve = socket_path.clone();
         let join = tokio::spawn(async move {
             serve_with_overrides(cfg, socket_for_serve, None, None, None, None, ServeOverrides::default()).await

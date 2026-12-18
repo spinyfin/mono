@@ -361,6 +361,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
@@ -387,6 +388,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -408,6 +410,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -486,6 +489,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -512,6 +516,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/engine/attachments",
         "//tools/boss/protocol",
@@ -561,6 +566,7 @@ rust_test(
     deps = [
         ":bg_coordinator_adversarial_fixture",
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/engine/coordinator-chat",
         "//tools/boss/engine/coordinator-chat:mock_host",
@@ -587,6 +593,7 @@ rust_test(
     visibility = ["//visibility:private"],
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/engine/coordinator-chat",
         "//tools/boss/engine/coordinator-chat:mock_host",
@@ -611,6 +618,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -633,6 +641,7 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -654,6 +663,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -698,6 +708,7 @@ rust_test(
     edition = "2024",
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
     ] + all_crate_deps(
         cargo_only = True,
@@ -715,6 +726,7 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/log-files",
     ] + all_crate_deps(
@@ -735,6 +747,7 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -753,6 +766,7 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/protocol",
     ] + all_crate_deps(
@@ -1054,6 +1068,7 @@ rust_test(
     tags = ["manual"],
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         ":tmux_fixture",
         "//tools/boss/client",
         "//tools/boss/protocol",
@@ -1078,6 +1093,7 @@ rust_test(
     env = {"HOME": "/tmp"},
     deps = [
         ":engine_lib",
+        ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/engine/host-execution",
         "//tools/boss/protocol",
@@ -1263,4 +1279,25 @@ sh_test(
         "tests/attention_kinds_test.py",
         ":attention_kind_sources",
     ],
+)
+
+# Shared cube isolation for live in-process engine fixtures.
+rust_library(
+    name = "test_cube_isolation",
+    testonly = True,
+    srcs = ["tests/cube_isolation.rs"],
+    crate_name = "boss_engine_test_isolation",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/cli:__pkg__",
+    ],
+    deps = [":runtime"],
+)
+
+rust_test(
+    name = "test_cube_isolation_test",
+    size = "small",
+    crate = ":test_cube_isolation",
+    deps = ["@mono_crates_rs//tempfile"],
 )

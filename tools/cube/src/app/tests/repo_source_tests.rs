@@ -89,6 +89,10 @@ fn repo_gc_on_a_missing_store_says_so_and_does_not_count_as_an_upkeep_failure() 
     assert!(message.contains("repo source missing"), "{message}");
     assert!(message.contains(&source.display().to_string()), "{message}");
     assert!(message.contains("cube repo remove ghost"), "{message}");
+    assert!(
+        message.contains("cube repo ensure --origin git@example.com:ghost.git"),
+        "{message}"
+    );
     let store = Store::open_at(&database_path).unwrap();
     assert_eq!(
         store.get_pool_metadata_i(&store_gc_failures_key(GHOST)).unwrap(),
@@ -131,6 +135,12 @@ fn workspace_list_reports_a_missing_store_once_and_not_as_an_upkeep_failure() {
     assert_eq!(upkeep, ["mono"], "a real upkeep failure is still reported");
     assert_eq!(result.message.matches("Repo source missing: `ghost`").count(), 1);
     assert!(!result.message.contains("Store upkeep: ghost"), "{}", result.message);
+    assert!(
+        result
+            .message
+            .contains("cube repo ensure --origin git@example.com:ghost.git")
+    );
+    assert!(result.message.contains("cube repo remove ghost"));
     assert!(result.message.contains("Store upkeep: mono"), "{}", result.message);
 }
 
@@ -226,5 +236,44 @@ fn repo_remove_keeps_expired_leases_live_when_the_store_exists() {
 
     assert!(matches!(&err, CubeError::InvalidArgument(_)), "{err:?}");
     let store = Store::open_at(&database_path).unwrap();
+    assert_eq!(store.list_workspaces(GHOST).unwrap()[0].state, WorkspaceState::Leased);
+}
+
+#[test]
+fn empty_source_directory_is_reported_and_expired_leases_can_be_removed() {
+    let (tempdir, database_path) = with_database_path();
+    let source = seed_ghost_repo(tempdir.path(), &database_path);
+    std::fs::create_dir_all(&source).unwrap();
+    lease_ghost_workspace(&database_path, "stale-lease", now() - 60);
+
+    let err = run(&["cube", "repo", "gc", GHOST], &database_path).unwrap_err();
+    assert!(matches!(err, CubeError::InvalidArgument(ref m) if m.contains("repo source missing")));
+    let listed = run(&["cube", "workspace", "list"], &database_path).unwrap();
+    assert_eq!(listed.payload["repo_source_missing"][0]["repo"], GHOST);
+    let removed = run(&["cube", "repo", "remove", GHOST], &database_path).unwrap();
+    assert_eq!(removed.payload["expired_leases"], serde_json::json!(["stale-lease"]));
+    assert!(
+        Store::open_at(&database_path)
+            .unwrap()
+            .get_repo(GHOST)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn present_but_damaged_jj_directory_remains_an_upkeep_failure() {
+    let (tempdir, database_path) = with_database_path();
+    let source = seed_ghost_repo(tempdir.path(), &database_path);
+    std::fs::create_dir_all(source.join(".jj")).unwrap();
+    let store = Store::open_at(&database_path).unwrap();
+    store.set_pool_metadata_i(&store_gc_failures_key(GHOST), 3).unwrap();
+    store.set_pool_metadata_i(&store_gc_outcome_key(GHOST), 2).unwrap();
+    lease_ghost_workspace(&database_path, "stale-lease", now() - 60);
+
+    let listed = run(&["cube", "workspace", "list"], &database_path).unwrap();
+    assert!(listed.payload["repo_source_missing"].as_array().unwrap().is_empty());
+    assert!(listed.message.contains("Store upkeep: ghost"));
+    assert!(run(&["cube", "repo", "remove", GHOST], &database_path).is_err());
     assert_eq!(store.list_workspaces(GHOST).unwrap()[0].state, WorkspaceState::Leased);
 }

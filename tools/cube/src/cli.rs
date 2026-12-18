@@ -90,6 +90,8 @@ pub enum RepoCommand {
     /// Deletes the repo row and cascades to workspace, workspace_setup, and
     /// change records. By default the on-disk workspace directories are left
     /// intact; pass `--purge-workspaces` to delete them too.
+    /// When the source store is missing, expired leases are swept first;
+    /// unexpired leases still require `--force`.
     Remove {
         /// Stable repo identifier such as `mono`.
         repo: String,

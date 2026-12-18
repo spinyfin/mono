@@ -1,7 +1,7 @@
 //! Registered repos whose shared source store is gone.
 //!
 //! A repo row names the shared jj store (`repos/<repo>`) every workspace of
-//! the pool is a secondary workspace of. When that store's directory does not exist (it
+//! the pool is a secondary workspace of. When that store's `.jj` directory does not exist (it
 //! was deleted by hand, or the row was written by a run that never
 //! materialised one) nothing can be leased from the pool and there is
 //! nothing to maintain. Such a repo is reported once, as "repo source
@@ -15,12 +15,13 @@ use serde::Serialize;
 
 use crate::metadata::RepoRecord;
 
-/// Whether `record` names a shared source store whose directory does not
-/// exist at all. A repo with no source configured is not "missing" (it never
-/// had one), and a directory that exists but is damaged is not either: that
-/// is a real upkeep failure and keeps being reported as one.
+/// Whether the shared source has no `.jj` at all. A present but damaged
+/// `.jj` remains a real upkeep failure; an unreadable path is not proof of absence.
 pub(super) fn source_store_missing(record: &RepoRecord) -> bool {
-    record.source.as_deref().is_some_and(directory_absent)
+    record
+        .source
+        .as_deref()
+        .is_some_and(|source| directory_absent(&source.join(".jj")))
 }
 
 fn directory_absent(source: &Path) -> bool {
@@ -33,24 +34,27 @@ fn directory_absent(source: &Path) -> bool {
 pub(super) struct RepoSourceMissing {
     pub repo: String,
     pub source: PathBuf,
+    pub origin: String,
 }
 
 impl RepoSourceMissing {
     pub(super) fn summary(&self) -> String {
         format!(
-            "Repo source missing: `{repo}` is registered but its shared store {source} does not exist; store upkeep skips it. \
-             Deregister it with `cube repo remove {repo}`.",
+            "Repo source missing: `{repo}` is registered but its shared store {source} has no .jj directory; store upkeep skips it. \
+             Recreate it with `cube repo ensure --origin {origin}`, or deregister it with `cube repo remove {repo}`.",
             repo = self.repo,
             source = self.source.display(),
+            origin = self.origin,
         )
     }
 
     pub(super) fn error_message(&self) -> String {
         format!(
-            "repo source missing: `{repo}`'s shared store {source} does not exist, so there is nothing to maintain. \
-             Deregister it with `cube repo remove {repo}`.",
+            "repo source missing: `{repo}`'s shared store {source} has no .jj directory, so there is nothing to maintain. \
+             Recreate it with `cube repo ensure --origin {origin}`, or deregister it with `cube repo remove {repo}`.",
             repo = self.repo,
             source = self.source.display(),
+            origin = self.origin,
         )
     }
 }
@@ -63,6 +67,7 @@ pub(super) fn missing_source(record: &RepoRecord) -> Option<RepoSourceMissing> {
     Some(RepoSourceMissing {
         repo: record.repo.clone(),
         source: record.source.clone()?,
+        origin: record.origin.clone(),
     })
 }
 

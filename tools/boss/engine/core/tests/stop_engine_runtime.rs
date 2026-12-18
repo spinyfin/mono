@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::serve;
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -50,7 +50,7 @@ impl TestEngine {
             .cwd(temp.path().to_path_buf())
             .db_path(db_path)
             .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work_config, None));
+        let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work_config, None));
 
         let socket_for_serve = socket_path.clone();
         let token_for_serve = token_path.clone();

@@ -46,7 +46,7 @@ use boss_client::{BossClient, wait_for_socket};
 use boss_engine::app::isolation::{EnginePaths, IsolationOverrides, IsolationPaths};
 use boss_engine::app::{process_is_alive, run, serve};
 use boss_engine::cli::Cli;
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 use boss_engine::engine_control::ControlTokenFile;
 use boss_engine::protocol::{CreateProductInput, FrontendEvent, FrontendRequest, WorkItem};
 
@@ -78,7 +78,7 @@ impl TestEngine {
             .cwd(temp.path().to_path_buf())
             .db_path(db_path)
             .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+        let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
 
         let sock = socket_path.clone();
         let pid = pid_path.clone();
@@ -382,7 +382,7 @@ async fn production_and_test_fixture_engines_use_distinct_paths() -> Result<()> 
         .cwd(temp.path().to_path_buf())
         .db_path(prod_db)
         .build();
-    let prod_cfg = Arc::new(RuntimeConfig::from_parts(prod_work, None));
+    let prod_cfg = Arc::new(boss_engine_test_isolation::runtime_config(prod_work, None));
     let prod_sock_c = prod_socket.clone();
     let prod_pid_c = prod_pid.clone();
     let prod_ev_c = prod_events.clone();
@@ -403,7 +403,7 @@ async fn production_and_test_fixture_engines_use_distinct_paths() -> Result<()> 
         .cwd(temp.path().to_path_buf())
         .db_path(test_db)
         .build();
-    let test_cfg = Arc::new(RuntimeConfig::from_parts(test_work, None));
+    let test_cfg = Arc::new(boss_engine_test_isolation::runtime_config(test_work, None));
     let test_sock_c = test_socket.clone();
     let test_pid_c = test_pid.clone();
     let test_ev_c = test_events.clone();
@@ -567,7 +567,7 @@ async fn fixture_cannot_overwrite_or_delete_live_production_token() -> Result<()
         .cwd(temp.path().to_path_buf())
         .db_path(prod_db)
         .build();
-    let prod_cfg = Arc::new(RuntimeConfig::from_parts(prod_work, None));
+    let prod_cfg = Arc::new(boss_engine_test_isolation::runtime_config(prod_work, None));
     let prod_sock_c = prod_socket.clone();
     let prod_token_c = prod_token_path.clone();
     let prod_join =
@@ -589,7 +589,7 @@ async fn fixture_cannot_overwrite_or_delete_live_production_token() -> Result<()
         .cwd(temp.path().to_path_buf())
         .db_path(fixture_db)
         .build();
-    let fixture_cfg = Arc::new(RuntimeConfig::from_parts(fixture_work, None));
+    let fixture_cfg = Arc::new(boss_engine_test_isolation::runtime_config(fixture_work, None));
     let fixture_token_c = prod_token_path.clone();
     let fixture_result = serve(fixture_cfg, fixture_socket, None, None, Some(fixture_token_c), None).await;
 
@@ -637,7 +637,7 @@ async fn refuses_to_steal_a_live_frontend_socket() -> Result<()> {
         .cwd(temp.path().to_path_buf())
         .db_path(live_db)
         .build();
-    let live_cfg = Arc::new(RuntimeConfig::from_parts(live_work, None));
+    let live_cfg = Arc::new(boss_engine_test_isolation::runtime_config(live_work, None));
     let live_sock_c = shared_socket.clone();
     let live_join = tokio::spawn(async move { serve(live_cfg, live_sock_c, None, None, None, None).await });
     if !wait_for_socket(shared_socket.to_str().unwrap(), STARTUP_TIMEOUT).await {
@@ -654,7 +654,7 @@ async fn refuses_to_steal_a_live_frontend_socket() -> Result<()> {
         .cwd(temp.path().to_path_buf())
         .db_path(second_db)
         .build();
-    let second_cfg = Arc::new(RuntimeConfig::from_parts(second_work, None));
+    let second_cfg = Arc::new(boss_engine_test_isolation::runtime_config(second_work, None));
     let second_result = serve(second_cfg, second_socket, None, None, None, None).await;
 
     let err = second_result.expect_err("must not steal a live listener's frontend socket");
@@ -697,7 +697,7 @@ async fn events_socket_collision_is_refused_before_any_destructive_write() -> Re
         .cwd(temp.path().to_path_buf())
         .db_path(live_db)
         .build();
-    let live_cfg = Arc::new(RuntimeConfig::from_parts(live_work, None));
+    let live_cfg = Arc::new(boss_engine_test_isolation::runtime_config(live_work, None));
     let live_sock_c = live_socket.clone();
     let live_pid_c = live_pid.clone();
     let live_events_c = live_events.clone();
@@ -734,7 +734,7 @@ async fn events_socket_collision_is_refused_before_any_destructive_write() -> Re
         .cwd(temp.path().to_path_buf())
         .db_path(second_db)
         .build();
-    let second_cfg = Arc::new(RuntimeConfig::from_parts(second_work, None));
+    let second_cfg = Arc::new(boss_engine_test_isolation::runtime_config(second_work, None));
     let second_result = serve(
         second_cfg,
         second_socket.clone(),
@@ -801,7 +801,7 @@ async fn duplicate_pid_path_is_refused_before_opening_the_database() -> Result<(
         .cwd(temp.path().to_path_buf())
         .db_path(live_db)
         .build();
-    let live_cfg = Arc::new(RuntimeConfig::from_parts(live_work, None));
+    let live_cfg = Arc::new(boss_engine_test_isolation::runtime_config(live_work, None));
     let live_sock_c = live_socket.clone();
     let live_pid_c = pid.clone();
     let live_events_c = live_events.clone();
@@ -822,7 +822,7 @@ async fn duplicate_pid_path_is_refused_before_opening_the_database() -> Result<(
         .cwd(temp.path().to_path_buf())
         .db_path(second_db)
         .build();
-    let second_cfg = Arc::new(RuntimeConfig::from_parts(second_work, None));
+    let second_cfg = Arc::new(boss_engine_test_isolation::runtime_config(second_work, None));
     let started = Instant::now();
     let second_result = serve(
         second_cfg,
@@ -882,7 +882,7 @@ async fn instance_lock_survives_serve_return_while_process_is_alive() -> Result<
         .cwd(temp.path().to_path_buf())
         .db_path(live_db)
         .build();
-    let live_cfg = Arc::new(RuntimeConfig::from_parts(live_work, None));
+    let live_cfg = Arc::new(boss_engine_test_isolation::runtime_config(live_work, None));
     let live_sock_c = live_socket.clone();
     let live_pid_c = pid_path.clone();
     let live_events_c = live_events.clone();
@@ -935,7 +935,7 @@ async fn instance_lock_survives_serve_return_while_process_is_alive() -> Result<
         .cwd(temp.path().to_path_buf())
         .db_path(second_db)
         .build();
-    let second_cfg = Arc::new(RuntimeConfig::from_parts(second_work, None));
+    let second_cfg = Arc::new(boss_engine_test_isolation::runtime_config(second_work, None));
     let started = Instant::now();
     let second_result = serve(
         second_cfg,
