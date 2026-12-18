@@ -288,7 +288,7 @@ pub(super) fn run_workspace_with_process_table(
             let mut maintenance = Some(JjGate::shared_for_database_with_runner(database_path, runner)?);
             let _lock = RepoLock::acquire(&repo_lock_path(&repo, database_path)?)?;
             let mut candidates = discover_workspaces(&repo_record)?;
-            store.sync_workspaces(&repo, &candidates)?;
+            super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &candidates)?;
             // Sweep any leases that have already exceeded their TTL so they
             // become claimable again. Audit each reclaimed lease before
             // doing anything else so the timeline shows the prior
@@ -1193,7 +1193,7 @@ pub(super) fn run_workspace_with_process_table(
                     auto_create_workspace(runner, database_path, &repo_record, &candidates, &mut maintenance)?;
                 let new_id = new_candidate.workspace_id.clone();
                 candidates.push(new_candidate);
-                store.sync_workspaces(&repo, &candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &candidates)?;
                 // Claim the workspace we just created by id. A generic claim
                 // could otherwise grab a leftover free-but-dirty workspace and
                 // destructively reset it — the free dirty slots the reclaim
@@ -1384,12 +1384,12 @@ pub(super) fn run_workspace_with_process_table(
                     &mut retry_candidates,
                     None,
                 )?;
-                store.sync_workspaces(&repo, &retry_candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &retry_candidates)?;
                 let new_candidate =
                     auto_create_workspace(runner, database_path, &repo_record, &retry_candidates, &mut maintenance)?;
                 let new_id = new_candidate.workspace_id.clone();
                 retry_candidates.push(new_candidate);
-                store.sync_workspaces(&repo, &retry_candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &retry_candidates)?;
                 workspace = store
                     .claim_specific_workspace(
                         &repo,
@@ -2449,9 +2449,16 @@ pub(super) fn run_workspace_with_process_table(
                 0
             };
 
-            if !dry_run {
-                reconcile_jj_registrations(runner, &store, database_path, None);
-            }
+            let registrations_forgotten = if !dry_run && workspace.is_none() {
+                reconcile_jj_registrations(
+                    runner,
+                    &store,
+                    database_path,
+                    Some(super::jj_registrations::retirement_deadline()),
+                )
+            } else {
+                0
+            };
 
             // Repo-declared workspace cleanup: the same disk-pressure-driven
             // pass the periodic GC runs, unbounded. With `--dry-run` it lists
@@ -2486,7 +2493,7 @@ pub(super) fn run_workspace_with_process_table(
                 };
                 format!(
                     "{} workspace(s): {} bookmark(s) forgotten, {} unhealthy workspace(s) recycled;{cleared} \
-                     workspace cleanup: {}.",
+                     workspace cleanup: {}. {registrations_forgotten} jj registration(s) forgotten.",
                     results.len(),
                     total_forgotten,
                     unhealthy_recycled,
@@ -2498,6 +2505,7 @@ pub(super) fn run_workspace_with_process_table(
                 json!({
                     "results": results,
                     "unhealthy_recycled": unhealthy_recycled,
+                    "registrations_forgotten": registrations_forgotten,
                     "cleanup_marks_cleared": cleanup_marks_cleared,
                     "workspace_cleanup": cleanup,
                 }),

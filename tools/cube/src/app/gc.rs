@@ -506,8 +506,8 @@ fn run_pool_gc_background(
         return;
     }
 
-    // Local jj reads only, and capped so a backlog of stale registrations
-    // cannot use up what the passes below need.
+    // Local jj commands only (no network): salvage and forget stale registrations,
+    // stopping with a quarter of the pass budget left for the passes below.
     let forgotten = reconcile_jj_registrations(
         runner,
         &store,

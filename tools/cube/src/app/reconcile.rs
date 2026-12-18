@@ -15,7 +15,7 @@ use crate::store::{Store, WorkspaceListFilter};
 use crate::app::errors::Result;
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health};
 use crate::app::jj::workspace_path_exists;
-use crate::app::jj_registrations::retire_registration;
+use crate::app::jj_registrations::{retire_registration_within, retirement_deadline};
 use crate::app::util::repo_lock_path;
 
 /// Summary of a workspace row touched by the missing-directory reconciler.
@@ -95,6 +95,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
         ..Default::default()
     })?;
     let mut report = ReconcileReport::default();
+    let deadline = retirement_deadline();
     for row in workspaces {
         if workspace_path_exists(&row) {
             continue;
@@ -102,7 +103,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
         match row.state {
             WorkspaceState::Free => {
                 let summary = ReconciledRow::from_record(&row);
-                retire_registration(runner, store, database_path, &row);
+                retire_registration_within(runner, store, database_path, &row, deadline);
                 store.forget_workspace(&row.repo, &row.workspace_id)?;
                 eprintln!(
                     "warning: cube workspace `{}/{}` directory is missing at {}; \
@@ -155,7 +156,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
                     if let Some(lease_id) = row.lease_id.clone() {
                         let _ = store.force_release_lease(&lease_id, Some("dir_missing"))?;
                     }
-                    retire_registration(runner, store, database_path, &row);
+                    retire_registration_within(runner, store, database_path, &row, deadline);
                     store.forget_workspace(&row.repo, &row.workspace_id)?;
                     eprintln!(
                         "warning: cube workspace `{}/{}` directory is missing at {} and its \

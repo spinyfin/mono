@@ -19,10 +19,11 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::jj::{
     is_retryable_backend_lock_error, jj_update_stale_recovery_kind, network_cmd_timeout, workspace_path_exists,
 };
-use crate::app::jj_registrations::retire_registration;
+use crate::app::jj_registrations::registered_workspace_ids;
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes};
 use crate::app::reclaim::assert_mint_headroom;
-use crate::app::util::current_epoch_s;
+use crate::app::util::{current_epoch_s, repo_lock_path};
+use crate::lock::RepoLock;
 
 /// Extra `jj workspace add` attempts after a git-backend lock. The
 /// working copy can exist before the keep-ref write, so each retry forgets
@@ -98,6 +99,7 @@ pub(super) fn auto_create_workspace(
 ) -> Result<crate::metadata::WorkspaceCandidate> {
     let mut existing_ids: Vec<String> = existing.iter().map(|c| c.workspace_id.clone()).collect();
     existing_ids.extend(super::registration::quarantined_workspace_ids(repo_record)?);
+    existing_ids.extend(registered_workspace_ids(runner, database_path, repo_record)?);
     let workspace_id = next_workspace_id(&repo_record.workspace_prefix, &existing_ids);
     let workspace_path = repo_record.workspace_root.join(&workspace_id);
 
@@ -435,36 +437,38 @@ pub(super) fn discover_workspaces(repo: &RepoRecord) -> Result<Vec<crate::metada
     Ok(candidates)
 }
 
+/// Sync discovered rows under the repo lock, retiring missing rows before pruning.
+pub(super) fn sync_workspaces(
+    runner: &dyn CommandRunner,
+    store: &mut Store,
+    database_path: Option<&Path>,
+    repo: &str,
+    candidates: &[crate::metadata::WorkspaceCandidate],
+) -> Result<()> {
+    super::reconcile::reconcile_missing_workspaces_in_repo(runner, store, database_path, repo, current_epoch_s()?)?;
+    store.sync_workspaces(repo, candidates)
+}
+
 pub(super) fn find_workspace_record(
     runner: &dyn CommandRunner,
     store: &mut Store,
     database_path: Option<&Path>,
     workspace_path: &Path,
 ) -> Result<Option<crate::metadata::WorkspaceRecord>> {
-    if let Some(record) = store.get_workspace_by_path(workspace_path)? {
-        if workspace_path_exists(&record) {
-            return Ok(Some(record));
-        }
-        retire_registration(runner, store, database_path, &record);
-        store.forget_workspace(&record.repo, &record.workspace_id)?;
-    }
-
     for repo in store.list_repos()? {
         if workspace_path.starts_with(&repo.workspace_root) {
+            let Some(_lock) = RepoLock::try_acquire(&repo_lock_path(&repo.repo, database_path)?)? else {
+                return Ok(store
+                    .get_workspace_by_path(workspace_path)?
+                    .filter(workspace_path_exists));
+            };
             let candidates = discover_workspaces(&repo)?;
-            store.sync_workspaces(&repo.repo, &candidates)?;
+            sync_workspaces(runner, store, database_path, &repo.repo, &candidates)?;
         }
     }
-
-    if let Some(record) = store.get_workspace_by_path(workspace_path)? {
-        if workspace_path_exists(&record) {
-            return Ok(Some(record));
-        }
-        retire_registration(runner, store, database_path, &record);
-        store.forget_workspace(&record.repo, &record.workspace_id)?;
-    }
-
-    Ok(None)
+    Ok(store
+        .get_workspace_by_path(workspace_path)?
+        .filter(workspace_path_exists))
 }
 
 #[cfg(test)]

@@ -96,6 +96,7 @@ impl Pool {
 
 #[test]
 fn reconcile_salvages_then_forgets_only_registrations_cube_does_not_know() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let pool = Pool::new();
     let known = pool.workspace_root.join("mono-agent-001");
     let undiscovered = pool.workspace_root.join("mono-agent-002");
@@ -144,4 +145,277 @@ fn reconcile_salvages_then_forgets_only_registrations_cube_does_not_know() {
         salvaged.contains(&("mono-agent-091", None)),
         "nothing to salvage for the empty one: {salvaged:?}"
     );
+}
+
+#[test]
+fn reconcile_keeps_quarantine_removing_and_busy_registrations() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    for (id, held_dir) in [
+        ("mono-agent-010", ".quarantine-mono-agent-010-old"),
+        ("mono-agent-011", ".removing-mono-agent-011"),
+    ] {
+        let path = pool.workspace_root.join(id);
+        pool.add_workspace(&path);
+        std::fs::rename(&path, pool.workspace_root.join(held_dir)).unwrap();
+    }
+    let busy = pool.workspace_root.join("mono-agent-012");
+    pool.add_workspace(&busy);
+    std::fs::remove_dir_all(&busy).unwrap();
+    let lock =
+        crate::lock::RepoLock::acquire(&crate::app::util::repo_lock_path("mono", Some(&pool.database_path)).unwrap())
+            .unwrap();
+    assert_eq!(
+        reconcile_jj_registrations(&pool.runner, &pool.store(), Some(&pool.database_path), None),
+        0
+    );
+    drop(lock);
+    assert_eq!(
+        reconcile_jj_registrations(&pool.runner, &pool.store(), Some(&pool.database_path), None),
+        1
+    );
+    assert_eq!(pool.registrations(), ["default", "mono-agent-010", "mono-agent-011"]);
+}
+
+#[test]
+fn reconcile_keeps_failed_and_over_limit_salvage_and_custom_primary() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    use super::support::{ExpectedCommand, FakeRunner, retire_commands};
+    let pool = Pool::new();
+    let list = || {
+        ExpectedCommand::ok(
+            pool.source.clone(),
+            "jj",
+            &["--ignore-working-copy", "workspace", "list"],
+            "source-checkout: abc
+mono-agent-099: def
+",
+        )
+    };
+    let primary = || {
+        ExpectedCommand::ok(
+            pool.source.clone(),
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "@",
+                "-T",
+                "working_copies",
+            ],
+            "source-checkout@",
+        )
+    };
+    for over_limit in [false, true] {
+        let mut probe = retire_commands(&pool.workspace_root, "mono-agent-099").remove(0);
+        probe.cwd = pool.source.clone();
+        probe.result = if over_limit {
+            Ok((0..=crate::app::salvage::SALVAGE_COMMIT_LIMIT)
+                .map(|n| format!("change{n}\tcommit{n}\twork\n"))
+                .collect())
+        } else {
+            Err(crate::app::errors::CubeError::InvalidArgument(
+                "salvage read failed".into(),
+            ))
+        };
+        let runner = FakeRunner::new(vec![list(), primary(), probe]);
+        assert_eq!(
+            reconcile_jj_registrations(&runner, &pool.store(), Some(&pool.database_path), None),
+            0
+        );
+        runner.assert_exhausted();
+    }
+}
+
+#[test]
+fn sync_retires_deleted_free_row_before_pruning() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    let path = pool.workspace_root.join("mono-agent-099");
+    pool.add_workspace(&path);
+    std::fs::write(path.join("work.txt"), "free workspace work\n").unwrap();
+    pool.jj(&path, &["describe", "-m", "free work"]);
+    let mut store = pool.store();
+    store
+        .sync_workspaces(
+            "mono",
+            &[WorkspaceCandidate {
+                workspace_id: "mono-agent-099".into(),
+                workspace_path: path.clone(),
+            }],
+        )
+        .unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
+    let _lock =
+        crate::lock::RepoLock::acquire(&crate::app::util::repo_lock_path("mono", Some(&pool.database_path)).unwrap())
+            .unwrap();
+    crate::app::provision::sync_workspaces(&pool.runner, &mut store, Some(&pool.database_path), "mono", &[]).unwrap();
+    assert_eq!(pool.registrations(), ["default"]);
+    assert!(store.list_workspaces("mono").unwrap().is_empty());
+    let salvaged = crate::app::salvage::list_salvage_records(Some(&pool.database_path), Some("mono"), None).unwrap();
+    assert!(
+        salvaged
+            .iter()
+            .any(|record| record.manifest.commits.iter().any(|c| c.description == "free work"))
+    );
+}
+
+#[test]
+fn mint_skips_highest_registration_kept_for_recovery() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    let path = pool.workspace_root.join("mono-agent-099");
+    pool.add_workspace(&path);
+    std::fs::remove_dir_all(&path).unwrap();
+    let repo = pool.store().get_repo("mono").unwrap().unwrap();
+    let candidate =
+        crate::app::provision::auto_create_workspace(&pool.runner, Some(&pool.database_path), &repo, &[], &mut None)
+            .unwrap();
+    assert_eq!(candidate.workspace_id, "mono-agent-100");
+    assert!(pool.registrations().iter().any(|id| id == "mono-agent-099"));
+}
+
+#[test]
+fn repo_purge_retires_directory_without_registry_row() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    use clap::Parser;
+    let pool = Pool::new();
+    let path = pool.workspace_root.join("mono-agent-099");
+    pool.add_workspace(&path);
+    std::fs::write(path.join("work.txt"), "orphan work\n").unwrap();
+    pool.jj(&path, &["describe", "-m", "orphan work"]);
+    crate::app::dispatch::run_with_dependencies(
+        crate::cli::Cli::parse_from(["cube", "repo", "remove", "mono", "--purge-workspaces"]),
+        Some(&pool.database_path),
+        &pool.runner,
+    )
+    .unwrap();
+    assert_eq!(pool.registrations(), ["default"]);
+    assert!(pool.store().get_repo("mono").unwrap().is_none());
+    let salvaged = crate::app::salvage::list_salvage_records(Some(&pool.database_path), Some("mono"), None).unwrap();
+    assert!(
+        salvaged
+            .iter()
+            .any(|record| record.manifest.commits.iter().any(|c| c.description == "orphan work"))
+    );
+}
+
+#[test]
+fn disabled_reconcile_never_reads_or_forgets_registrations() {
+    let _config = super::reclaim_tests::ConfigGuard::new("[pool]\nreconcile-jj-workspaces = false\n");
+    let pool = Pool::new();
+    let runner = super::support::FakeRunner::default();
+    assert_eq!(
+        reconcile_jj_registrations(&runner, &pool.store(), Some(&pool.database_path), None),
+        0
+    );
+    runner.assert_exhausted();
+}
+
+#[test]
+fn lookup_keeps_missing_registration_while_repo_busy_or_lease_active() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    let path = pool.workspace_root.join("mono-agent-099");
+    pool.add_workspace(&path);
+    let mut store = pool.store();
+    store
+        .sync_workspaces(
+            "mono",
+            &[WorkspaceCandidate {
+                workspace_id: "mono-agent-099".into(),
+                workspace_path: path.clone(),
+            }],
+        )
+        .unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
+    let lock =
+        crate::lock::RepoLock::acquire(&crate::app::util::repo_lock_path("mono", Some(&pool.database_path)).unwrap())
+            .unwrap();
+    let runner = super::support::FakeRunner::default();
+    assert!(
+        crate::app::provision::find_workspace_record(&runner, &mut store, Some(&pool.database_path), &path,)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_workspace_by_path(&path).unwrap().is_some());
+    drop(lock);
+    store
+        .claim_workspace("mono", "worker", "work", "lease", 1, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::app::provision::find_workspace_record(&runner, &mut store, Some(&pool.database_path), &path,)
+            .unwrap()
+            .is_none()
+    );
+    runner.assert_exhausted();
+    assert!(store.get_workspace_by_path(&path).unwrap().is_some());
+    assert!(pool.registrations().contains(&"mono-agent-099".to_string()));
+}
+
+#[test]
+fn expired_retirement_deadline_keeps_registration_without_starting_commands() {
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    let path = pool.workspace_root.join("mono-agent-099");
+    pool.add_workspace(&path);
+    std::fs::remove_dir_all(&path).unwrap();
+    let _lock =
+        crate::lock::RepoLock::acquire(&crate::app::util::repo_lock_path("mono", Some(&pool.database_path)).unwrap())
+            .unwrap();
+    let runner = super::support::FakeRunner::default();
+    let record = crate::app::jj_registrations::unregistered_record("mono", "mono-agent-099", path);
+    assert!(!crate::app::jj_registrations::retire_registration_within(
+        &runner,
+        &pool.store(),
+        Some(&pool.database_path),
+        &record,
+        std::time::Instant::now(),
+    ));
+    runner.assert_exhausted();
+    assert!(pool.registrations().contains(&"mono-agent-099".to_string()));
+}
+
+#[test]
+fn repo_purge_can_retry_failed_orphan_retirement() {
+    use crate::command_runner::CommandInvocation;
+    use clap::Parser;
+    struct FailSalvage<'a>(&'a DeclaredJj);
+    impl CommandRunner for FailSalvage<'_> {
+        fn run(&self, invocation: &CommandInvocation) -> crate::app::errors::Result<String> {
+            if invocation.args.iter().any(|arg| arg.contains("mono-agent-099@")) {
+                return Err(crate::app::errors::CubeError::InvalidArgument(
+                    "salvage unavailable".into(),
+                ));
+            }
+            self.0.run(invocation)
+        }
+    }
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::new();
+    for id in ["mono-agent-098", "mono-agent-099"] {
+        pool.add_workspace(&pool.workspace_root.join(id));
+    }
+    let command = || crate::cli::Cli::parse_from(["cube", "repo", "remove", "mono", "--purge-workspaces"]);
+    let first =
+        crate::app::dispatch::run_with_dependencies(command(), Some(&pool.database_path), &FailSalvage(&pool.runner))
+            .unwrap();
+    assert_eq!(first.payload["removed"], false);
+    assert_eq!(
+        first.payload["kept_registrations"],
+        serde_json::json!(["mono-agent-099"])
+    );
+    assert!(pool.store().get_repo("mono").unwrap().is_some());
+    let rows = pool.store().list_workspaces("mono").unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.workspace_id.as_str()).collect::<Vec<_>>(),
+        ["mono-agent-099"]
+    );
+    let second =
+        crate::app::dispatch::run_with_dependencies(command(), Some(&pool.database_path), &pool.runner).unwrap();
+    assert_eq!(second.payload["removed"], true);
+    assert_eq!(pool.registrations(), ["default"]);
 }

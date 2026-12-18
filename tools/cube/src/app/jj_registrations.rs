@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 use crate::metadata::{RepoRecord, WorkspaceRecord, WorkspaceState};
@@ -103,8 +103,8 @@ fn report_failure(database_path: Option<&Path>, repo: &str, workspace_id: &str, 
 
 /// Retire the registration of a workspace cube is dropping from its registry.
 ///
-/// Call this before the row is forgotten, or with the repo lock held, so the id
-/// cannot be provisioned again in between. Never fails the caller: whatever is
+/// The caller must hold the repo lock so the id cannot be provisioned again
+/// between the salvage probe and forget. Never fails the caller: whatever is
 /// left behind is picked up by [`reconcile_jj_registrations`].
 pub(super) fn retire_registration(
     runner: &dyn CommandRunner,
@@ -112,8 +112,23 @@ pub(super) fn retire_registration(
     database_path: Option<&Path>,
     record: &WorkspaceRecord,
 ) {
+    retire_registration_within(runner, store, database_path, record, retirement_deadline());
+}
+
+pub(super) fn retirement_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// Retire under the repo lock, sharing a deadline across a sweep.
+pub(super) fn retire_registration_within(
+    runner: &dyn CommandRunner,
+    store: &Store,
+    database_path: Option<&Path>,
+    record: &WorkspaceRecord,
+    deadline: Instant,
+) -> bool {
     if !enabled() {
-        return;
+        return true;
     }
     let result = store.get_repo(&record.repo).and_then(|repo| {
         let Some(repo) = repo else {
@@ -122,11 +137,20 @@ pub(super) fn retire_registration(
         let Some(store_path) = shared_store(&repo) else {
             return Ok(());
         };
-        salvage_and_forget(runner, database_path, store_path, &repo.main_branch, record, None)
+        salvage_and_forget(
+            runner,
+            database_path,
+            store_path,
+            &repo.main_branch,
+            record,
+            Some(deadline),
+        )
     });
     if let Err(error) = result {
         report_failure(database_path, &record.repo, &record.workspace_id, &error);
+        return false;
     }
+    true
 }
 
 /// A stand-in record for a registration that has no registry row.
@@ -157,6 +181,25 @@ fn workspace_names(listing: &str) -> impl Iterator<Item = &str> {
     listing
         .lines()
         .filter_map(|line| line.split_once(": ").map(|(name, _)| name))
+}
+
+/// Reserve all store-side names, including registrations kept after failed salvage.
+pub(super) fn registered_workspace_ids(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    repo: &RepoRecord,
+) -> Result<Vec<String>> {
+    let Some(path) = shared_store(repo) else {
+        return Ok(vec![]);
+    };
+    let listing = jj(
+        runner,
+        database_path,
+        path,
+        &["workspace", "list"],
+        Some(retirement_deadline()),
+    )?;
+    Ok(workspace_names(&listing).map(str::to_owned).collect())
 }
 
 /// Every workspace id cube has a row for, in any repo and any state.

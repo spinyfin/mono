@@ -25,7 +25,7 @@ use crate::app::errors::{
 };
 use crate::app::jj::network_cmd_timeout;
 use crate::app::jj::workspace_path_exists;
-use crate::app::jj_registrations::retire_registration;
+use crate::app::jj_registrations::{retire_registration_within, retirement_deadline, unregistered_record};
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes, sweep_json};
 use crate::app::store_gc::store_gc_lock_path;
 use crate::app::util::repo_lock_path;
@@ -61,7 +61,7 @@ pub(super) fn run_repo_with_process_table(
     cube_config: Option<config::CubeConfig>,
     process_table: &dyn WorkspaceProcessTable,
 ) -> Result<RunResult> {
-    let store = if let Some(path) = database_path {
+    let mut store = if let Some(path) = database_path {
         Store::open_at(path)?
     } else {
         Store::open_default()?
@@ -298,6 +298,7 @@ pub(super) fn run_repo_with_process_table(
             // Preserve the registration on cleanup failure so a retry can finish.
             let mut purged_dirs: Vec<String> = Vec::new();
             let mut refused_dirs: Vec<serde_json::Value> = Vec::new();
+            let mut orphaned = Vec::new();
             if purge_workspaces {
                 let mut paths = workspace_paths;
                 for candidate in super::provision::discover_workspaces(&record)? {
@@ -305,17 +306,50 @@ pub(super) fn run_repo_with_process_table(
                         paths.push(candidate.workspace_path);
                     }
                 }
+                for path in &paths {
+                    if !workspaces.iter().any(|w| &w.workspace_path == path) {
+                        // Preserve identity for directories whose registry row was removed earlier.
+                        orphaned.push(unregistered_record(
+                            &repo,
+                            path.file_name().unwrap().to_string_lossy().as_ref(),
+                            path.clone(),
+                        ));
+                    }
+                }
                 let outcome = purge_workspace_trees(process_table, database_path, &repo, &paths)?;
                 purged_dirs = outcome.purged;
                 refused_dirs = outcome.refused;
             }
-            let removed = refused_dirs.is_empty();
+            let mut removed = refused_dirs.is_empty();
+            let mut kept_registrations = Vec::new();
             // The shared store outlives the registration, so purged workspaces
             // must be forgotten now: no later pass will visit this store.
             if purge_workspaces {
-                for workspace in workspaces.iter().filter(|w| !workspace_path_exists(w)) {
-                    retire_registration(runner, &store, database_path, workspace);
+                let deadline = retirement_deadline();
+                for workspace in workspaces
+                    .iter()
+                    .chain(orphaned.iter())
+                    .filter(|w| !workspace_path_exists(w))
+                {
+                    if !retire_registration_within(runner, &store, database_path, workspace, deadline) {
+                        kept_registrations.push(workspace.workspace_id.clone());
+                    } else {
+                        store.forget_workspace(&repo, &workspace.workspace_id)?;
+                    }
                 }
+            }
+            if !kept_registrations.is_empty() {
+                removed = false;
+                let candidates: Vec<_> = workspaces
+                    .iter()
+                    .chain(orphaned.iter())
+                    .filter(|w| kept_registrations.contains(&w.workspace_id) || workspace_path_exists(w))
+                    .map(|w| crate::metadata::WorkspaceCandidate {
+                        workspace_id: w.workspace_id.clone(),
+                        workspace_path: w.workspace_path.clone(),
+                    })
+                    .collect();
+                store.sync_workspaces(&repo, &candidates)?;
             }
             if removed {
                 store.delete_repo(&repo)?;
@@ -333,9 +367,10 @@ pub(super) fn run_repo_with_process_table(
 
             let message = if !removed {
                 format!(
-                    "Kept repo `{repo}` registered for retry; purged {} directory(ies), and {} directory(ies) were kept because they could not be verified free of running processes; see refused_dirs.",
+                    "Kept repo `{repo}` registered for retry; purged {} directory(ies), and {} directory(ies) were kept because they could not be verified free of running processes; see refused_dirs. jj registrations kept for retry: {}.",
                     purged_dirs.len(),
-                    refused_dirs.len()
+                    refused_dirs.len(),
+                    kept_registrations.join(", ")
                 )
             } else if purge_workspaces {
                 format!(
@@ -358,6 +393,7 @@ pub(super) fn run_repo_with_process_table(
                     "expired_leases": expired_leases.iter().map(|lease| &lease.lease_id).collect::<Vec<_>>(),
                     "purged_dirs": purged_dirs,
                     "refused_dirs": refused_dirs,
+                    "kept_registrations": kept_registrations,
                 }),
             )
         }

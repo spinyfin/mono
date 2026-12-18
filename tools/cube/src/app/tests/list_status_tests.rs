@@ -359,12 +359,15 @@ fn workspace_status_forgets_missing_workspace_rows() {
         "--workspace",
         &workspace_path.display().to_string(),
     ]);
-    let error = run_with_dependencies(
-        status,
-        Some(&database_path),
-        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-004")),
-    )
-    .expect_err("status should forget missing workspace");
+    let store = crate::store::Store::open_at(&database_path).unwrap();
+    let row = store.get_workspace_by_path(&workspace_path).unwrap().unwrap();
+    store
+        .force_release_lease(row.lease_id.as_deref().unwrap(), Some("test release"))
+        .unwrap();
+    let retire_runner = FakeRunner::new(retire_commands(&workspace_root, "mono-agent-004"));
+    let error = run_with_dependencies(status, Some(&database_path), &retire_runner)
+        .expect_err("status should forget missing workspace");
+    retire_runner.assert_exhausted();
 
     assert!(matches!(error, CubeError::WorkspaceNotFound(_)));
 }

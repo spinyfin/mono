@@ -240,10 +240,11 @@ fn workspace_remove_succeeds_when_directory_is_gone() {
     // Wipe the directory like the user did manually.
     std::fs::remove_dir_all(&workspace_path).unwrap();
 
+    let retire_runner = FakeRunner::new(retire_commands(&workspace_root, "mono-agent-007"));
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "remove", "mono-agent-007"]),
         Some(&database_path),
-        &FakeRunner::new(retire_commands(&workspace_root, "mono-agent-007")),
+        &retire_runner,
     )
     .expect("remove dangling row");
 
@@ -251,6 +252,7 @@ fn workspace_remove_succeeds_when_directory_is_gone() {
 
     use crate::store::{Store, WorkspaceListFilter};
     let store = Store::open_at(&database_path).unwrap();
+    retire_runner.assert_exhausted();
     let remaining = store
         .list_workspaces_filtered(&WorkspaceListFilter {
             repo: Some("mono"),
