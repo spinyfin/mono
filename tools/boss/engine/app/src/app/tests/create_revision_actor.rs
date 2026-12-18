@@ -53,7 +53,6 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
             |r| r.get(0),
         )
         .expect("handler must create the revision");
-    assert_direct_trigger(db, &revision_id, "human", boss_protocol::CREATED_VIA_MAC_APP);
     let (basis, actor): (String, String) = conn
         .query_row(
             "SELECT basis, actor FROM task_status_audit
@@ -86,6 +85,8 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
             ("deferred".into(), Some("0".into())),
         ]
     );
+    drop(conn);
+    assert_direct_trigger(db, &revision_id, "human", boss_protocol::CREATED_VIA_MAC_APP);
 }
 
 #[tokio::test]
