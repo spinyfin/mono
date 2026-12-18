@@ -263,7 +263,9 @@ enum ComponentCaptureRenderer {
             settle(view: targetView, appearance: nsAppearance, duration: max(0.1, job.after))
         }
 
-        let rep = try captureBitmap(of: targetView, appearance: nsAppearance)
+        try scene.prepareCapture?(targetView, context)
+        let rep = try captureBitmap(of: targetView, appearance: nsAppearance,
+                                    layoutBeforeCapture: scene.prepareCapture == nil)
         let (nonBackground, total) = sampleNonBackgroundPixels(rep)
         let fraction = total == 0 ? 0.0 : Double(nonBackground) / Double(total)
         // Sparse light-mode states (e.g. empty/single panels) paint mostly
@@ -327,7 +329,8 @@ enum ComponentCaptureRenderer {
 
     private static func captureBitmap(
         of view: NSView,
-        appearance: NSAppearance
+        appearance: NSAppearance,
+        layoutBeforeCapture: Bool
     ) throws -> NSBitmapImageRep {
         let bounds = view.bounds
         guard bounds.width > 1, bounds.height > 1 else {
@@ -335,7 +338,9 @@ enum ComponentCaptureRenderer {
         }
         var captured: NSBitmapImageRep?
         appearance.performAsCurrentDrawingAppearance {
-            view.layoutSubtreeIfNeeded()
+            // A dynamic fixture owns its final layout tick: another pass here
+            // can repair the transient state it was specifically asked to show.
+            if layoutBeforeCapture { view.layoutSubtreeIfNeeded() }
             if let rep = view.bitmapImageRepForCachingDisplay(in: bounds) {
                 view.cacheDisplay(in: bounds, to: rep)
                 captured = rep

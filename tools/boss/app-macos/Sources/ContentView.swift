@@ -1083,13 +1083,14 @@ private struct BoardLoadPresentation: Equatable {
 /// feedback into the window's split view.
 struct HostedCoordinatorChatPanel: NSViewRepresentable {
     let model: CoordinatorChatModel
+    @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.coordinatorChatDetailsStartExpanded) private var detailsExpanded
 
     private var content: HostedCoordinatorChatContent {
         HostedCoordinatorChatContent(model: model, colorScheme: colorScheme,
-            isEnabled: isEnabled, detailsExpanded: detailsExpanded)
+            isEnabled: isEnabled, detailsExpanded: detailsExpanded, renderProbe: renderProbe)
     }
 
     func makeNSView(context: Context) -> NSHostingView<HostedCoordinatorChatContent> {
@@ -1113,14 +1114,17 @@ struct HostedCoordinatorChatContent: View, @MainActor Equatable {
     let colorScheme: ColorScheme
     let isEnabled: Bool
     let detailsExpanded: Bool
+    var renderProbe: CoordinatorChatRenderProbe? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.model === rhs.model && lhs.colorScheme == rhs.colorScheme
             && lhs.isEnabled == rhs.isEnabled && lhs.detailsExpanded == rhs.detailsExpanded
+            && lhs.renderProbe === rhs.renderProbe
     }
 
     var body: some View {
         CoordinatorChatPanel(model: model)
+            .environment(\.coordinatorChatRenderProbe, renderProbe)
             .environment(\.colorScheme, colorScheme)
             .environment(\.isEnabled, isEnabled)
             .environment(\.coordinatorChatDetailsStartExpanded, detailsExpanded)

@@ -64,6 +64,9 @@ struct ComponentCaptureScene {
     let states: [String]
     /// Other spellings accepted for those states, not shown by `--list`.
     var stateAliases: [String] = []
+    /// Drive dynamic fixtures after initial layout, immediately before capture.
+    /// Unlike the ordinary settle phase, this can preserve a transient state.
+    var prepareCapture: (@MainActor (NSView, ComponentCaptureContext) throws -> Void)? = nil
     let makeView: @MainActor (ComponentCaptureContext) throws -> AnyView
 
     func supports(state: String) -> Bool {
@@ -98,6 +101,7 @@ enum ComponentCaptureRegistry {
         CoordinatorChatSelectionQuoteComponentScene.scene,
         TokenUsageComponentScene.scene,
         OperatorQuestionKindsComponentScene.scene,
+        CoordinatorChatGrowingRowsComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {
