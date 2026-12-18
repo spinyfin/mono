@@ -628,8 +628,10 @@ pub(crate) async fn run_resolve_rebase_command(
     };
     let fetched = fetch_registry(ctx, &args.destination).await;
     let prune_leftovers = fetched.as_ref().is_ok_and(|(_, _, prune)| *prune);
-    let (registry, repair_divergence, rules_warning) =
-        registry_or_fallback(&args.destination, fetched.map(|(registry, repair, _)| (registry, repair)));
+    let (registry, repair_divergence, rules_warning) = registry_or_fallback(
+        &args.destination,
+        fetched.map(|(registry, repair, _)| (registry, repair)),
+    );
     // Housekeeping only: a failure must not stop the resolution, and the next
     // run tries again.
     if prune_leftovers && let Err(reason) = forget_leftovers(&workspace).await {

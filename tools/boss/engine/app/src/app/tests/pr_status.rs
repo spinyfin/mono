@@ -648,7 +648,7 @@ async fn conflict_rules_follow_the_live_cleanup_flag() {
             .set(boss_feature_flags::EXPIRED_BOOKMARK_CLEANUP_FLAG, enabled)
             .unwrap();
         match call_conflict_rules(&fx.server_state, Some(self_pid()), &fx.execution_id).await {
-            FrontendEvent::ConflictRulesResult { rules } => {
+            FrontendEvent::ConflictRulesResult { rules, .. } => {
                 assert_eq!(rules.forget_leftover_bookmarks, enabled);
             }
             other => panic!("expected ConflictRulesResult, got {other:?}"),

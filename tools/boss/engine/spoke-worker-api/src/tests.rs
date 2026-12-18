@@ -546,7 +546,11 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
             command::Body::WorkerReply(v1::WorkerReply {
                 request_id: request.request_id,
                 code: v1::ResultCode::Ok as i32,
-                result_json: serde_json::to_vec(&FrontendEvent::ConflictRulesResult { rules: disabled }).unwrap(),
+                result_json: serde_json::to_vec(&FrontendEvent::ConflictRulesResult {
+                    rules: disabled,
+                    repair_divergence: true,
+                })
+                .unwrap(),
                 revision: "hub-disabled".into(),
                 observed_unix_ms: 6789,
                 reason: String::new(),
@@ -566,7 +570,10 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
         let mut journal = gateway.journal.lock().unwrap();
         let old = journal.source(&run, &key).unwrap().unwrap();
         let mut cached: crate::Cached = serde_json::from_slice(&old).unwrap();
-        cached.event = FrontendEvent::ConflictRulesResult { rules: expected };
+        cached.event = FrontendEvent::ConflictRulesResult {
+            rules: expected,
+            repair_divergence: true,
+        };
         journal
             .commit_source(&run, &key, Some(&old), &serde_json::to_vec(&cached).unwrap(), vec![])
             .unwrap();
