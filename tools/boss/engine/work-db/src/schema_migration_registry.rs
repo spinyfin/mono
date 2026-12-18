@@ -708,6 +708,11 @@ pub(super) fn all() -> Vec<Migration> {
             },
         },
         Migration {
+            id: churn_split_exemption::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: churn_split_exemption::migrate,
+        },
+        Migration {
             id: wait_diagnostics::MIGRATION_ID.into(),
             legacy_version: None,
             apply: wait_diagnostics::migrate,
