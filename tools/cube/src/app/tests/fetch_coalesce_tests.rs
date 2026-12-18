@@ -16,7 +16,9 @@ use boss_engine_test_git::jj::JjRepo;
 use tempfile::TempDir;
 
 use crate::app::errors::Result;
-use crate::app::fetch_coalesce::{coalesced_fetch_with, enabled_by, requested_fetches};
+use crate::app::fetch_coalesce::{
+    coalesced_fetch_with, coalescing_enabled_from, enabled_by, fetch_key, requested_fetches,
+};
 use crate::app::jj::run_jj_network;
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 
@@ -107,6 +109,75 @@ impl Store {
             text.push_str("[git]\nsubprocess = true\n");
         }
         std::fs::write(&config, text).unwrap();
+
+        let store = Self {
+            dir,
+            upstream,
+            workspaces,
+            binary,
+            config,
+        };
+        store.advance_upstream("first");
+        store
+    }
+
+    /// A colocated jj store (`jj git init --colocate`) whose `.jj/repo/store/git`
+    /// does not exist and `store/git_target` points to `../../../.git`.
+    fn new_colocated(count: usize) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let binary = PathBuf::from(JjRepo::binary());
+        let config = dir.path().join("jj-config.toml");
+        let mut text = String::from("[user]\nname = \"Cube Test\"\nemail = \"cube@example.invalid\"\n");
+        if git_utils::jj_compat::detected_version(binary.as_os_str()).unwrap().0 < 30 {
+            text.push_str("[git]\nsubprocess = true\n");
+        }
+        std::fs::write(&config, text).unwrap();
+
+        let jj_in = |cwd: &Path, args: &[&str]| {
+            let output = Command::new(&binary)
+                .args(args)
+                .current_dir(cwd)
+                .env("JJ_CONFIG", &config)
+                .output()
+                .expect("jj runs");
+            assert!(
+                output.status.success(),
+                "jj {args:?} failed in {}: {}",
+                cwd.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        jj_in(&source, &["git", "init", "--colocate"]);
+        let upstream = dir.path().join("upstream.git");
+        git(dir.path(), &["init", "-q", "--bare", upstream.to_str().unwrap()]);
+        git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        jj_in(&source, &["git", "remote", "add", "origin", upstream.to_str().unwrap()]);
+        let store_config = source.join(".git/config");
+        for (key, value) in [("maintenance.auto", "false"), ("gc.auto", "0")] {
+            git(
+                dir.path(),
+                &["config", "-f", store_config.to_str().unwrap(), key, value],
+            );
+        }
+
+        let mut workspaces = vec![source.clone()];
+        for index in 1..count {
+            let path = dir.path().join(format!("ws-{index}"));
+            jj_in(
+                &source,
+                &[
+                    "workspace",
+                    "add",
+                    path.to_str().unwrap(),
+                    "--name",
+                    &format!("ws-{index}"),
+                ],
+            );
+            workspaces.push(path);
+        }
 
         let store = Self {
             dir,
@@ -374,16 +445,197 @@ fn fetches_of_other_stores_or_other_remotes_do_not_wait() {
         })
         .expect("another store fetches without waiting");
 
-        let by_remote =
-            RealCommandRunner::invocation(&busy.workspaces[1], "jj", &["git", "fetch", "--remote", "origin"]);
+        let other_remote = Store::new(1);
+        JjRepo::run(
+            &busy.workspaces[0],
+            &["git", "remote", "add", "other", other_remote.upstream.to_str().unwrap()],
+        );
+        let mut by_remote = RealCommandRunner::invocation(
+            &busy.workspaces[1],
+            busy.binary.to_str().unwrap(),
+            &["git", "fetch", "--remote", "other"],
+        );
+        by_remote
+            .env
+            .push(("JJ_CONFIG".into(), busy.config.display().to_string()));
         coalesced_fetch_with(true, None, &by_remote, deadline(), || {
             run_jj_network(&busy.runner(None), None, &by_remote)
         })
-        .expect("a different fetch of the same store does not wait");
+        .expect("a different remote of the same store does not wait");
 
         std::fs::write(&gate, "").unwrap();
         leader.join().unwrap().expect("leader");
     });
+}
+
+#[test]
+fn colocated_store_coalesces_fetches_and_isolates_repo_git_config() {
+    let store = Store::new_colocated(3);
+    let shared_repo = crate::lock::shared_repo_dir(&store.workspaces[1]).unwrap();
+    assert!(
+        !shared_repo.join("store/git").exists(),
+        "colocated store should not have store/git"
+    );
+    let git_dir = crate::lock::shared_git_dir(&store.workspaces[1]).unwrap();
+    assert_eq!(
+        git_dir,
+        std::fs::canonicalize(store.workspaces[0].join(".git")).unwrap()
+    );
+
+    let before_key = fetch_key(&store.fetch_invocation(1), None).expect("colocated fetch key");
+    git(
+        store.dir.path(),
+        &[
+            "config",
+            "-f",
+            git_dir.join("config").to_str().unwrap(),
+            "fetch.prune",
+            "true",
+        ],
+    );
+    let after_key = fetch_key(&store.fetch_invocation(1), None).expect("colocated fetch key after git config edit");
+    assert_ne!(
+        before_key, after_key,
+        "repo-level .git/config changes must change the fetch key"
+    );
+
+    let traces = store.trace_dir();
+    store.remote_main_after_setup();
+    let (fetched, gate) = (store.marker("fetched"), store.marker("gate"));
+    let mut first = spawn_fetch(&store, 0, true, Some((&fetched, &gate)));
+    wait_for("first colocated fetch", || fetched.exists());
+    let new_head = store.advance_upstream("second");
+    let mut second = spawn_fetch(&store, 1, true, None);
+    let mut third = spawn_fetch(&store, 2, true, None);
+    wait_for("colocated waiters queued", || {
+        requested_fetches(&store.fetch_invocation(0)) == 3
+    });
+    std::fs::write(&gate, "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+    assert!(third.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(store.marker("head-1")).unwrap(), new_head);
+    assert_eq!(std::fs::read_to_string(store.marker("head-2")).unwrap(), new_head);
+    assert_eq!(
+        work_in(&traces).fetching_callers,
+        2,
+        "first caller plus one shared fetch for both waiters"
+    );
+}
+
+#[test]
+fn bare_fetch_coalesces_with_explicit_origin_under_default_git_fetch() {
+    let store = Store::new(3);
+    let traces = store.trace_dir();
+    store.remote_main_after_setup();
+    let (fetched, gate) = (store.marker("fetched"), store.marker("gate"));
+
+    let mut first = spawn_fetch(&store, 0, true, Some((&fetched, &gate)));
+    wait_for("first fetch", || fetched.exists());
+    let new_head = store.advance_upstream("second");
+    let mut bare_waiter = spawn_fetch(&store, 1, true, None);
+    let mut explicit_origin_waiter =
+        process_tests::spawn_fetch_with_args(&store, 2, &["git", "fetch", "--remote", "origin"], &[]);
+    wait_for("both bare and --remote origin waiters queued", || {
+        requested_fetches(&store.fetch_invocation(0)) == 3
+    });
+    std::fs::write(&gate, "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(bare_waiter.wait().unwrap().success());
+    assert!(explicit_origin_waiter.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(store.marker("head-1")).unwrap(), new_head);
+    assert_eq!(std::fs::read_to_string(store.marker("head-2")).unwrap(), new_head);
+    assert_eq!(
+        work_in(&traces).fetching_callers,
+        2,
+        "bare `jj git fetch` and `jj git fetch --remote origin` should share one run"
+    );
+}
+
+#[test]
+fn distinct_path_and_home_coalesce_when_effective_config_matches() {
+    let store = Store::new(3);
+    let traces = store.trace_dir();
+    store.remote_main_after_setup();
+    let (fetched, gate) = (store.marker("fetched"), store.marker("gate"));
+
+    let home_a = store.marker("home-a");
+    let home_b = store.marker("home-b");
+    let xdg_a = store.marker("xdg-a");
+    let xdg_b = store.marker("xdg-b");
+    let extra_bin = store.marker("worker-bin");
+    for dir in [&home_a, &home_b, &xdg_a, &xdg_b, &extra_bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let worker_path = format!("{}:{current_path}", extra_bin.display());
+
+    let mut first = spawn_fetch(&store, 0, true, Some((&fetched, &gate)));
+    wait_for("first fetch", || fetched.exists());
+    let new_head = store.advance_upstream("second");
+    let mut waiter_a = process_tests::spawn_fetch_with_args(
+        &store,
+        1,
+        &["git", "fetch"],
+        &[
+            ("HOME", home_a.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg_a.to_str().unwrap()),
+        ],
+    );
+    let mut waiter_b = process_tests::spawn_fetch_with_args(
+        &store,
+        2,
+        &["git", "fetch", "--remote", "origin"],
+        &[
+            ("HOME", home_b.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", xdg_b.to_str().unwrap()),
+            ("PATH", &worker_path),
+        ],
+    );
+    wait_for("scoped-home and sanitized-path waiters queued", || {
+        requested_fetches(&store.fetch_invocation(0)) == 3
+    });
+    std::fs::write(&gate, "").unwrap();
+    assert!(first.wait().unwrap().success());
+    assert!(waiter_a.wait().unwrap().success());
+    assert!(waiter_b.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(store.marker("head-1")).unwrap(), new_head);
+    assert_eq!(std::fs::read_to_string(store.marker("head-2")).unwrap(), new_head);
+    assert_eq!(
+        work_in(&traces).fetching_callers,
+        2,
+        "callers with distinct HOME/XDG/PATH but identical effective config should coalesce"
+    );
+
+    // If a distinct HOME actually changes effective git config, keys must diverge.
+    std::fs::write(home_b.join(".gitconfig"), "[fetch]\n\tprune = true\n").unwrap();
+    let mut inv_a = store.fetch_invocation(1);
+    inv_a.env.push(("HOME".into(), home_a.display().to_string()));
+    let mut inv_b = store.fetch_invocation(2);
+    inv_b.env.push(("HOME".into(), home_b.display().to_string()));
+    assert_ne!(
+        fetch_key(&inv_a, None),
+        fetch_key(&inv_b, None),
+        "different effective git config under HOME must stay isolated"
+    );
+}
+
+#[test]
+fn explicit_coalescing_env_overrides_flags_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags_on = dir.path().join("flags-on.toml");
+    let flags_off = dir.path().join("flags-off.toml");
+    let flags_missing = dir.path().join("missing.toml");
+    std::fs::write(&flags_on, "cube_fetch_coalescing = true\n").unwrap();
+    std::fs::write(&flags_off, "cube_fetch_coalescing = false\n").unwrap();
+
+    assert!(!coalescing_enabled_from(Some("0"), Some(flags_on.as_os_str())));
+    assert!(!coalescing_enabled_from(Some("0"), Some(flags_missing.as_os_str())));
+    assert!(coalescing_enabled_from(Some("1"), Some(flags_off.as_os_str())));
+    assert!(!coalescing_enabled_from(None, Some(flags_off.as_os_str())));
+    assert!(!coalescing_enabled_from(Some(""), Some(flags_off.as_os_str())));
+    assert!(coalescing_enabled_from(None, Some(flags_on.as_os_str())));
+    assert!(coalescing_enabled_from(None, Some(flags_missing.as_os_str())));
 }
 
 #[test]

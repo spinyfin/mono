@@ -58,6 +58,17 @@ const FIRST_PAUSE: Duration = Duration::from_millis(10);
 /// Longest pause between polls of a busy leader.
 const MAX_PAUSE: Duration = Duration::from_millis(200);
 
+/// Initial sleep before retrying a transiently contended metadata lock when
+/// publishing a completed run's success.
+const PUBLISH_LOCK_FIRST_PAUSE: Duration = Duration::from_millis(1);
+
+/// Maximum sleep between metadata-lock retries during success publication.
+const PUBLISH_LOCK_MAX_PAUSE: Duration = Duration::from_millis(5);
+
+/// Total time budget for acquiring `state.lock` to publish a completed run.
+/// Bounded so a wedged metadata lock never stalls the leader indefinitely.
+const PUBLISH_LOCK_BUDGET: Duration = Duration::from_millis(100);
+
 /// The coordination files for one key under one root directory.
 #[derive(Debug, Clone)]
 pub struct SingleFlight {
@@ -290,7 +301,7 @@ impl SingleFlight {
     }
 
     fn record_success(&self, covers: u64, generation: &str) -> io::Result<()> {
-        let _meta = self.lock_meta()?;
+        let _meta = self.lock_meta_bounded(PUBLISH_LOCK_BUDGET)?;
         let mut state = self.read_state()?;
         check_generation(&state, generation)?;
         if covers > state.satisfied {
@@ -299,6 +310,25 @@ impl SingleFlight {
             self.write_state(&state)?;
         }
         Ok(())
+    }
+
+    fn lock_meta_bounded(&self, budget: Duration) -> io::Result<Held> {
+        let deadline = Instant::now() + budget;
+        let mut pause = PUBLISH_LOCK_FIRST_PAUSE;
+        loop {
+            match self.lock_meta() {
+                Ok(held) => return Ok(held),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(pause.min(deadline.duration_since(now)));
+                    pause = (pause * 2).min(PUBLISH_LOCK_MAX_PAUSE);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn lock_meta(&self) -> io::Result<Held> {

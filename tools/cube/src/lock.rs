@@ -36,6 +36,27 @@ pub(crate) fn workspace_repo_dir(workspace: &Path) -> Option<PathBuf> {
     resolve_repo_marker(&workspace.join(".jj/repo")).ok()
 }
 
+/// The git directory behind the shared jj store, resolved through
+/// `store/git_target` so both colocated (`../../../.git`) and internal
+/// (`git`) stores work.
+pub fn shared_git_dir(cwd: &Path) -> Result<PathBuf, CubeError> {
+    let store = shared_repo_dir(cwd)?.join("store");
+    let pointer = store.join("git_target");
+    let target = std::fs::read_to_string(&pointer)
+        .map_err(|error| io_context(error, format!("reading {}", pointer.display())))?;
+    let path = store.join(target.trim());
+    std::fs::canonicalize(&path).map_err(|error| {
+        io_context(
+            error,
+            format!("resolving {} (from {})", path.display(), pointer.display()),
+        )
+    })
+}
+
+fn io_context(source: std::io::Error, context: String) -> CubeError {
+    CubeError::Io(std::io::Error::new(source.kind(), format!("{context}: {source}")))
+}
+
 fn resolve_repo_marker(marker: &Path) -> Result<PathBuf, CubeError> {
     let repo = if marker.is_dir() {
         marker.to_path_buf()
