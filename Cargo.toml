@@ -80,6 +80,7 @@ members = [
   "tools/boss/engine/engine-test-support",
   "tools/boss/engine/app",
   "tools/boss/engine/execution-runner",
+  "tools/boss/engine/worker-settings",
   "tools/boss/engine/pane-summary",
   "tools/boss/engine/execution-contracts",
   "tools/boss/engine/agy-home-retention",

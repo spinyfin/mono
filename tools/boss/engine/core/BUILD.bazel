@@ -1562,3 +1562,16 @@ twin_test(
     },
     target_compatible_with = ["@platforms//os:macos"],
 )
+
+# Compiled in place by worker-settings, not by the runtime library.
+filegroup(
+    name = "worker_settings_sources",
+    srcs = [
+        "src/build_info.rs",
+        "src/worker_setup.rs",
+    ] + glob([
+        "src/worker_setup/**/*.rs",
+        "src/worker_setup_tests/**/*.rs",
+    ]),
+    visibility = ["//tools/boss/engine/worker-settings:__pkg__"],
+)

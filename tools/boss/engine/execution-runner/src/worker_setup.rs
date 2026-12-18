@@ -150,7 +150,7 @@ pub fn render_claude_md(input: &WorkerSetupInput, preamble: &str, config_dir: &s
 /// Short effort-escalation section appended to worker rules and specialized
 /// spawn prompts so every worker kind and driver is taught the synchronous
 /// `propose effort-escalation` command rather than a text marker.
-pub(crate) fn effort_escalation_directive(boss: &str) -> String {
+pub fn effort_escalation_directive(boss: &str) -> String {
     format!(
         "\n## If the work is bigger than estimated\n\
          \n\

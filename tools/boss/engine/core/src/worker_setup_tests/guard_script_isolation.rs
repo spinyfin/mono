@@ -137,14 +137,20 @@ fn ensure_path_guard_script_in_does_not_write_the_unversioned_shared_path() {
 
 #[test]
 fn writing_a_guard_script_logs_process_and_build_identity_at_info() {
-    let buffer = crate::test_support::log_capture::install();
-    let start = buffer.lock().len();
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer = LogWriter(buffer.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let start = buffer.lock().unwrap().len();
 
     let dir = TempDir::new().unwrap();
     let written = ensure_path_guard_script_in(dir.path()).unwrap();
     let hash = sha256_hex(PATH_GUARD_SCRIPT.as_bytes());
 
-    let captured = String::from_utf8(buffer.lock()[start..].to_vec()).expect("utf8 log capture");
+    let captured = String::from_utf8(buffer.lock().unwrap()[start..].to_vec()).expect("utf8 log capture");
     let line = captured
         .lines()
         .find(|line| line.contains("wrote worker guard script") && line.contains(&written.display().to_string()))
@@ -173,13 +179,19 @@ fn writing_a_guard_script_logs_process_and_build_identity_at_info() {
 
 #[test]
 fn a_hash_collision_at_the_same_path_is_logged_and_fails_closed() {
-    let buffer = crate::test_support::log_capture::install();
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer = LogWriter(buffer.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
     let dir = TempDir::new().unwrap();
     let path = path_guard_script_path_in(dir.path());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"not-the-guard-script\n").unwrap();
 
-    let start = buffer.lock().len();
+    let start = buffer.lock().unwrap().len();
     let err = ensure_path_guard_script_in(dir.path())
         .expect_err("a file that doesn't hash to its own directory name must never be wired in as the PreToolUse gate");
     assert!(
@@ -192,7 +204,7 @@ fn a_hash_collision_at_the_same_path_is_logged_and_fails_closed() {
         "must never overwrite attested bytes, even when the filename-hash disagrees"
     );
 
-    let captured = String::from_utf8(buffer.lock()[start..].to_vec()).expect("utf8 log capture");
+    let captured = String::from_utf8(buffer.lock().unwrap()[start..].to_vec()).expect("utf8 log capture");
     let line = captured
         .lines()
         .find(|line| line.contains("already exists with different bytes") && line.contains(&path.display().to_string()))
@@ -287,4 +299,18 @@ fn concurrent_same_hash_writers_do_not_fail_closed() {
     });
     let written = path_guard_script_path_in(dir.path());
     assert_eq!(std::fs::read(&written).unwrap(), bytes);
+}
+
+#[derive(Clone)]
+struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

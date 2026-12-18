@@ -80,13 +80,13 @@ pub fn prepush_rebase_fragment_for(ci_as_build: bool, ci_as_checkleft: bool) -> 
 
 /// One-line pointer for treated PR-producing briefs when the full
 /// [`prepush_rebase_fragment`] lives in the worker rules.
-pub(crate) fn prepush_rebase_pointer() -> &'static str {
+pub fn prepush_rebase_pointer() -> &'static str {
     "\nBefore the first push and every later push, follow the \"Before every PR branch push\" section in the worker rules (default branch only, fetch and local-rebase, resolve conflicts cleanly, re-validate).\n"
 }
 
 /// Authoritative check-bypass prohibition shared by treated worker rules and
 /// control briefs.
-pub(crate) fn check_bypass_prohibition_body() -> &'static str {
+pub fn check_bypass_prohibition_body() -> &'static str {
     "**Hard constraint — fix failing checks at the root cause; never bypass them.**\n\
      Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), lint-disable comments, `allow_bypass` or override flags, `--no-verify` or skipped hooks, broad `#[allow(...)]` / `// swiftlint:disable` / `# noqa`, deleted/ignored/xfail/skipped tests, weakened assertions, or raised thresholds/limits. Fix the underlying code, tests, lint, or file size instead. A genuinely necessary check relaxation requires approval by the repo owner with full justification: STOP and surface it. Use the typed question flags on a blocked declaration when that channel is enabled; never decide autonomously.\n\
      **Named exception:** a mechanical file-count refactor the target repo documents (moving files, a crate extraction, a coordinated rename, with no behaviour change). Content changes beyond the move do not qualify.\n"
@@ -94,7 +94,7 @@ pub(crate) fn check_bypass_prohibition_body() -> &'static str {
 
 /// One-line pointer for treated briefs when [`check_bypass_prohibition_body`]
 /// lives in the worker rules.
-pub(crate) fn check_bypass_prohibition_pointer() -> &'static str {
+pub fn check_bypass_prohibition_pointer() -> &'static str {
     "\nFollow the \"Fix failing checks at the root cause\" section in the worker rules — never bypass or suppress a failing check, except a mechanical file-count refactor the target repo documents.\n"
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn check_bypass_prohibition_pointer() -> &'static str {
 /// this section in the rules. A driver whose preamble already states the
 /// still-compiling rule (Codex does) keeps that statement; this section omits
 /// its own copy so the rule appears once.
-pub(crate) fn long_running_commands_rules(preamble: &str) -> String {
+pub fn long_running_commands_rules(preamble: &str) -> String {
     let still_compiling = if preamble.contains(STILL_COMPILING_RULE_MARKER) {
         ""
     } else {
@@ -127,11 +127,11 @@ const STILL_COMPILING_RULE_MARKER: &str = "still compiling is making progress";
 
 /// Phrase by which text restored by the `end_turn_while_waiting` kill switch is
 /// recognised as already carrying the two-hour hard-cap rule.
-pub(crate) const HARD_CAP_RULE_MARKER: &str = "at least two hours";
+pub const HARD_CAP_RULE_MARKER: &str = "at least two hours";
 
 /// One-line pointer for treated pre-push build gates when
 /// [`long_running_commands_rules`] lives in the worker rules.
-pub(crate) fn long_running_commands_pointer() -> &'static str {
+pub fn long_running_commands_pointer() -> &'static str {
     crate::turn_end_wording::LONG_COMMANDS_POINTER
 }
 
@@ -143,7 +143,7 @@ pub(crate) fn long_running_commands_pointer() -> &'static str {
 /// `product_design`), infra retriggers (`ci_remediation`), and scope-frozen
 /// conflict resolutions (`conflict_resolution`) cannot expand a PR past the
 /// file-count limit.
-pub(crate) fn execution_kind_supports_file_count_protocol(execution_kind: &str) -> bool {
+pub fn execution_kind_supports_file_count_protocol(execution_kind: &str) -> bool {
     matches!(
         execution_kind,
         "task_implementation" | "chore_implementation" | "revision_implementation"
@@ -152,7 +152,7 @@ pub(crate) fn execution_kind_supports_file_count_protocol(execution_kind: &str) 
 
 /// Whether `waiting-prerequisites` is a valid terminal outcome for this kind.
 /// Matches `prerequisite_wait::validate`: implementation runs only.
-pub(crate) fn execution_kind_supports_prerequisite_wait(kind: &boss_protocol::ExecutionKind) -> bool {
+pub fn execution_kind_supports_prerequisite_wait(kind: &boss_protocol::ExecutionKind) -> bool {
     matches!(
         kind,
         boss_protocol::ExecutionKind::TaskImplementation
@@ -164,7 +164,7 @@ pub(crate) fn execution_kind_supports_prerequisite_wait(kind: &boss_protocol::Ex
 
 /// Whether a Standard execution kind can legitimately block on another code PR
 /// landing first (`create-prerequisite-task` / `link-prerequisite-task`).
-pub(crate) fn execution_kind_supports_prerequisite_questions(execution_kind: &str) -> bool {
+pub fn execution_kind_supports_prerequisite_questions(execution_kind: &str) -> bool {
     matches!(
         execution_kind,
         "task_implementation" | "chore_implementation" | "revision_implementation" | "conflict_resolution"
@@ -173,14 +173,14 @@ pub(crate) fn execution_kind_supports_prerequisite_questions(execution_kind: &st
 
 /// Whether a Standard execution kind can ask a multi-way `--answer-type
 /// multiple-choice` question.
-pub(crate) fn execution_kind_supports_multiple_choice_questions(execution_kind: &str) -> bool {
+pub fn execution_kind_supports_multiple_choice_questions(execution_kind: &str) -> bool {
     execution_kind != "ci_remediation"
 }
 
 /// Whether a Standard execution kind carries a pre-push build gate (and
 /// therefore needs the long-running command rules and the validation-failure
 /// gate-exception paragraph).
-pub(crate) fn execution_kind_has_build_gate(execution_kind: &str) -> bool {
+pub fn execution_kind_has_build_gate(execution_kind: &str) -> bool {
     matches!(
         execution_kind,
         "task_implementation" | "chore_implementation" | "revision_implementation" | "conflict_resolution"
@@ -192,14 +192,14 @@ pub(crate) fn execution_kind_has_build_gate(execution_kind: &str) -> bool {
 /// Matches `no_op_completion_directive` / `revision_no_op_completion_directive`
 /// and `completion::no_op`: only fresh task/chore implementations (no bound PR
 /// yet) and revisions support closing as a sanctioned no-op.
-pub(crate) fn execution_kind_supports_no_op_outcome(execution_kind: &str, has_bound_pr: bool) -> bool {
+pub fn execution_kind_supports_no_op_outcome(execution_kind: &str, has_bound_pr: bool) -> bool {
     execution_kind == "revision_implementation"
         || (!has_bound_pr && matches!(execution_kind, "task_implementation" | "chore_implementation"))
 }
 
 /// Whether a Standard execution already has a bound PR (so `--superseded-by`
 /// can apply).
-pub(crate) fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url: bool) -> bool {
+pub fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url: bool) -> bool {
     existing_pr_url
         || matches!(
             execution_kind,
