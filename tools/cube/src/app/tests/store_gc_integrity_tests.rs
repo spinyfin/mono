@@ -169,7 +169,7 @@ fn store_gc_warmup_can_outlast_the_exclusive_rewrite_deadline() {
         crate::app::store_gc::Collector {
             exclusive_timeout: Duration::from_millis(300),
             jj_version: Some("jj 0.26.0"),
-            converge: None,
+            processes: None,
         },
         false,
     )

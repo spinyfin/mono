@@ -154,10 +154,6 @@ pub struct RealCommandRunner;
 /// itself, which already holds the appropriate [`JjGate`] reservation.
 pub const JJ_GATE_HELD_ENV: &str = "CUBE_JJ_GATE_HELD";
 
-/// Bound on the working-copy refresh a reader performs while recovering a
-/// quarantined store; the store is closed to every reader until it ends.
-const REFRESH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// Host-wide gate between cube's own `jj` commands and shared-store
 /// maintenance. Every `jj` command cube starts holds the gate shared for its
 /// run; the op-log abandon holds it exclusive from before the abandon until
@@ -200,59 +196,6 @@ impl JjGate {
                 source.display()
             ))),
             None => Ok(()),
-        }
-    }
-
-    /// Where the pending-refresh record for this gate lives.
-    fn refresh_path(&self) -> PathBuf {
-        self.quarantine.with_extension("refresh")
-    }
-
-    /// Record, durably and before the new head is published, that the store's
-    /// primary working copy must be refreshed onto `rewritten`, which replaces
-    /// the head `original`. While the record exists the quarantine cannot be
-    /// lifted: a rewrite whose refresh did not finish leaves the working copy
-    /// on an operation that no longer exists, and workspace creation fails
-    /// until it is refreshed. Both operations are recorded because the record
-    /// is written before publication: recovery must tell a rewrite that was
-    /// published from one that never was.
-    pub fn require_refresh(&self, original: &str, rewritten: &str) -> Result<(), CubeError> {
-        let parent = self.quarantine.parent().expect("gate has a parent");
-        let mut record = tempfile::NamedTempFile::new_in(parent).map_err(CubeError::Io)?;
-        record
-            .write_all(format!("{original}\n{rewritten}").as_bytes())
-            .map_err(CubeError::Io)?;
-        record.as_file().sync_all().map_err(CubeError::Io)?;
-        record
-            .persist(self.refresh_path())
-            .map_err(|e| CubeError::Io(e.error))?;
-        File::open(parent).and_then(|dir| dir.sync_all()).map_err(CubeError::Io)
-    }
-
-    /// The `(original, rewritten)` operations of a rewrite whose refresh is
-    /// still owed, if any.
-    pub fn pending_refresh(&self) -> Result<Option<(String, String)>, CubeError> {
-        match fs::read_to_string(self.refresh_path()) {
-            Ok(record) => match record.split_once('\n') {
-                Some((original, rewritten)) if !original.is_empty() && !rewritten.is_empty() => {
-                    Ok(Some((original.to_owned(), rewritten.to_owned())))
-                }
-                _ => Err(CubeError::MaintenanceQuarantined(
-                    "unknown owner (malformed refresh record)".into(),
-                )),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(CubeError::MaintenanceQuarantined(
-                "unknown owner (unreadable refresh record)".into(),
-            )),
-        }
-    }
-
-    /// Drop the refresh record once the refresh was verified.
-    pub fn clear_refresh(&self) -> Result<(), CubeError> {
-        match fs::remove_file(self.refresh_path()) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(CubeError::Io(err)),
-            _ => Ok(()),
         }
     }
 
@@ -343,19 +286,6 @@ impl JjGate {
             return Err(CubeError::InvalidArgument(format!(
                 "store {owner} holds {heads} operation heads; repair the store before running `cube repo gc <repo>`"
             )));
-        }
-        // A rewrite published but not yet refreshed (a failed or interrupted
-        // `workspace update-stale`) is finished here, and verified, before
-        // readers are admitted again.
-        // The record is written before publication, so the rewrite may never
-        // have been published; the store's one head says which.
-        if let Some((original, rewritten)) = self.pending_refresh()? {
-            crate::app::store_gc::recover_refresh(runner, source, &original, &rewritten, REFRESH_RECOVERY_TIMEOUT)
-                .map_err(|error| {
-                    eprintln!("cube: store gc: refreshing the working copy of {owner} failed: {error}");
-                    CubeError::MaintenanceQuarantined(owner.clone())
-                })?;
-            self.clear_refresh()?;
         }
         self.clear_quarantine(source)
     }

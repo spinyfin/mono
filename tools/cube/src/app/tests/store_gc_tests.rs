@@ -22,17 +22,17 @@ use crate::store::Store;
 
 const HOUR: i64 = 60 * 60;
 
-/// Runs a `cube repo gc` whose commands a test scripts one by one, with the
-/// converging pass switched off: these tests pin the command sequence of the
-/// pass that waits for the whole host, which is what
-/// `CUBE_STORE_GC_CONVERGE=0` restores. The converging pass asks the process
-/// table instead of `ps` and is covered against a real jj.
+/// Runs a `cube repo gc` whose commands a test scripts one by one, with
+/// per-store process inspection switched off: these tests pin the command
+/// sequence of the host-wide `ps` fallback (`CUBE_STORE_GC_PER_STORE_QUIET=0`).
+/// Per-store inspection asks the process table instead of `ps` and is covered
+/// against a real jj.
 pub(super) fn run_host_quiet_gc(
     cli: Cli,
     database_path: Option<&std::path::Path>,
     runner: &dyn crate::command_runner::CommandRunner,
 ) -> crate::app::errors::Result<crate::app::errors::RunResult> {
-    let _host_quiet = crate::app::store_gc_quiet::ConvergeInTest::set(false);
+    let _host_quiet = crate::app::store_gc_quiet::PerStoreQuietInTest::set(false);
     run_with_dependencies(cli, database_path, runner)
 }
 
@@ -851,7 +851,7 @@ fn slow_abandon_is_bounded_and_releases_the_gate_without_collecting() {
         crate::app::store_gc::Collector {
             exclusive_timeout: Duration::from_millis(300),
             jj_version: Some("jj 0.26.0"),
-            converge: None,
+            processes: None,
         },
         false,
     )

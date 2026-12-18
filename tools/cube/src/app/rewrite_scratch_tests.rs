@@ -61,21 +61,3 @@ fn a_directory_is_kept_while_a_rewrite_holds_the_store_gc_lock() {
     fixture.sweep(MIN_AGE);
     assert!(!fixture.scratch.exists());
 }
-
-#[test]
-fn a_directory_recording_unpublished_heads_is_left_for_the_upkeep_pass_that_sweeps_it() {
-    let fixture = Fixture::new();
-    std::fs::write(fixture.scratch.join(PRODUCED_HEADS), "abc\n").unwrap();
-    {
-        let _converging = crate::app::store_gc_quiet::ConvergeInTest::set(true);
-        fixture.sweep(MIN_AGE);
-        assert!(
-            fixture.scratch.exists(),
-            "its record names operation files still in the store"
-        );
-    }
-    // With that pass switched off nothing else would ever remove it.
-    let _host_quiet = crate::app::store_gc_quiet::ConvergeInTest::set(false);
-    fixture.sweep(MIN_AGE);
-    assert!(!fixture.scratch.exists());
-}

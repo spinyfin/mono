@@ -418,16 +418,15 @@ pub(super) fn maybe_trigger_pool_gc_with_spawner(
         } else {
             AUTO_GC_INTERVAL_SECS
         };
-        let store_upkeep_due = crate::app::store_gc_quiet::converge_enabled()
-            && store.list_repos()?.iter().any(|repo| {
-                repo.source.is_some()
-                    && store
-                        .get_pool_metadata_i(&crate::app::store_gc::store_gc_last_at_key(&repo.repo))
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    && store_gc_due(store, &repo.repo, now_epoch_s)
-            });
+        let store_upkeep_due = store.list_repos()?.iter().any(|repo| {
+            repo.source.is_some()
+                && store
+                    .get_pool_metadata_i(&crate::app::store_gc::store_gc_last_at_key(&repo.repo))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                && store_gc_due(store, &repo.repo, now_epoch_s)
+        });
         if (now_epoch_s - last_completed) < interval && !store_upkeep_due {
             return Ok(());
         }
@@ -665,11 +664,7 @@ fn run_pool_gc_background(
     if let (Ok(now), Ok(repos)) = (current_epoch_s(), store.list_repos()) {
         // Each child starts a little after the one before it, so the passes
         // do not all reach the host-wide gate at the same instant.
-        let stagger = if crate::app::store_gc_quiet::converge_enabled() {
-            crate::app::store_gc_quiet::STAGGER_SECS
-        } else {
-            0
-        };
+        let stagger = crate::app::store_gc_quiet::STAGGER_SECS;
         let mut delay = 0;
         // A repo whose source store is missing has nothing to maintain; it is
         // reported as "repo source missing", not as a failed upkeep run.

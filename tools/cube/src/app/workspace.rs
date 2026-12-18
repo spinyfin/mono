@@ -286,27 +286,6 @@ pub(super) fn run_workspace_with_process_table(
             // Kick a background pool-wide gc pass at most once per 24h.
             maybe_trigger_pool_gc(runner, process_table, &mut store, database_path, leased_at_epoch_s)?;
 
-            // Upkeep of a store that never goes quiet may ask new leases to
-            // stand off for a bounded moment. This waits for it and then
-            // carries on whether or not the hold has gone: the wait is a
-            // courtesy that gives the upkeep its window, never a refusal.
-            if crate::app::store_gc_quiet::lease_hold_enabled() {
-                let waited = crate::app::store_gc_quiet::wait_for_lease_hold(
-                    &crate::app::store_gc_quiet::lease_hold_path(&repo, database_path)?,
-                    crate::app::store_gc_quiet::LEASE_HOLD_WAIT,
-                );
-                match waited {
-                    Ok(waited) if !waited.is_zero() => audit!(
-                        database_path,
-                        "lease.store_gc_hold_wait",
-                        repo = repo,
-                        waited_ms = waited.as_millis() as u64,
-                    ),
-                    Ok(_) => {}
-                    Err(error) => eprintln!("cube: lease: not waiting for shared-store upkeep of {repo}: {error}"),
-                }
-            }
-
             let mut maintenance = Some(JjGate::shared_for_database_with_runner(database_path, runner)?);
             let _lock = RepoLock::acquire(&repo_lock_path(&repo, database_path)?)?;
             let mut candidates = discover_workspaces(&repo_record)?;

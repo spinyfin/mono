@@ -1,14 +1,15 @@
 //! What a pass does when it cannot have the store: a process table that does
-//! not answer, a gate another repo's pass is holding, and the bookkeeping
-//! that turns pass after busy pass into a held lease window.
-use std::time::{Duration, Instant};
+//! not answer, a gate another repo's pass is holding, hourly retry through the
+//! pool trigger, and staggering detached children across repos.
+use std::time::Duration;
 
 use super::store_gc_tests::{
     fresh_index_command, make_pool_gc_due, op_log, op_log_command, pr_ref_commands, ps_command, seed_store_files,
     source_of,
 };
 use super::support::{
-    ExpectedCommand, FakeRunner, audit_events, lease_runner_for, no_processes, seed_mono_repo, with_database_path,
+    ExpectedCommand, FakeRunner, audit_events, jj_workspace_list_command, lease_runner_for, no_processes,
+    seed_mono_repo, with_database_path,
 };
 use clap::Parser;
 
@@ -16,10 +17,9 @@ use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
 use crate::app::store_gc::{
     CONCURRENT_RETRY_SECS, Collection, DEFAULT_KEEP, START_DELAY_ENV, START_DELAY_MAX_SECS, StoreGcOutcome,
-    gc_repo_store, record_store_gc_outcome, start_delay, store_gc_attention, store_gc_busy_streak, store_gc_due,
-    wait_for_jj_quiescence,
+    gc_repo_store, start_delay, store_gc_attention, store_gc_due, wait_for_jj_quiescence,
 };
-use crate::app::store_gc_quiet::{ConvergeInTest, LeaseHold, STAGGER_SECS, lease_hold_path};
+use crate::app::store_gc_quiet::{PerStoreQuietInTest, STAGGER_SECS};
 use crate::cli::Cli;
 use crate::store::Store;
 
@@ -110,7 +110,7 @@ fn a_gate_held_past_the_wait_is_recorded_as_busy_and_retried_within_the_hour() {
     let mut op_log = op_log_command(&source, "");
     op_log.result = Err(CubeError::MaintenanceBusy);
     let runner = FakeRunner::new(vec![op_log]);
-    let _converging = ConvergeInTest::set(true);
+    let _per_store = PerStoreQuietInTest::set(true);
     let error = run_with_dependencies(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
@@ -124,7 +124,6 @@ fn a_gate_held_past_the_wait_is_recorded_as_busy_and_retried_within_the_hour() {
     let store = Store::open_at(&database_path).unwrap();
     let attention = store_gc_attention(&store, &["mono".to_owned()]);
     assert_eq!(attention[0].last_outcome, StoreGcOutcome::Skipped, "busy, not failed");
-    assert_eq!(store_gc_busy_streak(&store, "mono"), 1);
     let now = crate::app::util::current_epoch_s().unwrap();
     assert!(!store_gc_due(&store, "mono", now), "not at once");
     assert!(
@@ -150,9 +149,11 @@ fn a_gate_held_past_the_wait_is_recorded_as_busy_and_retried_within_the_hour() {
     store
         .set_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY, now - CONCURRENT_RETRY_SECS)
         .unwrap();
-    let workspace = tempdir.path().join("workspaces/mono-agent-001");
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace = workspace_root.join("mono-agent-001");
     std::fs::create_dir_all(workspace.join(".jj")).unwrap();
-    let lease_runner = lease_runner_for(&workspace, "abc1234");
+    let lease_runner =
+        lease_runner_for(&workspace, "abc1234").preceded_by(vec![jj_workspace_list_command(&workspace_root)]);
     let leased = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "retry"]),
         Some(&database_path),
@@ -187,22 +188,6 @@ fn a_gate_held_past_the_wait_is_recorded_as_busy_and_retried_within_the_hour() {
 }
 
 #[test]
-fn consecutive_busy_passes_are_counted_until_one_maintains_the_store() {
-    let (_tempdir, database_path) = with_database_path();
-    let store = Store::open_at(&database_path).unwrap();
-    assert_eq!(store_gc_busy_streak(&store, "mono"), 0);
-    record_store_gc_outcome(&store, "mono", StoreGcOutcome::Skipped).unwrap();
-    record_store_gc_outcome(&store, "mono", StoreGcOutcome::Concurrent).unwrap();
-    assert_eq!(store_gc_busy_streak(&store, "mono"), 2);
-    // A failure says nothing about how busy the store is.
-    record_store_gc_outcome(&store, "mono", StoreGcOutcome::Failed).unwrap();
-    assert_eq!(store_gc_busy_streak(&store, "mono"), 2);
-    assert_eq!(store_gc_busy_streak(&store, "other"), 0, "counted per repo");
-    record_store_gc_outcome(&store, "mono", StoreGcOutcome::Maintained).unwrap();
-    assert_eq!(store_gc_busy_streak(&store, "mono"), 0);
-}
-
-#[test]
 fn a_start_delay_is_read_from_the_child_environment_and_capped() {
     assert_eq!(start_delay(None), Duration::ZERO);
     assert_eq!(start_delay(Some("30")), Duration::from_secs(30));
@@ -216,9 +201,8 @@ fn a_start_delay_is_read_from_the_child_environment_and_capped() {
     );
 }
 
-/// The start delay each detached upkeep child is handed when one pool pass
-/// finds two repos due, in the order the children were requested.
-fn start_delays_for_two_due_repos(converge: bool) -> Vec<Option<String>> {
+#[test]
+fn upkeep_children_started_by_one_pool_pass_start_one_after_another() {
     let (tempdir, database_path) = with_database_path();
     let workspace_root = tempdir.path().join("workspaces");
     seed_mono_repo(&workspace_root, &database_path);
@@ -231,7 +215,6 @@ fn start_delays_for_two_due_repos(converge: bool) -> Vec<Option<String>> {
     store.upsert_repo(&second).unwrap();
     make_pool_gc_due(&database_path);
 
-    let _switch = ConvergeInTest::set(converge);
     let runner = FakeRunner::failing_every_command();
     crate::app::gc::maybe_trigger_pool_gc_with_spawner(
         &runner,
@@ -248,7 +231,7 @@ fn start_delays_for_two_due_repos(converge: bool) -> Vec<Option<String>> {
         ["mono", "second"],
         "one child per due repo"
     );
-    spawns
+    let delays: Vec<_> = spawns
         .iter()
         .map(|spawn| {
             spawn
@@ -257,52 +240,6 @@ fn start_delays_for_two_due_repos(converge: bool) -> Vec<Option<String>> {
                 .find(|(name, _)| name == START_DELAY_ENV)
                 .map(|(_, secs)| secs.clone())
         })
-        .collect()
-}
-
-#[test]
-fn upkeep_children_started_by_one_pool_pass_start_one_after_another() {
-    assert_eq!(
-        start_delays_for_two_due_repos(true),
-        [None, Some(STAGGER_SECS.to_string())]
-    );
-    // Switched off, they start together as they did before.
-    assert_eq!(start_delays_for_two_due_repos(false), [None, None]);
-}
-
-#[test]
-fn a_lease_waits_out_a_held_window_and_then_proceeds() {
-    let (tempdir, database_path) = with_database_path();
-    let workspace_root = tempdir.path().join("workspaces");
-    let ws_path = workspace_root.join("mono-agent-001");
-    std::fs::create_dir_all(ws_path.join(".jj")).expect("ws dir");
-    seed_mono_repo(&workspace_root, &database_path);
-
-    // Upkeep is holding new leases on this repo for a moment.
-    let hold_for = Duration::from_millis(600);
-    let hold = LeaseHold::acquire(&lease_hold_path("mono", Some(&database_path)).unwrap(), hold_for)
-        .unwrap()
-        .expect("nothing else holds leases");
-    let runner = lease_runner_for(&ws_path, "abc1234");
-    let started = Instant::now();
-    let leased = run_with_dependencies(
-        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "first"]),
-        Some(&database_path),
-        &runner,
-    )
-    .expect("a held window delays a lease, it never refuses one");
-    let waited = started.elapsed();
-    runner.assert_exhausted();
-    assert_eq!(leased.payload["workspace"]["workspace_id"], "mono-agent-001");
-    // The hold was never released by its owner: the lease waited until the
-    // hold's own bound ended it.
-    assert!(waited >= hold_for.mul_f32(0.5), "{waited:?}");
-    drop(hold);
-    let waits: Vec<_> = audit_events(&tempdir)
-        .into_iter()
-        .filter(|row| row["event"] == "lease.store_gc_hold_wait")
         .collect();
-    assert_eq!(waits.len(), 1, "{waits:?}");
-    assert_eq!(waits[0]["repo"], "mono");
-    assert!(waits[0]["waited_ms"].as_u64().unwrap() > 0, "{:?}", waits[0]);
+    assert_eq!(delays, [None, Some(STAGGER_SECS.to_string())]);
 }

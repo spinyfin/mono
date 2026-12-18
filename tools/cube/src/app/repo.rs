@@ -200,13 +200,7 @@ pub(super) fn run_repo_with_process_table(
                     "shared-store upkeep for `{repo}` is already running; one run per repo at a time"
                 ))
             })?;
-            let converge = crate::app::store_gc_quiet::converge_enabled().then(|| {
-                crate::app::store_gc::Converge::new(
-                    process_table,
-                    crate::app::store_gc_quiet::lease_hold_enabled(),
-                    crate::app::store_gc::store_gc_busy_streak(&store, &repo),
-                )
-            });
+            let processes = crate::app::store_gc_quiet::per_store_quiet_enabled().then_some(process_table);
             let result = crate::app::store_gc::gc_repo_store(
                 runner,
                 database_path,
@@ -214,7 +208,7 @@ pub(super) fn run_repo_with_process_table(
                 keep,
                 crate::app::store_gc::QUIESCENCE_WAIT,
                 dry_run,
-                converge,
+                processes,
             );
             if !dry_run {
                 // The detached daily child's stderr goes nowhere, so the
@@ -228,20 +222,18 @@ pub(super) fn run_repo_with_process_table(
                     Ok(_) => StoreGcOutcome::Maintained,
                     // Another repo's pass held the gate for longer than this
                     // one waits. The store was busy; nothing failed.
-                    Err(CubeError::MaintenanceBusy) if converge.is_some() => StoreGcOutcome::Skipped,
+                    Err(CubeError::MaintenanceBusy) => StoreGcOutcome::Skipped,
                     Err(_) => StoreGcOutcome::Failed,
                 };
                 if let Err(err) = record_store_gc_outcome(&store, &repo, outcome) {
                     eprintln!("cube: store gc: cannot record the outcome for {repo}: {err}");
                 }
-                // A store that was too busy is retried within the hour, not
-                // in a day. So is one a converging pass could only collect
-                // with the default expiry, which reclaims next to nothing.
-                // A failed pass keeps the stamp its spawn wrote.
+                // A store that was too busy (or whose collection had to fall
+                // back to jj's two-week default) is retried within the hour,
+                // not in a day. A failed pass keeps the stamp its spawn wrote.
                 let retry_soon = match &result {
                     Ok(report) => match report.collection {
-                        Collection::Concurrent => Some(true),
-                        Collection::Skipped | Collection::Deferred => Some(converge.is_some()),
+                        Collection::Concurrent | Collection::Skipped | Collection::Deferred => Some(true),
                         Collection::None | Collection::Immediate => Some(false),
                     },
                     Err(_) => (outcome == StoreGcOutcome::Skipped).then_some(true),

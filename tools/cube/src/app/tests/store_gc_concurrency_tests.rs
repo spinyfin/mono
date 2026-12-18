@@ -1,6 +1,6 @@
 //! Real shared-store commands and lease dispatch during a slow collection.
 use super::*;
-use crate::app::store_gc::{Collection, StoreGcOutcome, gc_repo_store, record_store_gc_outcome, store_gc_attention};
+use crate::app::store_gc::{Collection, gc_repo_store};
 use crate::app::tests::support::{no_processes, run_fixture_workspace};
 use crate::cli::Cli;
 use crate::command_runner::JjGate;
@@ -21,11 +21,8 @@ mod fixture;
 #[path = "store_gc_upgrade_tests.rs"]
 mod upgrade;
 
-#[path = "store_gc_converge_tests.rs"]
-mod converge;
-
-#[path = "store_gc_delayed_publication_tests.rs"]
-mod delayed_publication;
+#[path = "store_gc_native_tests.rs"]
+mod native;
 
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
@@ -38,8 +35,6 @@ struct Runner {
     cut: Option<String>,
     collector_active: Option<Arc<AtomicBool>>,
     collection_start: Option<Arc<Barrier>>,
-    #[builder(default)]
-    require_shared_rewrite: bool,
 }
 
 impl CommandRunner for Runner {
@@ -54,15 +49,6 @@ impl CommandRunner for Runner {
             return Ok(String::new());
         }
         let reported_program = invocation.program.clone();
-        if self.require_shared_rewrite
-            && invocation.program == "jj"
-            && invocation.args.iter().any(|arg| arg == "abandon")
-        {
-            // The scale fixture's expensive rewrite must admit leases while
-            // it prepares, independently of how quickly this host finishes.
-            let _reader = JjGate::shared(&JjGate::path(&self.data_dir), Duration::ZERO)
-                .expect("large operation rewrites must not exclude leases during preparation");
-        }
         let mut invocation = invocation.clone();
         if invocation.program == "jj" {
             if invocation.args.iter().any(|arg| arg == "gc")
@@ -465,7 +451,6 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     let (resume_tx, resume_rx) = mpsc::channel();
     let collection_start = Arc::new(Barrier::new(2));
     let mut gc_runner = runner(&f);
-    gc_runner.require_shared_rewrite = true;
     gc_runner.collector_active = Some(collector_active.clone());
     gc_runner.collection_start = Some(collection_start.clone());
     gc_runner.cut = Some(cut.clone());
@@ -473,8 +458,8 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     gc_runner.resume = Some(resume_rx);
     let gc_database = database.clone();
     let gc = std::thread::spawn(move || {
-        // The pass as production runs it: it looks for jj on this store
-        // only, and catches up with the leases that run meanwhile.
+        // The pass as production runs it: per-store quiet probe, native
+        // `op abandon`, then `util gc` under the shared gate.
         let processes = no_processes();
         gc_repo_store(
             &gc_runner,
@@ -483,7 +468,7 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
             crate::app::store_gc::DEFAULT_KEEP,
             Duration::from_millis(100),
             false,
-            Some(crate::app::store_gc::Converge::new(&processes, false, 0)),
+            Some(&processes),
         )
     });
     if let Err(error) = collect_rx.recv_timeout(Duration::from_secs(30 * 60)) {
@@ -573,10 +558,6 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
         report.before.operations, report.after.operations
     );
     assert_eq!(report.collection, Collection::Immediate);
-    assert!(
-        report.index_refreshed,
-        "the collection must run on an index rebuilt for the rewritten log"
-    );
     // Every lease above fetched during the collection. Git's maintenance after
     // a fetch packs loose refs, which would have cost the commits those leases
     // wrote their protection from `--expire now`; the pass turned it off.
@@ -609,36 +590,31 @@ fn real_leases_continue_during_collection_and_exclusivity_is_retryable() {
     std::thread::spawn(move || drop(f));
 }
 
-// A staged operation-log rewrite against a real store: live operations during
-// its preparation, an incomplete working-copy refresh, a dirty primary working
-// copy and a racing head. These run against whichever jj is under test; jj
-// 0.26 rewrites these small fixtures in place, so their staged-only assertions
-// apply from 0.27. The scale test above stages on every tested version.
+// Native `jj op abandon` + `jj util gc` against a real store: primary working
+// copy snapshotting, racing old-history heads, and benign safe progress during
+// primary refresh on jj newer than 0.26.
 
 type Hook<'a> = Box<dyn Fn(&Fixture, usize) -> Option<CubeError> + 'a>;
 
-/// Real jj, with a hook on the scratch abandon of a staged rewrite and on the
-/// working-copy refresh, and the operation ages replaced so that everything
-/// but the head is old enough to abandon.
-#[derive(bon::Builder)]
+/// Real jj, with optional hooks on primary working-copy refresh and `util gc`,
+/// and the operation ages replaced so that everything except the head (or up
+/// to an optional cut) is old enough to abandon.
 struct Hooked<'a> {
     f: &'a Fixture,
-    on_scratch_abandon: Hook<'a>,
-    after_scratch_abandon: Hook<'a>,
     on_refresh: Hook<'a>,
-    scratch_abandons: Cell<usize>,
+    on_gc: Hook<'a>,
     refreshes: Cell<usize>,
+    gcs: Cell<usize>,
 }
 
 impl<'a> Hooked<'a> {
     fn new(f: &'a Fixture) -> Self {
         Self {
             f,
-            on_scratch_abandon: Box::new(|_, _| None),
-            after_scratch_abandon: Box::new(|_, _| None),
             on_refresh: Box::new(|_, _| None),
-            scratch_abandons: Cell::new(0),
+            on_gc: Box::new(|_, _| None),
             refreshes: Cell::new(0),
+            gcs: Cell::new(0),
         }
     }
 }
@@ -658,25 +634,20 @@ impl CommandRunner for Hooked<'_> {
         }
         let invocation = &invocation;
         let has = |word: &str| invocation.args.iter().any(|arg| arg == word);
-        if has("abandon") && invocation.cwd.to_string_lossy().contains("cube-rewrite-") {
-            let n = self.scratch_abandons.replace(self.scratch_abandons.get() + 1);
-            if let Some(error) = (self.on_scratch_abandon)(self.f, n) {
-                return Err(error);
-            }
-        }
         if has("update-stale") {
             let n = self.refreshes.replace(self.refreshes.get() + 1);
             if let Some(error) = (self.on_refresh)(self.f, n) {
                 return Err(error);
             }
         }
-        let output = self.f.runner.run(invocation)?;
-        if has("abandon")
-            && invocation.cwd.to_string_lossy().contains("cube-rewrite-")
-            && let Some(error) = (self.after_scratch_abandon)(self.f, self.scratch_abandons.get() - 1)
-        {
-            return Err(error);
+        let is_gc = has("gc") && has("util");
+        if is_gc {
+            let n = self.gcs.replace(self.gcs.get() + 1);
+            if let Some(error) = (self.on_gc)(self.f, n) {
+                return Err(error);
+            }
         }
+        let output = self.f.runner.run(invocation)?;
         if has(crate::app::store_gc::OP_LOG_TEMPLATE) {
             return Ok(output
                 .lines()
@@ -687,14 +658,14 @@ impl CommandRunner for Hooked<'_> {
     }
 }
 
-fn staged_jj() -> bool {
+fn newer_jj() -> bool {
     let binary = std::fs::canonicalize(std::env::var("BOSS_JJ_BIN").unwrap()).unwrap();
     git_utils::jj_compat::detected_version(binary.as_os_str()).unwrap().0 > 26
 }
 
 /// A fixture with some history, and a database that declares the jj under
 /// test as the oldest client so it may collect.
-fn staged_fixture() -> (Fixture, std::path::PathBuf) {
+fn native_fixture() -> (Fixture, std::path::PathBuf) {
     let f = Fixture::new();
     for description in ["one", "two", "three"] {
         f.jj(&f.ws, &["describe", "-m", description]);
@@ -712,7 +683,7 @@ fn staged_fixture() -> (Fixture, std::path::PathBuf) {
     (f, database)
 }
 
-fn staged_record(f: &Fixture) -> RepoRecord {
+fn fixture_record(f: &Fixture) -> RepoRecord {
     RepoRecord {
         repo: "scratch".into(),
         origin: f.root.display().to_string(),
@@ -724,23 +695,24 @@ fn staged_record(f: &Fixture) -> RepoRecord {
     }
 }
 
-fn staged_collect(
+fn native_collect(
     f: &Fixture,
     database: &Path,
     runner: &dyn CommandRunner,
 ) -> Result<crate::app::store_gc::StoreGcReport> {
+    let processes = no_processes();
     gc_repo_store(
         runner,
         Some(database),
-        &staged_record(f),
+        &fixture_record(f),
         Duration::ZERO,
         Duration::from_millis(100),
         false,
-        None,
+        Some(&processes),
     )
 }
 
-fn staged_op_descriptions(f: &Fixture) -> String {
+fn op_descriptions(f: &Fixture) -> String {
     f.jj(
         &f.root,
         &[
@@ -754,7 +726,7 @@ fn staged_op_descriptions(f: &Fixture) -> String {
     )
 }
 
-fn staged_head_id(f: &Fixture) -> String {
+fn head_id(f: &Fixture) -> String {
     f.jj(
         &f.root,
         &[
@@ -770,138 +742,26 @@ fn staged_head_id(f: &Fixture) -> String {
     )
 }
 
-fn staged_markers(database: &Path) -> (bool, bool) {
-    let quarantine = JjGate::quarantine_path(&JjGate::path(database.parent().unwrap()));
-    (quarantine.exists(), quarantine.with_extension("refresh").exists())
-}
-
-#[test]
-fn an_operation_during_preparation_does_not_cost_the_pass() {
-    let (f, database) = staged_fixture();
-    let mut runner = Hooked::new(&f);
-    // A worker describes its commit while the rewrite is being prepared.
-    runner.on_scratch_abandon = Box::new(|f, n| {
-        if n == 0 {
-            f.jj(&f.ws, &["describe", "-m", "worker progress"]);
-        }
-        None
-    });
-    let report = staged_collect(&f, &database, &runner).unwrap();
-    if staged_jj() {
-        assert_eq!(runner.scratch_abandons.get(), 2, "prepared again from the new head");
-    }
-    assert!(
-        matches!(report.collection, Collection::Immediate | Collection::Deferred),
-        "{:?}",
-        report.collection
-    );
-    assert_eq!(crate::app::store_gc::count_op_heads(&f.root).unwrap(), 1);
-    assert_eq!(staged_markers(&database), (false, false));
-    assert!(!staged_op_descriptions(&f).contains("reconcile"));
-    // The store still hands out workspaces, and the worker's work survived.
-    f.jj(
-        &f.root,
-        &["workspace", "add", f._dir.path().join("second").to_str().unwrap()],
-    );
-    if staged_jj() {
-        // Other workspaces are left stale by the rewrite, as with any abandon.
-        f.jj(&f.ws, &["workspace", "update-stale"]);
-        assert!(
-            f.jj(&f.ws, &["log", "-r", "all()", "--no-graph", "-T", "description"])
-                .contains("worker progress")
-        );
-    }
-}
-
-#[test]
-fn a_store_that_is_busy_every_attempt_is_reported_not_silently_skipped() {
-    if !staged_jj() {
-        return;
-    }
-    let (f, database) = staged_fixture();
-    let mut runner = Hooked::new(&f);
-    runner.on_scratch_abandon = Box::new(|f, n| {
-        f.jj(&f.ws, &["describe", "-m", &format!("progress {n}")]);
-        None
-    });
-    let report = staged_collect(&f, &database, &runner).unwrap();
-    assert_eq!(report.collection, Collection::Concurrent);
-    assert_eq!(runner.scratch_abandons.get(), 4, "one preparation plus three more");
-    assert_eq!(staged_markers(&database), (false, false));
-
-    let store = Store::open_at(&database).unwrap();
-    let repos = vec!["scratch".to_owned()];
-    for pass in 1..=2 {
-        record_store_gc_outcome(&store, "scratch", StoreGcOutcome::Concurrent).unwrap();
-        let attention = store_gc_attention(&store, &repos);
-        assert_eq!(attention.len(), 1, "pass {pass}");
-        assert_eq!(attention[0].last_outcome, StoreGcOutcome::Concurrent);
-        assert_eq!(attention[0].consecutive_failures, pass);
-    }
-}
-
-#[test]
-fn an_incomplete_refresh_keeps_the_quarantine_until_recovery_finishes_it() {
-    if !staged_jj() {
-        return;
-    }
-    let (f, database) = staged_fixture();
-    let mut runner = Hooked::new(&f);
-    runner.on_refresh = Box::new(|_, n| (n == 0).then(|| CubeError::InvalidArgument("refresh interrupted".into())));
-    let error = staged_collect(&f, &database, &runner).unwrap_err();
-    assert!(error.to_string().contains("refresh interrupted"), "{error}");
-    // Published but not refreshed: readers stay out, and the owed refresh is on record.
-    assert_eq!(staged_markers(&database), (true, true));
-    assert_eq!(crate::app::store_gc::count_op_heads(&f.root).unwrap(), 1);
-
-    // The next reader (a lease adding a workspace) finishes the refresh first.
-    let gate = JjGate::shared_for_database_with_runner(Some(&database), &runner).unwrap();
-    assert_eq!(staged_markers(&database), (false, false));
-    f.jj(
-        &f.root,
-        &["workspace", "add", f._dir.path().join("second").to_str().unwrap()],
-    );
-    drop(gate);
-    assert_eq!(runner.refreshes.get(), 2);
-    assert!(!staged_op_descriptions(&f).contains("reconcile"));
-}
-
-#[test]
-fn a_recovery_whose_refresh_keeps_failing_leaves_the_store_closed() {
-    if !staged_jj() {
-        return;
-    }
-    let (f, database) = staged_fixture();
-    let mut runner = Hooked::new(&f);
-    runner.on_refresh = Box::new(|_, _| Some(CubeError::InvalidArgument("still failing".into())));
-    staged_collect(&f, &database, &runner).unwrap_err();
-    let error = JjGate::shared_for_database_with_runner(Some(&database), &runner)
-        .err()
-        .expect("recovery cannot admit readers");
-    assert!(matches!(error, CubeError::MaintenanceQuarantined(_)), "{error}");
-    assert_eq!(staged_markers(&database), (true, true));
+fn quarantine_marker_exists(database: &Path) -> bool {
+    JjGate::quarantine_path(&JjGate::path(database.parent().unwrap())).exists()
 }
 
 #[test]
 fn edits_in_the_primary_working_copy_are_snapshotted_not_merged_in_from_old_history() {
-    if !staged_jj() {
+    if !newer_jj() {
         return;
     }
-    let (f, database) = staged_fixture();
+    let (f, database) = native_fixture();
     // An unsnapshotted edit: refreshing without snapshotting first would
-    // snapshot it at the pre-rewrite operation and merge that history back.
+    // snapshot it at the pre-abandon operation and merge that history back.
     std::fs::write(f.root.join("dirty.txt"), "uncommitted\n").unwrap();
-    let report = staged_collect(&f, &database, &Hooked::new(&f)).unwrap();
+    let report = native_collect(&f, &database, &Hooked::new(&f)).unwrap();
     assert!(
         matches!(report.collection, Collection::Immediate | Collection::Deferred),
         "{:?}",
         report.collection
     );
-    assert!(
-        !staged_op_descriptions(&f).contains("reconcile"),
-        "{}",
-        staged_op_descriptions(&f)
-    );
+    assert!(!op_descriptions(&f).contains("reconcile"), "{}", op_descriptions(&f));
     assert_eq!(crate::app::store_gc::count_op_heads(&f.root).unwrap(), 1);
     assert_eq!(
         std::fs::read_to_string(f.root.join("dirty.txt")).unwrap(),
@@ -911,23 +771,23 @@ fn edits_in_the_primary_working_copy_are_snapshotted_not_merged_in_from_old_hist
 
 #[test]
 fn a_head_from_a_writer_on_the_old_history_is_refused_not_trusted() {
-    if !staged_jj() {
+    if !newer_jj() {
         return;
     }
-    let (f, database) = staged_fixture();
-    let original = staged_head_id(&f);
+    let (f, database) = native_fixture();
+    let original = head_id(&f);
     let mut runner = Hooked::new(&f);
-    // A command that loaded the old head before publication commits just
+    // A command that loaded the old head before the abandon commits just
     // before the refresh, which jj cannot be pinned against: it merges the
-    // two heads. The merged head is not trusted as the rewritten one.
+    // two heads. The merged head is not trusted as the post-abandon one.
     runner.on_refresh = Box::new(move |f, _| {
         std::fs::write(f.root.join(".jj/repo/op_heads/heads").join(original.trim()), b"").unwrap();
         None
     });
-    let error = staged_collect(&f, &database, &runner).unwrap_err();
+    let error = native_collect(&f, &database, &runner).unwrap_err();
     assert!(error.to_string().contains("does not descend safely"), "{error}");
     // Quarantine stays, so no reader loads the merged history.
-    assert_eq!(staged_markers(&database), (true, true));
+    assert!(quarantine_marker_exists(&database));
 }
 
 /// One more operation on top of the store's head, made the way a command
@@ -953,14 +813,14 @@ fn add_workspace(f: &Fixture, name: &str) {
 
 #[test]
 fn safe_progress_after_publication_is_verified_without_waiting_on_the_held_gate() {
-    if !staged_jj() {
+    if !newer_jj() {
         return;
     }
-    let (f, database) = staged_fixture();
+    let (f, database) = native_fixture();
     let mut runner = Hooked::new(&f);
-    // An engine fetch or a worker snapshot lands on the published rewrite
-    // while the refresh runs. The pass holds the gate exclusively, so the
-    // ancestry walk that accepts it must not take the gate again.
+    // An engine fetch or a worker snapshot lands on the post-abandon head
+    // while the primary refresh runs. The pass holds the gate exclusively, so
+    // the ancestry walk that accepts it must not take the gate again.
     runner.on_refresh = Box::new(|f, n| {
         if n == 0 {
             operation_outside_the_gate(f, "safe-progress");
@@ -968,78 +828,13 @@ fn safe_progress_after_publication_is_verified_without_waiting_on_the_held_gate(
         None
     });
     let started = Instant::now();
-    let report = staged_collect(&f, &database, &runner).unwrap();
+    let report = native_collect(&f, &database, &runner).unwrap();
     assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
     assert!(
         matches!(report.collection, Collection::Immediate | Collection::Deferred),
         "{:?}",
         report.collection
     );
-    assert_eq!(staged_markers(&database), (false, false));
+    assert!(!quarantine_marker_exists(&database));
     add_workspace(&f, "second");
-}
-
-#[test]
-fn safe_progress_found_by_recovery_is_verified_without_waiting_on_the_held_gate() {
-    if !staged_jj() {
-        return;
-    }
-    let (f, database) = staged_fixture();
-    let mut runner = Hooked::new(&f);
-    runner.on_refresh = Box::new(|f, n| {
-        (n == 0).then(|| {
-            operation_outside_the_gate(f, "safe-progress");
-            CubeError::InvalidArgument("refresh interrupted".into())
-        })
-    });
-    staged_collect(&f, &database, &runner).unwrap_err();
-    assert_eq!(staged_markers(&database), (true, true));
-
-    // The next lease recovers under the exclusive gate it just took.
-    let gate = JjGate::shared_for_database_with_runner(Some(&database), &runner).unwrap();
-    assert_eq!(staged_markers(&database), (false, false));
-    add_workspace(&f, "second");
-    drop(gate);
-}
-
-/// Leave the markers a pass writes before publishing, for an operation that
-/// never became a head.
-fn seed_unpublished_rewrite(f: &Fixture, database: &Path) -> String {
-    let original = staged_head_id(f).trim().to_owned();
-    let quarantine = JjGate::quarantine_path(&JjGate::path(database.parent().unwrap()));
-    std::fs::create_dir_all(quarantine.parent().unwrap()).unwrap();
-    std::fs::write(&quarantine, f.root.display().to_string()).unwrap();
-    std::fs::write(
-        quarantine.with_extension("refresh"),
-        format!("{original}\n{}", "ab".repeat(64)),
-    )
-    .unwrap();
-    original
-}
-
-#[test]
-fn a_refresh_record_for_an_unpublished_rewrite_does_not_close_the_store() {
-    if !staged_jj() {
-        return;
-    }
-    for progressed in [false, true] {
-        let (f, database) = staged_fixture();
-        let original = seed_unpublished_rewrite(&f, &database);
-        if progressed {
-            // A non-cube command advanced the head after the pass staged its rewrite.
-            operation_outside_the_gate(&f, "progress");
-            assert_ne!(staged_head_id(&f).trim(), original);
-        }
-        assert_eq!(staged_markers(&database), (true, true));
-        let runner = Hooked::new(&f);
-        let gate = JjGate::shared_for_database_with_runner(Some(&database), &runner).unwrap();
-        assert_eq!(staged_markers(&database), (false, false), "progressed={progressed}");
-        assert_eq!(
-            runner.refreshes.get(),
-            0,
-            "nothing was rewritten, so nothing is refreshed"
-        );
-        add_workspace(&f, "second");
-        drop(gate);
-    }
 }
