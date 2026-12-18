@@ -108,6 +108,9 @@ struct WorkCardSnapshotContext: Equatable {
     /// time-relative phrasing (dispatch retry / wait-since) before
     /// building so the snapshot itself stays pure / Equatable-stable.
     var liveStatus: String? = nil
+    /// Exact timestamp rendered inside `liveStatus` (and its hover label),
+    /// produced alongside `liveStatus` by `WorkCardLiveStatus.resolveDetail`.
+    var liveStatusTimestamp: WorkCardLiveStatus.ResolvedTimestamp? = nil
     var liveStatusActivity: WorkerActivity? = nil
     var liveStatusLastEventAt: String? = nil
     var blockedBy: String? = nil
@@ -206,7 +209,7 @@ struct WorkCardSnapshot: Equatable {
     var scheduledAt: Int64? = nil
     var scheduledAction: String = "resumes"
     var liveStatusTooltip: String? = nil
-    var liveStatusTimestamp: String? = nil
+    var liveStatusTimestamp: WorkCardLiveStatus.ResolvedTimestamp? = nil
     let liveStatusActivity: WorkerActivity?
     let liveStatusLastEventAt: String?
     let blockedBy: String?
@@ -376,8 +379,9 @@ struct WorkCardSnapshot: Equatable {
         // live worker state when the caller left them nil — matching the
         // non-pending path in `WorkBoardCardItem`.
         // Merge progress and ended requests live in the Merge status popover.
-        let liveStatus = (Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason)
-            ? nil : context.liveStatus) ?? reviewNextAction(task: task, context: context)
+        let contextLiveStatus = Self.isMergeHandoffWait(context.runtime?.dispatchWaitReason)
+            ? nil : context.liveStatus
+        let liveStatus = contextLiveStatus ?? reviewNextAction(task: task, context: context)
         let liveStatusActivity: WorkerActivity? = {
             if isDispatchPending { return nil }
             if let explicit = context.liveStatusActivity { return explicit }
@@ -537,9 +541,7 @@ struct WorkCardSnapshot: Equatable {
                 && !isAIReviewing
                 && (context.liveState?.recoveryStatus?.isEmpty ?? true)
                 ? context.runtime?.queuedDisplay?.tooltip : nil,
-            liveStatusTimestamp: context.liveState?.waitExpiresAt
-                ?? (context.runtime?.queuedDisplay == nil
-                    ? context.runtime?.dispatchNotBefore ?? context.runtime?.dispatchWaitSince : nil),
+            liveStatusTimestamp: contextLiveStatus != nil ? context.liveStatusTimestamp : nil,
             liveStatusActivity: liveStatusActivity,
             liveStatusLastEventAt: liveStatusLastEventAt,
             blockedBy: context.blockedBy,
@@ -633,6 +635,26 @@ struct WorkCardSnapshot: Equatable {
 // ===========================================================================
 
 enum WorkCardLiveStatus {
+    /// The exact engine timestamp rendered inside a live-status subtitle,
+    /// paired with a label for the hover tooltip (e.g. `"Waiting since"`,
+    /// `"Not before"`, `"Until"`).
+    struct ResolvedTimestamp: Equatable {
+        let label: String
+        let raw: String
+
+        var tooltipLine: String? {
+            guard let absolute = FriendlyDate.absolute(raw) else { return nil }
+            return "\(label): \(absolute)"
+        }
+    }
+
+    /// Resolved live-status subtitle paired with the exact timestamp (if any)
+    /// that the visible text actually renders.
+    struct Resolved: Equatable {
+        let text: String
+        let timestamp: ResolvedTimestamp?
+    }
+
     /// Free-text live-status subtitle for a Doing-lane card, or `nil`
     /// when the card should show no status line (other columns; mid
     /// conflict/CI remediation / AI-review; no live signal).
@@ -647,14 +669,36 @@ enum WorkCardLiveStatus {
         isNextUp: Bool = false,
         now: Date = Date()
     ) -> String? {
+        resolveDetail(
+            task: task,
+            column: column,
+            runtime: runtime,
+            liveState: liveState,
+            isNextUp: isNextUp,
+            now: now
+        )?.text
+    }
+
+    /// Resolves both the visible live-status subtitle and the exact engine
+    /// timestamp that subtitle renders (`nil` when the text carries no time).
+    static func resolveDetail(
+        task: WorkTask,
+        column: WorkBoardColumnKey,
+        runtime: WorkTaskRuntime?,
+        liveState: WorkerLiveState?,
+        isNextUp: Bool = false,
+        now: Date = Date()
+    ) -> Resolved? {
         if !["running", "claimed", "waiting_human"].contains(runtime?.executionStatus ?? ""),
-           let caption = declaredIncompleteCaption(task: task) { return caption }
+           let caption = declaredIncompleteCaption(task: task) {
+            return Resolved(text: caption, timestamp: nil)
+        }
         guard column == .doing || (column == .review && isQueued(task: task, runtime: runtime)) else { return nil }
 
         // Human-driven rows occupy Doing without a worker — never paint
         // them as "Waiting for a slot" / stalled agent work.
         if task.humanDriven && task.status == "active" {
-            return "Human-driven — waiting on you"
+            return Resolved(text: "Human-driven — waiting on you", timestamp: nil)
         }
 
         let isResolvingConflicts = task.status == "blocked"
@@ -664,40 +708,48 @@ enum WorkCardLiveStatus {
         let isAIReviewing = task.aiReviewing && task.status == "active"
 
         if runtime?.executionStatus == "claimed" {
-            return queuedLabel(runtime: runtime, now: now)
+            return queuedResult(runtime: runtime, now: now)
         }
         // Transient-recovery banner wins outright — a worker being
         // auto-resumed after a Claude API error looks idle to every
         // other signal, so without this the card would silently show
         // stale/no text instead of "recovering from API error …".
         if let recovering = liveState?.recoveryStatus, !recovering.isEmpty {
-            return recovering
+            return Resolved(text: recovering, timestamp: nil)
         }
         if !isAIReviewing && isQueued(task: task, runtime: runtime) {
             return isNextUp
-                ? nextUpLabel(runtime: runtime, now: now)
-                : queuedLabel(runtime: runtime, now: now,
-                              lead: task.status != "todo" && !isPendingExecution(runtime) ? "Waiting" : "Queued")
+                ? nextUpResult(runtime: runtime, now: now)
+                : queuedResult(runtime: runtime, now: now,
+                               lead: task.status != "todo" && !isPendingExecution(runtime) ? "Waiting" : "Queued")
         }
         // A declared job wait names what the worker is waiting on, so it
         // is shown even for conflict / CI-remediation runs. An expired wait
         // is stalled, not ordinary waiting.
         if let liveState, liveState.activity == .waitOverdue {
-            return AgentActivityState.overdueCaption(liveState)
+            return Resolved(text: AgentActivityState.overdueCaption(liveState), timestamp: nil)
         }
         if let liveState, liveState.isWaitingOnJob {
-            return AgentActivityState.waitCaption(liveState)
+            let timestamp: ResolvedTimestamp? = {
+                guard let expiry = liveState.waitExpiresAt, !expiry.isEmpty else { return nil }
+                return ResolvedTimestamp(label: "Until", raw: expiry)
+            }()
+            return Resolved(text: AgentActivityState.waitCaption(liveState), timestamp: timestamp)
         }
-        if liveState?.hungSince != nil { return "Hung — inspect or restart worker" }
+        if liveState?.hungSince != nil {
+            return Resolved(text: "Hung — inspect or restart worker", timestamp: nil)
+        }
         if isResolvingConflicts { return nil }
         if isRemediatingCI { return nil }
         // A card held for AI review has no worker of its own to describe (a
         // revision's reviewers are bound to the PR's chain root), so say what
         // the engine reports it is waiting on rather than leaving a bare dot.
         if isAIReviewing {
-            return liveState == nil ? AgentActivityState.aiReviewCaption(stage: task.aiReviewStage) : nil
+            return liveState == nil
+                ? Resolved(text: AgentActivityState.aiReviewCaption(stage: task.aiReviewStage), timestamp: nil)
+                : nil
         }
-        return liveState?.liveStatus
+        return liveState?.liveStatus.map { Resolved(text: $0, timestamp: nil) }
     }
 
 }

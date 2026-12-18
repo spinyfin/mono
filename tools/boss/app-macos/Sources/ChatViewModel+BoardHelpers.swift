@@ -545,7 +545,7 @@ extension ChatViewModel {
         UIUpdateCounters.shared.recordCardSnapshotBuild()
         let statusInputs = workCardStatusInputs(for: task, column: column)
         let runtime = statusInputs.runtime
-        let liveStatus = WorkCardLiveStatus.resolve(
+        let liveStatus = WorkCardLiveStatus.resolveDetail(
             task: task,
             column: column,
             runtime: runtime,
@@ -619,7 +619,8 @@ extension ChatViewModel {
                 dispatchFailures: WorkCardLiveStatus.isQueued(task: task, runtime: runtime)
                     && WorkCardLiveStatus.isPendingExecution(runtime)
                     ? (runtime?.dispatchFailures ?? []) : [],
-                liveStatus: liveStatus,
+                liveStatus: liveStatus?.text,
+                liveStatusTimestamp: liveStatus?.timestamp,
                 blockedBy: blockedBy,
                 isAutoBlocked: isAutoBlocked,
                 gatingPrereqs: cachedGating,

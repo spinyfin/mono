@@ -174,6 +174,18 @@ struct WorkCardStatus: Equatable, Identifiable {
         return [FriendlyDate.scheduledAction(reason: retryReason, epochSeconds: retryAt, action: "retries", now: now),
                 retrySupplement].compactMap { $0 }.joined(separator: "\n")
     }
+
+    /// Composed hover text for `detail`: keeps the full detail, with engine
+    /// instants localized, then appends their exact local times and any labeled
+    /// absolute timestamp on their own lines rather than replacing it.
+    var detailHelpText: String {
+        let prose = FriendlyDateProse.engine(detailCaption())
+        let retry = FriendlyDate.absolute(epochSeconds: retryAt).map { "Retries: \($0)" }
+        return [prose.text, prose.help, retry, timestampTooltip]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
     var shaComparison: WorkMergeIntent.ShaComparison? = nil
     var findingSummary: String? = nil
     var findingDetails: [String] = []
@@ -1041,7 +1053,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         ].compactMap { $0 }.filter { !$0.isEmpty })
         if let enqueuedAt = queue?.enqueuedAt {
             detailLines.append(Self.formatPopoverTimestamp(enqueuedAt, prefix: "Queued"))
-            result.timestampTooltip = FriendlyDate.absolute(enqueuedAt)
+            result.timestampTooltip = FriendlyDate.absolute(enqueuedAt).map { "Queued: \($0)" }
         }
         if blocking?.kind == MergeBlockingKind.queueRejectedCi {
             let parsed = parseCheckDetail(task.ciRequiredDetail)
