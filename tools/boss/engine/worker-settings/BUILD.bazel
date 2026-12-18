@@ -15,7 +15,6 @@ DEPS = [
     "//tools/boss/engine/storage-values",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/worker-bin",
-    "//tools/boss/engine/execution-contracts",
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/pr-review",
     "//tools/boss/engine/ssh-transport",
