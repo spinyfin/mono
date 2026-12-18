@@ -27,6 +27,11 @@ WorkingDirectory=/home/bduff/nativelink-macos-hub
 # running but not scheduling (nativelink-macos-hub-health.timer reports that).
 Restart=always
 RestartSec=5
+# A ready hub stops in about 2 s, but a hub that is still starting (its start-up
+# grows with the store, 60+ s as of 2026-12-18) does not exit on SIGTERM and used
+# to hold every stop for the default 90 s until the SIGKILL. hub_install.py
+# escalates to SIGKILL itself after 20 s; this bounds a manual stop or restart.
+TimeoutStopSec=30s
 LimitNOFILE=65536
 # One JSON event per line in the journal; hub-health.sh reads it.
 Environment=NL_LOG=json

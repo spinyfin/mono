@@ -52,6 +52,25 @@ _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
 # Keys intentionally superseded by rendered hub.env that may be dropped on upgrade.
 _RETIRED_HUB_ENV_KEYS = frozenset(("NL_HUB_CAS_MAX_BYTES",))
 
+# How long to wait for a started hub to answer /status with HTTP 200 (deploy and the
+# automatic/explicit rollback restart alike). The hub spends its start-up between
+# `set_open_file_limit` and `Ready` and that time grows with the store. Measured
+# start->Ready from the hub journal on headcrash: 4 s on 2026-12-11, 7 s on
+# 2026-12-14, 40 s on 2026-12-16, then 66 s (38198-928c5d1c60) and 62 s (the
+# restored 37762) on 2026-12-18. A fixed 60 s ceiling sat below that peak, failed a
+# healthy rollout, and the rollback hit the same wait. 900 s is ~13.6x the peak and
+# leaves room for further growth; the wait still ends immediately if the process
+# exits or is replaced, so only a hub that stays alive but never listens waits it out.
+HUB_STATUS_TIMEOUT_SECONDS = 900.0
+# How often the wait reports that the hub is still starting.
+HUB_STARTUP_PROGRESS_SECONDS = 30.0
+# A hub that is stopped while still starting does not exit on SIGTERM (observed:
+# 90 s, until systemd's SIGKILL), while a ready hub stops in about 2 s. Wait this
+# long after SIGTERM, then SIGKILL the unit instead of waiting out the unit's
+# TimeoutStopSec.
+HUB_STOP_GRACE_SECONDS = 20.0
+HUB_KILL_WAIT_SECONDS = 30.0
+
 INTERRUPTION_NOTICE = (
     "NOTICE: Restarting the NativeLink hub interrupts in-flight remote actions "
     "(workers abort active actions and reconnect within ~30s)."
@@ -345,7 +364,19 @@ def _parse_build_number(version):
 class SystemdHubRuntime:
     """Production runtime for headcrash's system hub unit and user exporter unit."""
 
-    def __init__(self, hub_cfg, grafana_health_url="http://127.0.0.1:3000/api/health"):
+    def __init__(
+        self,
+        hub_cfg,
+        grafana_health_url="http://127.0.0.1:3000/api/health",
+        stop_grace_seconds=HUB_STOP_GRACE_SECONDS,
+        kill_wait_seconds=HUB_KILL_WAIT_SECONDS,
+        sleep_fn=time.sleep,
+        monotonic_fn=time.monotonic,
+    ):
+        self.stop_grace_seconds = float(stop_grace_seconds)
+        self.kill_wait_seconds = float(kill_wait_seconds)
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
         self.service = hub_cfg["service"]
         self.exporter_service = hub_cfg["exporter_service"]
         watch = (hub_cfg.get("health_env") or {}).get("NL_HEALTH_KERNEL_JOURNAL_WATCH", "1")
@@ -421,10 +452,38 @@ class SystemdHubRuntime:
                 env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
         return env
 
+    def active_state(self):
+        proc = subprocess.run(
+            ["systemctl", "show", self.service, "-p", "ActiveState", "--value"],
+            capture_output=True, text=True,
+        )
+        return proc.stdout.strip()
+
+    def _wait_stopped(self, seconds):
+        deadline = self._monotonic() + seconds
+        while True:
+            if self.active_state() in ("inactive", "failed"):
+                return True
+            if self._monotonic() >= deadline:
+                return False
+            self._sleep(0.5)
+
     def stop(self):
-        run("sudo", "-n", "systemctl", "stop", self.service)
-        if self.is_active():
-            raise RuntimeError(f"{self.service} is still active after stop")
+        # --no-block returns once the stop job is queued, so how long the hub gets
+        # to exit is decided here rather than by the unit's TimeoutStopSec.
+        run("sudo", "-n", "systemctl", "stop", "--no-block", self.service)
+        if self._wait_stopped(self.stop_grace_seconds):
+            return
+        print(
+            f"{self.service} is still {self.active_state() or 'running'} "
+            f"{self.stop_grace_seconds:.0f}s after SIGTERM (a hub that is still starting "
+            "does not exit on it); sending SIGKILL",
+            file=sys.stderr,
+            flush=True,
+        )
+        run("sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", "--kill-whom=all", self.service)
+        if not self._wait_stopped(self.kill_wait_seconds):
+            raise RuntimeError(f"{self.service} is still active after stop and SIGKILL")
 
     def start(self):
         run("sudo", "-n", "systemctl", "start", self.service)
@@ -729,7 +788,8 @@ class HubInstallation:
         allow_zero_workers=False,
         run_probe=True,
         poll_interval_seconds=5.0,
-        status_timeout_seconds=60.0,
+        status_timeout_seconds=HUB_STATUS_TIMEOUT_SECONDS,
+        recover_status_timeout_seconds=None,
         workers_timeout_seconds=120.0,
         status_get_fn=_http_get_status,
         statvfs_fn=os.statvfs,
@@ -761,6 +821,12 @@ class HubInstallation:
         self.run_probe_enabled = run_probe
         self.poll_interval_seconds = float(poll_interval_seconds)
         self.status_timeout_seconds = float(status_timeout_seconds)
+        # The rollback restarts the previous hub, which has the same start-up time.
+        self.recover_status_timeout_seconds = (
+            self.status_timeout_seconds
+            if recover_status_timeout_seconds is None
+            else float(recover_status_timeout_seconds)
+        )
         self.workers_timeout_seconds = float(workers_timeout_seconds)
         self._status_get = status_get_fn
         self._statvfs = statvfs_fn
@@ -1017,9 +1083,13 @@ class HubInstallation:
             )
         return pre_hosts
 
-    def _verify_hub_up_and_workers(self, expected_hosts, expected_pid):
+    def _verify_hub_up_and_workers(self, expected_hosts, expected_pid, status_timeout_seconds=None):
         status_url = f"{self.admin_url}/status"
-        deadline = self._monotonic() + self.status_timeout_seconds
+        if status_timeout_seconds is None:
+            status_timeout_seconds = self.status_timeout_seconds
+        started = self._monotonic()
+        deadline = started + status_timeout_seconds
+        next_progress = started + HUB_STARTUP_PROGRESS_SECONDS
         last_code = 0
         last_body = ""
         while True:
@@ -1030,13 +1100,26 @@ class HubInstallation:
                 )
             code, body = self._status_get(status_url, timeout=10)
             last_code, last_body = code, body
+            now = self._monotonic()
             if code == 200:
+                print(
+                    f"Hub /status returned 200 after {now - started:.0f}s of waiting "
+                    f"(ceiling {status_timeout_seconds:.0f}s)",
+                    flush=True,
+                )
                 break
-            if self._monotonic() >= deadline:
+            if now >= deadline:
                 raise RuntimeError(
-                    f"Hub /status did not return HTTP 200 within {self.status_timeout_seconds}s "
+                    f"Hub /status did not return HTTP 200 within {status_timeout_seconds}s "
                     f"(last HTTP {last_code}: {last_body[:200]})"
                 )
+            if now >= next_progress:
+                print(
+                    f"Hub pid={expected_pid} still starting after {now - started:.0f}s "
+                    f"(last HTTP {last_code}); waiting up to {status_timeout_seconds:.0f}s",
+                    flush=True,
+                )
+                next_progress = now + HUB_STARTUP_PROGRESS_SECONDS
             self._sleep(min(2.0, self.poll_interval_seconds))
 
         if not expected_hosts and self.allow_zero_workers:
@@ -1213,7 +1296,48 @@ class HubInstallation:
         pid = self.runtime.start()
         self.runtime.restart_exporter()
         hosts_to_check = set(expected_hosts) if expected_hosts is not None else set()
-        self._verify_hub_up_and_workers(hosts_to_check, pid)
+        self._verify_hub_up_and_workers(
+            hosts_to_check, pid, status_timeout_seconds=self.recover_status_timeout_seconds
+        )
+
+    def _hub_already_on_snapshot(self, record):
+        """True when the healthy running hub is exactly the installation in `record`.
+
+        Used to settle a leftover pending fence without another restart: an earlier
+        rollback already put the snapshot files back and the hub is serving them.
+        """
+        directory = self.check_snapshot(record)
+        for name in HUB_MANAGED_FILES:
+            installed = self.root / name
+            if (
+                not installed.is_file()
+                or installed.is_symlink()
+                or digest(installed) != record["files"][name]
+            ):
+                return False
+        if not self.runtime.is_active():
+            return False
+        if self.runtime.running_binary_digest() != record["files"]["nativelink"]:
+            return False
+        running_env = self.runtime.running_env()
+        if running_env is None:
+            return False
+        live_nl_env = {
+            k: v for k, v in running_env.items()
+            if k.startswith("NL_") and k not in _UNIT_OWNED_NL_ENV_VARS
+        }
+        if live_nl_env != parse_hub_env((directory / "hub.env").read_text()):
+            return False
+        try:
+            # One /status probe, no start-up wait: a hub that is not answering is not
+            # adopted, and the caller restarts it (rollback) or refuses (settle).
+            self._verify_hub_up_and_workers(
+                set(), self.runtime.main_pid(), status_timeout_seconds=0.0
+            )
+        except RuntimeError as error:
+            print(f"Running hub is not healthy yet: {error}", file=sys.stderr, flush=True)
+            return False
+        return True
 
     def deploy(self):
         manifest, cand_ver, retirements, expected_hosts = self.preflight()
@@ -1354,13 +1478,50 @@ class HubInstallation:
         if not record:
             raise RuntimeError("No previous hub installation recorded")
         self.check_snapshot(record)
-        expected_hosts = set()
-        if not self.allow_zero_workers:
-            try:
-                expected_hosts = self._connected_host_names()
-            except (RuntimeError, OSError):
-                expected_hosts = set()
-        self.recover(record, expected_hosts=expected_hosts)
+        if was_pending and self._hub_already_on_snapshot(record):
+            print(
+                "Hub is already running the recorded pre-deploy installation and is healthy; "
+                "clearing the pending transaction without restarting it.",
+                flush=True,
+            )
+        else:
+            expected_hosts = set()
+            if not self.allow_zero_workers:
+                try:
+                    expected_hosts = self._connected_host_names()
+                except (RuntimeError, OSError):
+                    expected_hosts = set()
+            self.recover(record, expected_hosts=expected_hosts)
+        self._finish_rollback_state(record, was_pending)
+
+    def settle_pending(self):
+        """Clear a leftover pending fence without restarting the hub, or refuse.
+
+        A deploy whose automatic rollback could not be confirmed leaves the fence
+        behind even though the rollback may have restored a healthy hub. When the
+        running hub is exactly the recorded pre-deploy installation, the fence is
+        stale and an approved deploy can proceed in the same window. Anything else
+        needs rollback-hub (which restarts the hub).
+        """
+        verify(self.release)
+        record = self.state.get("pending")
+        if not record:
+            raise RuntimeError("No pending hub transaction recorded; nothing to settle")
+        self.check_snapshot(record)
+        if not self._hub_already_on_snapshot(record):
+            raise RuntimeError(
+                "Interrupted hub transaction: the running hub is not a healthy copy of the "
+                "recorded pre-deploy installation, so it cannot be settled without a restart; "
+                "run rollback-hub before deploying"
+            )
+        self._finish_rollback_state(record, was_pending=True)
+        print(
+            "Settled the interrupted hub transaction without restarting the hub "
+            f"(running installation matches snapshot {record['directory']}).",
+            flush=True,
+        )
+
+    def _finish_rollback_state(self, record, was_pending):
         self.state.pop("pending", None)
         pending_release = self.state.pop("pending_release", None)
         self.state.pop("tx_id", None)
@@ -1457,7 +1618,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("preflight", "deploy", "rollback", "recover_pending", "sync-alerts"),
+        choices=("preflight", "deploy", "rollback", "recover_pending", "settle_pending", "sync-alerts"),
     )
     parser.add_argument("release", type=Path)
     parser.add_argument("--pending-release", type=Path, default=None)
