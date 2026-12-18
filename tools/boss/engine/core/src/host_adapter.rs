@@ -521,6 +521,14 @@ impl SshHostAdapter {
         self
     }
 
+    /// Prepare a launch under this adapter's live kill switches.
+    fn prepare_launch(&self, input: crate::hub_spawn::RemoteLaunchInput<'_>) -> Result<crate::hub_spawn::RemoteLaunch> {
+        crate::hub_spawn::prepare_remote_launch(crate::hub_spawn::RemoteLaunchInput {
+            kill_switches: Some(&self.feature_flags),
+            ..input
+        })
+    }
+
     /// Supply the `BOSS.md` source used when composing remote worker prompts.
     pub fn with_repo_guidance(
         mut self,
@@ -1168,8 +1176,8 @@ impl HostAdapter for SshHostAdapter {
             settings_json,
             structured_output_kind,
             pr_url_output,
-            launch_options: _,
-        } = crate::hub_spawn::prepare_remote_launch(
+            launch_options,
+        } = self.prepare_launch(
             crate::hub_spawn::RemoteLaunchInput::builder()
                 .db(&self.work_db)
                 .execution(execution)
@@ -1202,14 +1210,17 @@ impl HostAdapter for SshHostAdapter {
         // exec limits. The brief is read by the terminal launcher, never argv.
         let worker_kind = &settings_input.worker_kind;
         let driver_binary = driver.descriptor().binary.to_owned();
-        let driver_spawn_plan = driver.spawn_invocation(crate::driver::SpawnRequest {
-            model: &spawn_config.model,
-            effort: spawn_config.effort_value,
-            settings_path: Some(std::path::Path::new(&remote_settings_path)),
-            non_opus_auto_mode: self.non_opus_auto_mode,
-            permission_mode_override: worker_kind.forced_permission_mode(),
-            run_id: Some(&run_id),
-        });
+        let driver_spawn_plan = driver.spawn_invocation_with_options(
+            crate::driver::SpawnRequest {
+                model: &spawn_config.model,
+                effort: spawn_config.effort_value,
+                settings_path: Some(std::path::Path::new(&remote_settings_path)),
+                non_opus_auto_mode: self.non_opus_auto_mode,
+                permission_mode_override: worker_kind.forced_permission_mode(),
+                run_id: Some(&run_id),
+            },
+            &launch_options,
+        );
         let engine_socket = self.events_socket_path.display().to_string();
         boss_execution_runner::remote_launch_options(&mut applications);
         let experiment_directives = boss_execution_runner::launch_experiment_directives(driver.as_ref(), &applications);
@@ -2616,6 +2627,50 @@ mod tests {
 
         // Second tuple element is the `(remote: <host_id>)` cwd label.
         assert_eq!(cwd, "(remote: zakalwe)");
+    }
+
+    #[test]
+    fn ssh_preparation_honours_the_claude_noninteractive_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            dir.path().join("flags.toml"),
+        ));
+        let adapter = ssh_adapter("spoke", "spoke.example").with_feature_flags(flags.clone());
+        let db = &adapter.work_db;
+        let product = crate::test_support::create_test_product(db);
+        let chore = crate::test_support::create_test_chore(db, &product.id, "Widget import");
+        let execution = crate::test_support::create_ready_chore_execution(db, &chore.id);
+        let item = WorkItem::Chore(chore);
+        for enabled in [true, false, true] {
+            flags
+                .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
+                .unwrap();
+            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, Some(true), None, true);
+            assert!(opts.feature_flags.is_none());
+            let launch = adapter
+                .prepare_launch(
+                    crate::hub_spawn::RemoteLaunchInput::builder()
+                        .db(db)
+                        .execution(&execution)
+                        .item(&item)
+                        .driver_slug("claude")
+                        .lease_id("lease")
+                        .host("spoke")
+                        .workspace_path(Path::new("/remote/ws"))
+                        .events_socket_path(Path::new("/remote/events.sock"))
+                        .boss_event_path(Path::new(REMOTE_BOSS_EVENT_BIN))
+                        .opts(opts)
+                        .prompt_text("prompt")
+                        .build(),
+                )
+                .unwrap();
+            assert_eq!(launch.launch_options.disable_claude_noninteractive, !enabled);
+            let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
+            assert_eq!(
+                settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
+                enabled.then_some(false)
+            );
+        }
     }
 
     #[test]

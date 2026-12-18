@@ -117,12 +117,14 @@ fn golden_spawn_line_opus_with_settings() {
     });
     assert_eq!(
         plan.env,
-        vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())],
+        std::iter::once(EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()))
+            .chain(crate::driver::claude::noninteractive::spawn_env())
+            .collect::<Vec<_>>(),
         "Claude spawn must unset ANTHROPIC_API_KEY",
     );
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
         "Opus + settings spawn line must pass --autocompact 200k by default",
     );
 }
@@ -139,7 +141,7 @@ fn golden_spawn_line_sonnet_skip_permissions() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion --dangerously-skip-permissions --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort low --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --dangerously-skip-permissions --autocompact 200k\n",
     );
 }
 
@@ -155,7 +157,7 @@ fn golden_spawn_line_sonnet_corp_auto_mode() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort high --disallowedTools=AskUserQuestion --permission-mode auto --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --effort high --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --autocompact 200k\n",
     );
 }
 
@@ -171,7 +173,7 @@ fn golden_spawn_line_dont_ask_override() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model sonnet --disallowedTools=AskUserQuestion --permission-mode dontAsk --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model sonnet --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode dontAsk --autocompact 200k\n",
     );
 }
 
@@ -208,7 +210,7 @@ fn golden_spawn_line_opus_includes_autocompact_with_no_flag() {
     });
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --autocompact 200k\n",
         "Claude spawn line must pass --autocompact 200k with no experiment flag",
     );
 }
@@ -232,12 +234,14 @@ fn golden_spawn_line_opus_with_lean_environment() {
     );
     assert_eq!(
         plan.env,
-        vec![EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned())],
+        std::iter::once(EnvDirective::Unset("ANTHROPIC_API_KEY".to_owned()))
+            .chain(crate::driver::claude::noninteractive::spawn_env())
+            .collect::<Vec<_>>(),
         "lean Claude spawn must still unset ANTHROPIC_API_KEY",
     );
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
         "treated lean Claude spawn line must pin the exact lean flags, preserve --settings, and auto-compact",
     );
     assert!(!plan.command.contains("--bare"));
@@ -263,7 +267,7 @@ fn golden_spawn_line_opus_with_lean_environment_and_autocompact() {
     );
     assert_eq!(
         plan.command,
-        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
+        "python3 -I .claude/initial-prompt.py claude --model opus --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings --permission-mode auto --settings '/tmp/boss-worker-settings/mono-agent-007.json' --disable-slash-commands --strict-mcp-config --setting-sources project,local --autocompact 200k\n",
         "lean_environment must compose with permanent auto-compact on the treated launch line",
     );
 }

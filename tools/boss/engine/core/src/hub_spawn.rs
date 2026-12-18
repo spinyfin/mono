@@ -72,10 +72,11 @@ pub struct ComposeRemoteSpawn<'a> {
     /// Registry used to resolve the composed driver for remote eligibility
     /// and agent-rules. `None` uses [`crate::driver::DriverRegistry::default`].
     pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
-    /// Feature-flags store used only to snapshot the spoke replica payload
-    /// (`BOSS_FEATURE_FLAGS_TOML` / `BOSS_FEATURE_FLAGS_GENERATION`). Kept
-    /// separate from [`WorkerSpawnOpts::feature_flags`] so spoke spawns never
-    /// enrol in experiments.
+    /// The hub's feature-flags store: snapshotted into the spoke replica
+    /// payload (`BOSS_FEATURE_FLAGS_TOML` / `BOSS_FEATURE_FLAGS_GENERATION`)
+    /// and read for the launch kill switch. Kept separate from
+    /// [`WorkerSpawnOpts::feature_flags`] so spoke spawns never enrol in
+    /// experiments.
     pub replica_feature_flags: Option<&'a crate::feature_flags::FeatureFlagsStore>,
 }
 
@@ -207,17 +208,21 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
             .prompt_text(composed.prompt_text)
             .maybe_embedded_output_path(composed.embedded_output_path.as_deref())
             .maybe_driver_registry(driver_registry)
+            .maybe_kill_switches(replica_feature_flags)
             .build(),
     )?;
 
-    let plan = driver.spawn_invocation(crate::driver::SpawnRequest {
-        model: &composed.spawn_config.model,
-        effort: composed.spawn_config.effort_value,
-        settings_path: None,
-        non_opus_auto_mode: false,
-        permission_mode_override: settings_input.worker_kind.forced_permission_mode(),
-        run_id: Some(&execution.id),
-    });
+    let plan = driver.spawn_invocation_with_options(
+        crate::driver::SpawnRequest {
+            model: &composed.spawn_config.model,
+            effort: composed.spawn_config.effort_value,
+            settings_path: None,
+            non_opus_auto_mode: false,
+            permission_mode_override: settings_input.worker_kind.forced_permission_mode(),
+            run_id: Some(&execution.id),
+        },
+        &launch_options,
+    );
     let mut env = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for directive in &plan.env {
@@ -282,6 +287,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         model: composed.spawn_config.model.clone(),
         prompt_utf8: prompt_text.into_bytes(),
         settings_json: settings_json.into_bytes(),
+        disable_claude_noninteractive: launch_options.disable_claude_noninteractive,
         env,
         effort: composed.spawn_config.effort_value.map(str::to_owned),
         structured_output_kind,
@@ -370,6 +376,10 @@ pub(crate) struct RemoteLaunchInput<'a> {
     /// Registry used to resolve `driver_slug`. `None` uses
     /// [`crate::driver::DriverRegistry::default`].
     pub driver_registry: Option<&'a crate::driver::DriverRegistry>,
+    /// The hub's feature-flags store, read for launch kill switches. Separate
+    /// from [`WorkerSpawnOpts::feature_flags`], which also enables experiment
+    /// arm resolution and so stays unset on remote spawns.
+    pub kill_switches: Option<&'a crate::feature_flags::FeatureFlagsStore>,
 }
 
 /// Shared prompt relocation, remote eligibility and driver settings policy.
@@ -388,6 +398,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         prompt_text,
         embedded_output_path,
         driver_registry,
+        kill_switches,
     } = input;
     let mut prompt_text = prompt_text;
     if let Some(local_path) = embedded_output_path {
@@ -444,6 +455,8 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
     let remote_launch_options = crate::driver::LaunchOptions {
+        disable_claude_noninteractive: kill_switches
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG)),
         disable_ci_polling_guard: opts
             .feature_flags
             .as_deref()
@@ -514,6 +527,49 @@ mod tests {
             .review_signal_checks(|_| &[])
             .maybe_bazel_workspace(bazel_workspace)
             .build()
+    }
+
+    #[tokio::test]
+    async fn remote_claude_kill_switch_matches_settings_and_wire_launch_options() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        let flags = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("flags.toml"));
+        for enabled in [true, false] {
+            flags
+                .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
+                .unwrap();
+            let spawn = compose_remote_spawn(
+                ComposeRemoteSpawn::builder()
+                    .db(&db)
+                    .worker_id("worker")
+                    .host_id("spoke")
+                    .execution(&execution)
+                    .item(&item)
+                    .workspace_path(workspace.path())
+                    .events_socket_path(Path::new("/spoke/events.sock"))
+                    .lease_id("lease")
+                    .workspace_id("workspace")
+                    .opts(opts(Some(true)))
+                    .replica_feature_flags(&flags)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(spawn.disable_claude_noninteractive, !enabled);
+            for name in ["DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] {
+                let value = spawn
+                    .env
+                    .iter()
+                    .find(|env| env.name == name)
+                    .map(|env| env.value.as_str());
+                assert_eq!(value, enabled.then_some("1"), "{name}");
+            }
+            let settings: serde_json::Value = serde_json::from_slice(&spawn.settings_json).unwrap();
+            assert_eq!(
+                settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
+                enabled.then_some(false)
+            );
+        }
     }
 
     #[tokio::test]

@@ -1003,7 +1003,7 @@ async fn initial_input_types_a_short_fixed_line_sourcing_the_workspace_script() 
     // construction site.
     assert!(
         script.starts_with(&format!(
-            "{}{}unset ANTHROPIC_API_KEY; unset {}; {}python3 -I .claude/initial-prompt.py claude",
+            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; {}python3 -I .claude/initial-prompt.py claude",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,
@@ -1186,7 +1186,7 @@ async fn untagged_row_spawn_matches_engine_default() {
     assert_eq!(
         script,
         format!(
-            "{}{}unset ANTHROPIC_API_KEY; unset {}; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion --permission-mode auto --settings '{}' --autocompact 200k\n",
+            "{}{}unset ANTHROPIC_API_KEY; export DISABLE_AUTOUPDATER='1'; export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY='1'; unset {}; {}python3 -I .claude/initial-prompt.py claude --model {} --disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode --permission-mode auto --settings '{}' --autocompact 200k\n",
             path_prepend_clause("BOSS_BIN_DIR"),
             path_prepend_clause(boss_engine_worker_bin::WORKER_BIN_DIR_ENV),
             crate::driver::CUBE_SKIP_PREPUSH_CHECKLEFT_GATE_ENV,

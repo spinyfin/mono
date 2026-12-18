@@ -260,6 +260,8 @@ message Spawn {
   bool pr_url_output = 17;
   optional string permission_mode = 18;
   optional string agent_rules = 19;
+  // Emergency rollback of unattended Claude launch protection; absent defaults on.
+  bool disable_claude_noninteractive = 20;
 }
 message Env {
   string name = 1;

@@ -19,7 +19,8 @@
       "Bash($BOSS_BIN engine start:*)",
       "Bash($BOSS_BIN engine stop)",
       "Bash($BOSS_BIN engine stop:*)"
-    ]
+    ],
+    "denyInsteadOfPrompting": true
   },
   "hooks": {
     "SessionStart": [
@@ -187,5 +188,16 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "cc-plugin-plan@builtin": false,
+    "cc-plugin-diff@builtin": false,
+    "cc-plugin-easel@builtin": false,
+    "cc-plugin-you-should-know@builtin": false,
+    "cc-plugin-btw@builtin": false
+  },
+  "env": {
+    "DISABLE_AUTOUPDATER": "1",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
   }
 }
