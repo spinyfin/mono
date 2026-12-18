@@ -24,6 +24,9 @@ mod upgrade;
 #[path = "store_gc_converge_tests.rs"]
 mod converge;
 
+#[path = "store_gc_delayed_publication_tests.rs"]
+mod delayed_publication;
+
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Runner {

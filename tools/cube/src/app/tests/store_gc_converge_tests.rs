@@ -18,7 +18,7 @@ const QUIET_WAIT: Duration = Duration::from_secs(5);
 
 /// Add operation files no head reaches until the store is one the oldest
 /// shared client stages its rewrite for.
-fn seed_orphan_operations(f: &Fixture) -> Vec<PathBuf> {
+pub(super) fn seed_orphan_operations(f: &Fixture) -> Vec<PathBuf> {
     let operations = f.root.join(".jj/repo/op_store/operations");
     let mut count = measure_op_store(&f.root).operations;
     let mut orphans = Vec::new();
@@ -31,7 +31,7 @@ fn seed_orphan_operations(f: &Fixture) -> Vec<PathBuf> {
     orphans
 }
 
-fn converge_collect(
+pub(super) fn converge_collect(
     f: &Fixture,
     database: &Path,
     runner: &dyn CommandRunner,
