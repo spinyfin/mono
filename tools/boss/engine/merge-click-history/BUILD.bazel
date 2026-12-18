@@ -1,0 +1,35 @@
+load("@mono_crates_rs//boss-engine-merge-click-history:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "merge-click-history",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_merge_click_history",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = [
+        "//tools/boss/pr-reference",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "merge-click-history_test",
+    size = "small",
+    crate = ":merge-click-history",
+    edition = "2024",
+    deps = [
+        "//tools/boss/pr-reference",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

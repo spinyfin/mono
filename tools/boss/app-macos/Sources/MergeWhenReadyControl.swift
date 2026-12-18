@@ -35,8 +35,8 @@ struct MergeWhenReadyControl: View {
     var isRequesting = false
     var style: Style = .compact
     /// Work item and surface named in the merge-request diagnostics log.
-    /// A press swallowed by `.disabled` while a request is in flight never
-    /// reaches the button action and so cannot be logged here.
+    /// A press swallowed by an enclosing `.disabled` never reaches the button
+    /// action; `WorkItemMergeAction` records it as a blocked press instead.
     var workItemID: String? = nil
     var surface = "unknown"
     var onPresentConfirmation: () -> Void = {}
@@ -44,9 +44,12 @@ struct MergeWhenReadyControl: View {
 
     @State private var showConfirmation = false
     @State private var dialogAnswered = false
+    @State private var clickID = ""
 
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
-        MergeWhenReadyConsent.record(event, workItemID: workItemID, surface: surface, extra)
+        var fields = extra
+        fields["click_id"] = clickID
+        MergeWhenReadyConsent.record(event, workItemID: workItemID, surface: surface, fields)
     }
 
     var body: some View {
@@ -90,17 +93,27 @@ struct MergeWhenReadyControl: View {
         }
     }
 
+    private func activate(input: String? = nil) {
+        clickID = UUID().uuidString
+        dialogAnswered = false
+        record("button_clicked", input.map { ["input": $0] } ?? [:])
+        if isRequesting {
+            onConfirm()
+        } else {
+            showConfirmation = true
+            onPresentConfirmation()
+        }
+    }
+
+    private var accessibilityTitle: String {
+        if style == .compact {
+            return isRequesting ? "Requesting merge" : "Merge when ready"
+        }
+        return isRequesting ? "Requesting merge…" : "Merge When Ready"
+    }
+
     private var button: some View {
-        Button {
-            dialogAnswered = false
-            record("button_clicked")
-            if isRequesting {
-                onConfirm()
-            } else {
-                showConfirmation = true
-                onPresentConfirmation()
-            }
-        } label: {
+        Button { activate() } label: {
             if style == .compact {
                 ZStack {
                     FooterActionSymbol(systemName: "arrow.triangle.merge")
@@ -122,5 +135,11 @@ struct MergeWhenReadyControl: View {
                 Label("Merge When Ready", systemImage: "arrow.triangle.merge")
             }
         }
+        // The spinner is presentation within an actionable button; exposing
+        // its busy-indicator role would hide the repeated-press action from AX.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { activate(input: "accessibility") }
     }
 }

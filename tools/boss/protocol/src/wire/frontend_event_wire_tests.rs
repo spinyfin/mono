@@ -2621,6 +2621,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::EffortEscalationRecorded { .. }
         | FrontendEvent::StuckReport { .. }
         | FrontendEvent::FindingDispositionReport { .. }
+        | FrontendEvent::MergeClickHistory { .. }
         | FrontendEvent::WorkItemCostReport { .. }
         | FrontendEvent::WorkItemHistory { .. }
         | FrontendEvent::DoneHistoryPage { .. }

@@ -1,0 +1,130 @@
+//! Merge click history: reads the macOS app's durable Merge click journal
+//! (`merge-clicks-YYYY-MM-DD.jsonl` in the diagnostics directory), the app's
+//! older merge diagnostics in its IPC log, and the engine's own `requested`
+//! merge receipts, and joins them into a [`MergeClickHistoryReport`].
+//!
+//! The app writes the journal; the engine only reads it. Nothing here sends
+//! or replays a merge.
+
+mod assemble;
+mod days;
+mod journal;
+mod legacy;
+mod receipts;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub use assemble::{DEFAULT_LIMIT, MAX_LIMIT, assemble};
+pub use journal::{JOURNAL_FILE_PREFIX, journal_file_name};
+pub use legacy::LEGACY_IPC_FILE_PREFIX;
+pub use receipts::engine_requests_from_audit;
+
+use boss_protocol::{MergeClick, MergeClickCoverage};
+
+static JOURNAL_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Record where this engine's diagnostics live (the same directory the app
+/// journals into). Call once at startup; later calls are ignored and return
+/// `false`.
+pub fn install_global_journal_dir(dir: Option<PathBuf>) -> bool {
+    JOURNAL_DIR.set(dir).is_ok()
+}
+
+/// The directory installed by [`install_global_journal_dir`], if any.
+pub fn global_journal_dir() -> Option<&'static Path> {
+    JOURNAL_DIR.get().and_then(|dir| dir.as_deref())
+}
+
+/// Where to read from. Either may be absent.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sources<'a> {
+    pub journal_dir: Option<&'a Path>,
+    pub legacy_ipc_dir: Option<&'a Path>,
+}
+
+/// Half-open press-time window in epoch milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Window {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+}
+
+impl Window {
+    pub fn contains(&self, ts_ms: i64) -> bool {
+        self.since_ms.is_none_or(|since| ts_ms >= since) && self.until_ms.is_none_or(|until| ts_ms < until)
+    }
+}
+
+/// Which clicks to keep. An empty scope keeps every click.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub work_item_ids: BTreeSet<String>,
+    /// PRs as `owner/repo#n` (see [`pr_label`]).
+    pub prs: BTreeSet<String>,
+}
+
+impl Scope {
+    pub fn is_unscoped(&self) -> bool {
+        self.work_item_ids.is_empty() && self.prs.is_empty()
+    }
+
+    pub fn matches(&self, work_item_id: Option<&str>, pr_url: Option<&str>) -> bool {
+        if self.is_unscoped() {
+            return true;
+        }
+        work_item_id.is_some_and(|id| self.work_item_ids.contains(id))
+            || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
+    }
+}
+
+/// `owner/repo#n` for a github.com PR URL or an `owner/repo#n` reference;
+/// `None` for anything else (including a bare number, which the engine
+/// resolves against its own work items).
+pub fn pr_label(reference: &str) -> Option<String> {
+    let reference = reference.trim();
+    if let Some(label) = boss_pr_reference::compact_pr_label(reference) {
+        return Some(label);
+    }
+    let (repo, number) = reference.split_once('#')?;
+    let (owner, name) = repo.split_once('/')?;
+    let valid = |part: &str| !part.is_empty() && !part.contains('/') && !part.contains(char::is_whitespace);
+    (valid(owner) && valid(name) && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+        .then(|| format!("{owner}/{name}#{number}"))
+}
+
+/// Clicks read from disk, before engine receipts are joined in.
+#[derive(Debug, Clone, Default)]
+pub struct LoadedClicks {
+    /// Every click in scope and window, oldest first.
+    pub clicks: Vec<MergeClick>,
+    pub coverage: MergeClickCoverage,
+}
+
+impl LoadedClicks {
+    /// Work items the loaded clicks name, for loading their engine receipts.
+    pub fn work_item_ids(&self) -> BTreeSet<String> {
+        self.clicks
+            .iter()
+            .filter_map(|click| click.work_item_id.clone())
+            .collect()
+    }
+}
+
+/// Read the journal and, for the period before it starts, the legacy merge
+/// diagnostics. Blocking file I/O; call it off the async runtime.
+pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks {
+    let mut coverage = MergeClickCoverage::default();
+    let mut clicks = journal::load(sources.journal_dir, window, scope, &mut coverage);
+    clicks.extend(legacy::load(sources.legacy_ipc_dir, window, scope, &mut coverage));
+    clicks.sort_by(|a, b| {
+        a.pressed_at_epoch_ms
+            .cmp(&b.pressed_at_epoch_ms)
+            .then_with(|| a.click_id.cmp(&b.click_id))
+    });
+    LoadedClicks { clicks, coverage }
+}

@@ -133,6 +133,8 @@ async fn run_server(
     // The gate has passed, so this directory is known not to be production's
     // when this is a fixture. Install it once; writers read it from here.
     boss_metrics::population_timing::install_global(resolved.diagnostics_dir.clone());
+    // The macOS app journals Merge clicks into the same directory.
+    boss_merge_click_history::install_global_journal_dir(resolved.diagnostics_dir.clone());
 
     serve_with_overrides(
         cfg,
