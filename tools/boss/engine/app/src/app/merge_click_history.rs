@@ -216,7 +216,9 @@ mod tests {
             if deleted {
                 conn.execute("UPDATE tasks SET deleted_at = '1797514295' WHERE id = ?1", [&task.id])
                     .unwrap();
-            } else {
+            }
+            drop(conn);
+            if !deleted {
                 db.update_work_item(
                     &task.id,
                     WorkItemPatch {
