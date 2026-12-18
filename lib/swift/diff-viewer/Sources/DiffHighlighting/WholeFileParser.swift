@@ -10,15 +10,15 @@ actor WholeFileParser {
     func highlight(_ contents: Data, language: HighlightLanguage) throws -> FileSyntaxHighlights {
         try Task.checkCancellation()
         guard contents.count <= FullFileHighlighter.maximumContentBytes else { throw HighlightError.tooLarge }
-        let source = try SourceText(contents)
+        let source = try SyntaxProfile.measure("full.source") { try SourceText(contents) }
         if source.bytes.isEmpty { return FileSyntaxHighlights(spans: [], lineOffsets: [0]) }
-        let offsets = try source.utf8Offsets()
+        let offsets = try SyntaxProfile.measure("offsets") { try source.utf8Offsets() }
         guard let utf16 = source.text.data(using: .utf16LittleEndian) else { throw HighlightError.invalidUTF8 }
         var colors = [SyntaxColor](repeating: .plain, count: source.bytes.count)
         try paint(source: source, utf16: utf16, offsets: offsets, language: language,
                   range: nil, allowFences: true, colors: &colors)
         try Task.checkCancellation()
-        return try source.compact(colors)
+        return try SyntaxProfile.measure("full.compact") { try source.compact(colors) }
     }
 
     /// Highlights one side of a diff hunk under the line-local rules:
@@ -101,7 +101,7 @@ actor WholeFileParser {
             return plain
         }
 
-        let compacted = try source.compact(colors)
+        let compacted = try SyntaxProfile.measure("hunk.compact") { try source.compact(colors) }
         return Self.shiftSpans(compacted, by: strippedPrefixes)
     }
 
@@ -112,7 +112,7 @@ actor WholeFileParser {
 
     private func parseAndScoreHunk(source: SourceText, originalByteRange: Range<Int>,
                                    language: HighlightLanguage) throws -> ([SyntaxColor], Int) {
-        let offsets = try source.utf8Offsets()
+        let offsets = try SyntaxProfile.measure("offsets") { try source.utf8Offsets() }
         guard let utf16 = source.text.data(using: .utf16LittleEndian) else {
             return ([SyntaxColor](repeating: .plain, count: originalByteRange.count), originalByteRange.count)
         }
@@ -136,7 +136,7 @@ actor WholeFileParser {
 
     private func configuration(_ language: HighlightLanguage) throws -> LanguageConfiguration {
         if let existing = configurations[language] { return existing }
-        let config = try language.makeLanguageConfiguration()
+        let config = try SyntaxProfile.measure("grammar") { try language.makeLanguageConfiguration() }
         configurations[language] = config
         return config
     }
@@ -145,11 +145,11 @@ actor WholeFileParser {
                        range: TSRange?, allowFences: Bool, colors: inout [SyntaxColor]) throws {
         try Task.checkCancellation()
         let config = try configuration(language)
-        guard let (tree, root) = try parseTree(utf16: utf16, language: language, range: range) else {
+        guard let (tree, root) = try SyntaxProfile.measure("full.parse", { try parseTree(utf16: utf16, language: language, range: range) }) else {
             throw HighlightError.parseFailed
         }
         let context = try Self.paintCaptures(
-            source: source, offsets: offsets, config: config, tree: tree, root: root, colors: &colors
+            source: source, offsets: offsets, config: config, tree: tree, root: root, phase: "full", colors: &colors
         )
         guard let query = config.queries[.injections] else { return }
         for match in query.execute(node: root, in: tree).resolve(with: context) {
@@ -169,14 +169,14 @@ actor WholeFileParser {
                            range: TSRange?, colors: inout [SyntaxColor], errorMask: inout [Bool]) throws {
         try Task.checkCancellation()
         let config = try configuration(language)
-        guard let (tree, root) = try parseTree(utf16: utf16, language: language, range: range) else {
+        guard let (tree, root) = try SyntaxProfile.measure("hunk.parse", { try parseTree(utf16: utf16, language: language, range: range) }) else {
             return
         }
 
         try Self.markErrorRegions(node: root, offsets: offsets, errorMask: &errorMask)
 
         let context = try Self.paintCaptures(
-            source: source, offsets: offsets, config: config, tree: tree, root: root,
+            source: source, offsets: offsets, config: config, tree: tree, root: root, phase: "hunk",
             errorMask: errorMask, colors: &colors,
             filter: { !Self.spansLineBreak(source.bytes, start: $0.lowerBound, end: $0.upperBound) }
         )
@@ -197,7 +197,7 @@ actor WholeFileParser {
     /// Applies the same query ordering and offset mapping to full files and hunks.
     private static func paintCaptures(
         source: SourceText, offsets: [Int], config: LanguageConfiguration,
-        tree: MutableTree, root: Node, errorMask: [Bool]? = nil,
+        tree: MutableTree, root: Node, phase: String, errorMask: [Bool]? = nil,
         colors: inout [SyntaxColor], filter: (Range<Int>) -> Bool = { _ in true }
     ) throws -> SwiftTreeSitter.Predicate.Context {
         let text = source.text as NSString
@@ -206,23 +206,32 @@ actor WholeFileParser {
             return text.substring(with: range)
         })
         if let query = config.queries[.highlights] {
+            let palette = CapturePalette(query)
             var captures: [QueryCapture] = []
-            for match in query.execute(node: root, in: tree).resolve(with: context) {
-                try Task.checkCancellation()
-                captures.append(contentsOf: match.captures)
+            try SyntaxProfile.measure(phase + ".query") {
+                for match in query.execute(node: root, in: tree).resolve(with: context) {
+                    try Task.checkCancellation()
+                    captures.append(contentsOf: match.captures)
+                }
             }
             // Broad captures paint first; nested and later query patterns can
             // override them. `@none` explicitly clears a broad capture.
-            for capture in captures.sorted() {
-                try Task.checkCancellation()
-                guard let name = capture.name,
-                      let color = SyntaxColor.capture(name, nodeType: capture.node.nodeType) else { continue }
-                let start = capture.range.location
-                let end = NSMaxRange(capture.range)
-                guard start >= 0, end < offsets.count, offsets[start] >= 0, offsets[end] >= 0 else { continue }
-                let bytes = offsets[start]..<offsets[end]
-                guard !bytes.isEmpty, filter(bytes) else { continue }
-                for byte in bytes where errorMask?[byte] != true { colors[byte] = color }
+            let prepared = SyntaxProfile.measure(phase + ".prepare") {
+                captures.map { PaintCapture($0, palette: palette) }
+            }
+            let sorted = SyntaxProfile.measure(phase + ".sort") { prepared.sorted(by: PaintCapture.precedes) }
+            try SyntaxProfile.measure(phase + ".paint") {
+                for capture in sorted {
+                    try Task.checkCancellation()
+                    guard let color = capture.color else { continue }
+                    let range = capture.range
+                    let start = range.location
+                    let end = NSMaxRange(range)
+                    guard start >= 0, end < offsets.count, offsets[start] >= 0, offsets[end] >= 0 else { continue }
+                    let bytes = offsets[start]..<offsets[end]
+                    guard !bytes.isEmpty, filter(bytes) else { continue }
+                    for byte in bytes where errorMask?[byte] != true { colors[byte] = color }
+                }
             }
         }
         return context

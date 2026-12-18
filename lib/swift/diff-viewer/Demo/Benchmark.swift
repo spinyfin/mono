@@ -59,6 +59,8 @@ struct Benchmark {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
         let baseline = try Footprint.current()
 
+        SyntaxProfile.start()
+
         // Opening.
         let patch = options.inputs[0]
         var data: Data? = try Data(contentsOf: patch)
@@ -83,6 +85,7 @@ struct Benchmark {
         // Everything asked for near the top of the document is drawn by now.
         let coloured = options.highlight ? contents?.arrived.map { milliseconds(since: $0) } : nil
         let opened = try Footprint.current()
+        let syntaxPhases = SyntaxProfile.milliseconds
 
         let scroll = try scrollSteps()
         let jumps = try jumps(through: document)
@@ -90,6 +93,7 @@ struct Benchmark {
         let shown = try footprintWithLayers()
 
         let report = BenchmarkReport(
+            syntaxPhasesMS: syntaxPhases.mapValues(rounded), syntaxSpanBytes: view.syntaxSpanBytes,
             environment: .init(processor: Self.processor, system: ProcessInfo.processInfo.operatingSystemVersionString,
                                optimised: !_isDebugAssertConfiguration(), loadAverage: rounded(load[0])),
             viewport: .init(width: Int(options.size.width), height: Int(options.size.height), scale: options.scale,
