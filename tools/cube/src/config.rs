@@ -4,7 +4,21 @@ use serde::Deserialize;
 
 use crate::app::CubeError;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_config_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_CONFIG_DIR.with(|slot| slot.replace(dir))
+}
+
 pub fn config_dir() -> Result<PathBuf, CubeError> {
+    #[cfg(test)]
+    if let Some(path) = TEST_CONFIG_DIR.with(|slot| slot.borrow().clone()) {
+        return Ok(path);
+    }
     if let Some(path) = std::env::var_os("CUBE_CONFIG_DIR") {
         return Ok(PathBuf::from(path));
     }
