@@ -703,6 +703,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
 pub enum FleetReviewDecision {
     Acted,
     Waited,
+    Escalated,
 }
 
 /// A persistent episode has no work item or product as its subject.

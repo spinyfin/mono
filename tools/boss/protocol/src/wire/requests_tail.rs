@@ -216,6 +216,18 @@ macro_rules! remaining_requests {
                 ask: String,
             },
 
+            /// Background reviewer requests an urgent escalation for an active
+            /// fleet episode with a short note. Gated by `fleet_episode_review`;
+            /// the engine checks the request against live registry state,
+            /// persistence/impact floors, 6h episode dedup, and 2/24h & 4/7d
+            /// caps, counting refusals and recording accepted requests as
+            /// `would_have_fired`. Replies with
+            /// [`FrontendEvent::EscalationRequestResult`].
+            RequestEscalation {
+                episode_id: String,
+                note: String,
+            },
+
             RequestExecution {
                 #[serde(flatten)]
                 input: RequestExecutionInput,
@@ -998,6 +1010,15 @@ macro_rules! remaining_requests {
                 /// False for reset requests, true for credential deliveries.
                 #[serde(default)]
                 authorization: bool,
+            },
+
+            /// Read-only verification of an escalation id against engine state,
+            /// available regardless of `fleet_episode_review`. Returns the
+            /// condition, whether it is still active in the live registry,
+            /// evidence, and delivery time (or `None` when unknown). Replies
+            /// with [`FrontendEvent::EscalationVerification`].
+            VerifyEscalation {
+                id: String,
             },
 
             /// Read-only worker-pool claim snapshot. See [`FrontendEvent::WorkerPoolSummaryResult`].

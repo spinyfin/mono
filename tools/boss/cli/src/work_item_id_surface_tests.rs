@@ -146,6 +146,13 @@ fn is_non_work_item_surface(surface: &str) -> bool {
     if surface == "handoff verify id" {
         return true;
     }
+    // Fleet episode ids (`fleet_…`) and escalation ids (`esc_…`) are not work-item selectors.
+    if matches!(
+        surface,
+        "gatekeeper request-escalation episode_id" | "escalation verify id"
+    ) {
+        return true;
+    }
     false
 }
 

@@ -30,7 +30,7 @@ use boss_protocol::{
     AttentionReport, AttentionReportSection, AttentionReportValue, CREATED_VIA_BG_COORDINATOR,
     CREATED_VIA_BG_FOLLOWUP_CARD_PREFIX, CREATED_VIA_BOOTHBY_PREFIX, CREATED_VIA_DEFERRED_SCOPE_PREFIX,
     CREATED_VIA_ENGINE_AUTO, CREATED_VIA_EXTERNAL_TRACKER_SYNC, CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
-    GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind,
+    EscalationRefusalReason, EscalationStatus, GatekeeperDisposition, GatekeeperEventState, GatekeeperTriggerKind,
 };
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -63,6 +63,7 @@ impl WorkDb {
             build_engine_signals_section(&tx, now_epoch_s)?,
             build_automation_tasks_section(&tx, now_epoch_s)?,
             build_background_reviewer_filter_section(&tx, since_epoch_s)?,
+            build_escalations_section(&tx, since_epoch_s)?,
         ];
         Ok(AttentionReport {
             generated_at_epoch_s: now_epoch_s,
@@ -1260,6 +1261,168 @@ fn build_background_reviewer_filter_section(
             "Terminal gatekeeper dispositions per trigger kind, forward/raise and fail-open rates, \
              and owner overrides of reviewer verdicts."
                 .into(),
+        ),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Section 6: Escalations
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct EscalationCounts {
+    would_have_fired: u64,
+    delivered: u64,
+    withdrawn: u64,
+    refused: u64,
+    refused_by_reason: BTreeMap<EscalationRefusalReason, u64>,
+}
+
+impl EscalationCounts {
+    fn requested(&self) -> u64 {
+        self.would_have_fired + self.delivered + self.withdrawn + self.refused
+    }
+}
+
+/// UTC Monday 00:00:00 epoch second for the week containing `epoch_s`.
+/// Unix epoch (1970-01-01) was Thursday (offset 3 from Monday).
+fn utc_week_start_epoch_s(epoch_s: i64) -> i64 {
+    let day = epoch_s.div_euclid(DAY_SECS);
+    let monday_day = day - (day + 3).rem_euclid(7);
+    monday_day * DAY_SECS
+}
+
+fn utc_week_label(week_start_epoch_s: i64) -> String {
+    let iso = boss_engine_utils::iso8601::format_epoch_iso8601(week_start_epoch_s);
+    iso.get(..10).unwrap_or(&iso).to_owned()
+}
+
+fn build_escalations_section(conn: &Connection, since_epoch_s: Option<i64>) -> Result<AttentionReportSection> {
+    let mut totals = EscalationCounts::default();
+    let mut by_week: BTreeMap<i64, EscalationCounts> = BTreeMap::new();
+
+    if table_exists(conn, "fleet_escalations")? {
+        let mut stmt = conn.prepare("SELECT status, requested_at FROM fleet_escalations")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (status_raw, requested_at) = row?;
+            if let Some(since) = since_epoch_s
+                && requested_at < since
+            {
+                continue;
+            }
+            let Ok(status) = EscalationStatus::from_str(&status_raw) else {
+                tracing::warn!(status = %status_raw, "attention_report: skipping unknown escalation status");
+                continue;
+            };
+            let week = by_week.entry(utc_week_start_epoch_s(requested_at)).or_default();
+            match status {
+                EscalationStatus::WouldHaveFired => {
+                    totals.would_have_fired += 1;
+                    week.would_have_fired += 1;
+                }
+                EscalationStatus::Delivered => {
+                    totals.delivered += 1;
+                    week.delivered += 1;
+                }
+                EscalationStatus::Withdrawn => {
+                    totals.withdrawn += 1;
+                    week.withdrawn += 1;
+                }
+            }
+        }
+    }
+
+    if table_exists(conn, "fleet_escalation_refusals")? {
+        let mut stmt = conn.prepare("SELECT reason, refused_at FROM fleet_escalation_refusals")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (reason_raw, refused_at) = row?;
+            if let Some(since) = since_epoch_s
+                && refused_at < since
+            {
+                continue;
+            }
+            let week = by_week.entry(utc_week_start_epoch_s(refused_at)).or_default();
+            totals.refused += 1;
+            week.refused += 1;
+            match EscalationRefusalReason::from_str(&reason_raw) {
+                Ok(reason) => {
+                    *totals.refused_by_reason.entry(reason).or_insert(0) += 1;
+                    *week.refused_by_reason.entry(reason).or_insert(0) += 1;
+                }
+                Err(_) => {
+                    tracing::warn!(reason = %reason_raw, "attention_report: unknown escalation refusal reason");
+                }
+            }
+        }
+    }
+
+    let mut values = vec![
+        AttentionReportValue::count("requested", "Requested", totals.requested()),
+        AttentionReportValue::count("would_have_fired", "Would-have-fired", totals.would_have_fired),
+        AttentionReportValue::count("delivered", "Delivered", totals.delivered),
+        AttentionReportValue::count("withdrawn", "Withdrawn", totals.withdrawn),
+        AttentionReportValue::count("refused", "Refused", totals.refused),
+    ];
+
+    for &reason in EscalationRefusalReason::ALL {
+        let count = totals.refused_by_reason.get(&reason).copied().unwrap_or(0);
+        values.push(
+            AttentionReportValue::count(format!("refused.{}", reason.as_str()), reason.as_str(), count)
+                .with_group("Refused by reason"),
+        );
+    }
+
+    for (&week_start, stats) in by_week.iter().rev() {
+        let label = utc_week_label(week_start);
+        let group = format!("Week of {label} (UTC)");
+        values.push(
+            AttentionReportValue::count(format!("week.{label}.requested"), "Requested", stats.requested())
+                .with_group(&group),
+        );
+        values.push(
+            AttentionReportValue::count(
+                format!("week.{label}.would_have_fired"),
+                "Would-have-fired",
+                stats.would_have_fired,
+            )
+            .with_group(&group),
+        );
+        values.push(
+            AttentionReportValue::count(format!("week.{label}.delivered"), "Delivered", stats.delivered)
+                .with_group(&group),
+        );
+        values.push(
+            AttentionReportValue::count(format!("week.{label}.withdrawn"), "Withdrawn", stats.withdrawn)
+                .with_group(&group),
+        );
+        values.push(
+            AttentionReportValue::count(format!("week.{label}.refused"), "Refused", stats.refused).with_group(&group),
+        );
+        for &reason in EscalationRefusalReason::ALL {
+            if let Some(&count) = stats.refused_by_reason.get(&reason)
+                && count > 0
+            {
+                let key = reason.as_str();
+                values.push(
+                    AttentionReportValue::count(
+                        format!("week.{label}.refused.{key}"),
+                        format!("Refused ({key})"),
+                        count,
+                    )
+                    .with_group(&group),
+                );
+            }
+        }
+    }
+
+    Ok(AttentionReportSection {
+        id: "escalations".into(),
+        title: "Escalations".into(),
+        values,
+        description: Some(
+            "Urgent fleet escalation requests, refusals by reason, outcomes, and UTC weekly breakdown.".into(),
         ),
     })
 }

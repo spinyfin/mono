@@ -991,7 +991,7 @@ async fn gh_pr_view_output_does_not_announce_a_head() {
     );
 }
 
-mod background_confinement;
+pub(super) mod background_confinement;
 mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;
 mod gatekeeper_adversarial;

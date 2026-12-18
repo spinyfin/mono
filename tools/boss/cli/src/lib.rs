@@ -177,6 +177,7 @@ mod data;
 mod decision_commands;
 mod dependency_filter_args;
 mod engine_cmds;
+mod escalation;
 mod execution_cmds;
 mod gatekeeper;
 mod gatekeeper_bug;
@@ -406,6 +407,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Ci { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             ci::run_ci_command(command, &ctx).await
+        }
+        Commands::Escalation { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            escalation::run_escalation_command(command, &ctx).await
         }
         Commands::Handoff { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

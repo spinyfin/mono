@@ -131,6 +131,7 @@ fn empty_db_returns_all_five_sections_with_zero_counts_and_none_quantiles() {
             "engine_signals",
             "automation_tasks",
             "background_reviewer_filter",
+            "escalations",
         ]
     );
 
@@ -165,6 +166,16 @@ fn empty_db_returns_all_five_sections_with_zero_counts_and_none_quantiles() {
     assert_eq!(share(bg, "forward_raise_rate"), (0, 0, None));
     assert_eq!(share(bg, "fail_open_rate"), (0, 0, None));
     assert_eq!(count(bg, "owner_overrides.total"), 0);
+
+    let esc = section(&report, "escalations");
+    assert_eq!(count(esc, "requested"), 0);
+    assert_eq!(count(esc, "would_have_fired"), 0);
+    assert_eq!(count(esc, "delivered"), 0);
+    assert_eq!(count(esc, "withdrawn"), 0);
+    assert_eq!(count(esc, "refused"), 0);
+    for &reason in boss_protocol::EscalationRefusalReason::ALL {
+        assert_eq!(count(esc, &format!("refused.{}", reason.as_str())), 0);
+    }
 }
 
 #[test]
@@ -1643,4 +1654,131 @@ fn reviewer_filter_candidate_overrides_survive_restore_clearing_candidate_review
     assert_eq!(count(bg, "owner_overrides.candidate_rejected_after_keep"), 1);
     assert_eq!(count(bg, "owner_overrides.candidate_overrides"), 3);
     assert_eq!(count(bg, "owner_overrides.total"), 3);
+}
+
+#[test]
+fn escalations_section_counts_outcomes_refusal_reasons_weekly_buckets_and_windowing() {
+    let db = WorkDb::open(temp_db_path("attn-report-escalations")).unwrap();
+    // 2026-12-14T00:00:00Z is Monday (week 2026-12-14); 7 days earlier is 2026-12-07.
+    let week_curr_mon: i64 = 1_797_206_400;
+    assert_eq!(
+        &boss_engine_utils::iso8601::format_epoch_iso8601(week_curr_mon)[..10],
+        "2026-12-14"
+    );
+    let week_prev_mon = week_curr_mon - 7 * DAY;
+    assert_eq!(
+        &boss_engine_utils::iso8601::format_epoch_iso8601(week_prev_mon)[..10],
+        "2026-12-07"
+    );
+
+    let infra = boss_protocol::EngineCondition::builder()
+        .kind(boss_protocol::ConditionKind::InfrastructureUnreachable)
+        .scope(boss_protocol::ConditionScope::Queue(
+            "infrastructure:host-a:https://exec.test".into(),
+        ))
+        .since_epoch_s(week_prev_mon)
+        .last_seen_epoch_s(week_prev_mon + 3600)
+        .evidence("2 work items waiting on host-a")
+        .recommended_handling("Inspect network probes")
+        .fleet_evidence(boss_protocol::FleetConditionEvidence::InfrastructureUnreachable {
+            host_id: "host-a".into(),
+            endpoint: "https://exec.test".into(),
+            waiting_items: 2,
+        })
+        .build();
+    db.reconcile_fleet_episodes(std::slice::from_ref(&infra), true, week_prev_mon + 600)
+        .unwrap();
+    let ep_id = db.list_fleet_episodes(true).unwrap()[0].id.clone();
+
+    // Week 2026-12-07: 1 would-have-fired + 1 persistence refusal + 1 delivered row.
+    db.request_fleet_escalation(
+        &ep_id,
+        "Too early",
+        std::slice::from_ref(&infra),
+        true,
+        true,
+        week_prev_mon + 1_000,
+    )
+    .unwrap();
+    db.request_fleet_escalation(
+        &ep_id,
+        "Persisted 30m",
+        std::slice::from_ref(&infra),
+        true,
+        true,
+        week_prev_mon + 2_000,
+    )
+    .unwrap();
+    let cond_json = serde_json::to_string(&infra).unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO fleet_escalations
+             (id, episode_id, condition_kind, scope_json, condition_json, reviewer_note, source, status, requested_at, delivered_at)
+             VALUES ('esc_deliv', ?1, 'infrastructure_unreachable', '{}', ?2, 'Delivered', 'reviewer', 'delivered', ?3, ?3)",
+            params![ep_id, cond_json, week_prev_mon + 30_000],
+        )
+        .unwrap();
+
+    // Week 2026-12-14: 1 would-have-fired + 1 dedup refusal + 1 unknown-episode refusal.
+    db.request_fleet_escalation(
+        &ep_id,
+        "Still active next week",
+        std::slice::from_ref(&infra),
+        true,
+        true,
+        week_curr_mon + 3_600,
+    )
+    .unwrap();
+    db.request_fleet_escalation(
+        &ep_id,
+        "Duplicate within 6h",
+        std::slice::from_ref(&infra),
+        true,
+        true,
+        week_curr_mon + 4_000,
+    )
+    .unwrap();
+    db.request_fleet_escalation("fleet_missing", "Bad id", &[infra], true, true, week_curr_mon + 4_100)
+        .unwrap();
+
+    // All-time report checks totals, refusal breakdown, and both UTC week buckets.
+    let report = db.attention_report_at(None, week_curr_mon + 86_400).unwrap();
+    let esc = section(&report, "escalations");
+    assert_eq!(count(esc, "requested"), 6);
+    assert_eq!(count(esc, "would_have_fired"), 2);
+    assert_eq!(count(esc, "delivered"), 1);
+    assert_eq!(count(esc, "withdrawn"), 0);
+    assert_eq!(count(esc, "refused"), 3);
+    assert_eq!(count(esc, "refused.persistence_floor_unmet"), 1);
+    assert_eq!(count(esc, "refused.episode_already_escalated"), 1);
+    assert_eq!(count(esc, "refused.episode_not_found"), 1);
+    assert_eq!(count(esc, "refused.rate_cap_24h"), 0);
+
+    assert_eq!(count(esc, "week.2026-12-14.requested"), 3);
+    assert_eq!(count(esc, "week.2026-12-14.would_have_fired"), 1);
+    assert_eq!(count(esc, "week.2026-12-14.delivered"), 0);
+    assert_eq!(count(esc, "week.2026-12-14.refused"), 2);
+    assert_eq!(count(esc, "week.2026-12-14.refused.episode_already_escalated"), 1);
+    assert_eq!(count(esc, "week.2026-12-14.refused.episode_not_found"), 1);
+
+    assert_eq!(count(esc, "week.2026-12-07.requested"), 3);
+    assert_eq!(count(esc, "week.2026-12-07.would_have_fired"), 1);
+    assert_eq!(count(esc, "week.2026-12-07.delivered"), 1);
+    assert_eq!(count(esc, "week.2026-12-07.refused"), 1);
+    assert_eq!(count(esc, "week.2026-12-07.refused.persistence_floor_unmet"), 1);
+
+    // Windowed report starting at 2026-12-14 excludes the prior week cleanly.
+    let windowed = db
+        .attention_report_at(Some(week_curr_mon), week_curr_mon + 86_400)
+        .unwrap();
+    let w_esc = section(&windowed, "escalations");
+    assert_eq!(count(w_esc, "requested"), 3);
+    assert_eq!(count(w_esc, "would_have_fired"), 1);
+    assert_eq!(count(w_esc, "delivered"), 0);
+    assert_eq!(count(w_esc, "refused"), 2);
+    assert!(
+        !w_esc.values.iter().any(|v| v.key.starts_with("week.2026-12-07.")),
+        "prior week must be excluded by since_epoch_s"
+    );
 }

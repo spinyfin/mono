@@ -394,6 +394,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
             on_heap(|| selected_product::handle_report_selected_product(ctx, r))
         }
         r @ FrontendRequest::RequestCriticalPriority { .. } => on_heap(|| critical_requests::handle(ctx, r)),
+        r @ FrontendRequest::RequestEscalation { .. } => on_heap(|| escalation::handle_request_escalation(ctx, r)),
         r @ FrontendRequest::RequestExecution { .. } => on_heap(|| executions::handle_request_execution(ctx, r)),
         r @ FrontendRequest::RequestWorkerPaneAttach { .. } => {
             on_heap(|| panes::handle_request_worker_pane_attach(ctx, r))
@@ -498,6 +499,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::VerifyCoordinatorResetRequest { .. } => {
             on_heap(|| coordinator_handoff::handle_verify_coordinator_reset_request(ctx, r))
         }
+        r @ FrontendRequest::VerifyEscalation { .. } => on_heap(|| escalation::handle_verify_escalation(ctx, r)),
         r @ FrontendRequest::WorkerPoolSummary => on_heap(|| engine_meta::handle_worker_pool_summary(ctx, r)),
         r @ FrontendRequest::WorkspacePoolSummary => on_heap(|| engine_meta::handle_workspace_pool_summary(ctx, r)),
         r @ FrontendRequest::WriteGatekeeperNotes { .. } => on_heap(|| gatekeeper::handle(ctx, r)),

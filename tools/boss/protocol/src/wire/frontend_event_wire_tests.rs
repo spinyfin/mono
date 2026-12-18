@@ -681,6 +681,23 @@ fn tag_cases_3() -> Vec<TagCase> {
             event: FrontendEvent::Error { message: "boom".into() },
             expected_tag: "error",
         },
+        TagCase {
+            label: "EscalationRequestResult",
+            event: FrontendEvent::EscalationRequestResult {
+                outcome: crate::EscalationRequestOutcome::Disabled {
+                    message: "fleet_episode_review is off".into(),
+                },
+            },
+            expected_tag: "escalation_request_result",
+        },
+        TagCase {
+            label: "EscalationVerification",
+            event: FrontendEvent::EscalationVerification {
+                id: "esc_1".into(),
+                record: None,
+            },
+            expected_tag: "escalation_verification",
+        },
         // --- Session registration & engine config ---
         TagCase {
             label: "AppSessionRegistered",
@@ -2553,6 +2570,8 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::WorkItemRefused { .. }
         | FrontendEvent::WorkItemDuplicateBlocked { .. }
         | FrontendEvent::Error { .. }
+        | FrontendEvent::EscalationRequestResult { .. }
+        | FrontendEvent::EscalationVerification { .. }
         | FrontendEvent::AppSessionRegistered
         | FrontendEvent::EnginePoolConfig { .. }
         | FrontendEvent::ProbeQueued { .. }

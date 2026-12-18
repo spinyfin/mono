@@ -312,6 +312,28 @@ fn handoff_redelivery_is_not_replayable() {
         (ReplayContract::Never, AdmissionLane::Bulk)
     );
     assert_eq!(
+        replay_admission(&FrontendRequest::VerifyEscalation { id: "esc_1".into() }),
+        (ReplayContract::Always, AdmissionLane::Bulk)
+    );
+    assert_eq!(
+        worker_progression(&FrontendRequest::VerifyEscalation { id: "esc_1".into() }),
+        (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+    );
+    assert_eq!(
+        replay_admission(&FrontendRequest::RequestEscalation {
+            episode_id: "fleet_1".into(),
+            note: "CI stalled".into(),
+        }),
+        (ReplayContract::Never, AdmissionLane::Ordered)
+    );
+    assert_eq!(
+        worker_progression(&FrontendRequest::RequestEscalation {
+            episode_id: "fleet_1".into(),
+            note: "CI stalled".into(),
+        }),
+        (WorkerAccess::Coordinator, ProgressionAccess::Deny)
+    );
+    assert_eq!(
         replay_admission(&FrontendRequest::VerifyCoordinatorResetRequest {
             authorization: false,
             request_id: "id".into(),
@@ -961,6 +983,7 @@ R::ReportCoordinatorDraftState { .. } => {
         }
 R::ReportSelectedProduct { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::RequestCriticalPriority { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+R::RequestEscalation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::RequestExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::RequestWorkerPaneAttach { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::ResolveCriticalPriorityRequest { .. } => {
@@ -1037,6 +1060,7 @@ R::UpdateWorkItem { patch, .. } => RequestContract::new(
             CoordinatorAccess::Allow,
         ),
 R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::VerifyEscalation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

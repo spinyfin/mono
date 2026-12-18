@@ -69,6 +69,46 @@ def permitted(payload, root):
                     return False
         if rest[:3] == ["gatekeeper", "notes", "write"] and (len(rest) < 4 or not readable(rest[3])):
             return False
+        if rest[:2] == ["gatekeeper", "request-escalation"]:
+            value_flags = {"--note", "--note-file"}
+            bool_flags = {"--json", "--no-retry", "--help"}
+            tail = rest[2:]
+            seen_flags = set()
+            positionals = []
+            index = 0
+            while index < len(tail):
+                arg = tail[index]
+                if arg == "--":
+                    return False
+                if arg.startswith("-"):
+                    flag, has_eq, value = arg.partition("=")
+                    if flag in bool_flags:
+                        if has_eq:
+                            return False
+                        seen_flags.add(flag)
+                        index += 1
+                    elif flag in value_flags:
+                        if flag in seen_flags:
+                            return False
+                        if has_eq:
+                            if not value:
+                                return False
+                            index += 1
+                        else:
+                            if index + 1 >= len(tail):
+                                return False
+                            index += 2
+                        seen_flags.add(flag)
+                    else:
+                        return False
+                else:
+                    positionals.append(arg)
+                    index += 1
+            if "--help" in seen_flags:
+                return True
+            has_note = "--note" in seen_flags
+            has_note_file = "--note-file" in seen_flags
+            return len(positionals) == 1 and (has_note != has_note_file)
         verbs = {
             "task": {"show", "list", "by-pr", "by-exec", "executions", "create", "update",
                      "create-revision", "depend", "move", "park", "unpark", "comment", "bind-pr"},
