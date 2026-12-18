@@ -281,22 +281,55 @@ fn parked_ids_for_pass<'a>(
 /// Re-take the parked set when [`ProbeSnapshot::ensure_fresh`] actually
 /// re-probed: a row parked during a slow walk must not keep the snapshot
 /// from the start of the pass.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_fresh_refreshing_parked<'a>(
     snapshot: &mut ProbeSnapshot,
     probe: &dyn MergeProbe,
     state: &PassState,
     work_db: &WorkDb,
     parked_ids: &mut HashSet<String>,
+    head_observation_generations: &mut HashMap<String, i64>,
     parked_scope: &[&'a PendingMergeCheck],
     remaining: impl IntoIterator<Item = &'a PendingMergeCheck>,
 ) -> bool {
+    let remaining: Vec<&'a PendingMergeCheck> = remaining.into_iter().collect();
+    let refreshed_generations = if snapshot.taken_at.elapsed() > PROBE_SNAPSHOT_MAX_AGE {
+        Some(snapshot_head_observation_generations(
+            work_db,
+            remaining.iter().copied(),
+        ))
+    } else {
+        None
+    };
     let ok = snapshot
-        .ensure_fresh(probe, state, || remaining_probe_urls(remaining))
+        .ensure_fresh(probe, state, || remaining_probe_urls(remaining.iter().copied()))
         .await;
     if ok && snapshot.refreshed_last_call {
         *parked_ids = parked_ids_for_pass(work_db, parked_scope.iter().copied());
+        if let Some(generations) = refreshed_generations {
+            head_observation_generations.extend(generations);
+        }
     }
     ok
+}
+
+/// Snapshot each candidate's `tasks.pr_head_observation_generation` before
+/// probing GitHub so an older poll response cannot overwrite a newer head or
+/// supersede a review batch admitted while the probe was in flight.
+pub(crate) fn snapshot_head_observation_generations<'a>(
+    work_db: &WorkDb,
+    candidates: impl IntoIterator<Item = &'a PendingMergeCheck>,
+) -> HashMap<String, i64> {
+    let mut generations = HashMap::new();
+    for candidate in candidates {
+        if generations.contains_key(&candidate.work_item_id) {
+            continue;
+        }
+        if let Ok(generation) = work_db.pr_head_observation_generation(&candidate.work_item_id) {
+            generations.insert(candidate.work_item_id.clone(), generation);
+        }
+    }
+    generations
 }
 
 /// The still-unprocessed candidates' PR urls, de-duplicated and in walk
@@ -724,6 +757,16 @@ pub async fn run_one_pass_tracked(
         .chain(awaiting_ci.iter())
         .map(|candidate| candidate.pr_url.as_str())
         .collect();
+    let mut head_observation_generations = snapshot_head_observation_generations(
+        work_db,
+        in_review
+            .iter()
+            .chain(blocked_conflict.iter())
+            .chain(blocked_ci.iter())
+            .chain(blocked_other.iter())
+            .chain(stranded_blocked.iter())
+            .chain(held_active.iter()),
+    );
     let crate::probe_tier::TieredProbe {
         results,
         unwalked,
@@ -808,6 +851,7 @@ pub async fn run_one_pass_tracked(
             state,
             work_db,
             &mut parked_ids,
+            &mut head_observation_generations,
             &parked_scope,
             terminal_walk[idx..]
                 .iter()
@@ -823,7 +867,10 @@ pub async fn run_one_pass_tracked(
         sweep_one(
             work_db,
             &snapshot.results,
-            &source_observation_sequences,
+            crate::sweep::ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
             (publisher, "full_sweep"),
             SweepHandlers {
                 cube_client,
@@ -904,6 +951,7 @@ pub async fn run_one_pass_tracked(
                         state,
                         work_db,
                         &mut parked_ids,
+                        &mut head_observation_generations,
                         &parked_scope,
                         open_walk[idx..].iter().copied().chain(pending_stranded.iter()),
                     )
@@ -926,7 +974,10 @@ pub async fn run_one_pass_tracked(
                     sweep_one(
                         work_db,
                         &snapshot.results,
-                        &source_observation_sequences,
+                        crate::sweep::ProbeObservationContext {
+                            source_observation_sequences: &source_observation_sequences,
+                            head_observation_generations: &head_observation_generations,
+                        },
                         (publisher, "full_sweep"),
                         SweepHandlers {
                             cube_client,

@@ -428,11 +428,20 @@ async fn moved_head_never_reaches_the_review_spawn_runner() {
     );
     coordinator.set_review_pool(WorkerPool::new_review(3));
     let coordinator = Arc::new(coordinator);
-    coordinator
-        .force_dispatch(&execution.id, DispatchAdmission::Queued)
-        .await
-        .unwrap();
-    wait_for_execution_status(&db, &execution.id, ExecutionStatus::Abandoned).await;
+    assert!(
+        coordinator
+            .force_dispatch(&execution.id, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let updated = db.get_execution(&execution.id).unwrap();
+    assert_eq!(updated.status, ExecutionStatus::Abandoned);
+    assert!(
+        updated.started_at.is_none(),
+        "retired review must never stamp started_at"
+    );
+    assert!(db.list_runs(&execution.id).unwrap().is_empty());
+    assert!(db.active_runs_per_host().unwrap().is_empty());
     assert!(runner.calls.lock().await.is_empty());
     assert!(
         db.list_tasks_awaiting_pre_merge_review_admission()
@@ -440,6 +449,266 @@ async fn moved_head_never_reaches_the_review_spawn_runner() {
             .iter()
             .any(|candidate| candidate.cycle_root_id == execution.work_item_id)
     );
+}
+
+#[tokio::test]
+async fn unknown_head_defers_via_pre_start_retry_without_failing_reviewer_or_stamping_started_at() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(
+        WorkDb::open(dir.path().join("boss.db"))
+            .unwrap()
+            .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
+                crate::work::PrOpenState::Open,
+            ))),
+    );
+    for driver in ["claude", "codex"] {
+        crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
+    }
+    let executions = batch(&db);
+    let execution = &executions[0];
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/42' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let mut coordinator = ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        Arc::new(FakeCubeClient::default()),
+        runner.clone(),
+    );
+    coordinator.set_review_pool(WorkerPool::new_review(3));
+    let coordinator = Arc::new(coordinator);
+    assert!(
+        coordinator
+            .force_dispatch(&execution.id, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let updated = db.get_execution(&execution.id).unwrap();
+    assert_eq!(updated.status, ExecutionStatus::Ready);
+    assert_eq!(updated.pre_start_failure_count, 1);
+    assert!(updated.dispatch_not_before.is_some());
+    assert!(updated.started_at.is_none());
+    assert!(db.list_runs(&execution.id).unwrap().is_empty());
+    assert!(
+        db.list_attention_items_for_execution(&execution.id)
+            .unwrap()
+            .into_iter()
+            .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)
+    );
+    assert!(runner.calls.lock().await.is_empty());
+}
+
+struct GenerationAdvancingPrChecker {
+    db: Arc<WorkDb>,
+    root_id: String,
+    head_sha: String,
+}
+
+impl crate::work::PrStateChecker for GenerationAdvancingPrChecker {
+    fn inspect(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrStateObservation> {
+        // Simulate an ordinary poll-state update advancing pr_head_observation_generation
+        // while the head SHA itself stays unchanged.
+        self.db.set_pr_status_observation(
+            &self.root_id,
+            "mergeable",
+            Some("CLEAN"),
+            Some(&self.head_sha),
+            "2026-12-18T00:00:01Z",
+        )?;
+        Ok(crate::work::PrStateObservation {
+            open_state: crate::work::PrOpenState::Open,
+            head_sha: Some(self.head_sha.clone()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn observation_generation_race_defers_without_failing_reviewer_or_stamping_started_at() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    for driver in ["claude", "codex"] {
+        crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
+    }
+    let executions = batch(&db);
+    let execution = &executions[0];
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/42', pr_head_sha = 'head-sha' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let db = Arc::new(
+        WorkDb::open(dir.path().join("boss.db"))
+            .unwrap()
+            .with_pr_state_checker(Arc::new(GenerationAdvancingPrChecker {
+                db: db.clone(),
+                root_id: execution.work_item_id.clone(),
+                head_sha: "head-sha".into(),
+            })),
+    );
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let mut coordinator = ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        Arc::new(FakeCubeClient::default()),
+        runner.clone(),
+    );
+    coordinator.set_review_pool(WorkerPool::new_review(3));
+    let coordinator = Arc::new(coordinator);
+    assert!(
+        coordinator
+            .force_dispatch(&execution.id, DispatchAdmission::Queued)
+            .await
+            .is_err()
+    );
+    let updated = db.get_execution(&execution.id).unwrap();
+    assert_eq!(updated.status, ExecutionStatus::Ready);
+    assert_eq!(updated.pre_start_failure_count, 1);
+    assert!(updated.dispatch_not_before.is_some());
+    assert!(updated.started_at.is_none());
+    assert!(db.list_runs(&execution.id).unwrap().is_empty());
+    assert!(
+        db.list_attention_items_for_execution(&execution.id)
+            .unwrap()
+            .into_iter()
+            .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)
+    );
+    assert!(runner.calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn resumed_review_launch_closes_active_run_on_moved_head_and_defers_on_unknown_head() {
+    // 1) Moved head on a resumed running review retires the batch and closes the active work_run.
+    {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(
+            WorkDb::open(dir.path().join("boss.db"))
+                .unwrap()
+                .with_pr_state_checker(Arc::new(
+                    crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open).with_head_sha("new-head"),
+                )),
+        );
+        let executions = batch(&db);
+        let execution = &executions[0];
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/42' WHERE id = ?1",
+                [&execution.work_item_id],
+            )
+            .unwrap();
+        let (started, run) = db
+            .start_execution_run_on_host_with_tmux_hosting(
+                &execution.id,
+                "review-1",
+                "repo-1",
+                "lease-1",
+                "ws-1",
+                dir.path().to_str().unwrap(),
+                "local",
+                true,
+            )
+            .unwrap();
+        assert_eq!(db.active_runs_per_host().unwrap().get("local").copied(), Some(1));
+        let runner = Arc::new(FakeExecutionRunner::default());
+        let mut coordinator = ExecutionCoordinator::new(
+            db.clone(),
+            WorkerPool::new(1),
+            Arc::new(FakeCubeClient::default()),
+            runner.clone(),
+        );
+        coordinator.set_review_pool(WorkerPool::new_review(3));
+        let coordinator = Arc::new(coordinator);
+        coordinator
+            .resume_pane_spawn_for_running_execution(&started)
+            .await
+            .unwrap();
+        assert!(runner.calls.lock().await.is_empty());
+        assert_eq!(
+            db.get_execution(&execution.id).unwrap().status,
+            ExecutionStatus::Abandoned
+        );
+        assert_eq!(db.active_runs_per_host().unwrap().get("local").copied(), None);
+        let updated_run = db
+            .list_runs(&execution.id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == run.id)
+            .unwrap();
+        assert_eq!(updated_run.status, "cancelled");
+        assert!(updated_run.finished_at.is_some());
+    }
+
+    // 2) Unknown head on a resumed running review returns Err without terminally failing it.
+    {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(
+            WorkDb::open(dir.path().join("boss.db"))
+                .unwrap()
+                .with_pr_state_checker(Arc::new(crate::work::FakePrStateChecker::always(
+                    crate::work::PrOpenState::Open,
+                ))),
+        );
+        let executions = batch(&db);
+        let execution = &executions[0];
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/42' WHERE id = ?1",
+                [&execution.work_item_id],
+            )
+            .unwrap();
+        let (started, _run) = db
+            .start_execution_run_on_host_with_tmux_hosting(
+                &execution.id,
+                "review-1",
+                "repo-1",
+                "lease-1",
+                "ws-1",
+                dir.path().to_str().unwrap(),
+                "local",
+                true,
+            )
+            .unwrap();
+        let original_started_at = started.started_at.clone();
+        let runner = Arc::new(FakeExecutionRunner::default());
+        let mut coordinator = ExecutionCoordinator::new(
+            db.clone(),
+            WorkerPool::new(1),
+            Arc::new(FakeCubeClient::default()),
+            runner.clone(),
+        );
+        coordinator.set_review_pool(WorkerPool::new_review(3));
+        let coordinator = Arc::new(coordinator);
+        assert!(
+            coordinator
+                .resume_pane_spawn_for_running_execution(&started)
+                .await
+                .is_err()
+        );
+        assert!(runner.calls.lock().await.is_empty());
+        let updated = db.get_execution(&execution.id).unwrap();
+        assert_eq!(updated.status, ExecutionStatus::Running);
+        assert_eq!(updated.started_at, original_started_at);
+        assert!(
+            db.list_attention_items_for_execution(&execution.id)
+                .unwrap()
+                .into_iter()
+                .all(|item| item.kind != crate::coordinator::PANE_SPAWN_FAILED_ATTENTION_KIND)
+        );
+    }
 }
 
 #[test]

@@ -3,8 +3,17 @@
 use crate::*;
 
 impl WorkerCompletionHandler {
-    pub(crate) async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
-        if let Err(error) = self.admit_observed_head_review(root, pr_url, head).await {
+    pub(crate) async fn reconcile_observed_head_review(
+        &self,
+        root: &str,
+        pr_url: &str,
+        head: &str,
+        observed_generation: Option<i64>,
+    ) {
+        if let Err(error) = self
+            .admit_observed_head_review(root, pr_url, head, observed_generation)
+            .await
+        {
             // Every open-PR probe retries this check, including after restart.
             // No skip or successful admission is recorded on a failed read.
             tracing::warn!(
@@ -17,8 +26,15 @@ impl WorkerCompletionHandler {
         }
     }
 
-    async fn admit_observed_head_review(&self, root: &str, pr_url: &str, head: &str) -> anyhow::Result<()> {
-        self.work_db.supersede_review_batches_for_head(root, pr_url, head)?;
+    async fn admit_observed_head_review(
+        &self,
+        root: &str,
+        pr_url: &str,
+        head: &str,
+        observed_generation: Option<i64>,
+    ) -> anyhow::Result<()> {
+        self.work_db
+            .supersede_review_batches_for_head_at_generation(root, pr_url, head, observed_generation)?;
         if self
             .work_db
             .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)?
