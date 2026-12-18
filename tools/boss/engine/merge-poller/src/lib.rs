@@ -550,43 +550,45 @@ mod coordinator_exhausted_grant_tests {
 
     #[tokio::test]
     async fn coordinator_extra_attempt_cap_preserves_popover_grant_ci_fix_attempt() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
-        let product = create_test_product(&db).id;
-        let chore = create_test_chore_manual(&db, product.clone(), "Popover Try again after coordinator extra").id;
-        let pr_url = "https://github.com/spinyfin/mono/pull/4401";
-        db.connect()
-            .unwrap()
-            .execute(
-                "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-4', status = 'in_review' WHERE id = ?1",
-                rusqlite::params![chore, pr_url],
-            )
-            .unwrap();
-
-        let failed_checks = r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/44#job","provider":"buildkite"}]"#;
-        for idx in 1..=3 {
-            let attempt = db
-                .insert_ci_remediation(CiRemediationInsertInput {
-                    product_id: product.clone(),
-                    work_item_id: chore.clone(),
-                    pr_url: pr_url.into(),
-                    pr_number: 4401,
-                    head_branch: "feature".into(),
-                    head_sha_at_trigger: format!("head-{idx}"),
-                    attempt_kind: "fix".into(),
-                    consumes_budget: 1,
-                    failed_checks: failed_checks.into(),
-                    failure_kind: "pr_branch_ci".into(),
-                    before_commit_sha: None,
-                })
+        for clears_enabled in [false, true] {
+            let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+            db.set_attention_signal_clears(clears_enabled).unwrap();
+            let product = create_test_product(&db).id;
+            let chore = create_test_chore_manual(&db, product.clone(), "Popover Try again after coordinator extra").id;
+            let pr_url = "https://github.com/spinyfin/mono/pull/4401";
+            db.connect()
                 .unwrap()
-                .expect("insert automatic attempt");
-            db.mark_ci_remediation_failed(&attempt.id, "automatic attempt failed")
+                .execute(
+                    "UPDATE tasks SET pr_url = ?2, pr_head_sha = 'head-4', status = 'in_review' WHERE id = ?1",
+                    rusqlite::params![chore, pr_url],
+                )
                 .unwrap();
-            db.increment_ci_attempts_used(&chore).unwrap();
-        }
 
-        // Record the single coordinator-granted extra attempt and consume it as a 4th failed attempt.
-        db.connect()
+            let failed_checks = r#"[{"name":"buildkite/mono/bazel-build-test","conclusion":"FAILURE","target_url":"https://buildkite.com/spinyfin/mono/builds/44#job","provider":"buildkite"}]"#;
+            for idx in 1..=3 {
+                let attempt = db
+                    .insert_ci_remediation(CiRemediationInsertInput {
+                        product_id: product.clone(),
+                        work_item_id: chore.clone(),
+                        pr_url: pr_url.into(),
+                        pr_number: 4401,
+                        head_branch: "feature".into(),
+                        head_sha_at_trigger: format!("head-{idx}"),
+                        attempt_kind: "fix".into(),
+                        consumes_budget: 1,
+                        failed_checks: failed_checks.into(),
+                        failure_kind: "pr_branch_ci".into(),
+                        before_commit_sha: None,
+                    })
+                    .unwrap()
+                    .expect("insert automatic attempt");
+                db.mark_ci_remediation_failed(&attempt.id, "automatic attempt failed")
+                    .unwrap();
+                db.increment_ci_attempts_used(&chore).unwrap();
+            }
+
+            // Record the single coordinator-granted extra attempt and consume it as a 4th failed attempt.
+            db.connect()
             .unwrap()
             .execute(
                 "INSERT INTO ci_coordinator_extra_attempts (
@@ -596,70 +598,79 @@ mod coordinator_exhausted_grant_tests {
                 rusqlite::params![product, chore, pr_url],
             )
             .unwrap();
-        let extra = db
-            .consume_coordinator_extra_attempt_and_insert_remediation(
-                "ccea_1",
-                CiRemediationInsertInput {
-                    product_id: product.clone(),
-                    work_item_id: chore.clone(),
-                    pr_url: pr_url.into(),
-                    pr_number: 4401,
-                    head_branch: "feature".into(),
-                    head_sha_at_trigger: "head-3".into(),
-                    attempt_kind: "fix".into(),
-                    consumes_budget: 1,
-                    failed_checks: failed_checks.into(),
-                    failure_kind: "pr_branch_ci".into(),
-                    before_commit_sha: None,
-                },
-                None,
-            )
-            .unwrap()
-            .expect("consume coordinator extra attempt");
-        db.mark_ci_remediation_failed(&extra.id, "coordinator extra attempt failed")
-            .unwrap();
-        db.increment_ci_attempts_used(&chore).unwrap();
-        db.set_ci_remediation_log_excerpt(&extra.id, "error: Linux argv limit exceeded")
-            .unwrap();
+            let extra = db
+                .consume_coordinator_extra_attempt_and_insert_remediation(
+                    "ccea_1",
+                    CiRemediationInsertInput {
+                        product_id: product.clone(),
+                        work_item_id: chore.clone(),
+                        pr_url: pr_url.into(),
+                        pr_number: 4401,
+                        head_branch: "feature".into(),
+                        head_sha_at_trigger: "head-3".into(),
+                        attempt_kind: "fix".into(),
+                        consumes_budget: 1,
+                        failed_checks: failed_checks.into(),
+                        failure_kind: "pr_branch_ci".into(),
+                        before_commit_sha: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .expect("consume coordinator extra attempt");
+            db.mark_ci_remediation_failed(&extra.id, "coordinator extra attempt failed")
+                .unwrap();
+            db.increment_ci_attempts_used(&chore).unwrap();
+            db.set_ci_remediation_log_excerpt(&extra.id, "error: Linux argv limit exceeded")
+                .unwrap();
 
-        let candidate = PendingMergeCheck {
-            work_item_id: chore.clone(),
-            product_id: product.clone(),
-            pr_url: pr_url.into(),
-        };
-        let failures = vec![
-            RequiredCheckFailure::builder()
-                .name("buildkite/mono/bazel-build-test")
-                .conclusion("FAILURE")
-                .target_url("https://buildkite.com/spinyfin/mono/builds/45#job")
-                .provider(CiProvider::Buildkite)
-                .build(),
-        ];
+            let candidate = PendingMergeCheck {
+                work_item_id: chore.clone(),
+                product_id: product.clone(),
+                pr_url: pr_url.into(),
+            };
+            let failures = vec![
+                RequiredCheckFailure::builder()
+                    .name("buildkite/mono/bazel-build-test")
+                    .conclusion("FAILURE")
+                    .target_url("https://buildkite.com/spinyfin/mono/builds/45#job")
+                    .provider(CiProvider::Buildkite)
+                    .build(),
+            ];
 
-        // One-extra-attempt-per-PR cap: a fresh failing head after the coordinator extra attempt
-        // must exhaust immediately without queuing another coordinator event.
-        assert!(matches!(
-            evaluate_exhausted_budget_with_coordinator(&db, &candidate, "head-4", &failures, 4, 3).await,
-            ExhaustedBudgetStep::Exhaust
-        ));
-        assert!(db.list_gatekeeper_events_for_item(&chore).unwrap().is_empty());
+            // One-extra-attempt-per-PR cap: a fresh failing head after the coordinator extra attempt
+            // must exhaust immediately without queuing another coordinator event.
+            assert!(matches!(
+                evaluate_exhausted_budget_with_coordinator(&db, &candidate, "head-4", &failures, 4, 3).await,
+                ExhaustedBudgetStep::Exhaust
+            ));
+            assert!(db.list_gatekeeper_events_for_item(&chore).unwrap().is_empty());
 
-        let publisher = RecordingPublisher::default();
-        assert!(
-            mark_parent_ci_failure_exhausted(&db, &publisher, &candidate, &failures, (4, 3), None).await,
-            "parent must transition to blocked: ci_failure_exhausted"
-        );
+            let publisher = RecordingPublisher::default();
+            assert!(
+                mark_parent_ci_failure_exhausted(&db, &publisher, &candidate, &failures, (4, 3), None).await,
+                "parent must transition to blocked: ci_failure_exhausted"
+            );
 
-        // Manual CI popover "Try again" (`grant_ci_fix_attempt`) still works after coordinator exhaustion.
-        ci_watch::failing_checks_hooks::set_commit_failures(Some(failures));
-        let granted = ci_watch::grant_ci_fix_attempt(&db, &publisher, &StaticPrStateChecker(PrOpenState::Open), &chore)
-            .await
-            .expect("popover Try again grant succeeds");
-        ci_watch::failing_checks_hooks::reset();
+            // Manual CI popover "Try again" (`grant_ci_fix_attempt`) still works after coordinator exhaustion.
+            ci_watch::failing_checks_hooks::set_commit_failures(Some(failures));
+            let granted =
+                ci_watch::grant_ci_fix_attempt(&db, &publisher, &StaticPrStateChecker(PrOpenState::Open), &chore)
+                    .await
+                    .expect("popover Try again grant succeeds");
+            ci_watch::failing_checks_hooks::reset();
 
-        assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
-        assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 5);
-        assert!(!granted.revision_task_id.is_empty());
+            assert_eq!(db.count_granted_ci_attempts(&chore).unwrap(), 1);
+            assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 5);
+            assert!(!granted.revision_task_id.is_empty());
+            let signals = db.list_attention_items_for_work_item(&chore).unwrap();
+            let signal = signals
+                .iter()
+                .find(|item| item.kind == ci_watch::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND)
+                .unwrap();
+            assert_eq!(signal.status, if clears_enabled { "resolved" } else { "open" });
+            assert_eq!(signal.body_markdown.contains("CI retried by owner."), clears_enabled);
+        }
     }
 }
 
@@ -854,42 +865,92 @@ mod coordinator_judgement_routing_tests {
 
     #[tokio::test]
     async fn queue_exhaustion_grant_spawns_focused_revision_and_shares_the_per_pr_cap() {
-        let (db, candidate) = seed(3);
-        assert!(!evict(&db, &candidate, "entry-1").await, "waits for the coordinator");
-        assert_eq!(blocked_reason(&db, &candidate), None);
+        for clears_enabled in [false, true] {
+            let (db, candidate) = seed(3);
+            db.set_attention_signal_clears(clears_enabled).unwrap();
+            assert!(!evict(&db, &candidate, "entry-1").await, "waits for the coordinator");
+            assert_eq!(blocked_reason(&db, &candidate), None);
 
-        answer(&db, &candidate, true);
-        assert!(evict(&db, &candidate, "entry-1").await);
-        let attempt = db
-            .active_ci_remediation_for_work_item(&candidate.work_item_id)
-            .unwrap()
-            .expect("granted attempt");
-        assert_eq!(attempt.failure_kind.as_deref(), Some("trunk_queue_eviction"));
-        assert_eq!(attempt.head_sha_at_trigger, "trunk:entry-1@2026-12-07T00:00:00Z");
-        let revision = attempt.revision_task_id.expect("revision spawned");
-        assert!(description(&db, &revision).contains("fix the Linux argv limit"));
+            answer(&db, &candidate, true);
+            assert!(evict(&db, &candidate, "entry-1").await);
+            let attempt = db
+                .active_ci_remediation_for_work_item(&candidate.work_item_id)
+                .unwrap()
+                .expect("granted attempt");
+            assert_eq!(attempt.failure_kind.as_deref(), Some("trunk_queue_eviction"));
+            assert_eq!(attempt.head_sha_at_trigger, "trunk:entry-1@2026-12-07T00:00:00Z");
+            let revision = attempt.revision_task_id.expect("revision spawned");
+            assert!(description(&db, &revision).contains("fix the Linux argv limit"));
 
-        // The PR's one extra attempt is spent for branch and queue failures alike.
-        for episode in ["head-2", "trunk:entry-2@later"] {
-            assert!(matches!(
-                evaluate_exhausted_budget_with_coordinator(&db, &candidate, episode, &[failure("crash")], 4, 3).await,
-                ExhaustedBudgetStep::Exhaust
-            ));
+            // The PR's one extra attempt is spent for branch and queue failures alike.
+            for episode in ["head-2", "trunk:entry-2@later"] {
+                assert!(matches!(
+                    evaluate_exhausted_budget_with_coordinator(&db, &candidate, episode, &[failure("crash")], 4, 3)
+                        .await,
+                    ExhaustedBudgetStep::Exhaust
+                ));
+            }
+            assert!(
+                !db.list_attention_items_for_work_item(&candidate.work_item_id)
+                    .unwrap()
+                    .iter()
+                    .any(|item| item.kind == ci_watch::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND)
+            );
         }
     }
 
     #[tokio::test]
     async fn queue_exhaustion_declined_or_unavailable_stays_exhausted() {
-        let (db, candidate) = seed(3);
-        assert!(!evict(&db, &candidate, "entry-1").await);
-        answer(&db, &candidate, false);
-        assert!(evict(&db, &candidate, "entry-1").await);
-        assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
+        for clears_enabled in [false, true] {
+            let (db, candidate) = seed(3);
+            db.set_attention_signal_clears(clears_enabled).unwrap();
+            assert!(!evict(&db, &candidate, "entry-1").await);
+            assert!(
+                db.list_attention_items_for_work_item(&candidate.work_item_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            answer(&db, &candidate, false);
+            assert!(evict(&db, &candidate, "entry-1").await);
+            assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
 
-        let (db, candidate) = seed(3);
-        db.set_bg_coordinator_available(false).unwrap();
-        assert!(evict(&db, &candidate, "entry-1").await, "no coordinator, no waiting");
-        assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
+            let (db, candidate) = seed(3);
+            db.set_attention_signal_clears(clears_enabled).unwrap();
+            db.set_bg_coordinator_available(false).unwrap();
+            assert!(evict(&db, &candidate, "entry-1").await, "no coordinator, no waiting");
+            assert_eq!(blocked_reason(&db, &candidate).as_deref(), Some("ci_failure_exhausted"));
+            let signals = db.list_attention_items_for_work_item(&candidate.work_item_id).unwrap();
+            assert!(signals.iter().any(|item| item.kind == ci_watch::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND && item.status == "open"));
+        }
+    }
+
+    #[tokio::test]
+    async fn judgement_disabled_still_exhausts_immediately_with_either_signal_flag_value() {
+        for clears_enabled in [false, true] {
+            let (db, candidate) = seed(3);
+            db.set_attention_signal_clears(clears_enabled).unwrap();
+            let publisher = crate::test_support::RecordingPublisher::default();
+            assert!(!publisher.feature_flag_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG));
+            assert!(
+                ci_watch::on_trunk_queue_eviction_detected(
+                    &db,
+                    queue_ci_contract::test_context(&publisher),
+                    &candidate,
+                    Some("boss/this-pr"),
+                    "entry-1",
+                    "2026-12-07T00:00:00Z",
+                    &[failure("crash")],
+                )
+                .await
+            );
+            assert!(
+                db.list_gatekeeper_events_for_item(&candidate.work_item_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(db.list_attention_items_for_work_item(&candidate.work_item_id).unwrap().iter()
+                .any(|item| item.kind == ci_watch::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND && item.status == "open"));
+        }
     }
 
     #[tokio::test]

@@ -164,7 +164,7 @@ WHERE NOT c.revision AND ((c.grp = 'done' AND c.n % 7 = 0) OR (c.grp = 'review' 
 
 INSERT INTO work_attention_items(id, work_item_id, kind, status, title, body_markdown, created_at, resolved_at)
 SELECT printf('attn_ws%05d', c.n), c.id,
-       CASE c.grp WHEN 'review' THEN 'pr_review_cycle_bound' WHEN 'active' THEN 'worker_recovery_exhausted'
+       CASE c.grp WHEN 'review' THEN '{cycle_bound_kind}' WHEN 'active' THEN 'worker_recovery_exhausted'
                   ELSE 'ci_failure' END,
        CASE WHEN c.grp = 'done' THEN 'resolved' ELSE 'open' END,
        'Synthetic attention', 'Synthetic attention body.', CAST(1760000000 + c.n + 50 AS TEXT),
@@ -216,7 +216,11 @@ static SEEDED: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(FIXTURE_PRAGMAS).unwrap();
-        conn.execute_batch(&format!("BEGIN; {SEED_SQL} COMMIT;")).unwrap();
+        let seed = SEED_SQL.replace(
+            "{cycle_bound_kind}",
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND,
+        );
+        conn.execute_batch(&format!("BEGIN; {seed} COMMIT;")).unwrap();
         assert!(
             !conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap(),
             "the seed must satisfy every foreign key"

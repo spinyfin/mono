@@ -1411,7 +1411,7 @@ fn review_states_use_admission_and_current_head_evidence_on_every_surface() -> B
                             format!("attention-{name}"),
                             item.id,
                             if name == "cycle" {
-                                "pr_review_cycle_bound"
+                                boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND
                             } else {
                                 "pr_review_admission_deferred"
                             }

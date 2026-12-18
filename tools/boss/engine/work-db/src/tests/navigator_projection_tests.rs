@@ -1447,7 +1447,7 @@ fn deferred_conflict_waits_in_backlog_until_a_human_decision_is_needed() {
             for id in [&review, &merge] {
                 db.create_attention_item(
                     CreateAttentionItemInput::builder()
-                        .kind("pr_review_cycle_bound")
+                        .kind(boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND)
                         .title("cycle limit")
                         .body_markdown("capped")
                         .work_item_id(id)
@@ -1669,7 +1669,7 @@ fn a_cycle_capped_head_needs_attention_for_its_human_decision() {
         .unwrap();
     db.create_attention_item(
         CreateAttentionItemInput::builder()
-            .kind("pr_review_cycle_bound")
+            .kind(boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND)
             .title("cycle limit")
             .body_markdown("capped")
             .work_item_id(&revision)
@@ -1892,7 +1892,7 @@ fn plain_required_review_and_cycle_cap_keep_the_ready_review_action() {
         if capped {
             db.create_attention_item(
                 CreateAttentionItemInput::builder()
-                    .kind("pr_review_cycle_bound")
+                    .kind(boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND)
                     .title("cycle limit")
                     .body_markdown("capped")
                     .work_item_id(&root)

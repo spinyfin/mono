@@ -1303,7 +1303,9 @@ async fn pr_review_cycle_bound_skips_reviewer_and_creates_attention_item() {
         .list_attention_items_for_work_item(&chore_id)
         .expect("failed to list attention items");
     assert!(
-        attentions.iter().any(|a| a.kind == "pr_review_cycle_bound"),
+        attentions
+            .iter()
+            .any(|a| a.kind == boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND),
         "a pr_review_cycle_bound attention item must exist; got: {attentions:?}",
     );
 }

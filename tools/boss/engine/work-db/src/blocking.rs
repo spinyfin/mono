@@ -124,6 +124,7 @@ pub(crate) fn retry_ci_remediation_in_tx(
             AND cleared_at IS NULL",
         params![work_item_id, now],
     )?;
+    crate::attention_signal_clears::ci_retried(conn, work_item_id, if actor == "engine" { "owner" } else { actor })?;
     Ok(Some(was_exhausted || cleared_signals > 0))
 }
 

@@ -1016,7 +1016,8 @@ impl WorkerCompletionHandler {
                             // the cycle limit was hit when they open the PR card.
                             let _ = self.work_db.create_attention_item(CreateAttentionItemInput {
                                 work_item_id: Some(producing.work_item_id.clone()),
-                                kind: "pr_review_cycle_bound".to_owned(),
+                                kind: boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND
+                                    .to_owned(),
                                 title: format!("Automated reviewer: cycle limit ({max_cycles}) reached"),
                                 body_markdown: format!(
                                     "The automated reviewer completed {max_cycles} \

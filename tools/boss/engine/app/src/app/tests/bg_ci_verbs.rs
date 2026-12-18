@@ -356,6 +356,98 @@ FAILED: Build did NOT complete successfully
 ";
 
 #[tokio::test]
+async fn successful_ci_retry_clears_exhaustion_with_the_retrying_actor_when_enabled() {
+    for enabled in [false, true] {
+        for background in [false, true] {
+            for retry_error in [false, true] {
+                let fx = BgCiFixture::with_behavior(
+                    DISK_FULL_LOG,
+                    vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+                    vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+                    Arc::new(ReaderBehavior {
+                        retry_error,
+                        ..Default::default()
+                    }),
+                );
+                let db = &fx.state.work_db;
+                db.set_attention_signal_clears(enabled).unwrap();
+                let root = db.get_revision_chain_root_task_id(&fx.item.id).unwrap();
+                db.increment_ci_attempts_used(&root).unwrap();
+                let signal = db
+                    .create_attention_item(
+                        boss_protocol::CreateAttentionItemInput::builder()
+                            .work_item_id(&root)
+                            .kind(boss_engine_storage_values::attention_kinds::CI_REMEDIATION_EXHAUSTED_ATTENTION_KIND)
+                            .title("Exhausted")
+                            .body_markdown("Budget spent.")
+                            .build(),
+                    )
+                    .unwrap();
+                if !background {
+                    fx.state.set_bg_coordinator_pid(None);
+                    fx.state.bind_gatekeeper_event(None);
+                }
+                let response = fx
+                    .send(json!({
+                        "type": "retry_ci_job", "pr": fx.pr_url, "job": "bazel-build-test",
+                        "reason": "CI host disk full"
+                    }))
+                    .await;
+                assert_eq!(response["type"] == "ci_job_retried", !retry_error, "{response}");
+                let signals = db.list_attention_items_for_work_item(&root).unwrap();
+                let stored = signals.iter().find(|item| item.id == signal.id).unwrap();
+                let cleared = enabled && !retry_error;
+                assert_eq!(stored.status, if cleared { "resolved" } else { "open" });
+                assert_eq!(stored.resolved_at.is_some(), cleared);
+                if cleared {
+                    let actor = if background { "background_reviewer" } else { "owner" };
+                    assert!(stored.body_markdown.contains(&format!("CI retried by {actor}.")));
+                }
+                assert_eq!(
+                    db.get_ci_attempts_used(&root).unwrap(),
+                    1,
+                    "a job retry grants no fix attempts"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn attention_signal_flag_set_and_unset_reach_transactional_writers() {
+    let fx = BgCiFixture::new(
+        DISK_FULL_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-disk")],
+        vec![bk_job("job-disk", "bazel-build-test", "rascal", 36)],
+    );
+    fx.state.set_bg_coordinator_pid(None);
+    fx.state.bind_gatekeeper_event(None);
+    let db = &fx.state.work_db;
+    assert_eq!(
+        db.get_metadata("attention_signal_clears").unwrap().as_deref(),
+        Some("false")
+    );
+    let response = fx
+        .send(json!({"type": "set_feature_flag", "name": "attention_signal_clears", "enabled": true}))
+        .await;
+    assert_eq!(response["type"], "feature_flag_set", "{response}");
+    assert_eq!(response["enabled"], true);
+    assert_eq!(
+        db.get_metadata("attention_signal_clears").unwrap().as_deref(),
+        Some("true")
+    );
+    let response = fx
+        .send(json!({"type": "unset_feature_flag", "name": "attention_signal_clears"}))
+        .await;
+    assert_eq!(response["type"], "feature_flag_set", "{response}");
+    assert_eq!(response["enabled"], false);
+    assert_eq!(
+        db.get_metadata("attention_signal_clears").unwrap().as_deref(),
+        Some("false")
+    );
+}
+
+#[tokio::test]
 async fn confinement_allows_bg_read_and_infra_retry_records_audit_and_allows_resolve() {
     let fx = BgCiFixture::new(
         DISK_FULL_LOG,

@@ -338,18 +338,24 @@ fn read_inputs(conn: &Connection, families: &BTreeMap<&str, FamilyCards<'_>>) ->
          UNION ALL
          SELECT work_item_id, id, 'cycle_decision', 'open', created_at FROM work_attention_items
          WHERE work_item_id IN (SELECT value FROM json_each(?1))
-           AND kind = 'pr_review_cycle_bound' AND status = 'open'
+           AND kind = ?2 AND status = 'open'
          ORDER BY created_at ASC, id ASC",
     )?;
-    let rows = stmt.query_map([&questions_for], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            &questions_for,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND
+        ],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        },
+    )?;
     for row in rows {
         let (task_id, id, kind, state, created_at) = row?;
         if kind == "cycle_decision" {

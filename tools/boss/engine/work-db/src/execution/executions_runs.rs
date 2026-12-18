@@ -1887,6 +1887,9 @@ impl WorkDb {
         )?;
 
         let execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
+        if execution.kind == ExecutionKind::PrReview {
+            crate::attention_signal_clears::review_started(&tx, &execution.work_item_id)?;
+        }
         let overflow = personas::allocate(&tx, &run_id)?;
         let run = query_run(&tx, &run_id)?.with_context(|| format!("missing run after insert: {run_id}"))?;
         // Reuse the buffer that parent reconcile (and any earlier staging in

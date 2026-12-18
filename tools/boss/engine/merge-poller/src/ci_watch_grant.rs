@@ -174,6 +174,7 @@ pub async fn grant_ci_fix_attempt(
     )
     .await?;
     spawn_guard.disarmed = true;
+    work_db.resolve_ci_exhausted_after_job_retry(&pr_url, "owner")?;
     blocking_signal::unblock_for_revision(work_db, SignalKind::CiFailure, &candidate, &attempt.id);
     let attempt = work_db.get_ci_remediation(&attempt.id)?.unwrap_or(attempt);
     publisher

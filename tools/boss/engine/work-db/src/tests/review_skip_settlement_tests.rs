@@ -166,7 +166,7 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
     db.create_attention_item(
         CreateAttentionItemInput::builder()
             .work_item_id(&id)
-            .kind("pr_review_cycle_bound")
+            .kind(boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND)
             .title("cycle limit")
             .body_markdown("Review must be started explicitly")
             .build(),
@@ -404,7 +404,7 @@ fn cycle_bound_attention_outranks_live_review_without_a_skip() {
     db.create_attention_item(
         CreateAttentionItemInput::builder()
             .work_item_id(&id)
-            .kind("pr_review_cycle_bound")
+            .kind(boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND)
             .title("cycle limit")
             .body_markdown("Review must be started explicitly")
             .build(),

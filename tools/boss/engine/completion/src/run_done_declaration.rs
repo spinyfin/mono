@@ -1727,7 +1727,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         }
         let _ = work_db.create_attention_item(CreateAttentionItemInput {
             work_item_id: Some(work_item_id.to_owned()),
-            kind: "pr_review_cycle_bound".to_owned(),
+            kind: boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND.to_owned(),
             title: format!("Automated reviewer: cycle limit ({max_review_cycles}) reached"),
             body_markdown: format!(
                 "The automated reviewer completed {max_review_cycles} cycle(s) on this PR \

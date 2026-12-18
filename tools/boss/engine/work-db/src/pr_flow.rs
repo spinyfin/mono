@@ -1912,10 +1912,15 @@ impl WorkDb {
         {
             return Ok(MergeObservation::default());
         }
+        let attentions_cleared = super::attention_signal_clears::pr_ended(&tx, work_item_id)?;
         // An `active` row with an unfinished writer belongs to that run; do
         // not retire it or record merge side effects underneath it.
         if task.status == TaskStatus::Active && super::pr_terminal_watch::has_unfinished_writer_in_tx(&tx, &task.id)? {
-            return Ok(MergeObservation::default());
+            tx.commit()?;
+            return Ok(MergeObservation {
+                changed: attentions_cleared > 0,
+                ..Default::default()
+            });
         }
         let now = now_string();
         let evidence_changed = merge_evidence::record_in_tx(&tx, work_item_id, pr_url, &now)?;
@@ -1948,7 +1953,7 @@ impl WorkDb {
             tx.commit()?;
             return Ok(MergeObservation {
                 completed_task: None,
-                changed: evidence_changed || cleared > 0 || groups_closed > 0,
+                changed: evidence_changed || cleared > 0 || groups_closed > 0 || attentions_cleared > 0,
                 cleared_queue_state: (cleared > 0).then_some(prior_queue_state).flatten(),
             });
         }
@@ -2082,6 +2087,13 @@ impl WorkDb {
         let Some(task) = query_task(&tx, work_item_id)? else {
             return Ok(None);
         };
+        if task
+            .pr_url
+            .as_deref()
+            .is_some_and(|bound| merge_evidence::same_binding(bound, pr_url))
+        {
+            super::attention_signal_clears::pr_ended(&tx, work_item_id)?;
+        }
         if task.deleted_at.is_some() {
             resolve_attention_kind_in_tx(&tx, work_item_id, WORKSPACE_POSITIONING_REFUSED)?;
             tx.commit()?;
@@ -2101,11 +2113,13 @@ impl WorkDb {
                 %pr_url,
                 "mark_chore_pr_closed_unmerged: skipping human-driven row — only `boss task complete --summary` closes it",
             );
+            tx.commit()?;
             return Ok(None);
         }
         // An `active` row with an unfinished writer belongs to that run; do
         // not retire it underneath it.
         if task.status == TaskStatus::Active && super::pr_terminal_watch::has_unfinished_writer_in_tx(&tx, &task.id)? {
+            tx.commit()?;
             return Ok(None);
         }
         let now = now_string();
@@ -2384,6 +2398,9 @@ impl WorkDb {
                 input.pr_updated_at,
             ],
         )?;
+        let attention_changed =
+            crate::attention_signal_clears::ci_green(&tx, work_item_id, input.pr_head_sha, input.ci_required_state)?
+                > 0;
         use crate::merge_intent_continuation::reconcile_ci_budget_on_pr_poll;
         use crate::merge_intent_decision::reconcile_head_move_in_tx;
         let intent_changed =
@@ -2419,7 +2436,7 @@ impl WorkDb {
             (true, false) => input.merge_queue_state.map(str::to_owned),
         };
         Ok(PrPollStateOutcome {
-            changed: changed > 0 || intent_changed || conflict_dequeue_cleared,
+            changed: changed > 0 || intent_changed || conflict_dequeue_cleared || attention_changed,
             prior_ci_state,
             prior_merge_queue_state,
             merge_queue_state,

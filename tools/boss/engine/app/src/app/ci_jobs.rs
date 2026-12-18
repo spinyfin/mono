@@ -998,6 +998,10 @@ pub(super) async fn handle_retry_ci_job(ctx: Dispatch, req: FrontendRequest) {
             return;
         }
     };
+    if let Err(err) = work_db.resolve_ci_exhausted_after_job_retry(&pr_url, "owner") {
+        send_work_error(&sink, &request_id, &err);
+        return;
+    }
     let retry_job_id = parse_retry_job_id(&provider_output);
     let evidence = classification
         .evidence
@@ -1654,6 +1658,13 @@ pub(super) async fn handle_bg_retry_ci_job(
                     return;
                 }
             };
+            if let Err(err) = ctx
+                .work_db
+                .resolve_ci_exhausted_after_job_retry(&pr_url, "background_reviewer")
+            {
+                send_work_error(&ctx.sink, &ctx.request_id, &err);
+                return;
+            }
             let retry_job_id = parse_retry_job_id(&provider_output);
             if rebuilt_key.is_none() {
                 rebuilt_key = incomplete_build::rebuilt_key(&provider_output);

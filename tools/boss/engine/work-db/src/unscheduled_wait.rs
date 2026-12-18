@@ -660,14 +660,15 @@ pub(crate) fn review_attention_holds_among(
         "{family} SELECT o.card, a.kind, a.title, a.work_item_id IN (o.card, o.id)
          FROM owners o CROSS JOIN family f ON f.root = o.id
          CROSS JOIN work_attention_items a INDEXED BY work_attention_items_work_item_idx ON a.work_item_id = f.id
-         WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)
+         WHERE a.status = 'open' AND a.kind IN (?3, ?2)
          UNION ALL SELECT NULL, '', '', {enabled}",
         enabled = super::review_skip_policy::ENABLED_SQL
     ))?;
     let rows = stmt.query_map(
         params![
             serde_json::to_string(&pairs)?,
-            PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
+            PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND
         ],
         |row| {
             Ok((
@@ -684,7 +685,7 @@ pub(crate) fn review_attention_holds_among(
             holds.settle_skips = own;
             continue;
         };
-        if kind == "pr_review_cycle_bound" && own {
+        if kind == boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND && own {
             holds.human.insert(card);
         } else if kind == PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
             && title == super::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE

@@ -2288,32 +2288,41 @@ async fn reap_inert_review_batches_terminalizes_running_members_of_a_deleted_cyc
 /// wedged batch is reaped.
 #[test]
 fn reap_inert_review_batches_files_attention_on_a_done_cycle_root() {
-    let db = WorkDb::open(temp_db_path("review-pool-reap-done")).unwrap();
-    let product = create_test_product(&db);
-    let cycle_root = create_test_chore_manual(&db, product.id.clone(), "done");
-    let (batch, _) = db
-        .create_review_batch(
-            batch_input(cycle_root.id.clone(), "head-sha", ReviewBatchPhase::PreMerge),
-            &[member(ReviewBatchMemberRole::ClaudeReviewer, None)],
-        )
-        .unwrap();
-    db.connect()
-        .unwrap()
-        .execute(
-            "UPDATE tasks SET status = 'done' WHERE id = ?1",
-            rusqlite::params![cycle_root.id],
-        )
-        .unwrap();
+    for enabled in [false, true] {
+        let db = WorkDb::open(temp_db_path("review-pool-reap-done")).unwrap();
+        db.set_attention_signal_clears(enabled).unwrap();
+        let product = create_test_product(&db);
+        let cycle_root = create_test_chore_manual(&db, product.id.clone(), "done");
+        let (batch, _) = db
+            .create_review_batch(
+                batch_input(cycle_root.id.clone(), "head-sha", ReviewBatchPhase::PreMerge),
+                &[member(ReviewBatchMemberRole::ClaudeReviewer, None)],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                rusqlite::params![cycle_root.id],
+            )
+            .unwrap();
 
-    let reaped = db.reap_inert_review_batches(crate::REVIEW_BATCH_STALE_SECS).unwrap();
-    assert_eq!(reaped, vec![batch.id.clone()]);
-    let attentions = db.list_attention_items_for_work_item(&cycle_root.id).unwrap();
-    assert!(
-        attentions
+        let reaped = db.reap_inert_review_batches(crate::REVIEW_BATCH_STALE_SECS).unwrap();
+        assert_eq!(reaped, vec![batch.id.clone()]);
+        let attentions = db.list_attention_items_for_work_item(&cycle_root.id).unwrap();
+        assert!(
+            attentions
+                .iter()
+                .any(|item| item.kind == crate::PR_REVIEW_BATCH_STALE_ATTENTION_KIND),
+            "reaping a still-visible cycle root must file an attention item; got {attentions:?}"
+        );
+        let signal = attentions
             .iter()
-            .any(|item| item.kind == crate::PR_REVIEW_BATCH_STALE_ATTENTION_KIND),
-        "reaping a still-visible cycle root must file an attention item; got {attentions:?}"
-    );
+            .find(|item| item.kind == crate::PR_REVIEW_BATCH_STALE_ATTENTION_KIND)
+            .unwrap();
+        assert_eq!(signal.status, if enabled { "resolved" } else { "open" });
+        assert_eq!(signal.resolved_at.is_some(), enabled);
+    }
 }
 
 /// A `post_merge` batch's cycle root is `done` by construction — the merge
