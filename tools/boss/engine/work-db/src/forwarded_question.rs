@@ -1,7 +1,9 @@
 //! Read-time presentation of durable coordinator rewrites, including existing cards.
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
+
+use crate::WorkDb;
 
 pub(crate) const MIGRATION_ID: &str = "20261218_1400_forwarded_question_rewrites";
 
@@ -59,10 +61,7 @@ pub(crate) fn parse(json: &str) -> serde_json::Result<boss_protocol::OperatorQue
     }
     let mut view: boss_protocol::OperatorQuestionView = serde_json::from_value(payload)?;
     if view.provenance.as_ref().is_some_and(|p| p.forwarded_rewrite) {
-        // Keep existing legacy button-label compatibility without rewriting the coordinator's prose.
-        let primary = (view.text.clone(), view.explanation.clone());
         crate::finding_confirmation::present_operator_question_view(&mut view);
-        (view.text, view.explanation) = primary;
         if view
             .answer_type
             .scope_deferral()
@@ -72,6 +71,25 @@ pub(crate) fn parse(json: &str) -> serde_json::Result<boss_protocol::OperatorQue
         }
     }
     Ok(view)
+}
+
+impl WorkDb {
+    /// Mirror the kill switch and invalidate retained board projections in
+    /// the same transaction, so toggling it requires no task edit or restart.
+    pub fn set_forwarded_question_rewrites(&self, enabled: bool) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO metadata(key, value) VALUES ('forwarded_question_rewrites', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value",
+            [if enabled { "true" } else { "false" }],
+        )?;
+        if changed != 0 {
+            tx.execute("INSERT INTO board_changes(source) VALUES ('metadata')", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Preserve the engine's required-scope disclosure alongside coordinator-authored prose.
