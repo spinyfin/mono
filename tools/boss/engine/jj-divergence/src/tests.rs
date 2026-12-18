@@ -280,3 +280,29 @@ async fn a_repair_that_fails_before_rewriting_reports_an_unchanged_repository() 
 
     assert!(!failure.changed_repository(), "{failure}");
 }
+
+#[tokio::test]
+async fn reapplication_after_an_intervening_revert_survives() {
+    let repo = Workspace::new();
+    let (change, pushed, amended) = repo.pushed_then_amended(|repo| {
+        repo.jj(&["describe", "-m", "reapply feature"]);
+    });
+    repo.jj(&["new", &pushed, "-m", "revert feature"]);
+    repo.write(&[("a.txt", "base\n")]);
+    let reverted = repo.at("@", "commit_id");
+    repo.jj(&["edit", &amended]);
+    repo.restaged_onto_pushed(&reverted);
+    let before = repo.file_at("@", "a.txt");
+    assert_eq!(before, "pushed\n");
+    assert_eq!(repo.commits_of(&change).len(), 2);
+
+    let repairs = repair_divergence(&repo, "main..@", "::@", "::published").await.unwrap();
+
+    assert!(matches!(repairs[0].action, Action::Reidentified { .. }));
+    assert_eq!(repo.file_at("@", "a.txt"), before);
+    assert_eq!(repo.file_at("@-", "a.txt"), "base\n");
+    assert_eq!(repo.at("@-", "commit_id"), reverted);
+    assert_eq!(repo.at("@", "description.first_line()"), "reapply feature");
+    assert_eq!(repo.commits_of(&change), [pushed]);
+    assert_eq!(repo.at("@", "divergent"), "false");
+}

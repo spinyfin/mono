@@ -567,18 +567,8 @@ pub(crate) async fn run_resolve_rebase_command(
         Some(path) => path.clone(),
         None => std::env::current_dir().map_err(CliError::internal)?,
     };
-    let (registry, repair_divergence, rules_warning) = match fetch_registry(ctx, &args.destination).await {
-        Ok((registry, repair_divergence)) => (registry, repair_divergence, None),
-        Err(reason) => {
-            let warning = format!("Configured conflict rules unavailable ({reason}); using built-in resolvers only.");
-            (
-                ResolverRegistry::with_builtins_from_base(&args.destination),
-                // The kill switch is unreadable too; the repair's default is on.
-                true,
-                Some(warning),
-            )
-        }
-    };
+    let (registry, repair_divergence, rules_warning) =
+        registry_or_fallback(&args.destination, fetch_registry(ctx, &args.destination).await);
     let resolution = resolve_rebase_conflicts(&workspace, &args.destination, &registry, repair_divergence)
         .await
         .map_err(|failure| CliError::application(describe_failure(&failure)))?;
@@ -607,6 +597,24 @@ pub(crate) async fn run_resolve_rebase_command(
         .repaired_divergence(&resolution.repaired_divergence)
         .build();
     print_entity(ctx, &report, || print_report_human(&report))
+}
+
+/// An unavailable live switch must never re-enable history rewriting.
+fn registry_or_fallback(
+    destination: &str,
+    result: Result<(ResolverRegistry, bool), String>,
+) -> (ResolverRegistry, bool, Option<String>) {
+    match result {
+        Ok((registry, repair)) => (registry, repair, None),
+        Err(reason) => (
+            ResolverRegistry::with_builtins_from_base(destination),
+            false,
+            Some(format!(
+                "Configured conflict rules unavailable ({reason}); using built-in resolvers only; \
+                 automatic divergence repair disabled."
+            )),
+        ),
+    }
 }
 
 /// The resolvers to run, and whether the divergence repair is switched on.
