@@ -697,7 +697,8 @@ async fn cancelling_bookmark_creation_kills_the_child_before_it_can_mutate() {
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     jj.binary = script.into_os_string();
-    let mut creation = Box::pin(jj.run(&["bookmark", "set", &jj.tip, "-r", "@"]));
+    let args = ["bookmark", "set", &jj.tip, "-r", "@"];
+    let mut creation = Box::pin(jj.run(&args));
     while !started.exists() {
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut creation)
