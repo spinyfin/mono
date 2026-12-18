@@ -1,0 +1,35 @@
+[package]
+name = "boss-engine-live-status-runtime"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[features]
+# Exposes slot-inspection test hooks and aligns live-worker-state's fixture
+# variant so core and app test builds share one set of Rust types.
+test-support = ["boss-engine-live-worker-state/test-support"]
+
+[dependencies]
+async-trait = { workspace = true }
+boss-claude-client = { path = "../../claude_client" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-live-status-redact = { path = "../live-status-redact" }
+boss-engine-live-worker-state = { path = "../live-worker-state" }
+boss-engine-utility-model = { path = "../utility-model" }
+boss-engine-utils = { path = "../utils" }
+boss-metrics = { path = "../metrics" }
+boss-protocol = { path = "../../protocol" }
+boss-task-scope = { path = "../task-scope" }
+boss-transcript-tail = { path = "../transcript-tail" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
+boss-engine-structured-output = { path = "../structured-output" }
+boss-transcript-markdown = { path = "../transcript-markdown" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = { workspace = true }

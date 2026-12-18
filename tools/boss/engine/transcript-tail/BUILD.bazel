@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
+        "//tools/boss/engine/live-status-runtime:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
     ],
     deps = all_crate_deps(
