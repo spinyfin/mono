@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-rpc-read-admission = { path = "../rpc-read-admission" }
+boss-rpc-session-queue = { path = "../rpc-session-queue" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
@@ -82,6 +84,8 @@ rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
+boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
 rcgen = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }

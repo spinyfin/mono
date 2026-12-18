@@ -4,7 +4,7 @@ use super::*;
 use boss_engine_storage_values::progression::{DEFAULT_REMIND_AFTER_SECS, METADATA_KEY_REMIND_AFTER_SECS};
 use boss_protocol::OperatorDecisionNotification;
 
-pub(super) const TOPIC: &str = "work.decisions";
+pub(super) use boss_rpc_session_queue::session_queue::DECISION_TOPIC as TOPIC;
 
 fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
     let remind_after_secs =
@@ -35,8 +35,13 @@ fn snapshot(db: &WorkDb) -> anyhow::Result<Vec<OperatorDecisionNotification>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-impl TopicBroker {
-    pub(super) async fn refresh_decisions(&self, db: &WorkDb, force: bool) {
+/// The database-backed publisher belongs to app, above the queue owner.
+pub(super) trait DecisionNotifications {
+    fn refresh_decisions(&self, db: &WorkDb, force: bool) -> impl Future<Output = ()> + Send;
+}
+
+impl DecisionNotifications for TopicBroker {
+    async fn refresh_decisions(&self, db: &WorkDb, force: bool) {
         // Serialize reads with publication: an older snapshot must never land
         // after a newer one and resurrect a closed question's reminder.
         let mut previous = self.decision_snapshot.lock().await;

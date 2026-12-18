@@ -11,7 +11,7 @@ use boss_protocol::{
 };
 use boss_work_db::WorkDb;
 
-use super::TopicBroker;
+use super::{DecisionNotifications, TopicBroker};
 
 #[derive(bon::Builder)]
 pub(super) struct BrokerExecutionPublisher {

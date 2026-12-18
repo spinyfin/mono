@@ -3,8 +3,8 @@
 //! Labels use lowercase Rust variant names in dotted components, matching
 //! github_api_usage's dynamic registration pattern. No request ids,
 //! topic strings, or payload fields participate in a metric name.
-use boss_engine_merge_poller::sanitize_metric_name_component;
 use boss_metrics::Registry;
+use boss_metrics::sanitize_metric_name_component;
 
 use super::session_queue::EnqueueOutcome;
 
@@ -19,12 +19,12 @@ boss_metrics::register_counter!(
     "Uncorrelated frontend push enqueue attempts, including rejected attempts."
 );
 
-pub(crate) fn register_metrics(registry: &Registry) {
+pub fn register_metrics(registry: &Registry) {
     registry.register_counter(&REQUESTS);
     registry.register_counter(&PUSHES);
 }
 
-pub(super) fn record_request(registry: &Registry, verb: &str) {
+pub fn record_request(registry: &Registry, verb: &str) {
     let verb = sanitize_metric_name_component(verb);
     REQUESTS.inc(registry);
     registry.counter_inc_by_dynamic(
@@ -34,7 +34,7 @@ pub(super) fn record_request(registry: &Registry, verb: &str) {
     );
 }
 
-pub(super) fn record_push(registry: &Registry, kind: &str, outcome: &EnqueueOutcome) {
+pub fn record_push(registry: &Registry, kind: &str, outcome: &EnqueueOutcome) {
     let kind = sanitize_metric_name_component(kind);
     let outcome = match outcome {
         EnqueueOutcome::Enqueued => "enqueued",
@@ -51,8 +51,8 @@ pub(super) fn record_push(registry: &Registry, kind: &str, outcome: &EnqueueOutc
     );
 }
 
-#[cfg(test)]
-pub(super) fn test_registry() -> std::sync::Arc<Registry> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_registry() -> std::sync::Arc<Registry> {
     let registry = std::sync::Arc::new(Registry::new());
     register_metrics(&registry);
     registry

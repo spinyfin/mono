@@ -302,7 +302,7 @@ async fn saturated_reads_return_busy_over_the_wire_while_status_works() {
     );
     // Hold every real admission slot, deterministically modelling slow reads.
     let mut held = Vec::new();
-    for _ in 0..state.read_admission.active.available_permits() {
+    for _ in 0..state.read_admission.available_permits_for_test() {
         held.push(
             state
                 .read_admission

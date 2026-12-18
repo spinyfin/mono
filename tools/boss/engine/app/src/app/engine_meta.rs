@@ -1067,7 +1067,9 @@ pub(super) async fn handle_register_capabilities(ctx: Dispatch, req: FrontendReq
         unreachable!()
     };
     if capability_ids.iter().any(|id| id == boss_frame_lanes::CAPABILITY) {
-        sink.interleave.negotiate(server_state.feature_flags.clone());
+        let flags = server_state.feature_flags.clone();
+        sink.interleave
+            .negotiate(move || flags.is_enabled(boss_feature_flags::INTERLEAVED_APP_FRAMES_FLAG));
     }
     server_state.capability_registry.replace_all(capability_ids);
     let flags = feature_flags_snapshot_to_wire(&server_state);

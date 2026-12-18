@@ -1,0 +1,49 @@
+load("@mono_crates_rs//boss-rpc-session-queue:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+SRCS = glob(["src/**/*.rs"]) + ["//tools/boss/engine/app:rpc-session-queue_srcs"]
+
+DEPS = [
+    "//tools/boss/protocol",
+    "//tools/boss/engine/metrics",
+    "//tools/boss/engine/frame-lanes",
+] + all_crate_deps(
+    cargo_only = True,
+    normal = True,
+)
+
+rust_library(
+    name = "rpc-session-queue",
+    srcs = SRCS,
+    crate_name = "boss_rpc_session_queue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = DEPS,
+)
+
+rust_library(
+    name = "test_support",
+    testonly = True,
+    srcs = SRCS,
+    crate_features = ["test-support"],
+    crate_name = "boss_rpc_session_queue",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = DEPS,
+)
+
+rust_test(
+    name = "rpc-session-queue_test",
+    size = "small",
+    crate = ":rpc-session-queue",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
