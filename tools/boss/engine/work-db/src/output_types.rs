@@ -384,25 +384,7 @@ pub struct StrandedCiRemediationAttempt {
     pub pr_url: String,
 }
 
-/// One task an automation is already tracking, as shown to its triage
-/// agent in `boss_engine::automation_triage::render_triage_preamble`.
-///
-/// Deliberately minimal: the agent needs to recognise "I was about to
-/// file this" and cite the existing row, nothing more. Full task bodies
-/// would crowd out the standing instruction the agent is there to act on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutomationSiblingTask {
-    /// Friendly `T<n>` number — what the agent cites in its skip marker.
-    pub short_id: i64,
-    pub name: String,
-    /// Raw status string (`todo`, `active`, `in_review`, `done`, …), so
-    /// the agent can tell "someone is on it" from "this was fixed and
-    /// has come back".
-    pub status: String,
-    /// Present once a worker has opened a PR — the strongest signal that
-    /// the finding is genuinely in hand.
-    pub pr_url: Option<String>,
-}
+pub use boss_engine_storage_values::AutomationSiblingTask;
 
 /// One row from `automation_dedup_suppressions`: a task the dedup gate
 /// refused to create because an open sibling already tracked the finding.

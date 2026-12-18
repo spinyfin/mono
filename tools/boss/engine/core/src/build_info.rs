@@ -39,7 +39,7 @@
 //!    [`binary_fingerprint`]. Survives a Bazel cache hit that doesn't
 //!    bump mtime. This is the unambiguous "am I running the binary I
 //!    think I am?" signal — and the discriminator the remote-wrapper
-//!    version contract uses (see [`crate::remote_wrapper`]).
+//!    version contract uses (see the runtime remote wrapper).
 
 use std::io::Read;
 use std::sync::OnceLock;

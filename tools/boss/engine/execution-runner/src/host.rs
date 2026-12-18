@@ -299,12 +299,4 @@ pub struct StartWorkerTimings {
     pub viewer_attach: std::time::Duration,
 }
 
-#[derive(Debug, Clone)]
-pub struct WrittenFiles {
-    pub claude_md_path: PathBuf,
-    /// Absolute path to the worker settings file. Lives *outside* the
-    /// workspace (under the engine worker-settings directory); the runner threads it
-    /// into the spawn invocation as `claude --settings <path>`.
-    pub settings_path: PathBuf,
-    pub gitignore_path: PathBuf,
-}
+pub use boss_worker_settings::WrittenFiles;

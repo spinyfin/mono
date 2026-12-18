@@ -58,15 +58,19 @@ TEST_DEPS = [
 # wiring here rather than in the shared lists app_test loads: app reaches the
 # gate through runtime_test_support's re-export, so it needs no direct dep.
 CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/worker-settings": "boss_worker_settings_production",
+    "//tools/boss/engine/worker-settings:worker_settings_test_support": "boss_worker_settings",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/worker-settings",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/worker-settings:worker_settings_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
@@ -82,6 +86,10 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
+                "src/build_info.rs",
+                "src/worker_setup.rs",
+                "src/worker_setup/**/*.rs",
+                "src/worker_setup_tests/**/*.rs",
             ],
         ),
         compile_data = native.glob([
@@ -160,6 +168,7 @@ def runtime_libraries():
         deps = [
             "//lib/rust/bazel_support",
             "//tools/boss/engine/execution-runner",
+            "//tools/boss/engine/worker-settings",
             "//tools/boss/engine/host-execution",
             "//tools/boss/engine/execution-contracts",
             "//tools/boss/engine/observation-contracts",

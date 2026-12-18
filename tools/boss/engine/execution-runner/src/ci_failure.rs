@@ -1,6 +1,6 @@
 //! CI failure classification shared by all standard workers.
 
-pub(crate) const GUIDANCE: &str = "\n## CI failure classification\n\n\
+pub const GUIDANCE: &str = "\n## CI failure classification\n\n\
      Classify a CI failure by cause, then act — do not park, and do not \
      leave \"someone else will handle it\" as an available excuse:\n\
      - Caused by your change: fix it. No judgement call, not grounds to \

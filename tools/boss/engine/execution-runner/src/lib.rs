@@ -108,22 +108,20 @@ pub mod test_exports {
 
 pub use boss_execution_contracts::{ExecutionRunner, RunAttention, RunOutcome, RunWaitState};
 
-pub mod answer_agent;
-pub mod automation_triage;
-pub mod ci_failure;
+pub use boss_worker_settings::answer_agent;
+pub use boss_worker_settings::automation_triage;
+pub use boss_worker_settings::ci_failure;
 pub mod host;
-mod operator_question;
-pub mod progression_agent;
-pub mod prompt_fragments;
+use boss_worker_settings::operator_question;
+pub use boss_worker_settings::progression_agent;
+pub use boss_worker_settings::prompt_fragments;
 pub mod repo_guidance;
-mod worker_rules_sections;
-pub mod worker_setup;
 use boss_engine_planner_validation::breakdown;
 use boss_engine_storage_values::audit_text;
+pub use boss_worker_settings::worker_prompt as worker_setup;
 pub mod boss_construct_scan;
 pub mod execution_bookmark_recovery;
 pub mod supersession_scan;
-pub mod turn_end_wording;
 use boss_ci_log_reader as ci_log_reader;
 use boss_conflict_diagnosis as conflict_diagnosis;
 use boss_engine_driver as driver;
@@ -140,6 +138,7 @@ use boss_work_db as work;
 #[cfg(test)]
 use boss_work_db::test_support;
 use boss_work_db::{deferred_scope, work_dependencies};
+pub use boss_worker_settings::turn_end_wording;
 
 #[cfg(test)]
 use boss_prose_vocabulary as prose_vocabulary;
