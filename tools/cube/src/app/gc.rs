@@ -22,11 +22,11 @@ use crate::app::reclaim::{compact_free_workspaces, has_free_workspace_surplus, t
 use crate::app::reconcile::reconcile_free_workspace_health;
 use crate::app::reset::reset_workspace_after_fetch_within;
 use crate::app::rewrite_scratch;
-use crate::app::squash_bookmark_gc;
 use crate::app::salvage::{
     ProbeSalvageError, ProbedAndSalvaged, attributed_holder, attributed_task, discard_salvage_record,
     gc_aged_salvage_records, probe_and_salvage,
 };
+use crate::app::squash_bookmark_gc;
 use crate::app::store_gc::{spawn_detached_store_gc, store_gc_due};
 use crate::app::util::current_epoch_s;
 use workspace_procs::WorkspaceProcessTable;

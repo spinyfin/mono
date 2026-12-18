@@ -27,7 +27,8 @@ use crate::app::display::{
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::excludes::ensure_boss_infra_excluded;
 use crate::app::gc::{
-    gc_aged_unhealthy_workspaces, gc_workspace_bookmarks, maybe_trigger_pool_gc, reclaim_quarantined_workspace, store_key, sweep_path,
+    gc_aged_unhealthy_workspaces, gc_workspace_bookmarks, maybe_trigger_pool_gc, reclaim_quarantined_workspace,
+    store_key, sweep_path,
 };
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within, read_head_status};
 use crate::app::jj::{cleanup_workspace_logs, current_workspace_commit, workspace_path_exists};
