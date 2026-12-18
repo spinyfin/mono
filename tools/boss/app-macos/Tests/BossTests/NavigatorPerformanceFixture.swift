@@ -20,6 +20,79 @@ struct WorkAreaProbe: View {
     }
 }
 
+/// Parks navigator scroll-settle sleeps until the test resumes them.
+///
+/// Persist writes `@Published` navigator state, so a wall-clock 300 ms
+/// debounce that fires while `measure` is still laying out one scroll step
+/// looks like a mid-scroll model publish. Tests hold that sleep instead of
+/// widening the debounce.
+final class ManualNavigatorScrollSettler: @unchecked Sendable {
+    private struct Sleeper {
+        let id: Int
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private let lock = NSLock()
+    private var sleepers: [Sleeper] = []
+    private var nextID = 0
+
+    var settler: NavigatorScrollSettler {
+        NavigatorScrollSettler(
+            delay: NavigatorScrollSettler.settleDelay,
+            sleep: { try await self.sleep(for: $0) }
+        )
+    }
+
+    /// Waits until the in-flight `.task(id:)` has parked, then resumes it so
+    /// persist runs on the next main-actor turn.
+    @MainActor
+    func fire(file: StaticString = #filePath, line: UInt = #line) async {
+        let giveUp = ContinuousClock.now + .seconds(10)
+        while lock.withLock({ sleepers.isEmpty }) {
+            guard ContinuousClock.now < giveUp else {
+                XCTFail("scroll settle sleep did not park on the manual settler", file: file, line: line)
+                return
+            }
+            await Task.yield()
+        }
+        let (latest, stale) = lock.withLock { () -> (Sleeper?, [Sleeper]) in
+            guard let latest = sleepers.max(by: { $0.id < $1.id }) else { return (nil, []) }
+            let stale = sleepers.filter { $0.id != latest.id }
+            sleepers = []
+            return (latest, stale)
+        }
+        for sleeper in stale {
+            sleeper.continuation.resume(throwing: CancellationError())
+        }
+        latest?.continuation.resume()
+        await Task.yield()
+    }
+
+    private func sleep(for duration: Duration) async throws {
+        guard duration > .zero else { return try Task.checkCancellation() }
+        let id = lock.withLock { () -> Int in
+            nextID += 1
+            return nextID
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                let asleep = lock.withLock { () -> Bool in
+                    guard !Task.isCancelled else { return false }
+                    sleepers.append(Sleeper(id: id, continuation: continuation))
+                    return true
+                }
+                if !asleep { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            let sleeper = lock.withLock { () -> Sleeper? in
+                guard let index = sleepers.firstIndex(where: { $0.id == id }) else { return nil }
+                return sleepers.remove(at: index)
+            }
+            sleeper?.continuation.resume(throwing: CancellationError())
+        }
+    }
+}
+
 /// Shared fixtures and work-count bounds; subclasses own the test scenarios.
 @MainActor
 class NavigatorPerformanceFixture: XCTestCase {

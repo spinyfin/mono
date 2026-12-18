@@ -8,9 +8,12 @@ final class NavigatorPerformanceAttentionTests: NavigatorPerformanceFixture {
     func testLargeBoardWithRedStateRowsStaysBounded() async throws {
         let model = largeBoardWithRedStateRows()
         let probe = NavigatorScrollProbe()
+        let settler = ManualNavigatorScrollSettler()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
                               styleMask: [.titled], backing: .buffered, defer: false)
-        let host = NSHostingView(rootView: WorkAreaProbe(model: model).environment(\.navigatorScrollProbe, probe))
+        let host = NSHostingView(rootView: WorkAreaProbe(model: model)
+            .environment(\.navigatorScrollProbe, probe)
+            .environment(\.navigatorScrollSettler, settler.settler))
         window.contentView = host
         defer { window.contentView = nil }
         try await settle(model, host)
