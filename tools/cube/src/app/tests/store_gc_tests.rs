@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use super::support::no_processes;
 use super::support::{
     ExpectedCommand, FAKE_CUBE_EXECUTABLE, FakeRunner, audit_events, lease_runner_for, seed_mono_repo,
     with_database_path,
 };
+use super::support::{jj_workspace_list_command, no_processes};
 use clap::Parser;
 
 use crate::app::dispatch::run_with_dependencies;
@@ -459,7 +459,7 @@ fn lease_requests_the_store_upkeep_once_a_day_through_the_runner_and_starts_noth
     // The pool-GC pass is due (the fixture stamps it as just run), and the
     // repo has no store-gc stamp, so the pass starts the upkeep.
     make_pool_gc_due(&database_path);
-    let runner = lease_runner_for(&ws_path, "abc1234");
+    let runner = lease_runner_for(&ws_path, "abc1234").preceded_by(vec![jj_workspace_list_command(&workspace_root)]);
     run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "first"]),
         Some(&database_path),
@@ -628,7 +628,8 @@ fn lease_and_store_gc_paths_create_no_child_process_of_the_test_binary() {
     let source = seed_store_files(&source_of(&database_path));
 
     make_pool_gc_due(&database_path);
-    let lease_runner = lease_runner_for(&ws_path, "abc1234");
+    let lease_runner =
+        lease_runner_for(&ws_path, "abc1234").preceded_by(vec![jj_workspace_list_command(&workspace_root)]);
     run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "bomb-check"]),
         Some(&database_path),

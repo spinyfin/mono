@@ -1,6 +1,6 @@
 use super::support::{
     ExpectedCommand, FakeRunner, audit_events, force_lease_expiry, jj_status_clean, jj_status_dirty, lease_runner_for,
-    seed_mono_repo, with_database_path,
+    retire_commands, seed_mono_repo, with_database_path,
 };
 use clap::Parser;
 use serde_json::json;
@@ -209,10 +209,11 @@ fn workspace_list_reconciles_free_row_whose_directory_is_missing() {
     }
     std::fs::remove_dir_all(&workspace_path).expect("wipe workspace dir");
 
+    let retire_runner = FakeRunner::new(retire_commands(&workspace_root, "mono-agent-007"));
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "list"]),
         Some(&database_path),
-        &FakeRunner::default(),
+        &retire_runner,
     )
     .expect("list");
 
@@ -226,6 +227,7 @@ fn workspace_list_reconciles_free_row_whose_directory_is_missing() {
 
     use crate::store::{Store, WorkspaceListFilter};
     let store = Store::open_at(&database_path).unwrap();
+    retire_runner.assert_exhausted();
     let remaining = store.list_workspaces_filtered(&WorkspaceListFilter::default()).unwrap();
     assert!(remaining.is_empty(), "row must be deleted by reconcile");
 
@@ -269,10 +271,11 @@ fn workspace_list_reconciles_leased_row_with_expired_lease() {
     force_lease_expiry(&database_path, &lease_id, 1);
     std::fs::remove_dir_all(&workspace_path).expect("wipe workspace dir");
 
+    let retire_runner = FakeRunner::new(retire_commands(&workspace_root, "mono-agent-001"));
     let result = run_with_dependencies(
         Cli::parse_from(["cube", "workspace", "list"]),
         Some(&database_path),
-        &FakeRunner::default(),
+        &retire_runner,
     )
     .expect("list");
 
@@ -285,6 +288,7 @@ fn workspace_list_reconciles_leased_row_with_expired_lease() {
 
     use crate::store::{Store, WorkspaceListFilter};
     let store = Store::open_at(&database_path).unwrap();
+    retire_runner.assert_exhausted();
     let remaining = store.list_workspaces_filtered(&WorkspaceListFilter::default()).unwrap();
     assert!(
         remaining.is_empty(),
@@ -495,88 +499,98 @@ fn workspace_list_reconciler_respects_repo_filter() {
 fn workspace_lease_reconciles_expired_missing_row_before_claiming() {
     // Provisioning reads CUBE_CONFIG_DIR, which reclamation tests temporarily replace.
     let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    // A previously leased workspace's directory was wiped while the
-    // lease aged out. Lease must reconcile the dangling row before
-    // claiming so it doesn't hand out the stale slot.
-    let (tempdir, database_path) = with_database_path();
-    let workspace_root = tempdir.path().join("workspaces");
-    let workspace_path = workspace_root.join("mono-agent-001");
-    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    for free_row in [false, true] {
+        // A previously leased workspace's directory was wiped while the
+        // lease aged out. Lease must reconcile the dangling row before
+        // claiming so it doesn't hand out the stale slot.
+        let (tempdir, database_path) = with_database_path();
+        let workspace_root = tempdir.path().join("workspaces");
+        let workspace_path = workspace_root.join("mono-agent-001");
+        std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
 
-    seed_mono_repo(&workspace_root, &database_path);
+        seed_mono_repo(&workspace_root, &database_path);
 
-    let lease_runner = lease_runner_for(&workspace_path, "abc1234");
-    let first = run_with_dependencies(
-        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "demo"]),
-        Some(&database_path),
-        &lease_runner,
-    )
-    .expect("first lease");
-    let lease_id = first.payload["workspace"]["lease_id"]
-        .as_str()
-        .expect("lease id")
-        .to_string();
-    lease_runner.assert_exhausted();
+        let lease_runner = lease_runner_for(&workspace_path, "abc1234");
+        let first = run_with_dependencies(
+            Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "demo"]),
+            Some(&database_path),
+            &lease_runner,
+        )
+        .expect("first lease");
+        let lease_id = first.payload["workspace"]["lease_id"]
+            .as_str()
+            .expect("lease id")
+            .to_string();
+        lease_runner.assert_exhausted();
 
-    force_lease_expiry(&database_path, &lease_id, 1);
-    std::fs::remove_dir_all(&workspace_path).expect("wipe workspace dir");
+        if free_row {
+            crate::store::Store::open_at(&database_path)
+                .unwrap()
+                .force_release_lease(&lease_id, Some("test release"))
+                .unwrap();
+        } else {
+            force_lease_expiry(&database_path, &lease_id, 1);
+        }
+        std::fs::remove_dir_all(&workspace_path).expect("wipe workspace dir");
 
-    // The next lease should reconcile the phantom row, then auto-create
-    // a fresh workspace via `jj git clone --colocate`. The runner needs
-    // the clone command plus the standard reset/log triple for the
-    // newly-created workspace. After reconcile deletes mono-agent-001,
-    // `next_workspace_id` reuses the freed slot rather than skipping
-    // ahead to mono-agent-002.
-    let new_path = workspace_root.join("mono-agent-001");
-    let staging = workspace_root.join(".incoming-mono-agent-001");
-    let runner = FakeRunner::new(vec![
-        ExpectedCommand::workspace_add_mono(&workspace_root, &staging),
-        ExpectedCommand::ok(new_path.clone(), "jj", &["git", "fetch"], ""),
-        ExpectedCommand::ok(
-            new_path.clone(),
-            "jj",
-            &["git", "remote", "list"],
-            "origin\tgit@github.com:spinyfin/mono.git\n",
-        ),
-        ExpectedCommand::ok(
-            new_path.clone(),
-            "jj",
-            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
-            "",
-        ),
-        ExpectedCommand::ok(new_path.clone(), "jj", &["new", "main@origin"], ""),
-        ExpectedCommand::ok(
-            new_path.clone(),
-            "jj",
-            &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
-            "def5678",
-        ),
-    ]);
+        // The next lease should reconcile the phantom row, then auto-create
+        // a fresh workspace via `jj git clone --colocate`. The runner needs
+        // the clone command plus the standard reset/log triple for the
+        // newly-created workspace. After reconcile deletes mono-agent-001,
+        // `next_workspace_id` reuses the freed slot rather than skipping
+        // ahead to mono-agent-002.
+        let new_path = workspace_root.join("mono-agent-001");
+        let staging = workspace_root.join(".incoming-mono-agent-001");
+        let runner = FakeRunner::new(vec![
+            ExpectedCommand::workspace_add_mono(&workspace_root, &staging),
+            ExpectedCommand::ok(new_path.clone(), "jj", &["git", "fetch"], ""),
+            ExpectedCommand::ok(
+                new_path.clone(),
+                "jj",
+                &["git", "remote", "list"],
+                "origin\tgit@github.com:spinyfin/mono.git\n",
+            ),
+            ExpectedCommand::ok(
+                new_path.clone(),
+                "jj",
+                &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
+                "",
+            ),
+            ExpectedCommand::ok(new_path.clone(), "jj", &["new", "main@origin"], ""),
+            ExpectedCommand::ok(
+                new_path.clone(),
+                "jj",
+                &["log", "--no-graph", "-r", "@", "-T", "commit_id.short()"],
+                "def5678",
+            ),
+        ])
+        .preceded_by(retire_commands(&workspace_root, "mono-agent-001"));
 
-    let second = run_with_dependencies(
-        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "fresh"]),
-        Some(&database_path),
-        &runner,
-    )
-    .expect("second lease");
-    runner.assert_exhausted();
+        let second = run_with_dependencies(
+            Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "fresh"]),
+            Some(&database_path),
+            &runner,
+        )
+        .expect("second lease");
+        runner.assert_exhausted();
 
-    assert_eq!(second.payload["workspace"]["workspace_id"], "mono-agent-001");
+        assert_eq!(second.payload["workspace"]["workspace_id"], "mono-agent-001");
 
-    // Only the freshly-claimed (re-provisioned) row remains; the
-    // phantom row was forgotten before the new clone created the
-    // replacement.
-    use crate::store::{Store, WorkspaceListFilter};
-    let store = Store::open_at(&database_path).unwrap();
-    let rows = store.list_workspaces_filtered(&WorkspaceListFilter::default()).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].workspace_id, "mono-agent-001");
-    assert_eq!(rows[0].state, crate::metadata::WorkspaceState::Leased);
+        // Only the freshly-claimed (re-provisioned) row remains; the
+        // phantom row was forgotten before the new clone created the
+        // replacement.
+        use crate::store::{Store, WorkspaceListFilter};
+        let store = Store::open_at(&database_path).unwrap();
+        let rows = store.list_workspaces_filtered(&WorkspaceListFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].workspace_id, "mono-agent-001");
+        assert_eq!(rows[0].state, crate::metadata::WorkspaceState::Leased);
 
-    let events = audit_events(&tempdir);
-    let reconciled: Vec<_> = events
-        .iter()
-        .filter(|e| e["event"] == "workspace.dir_missing_reconciled" && e["workspace_id"] == "mono-agent-001")
-        .collect();
-    assert_eq!(reconciled.len(), 1);
+        let events = audit_events(&tempdir);
+        let reconciled: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"] == "workspace.dir_missing_reconciled" && e["workspace_id"] == "mono-agent-001")
+            .collect();
+        assert_eq!(reconciled.len(), 1);
+    }
 }

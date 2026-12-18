@@ -32,6 +32,7 @@ use crate::app::gc::{
 };
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within, read_head_status};
 use crate::app::jj::{cleanup_workspace_logs, current_workspace_commit, workspace_path_exists};
+use crate::app::jj_registrations::{reconcile_jj_registrations, retire_registration, unregistered_record};
 use crate::app::lease_reclaim::{
     ProvisionPath, ProvisioningContext, ReclaimLimits, ReclaimUndo, ScanProbes, reclaim_unhealthy_workspace_for_lease,
     report_provisioning,
@@ -287,7 +288,7 @@ pub(super) fn run_workspace_with_process_table(
             let mut maintenance = Some(JjGate::shared_for_database_with_runner(database_path, runner)?);
             let _lock = RepoLock::acquire(&repo_lock_path(&repo, database_path)?)?;
             let mut candidates = discover_workspaces(&repo_record)?;
-            store.sync_workspaces(&repo, &candidates)?;
+            super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &candidates)?;
             // Sweep any leases that have already exceeded their TTL so they
             // become claimable again. Audit each reclaimed lease before
             // doing anything else so the timeline shows the prior
@@ -370,7 +371,7 @@ pub(super) fn run_workspace_with_process_table(
             // locking. After expire_stale_leases above, any leased rows
             // whose lease has aged out are now `free`, and reconcile will
             // forget them too if their directory is also missing.
-            reconcile_missing_workspaces_in_repo(&mut store, database_path, &repo, leased_at_epoch_s)?;
+            reconcile_missing_workspaces_in_repo(runner, &mut store, database_path, &repo, leased_at_epoch_s)?;
 
             // Free space is an input to this call, not a side effect of it.
             // Reclaim-then-proceed: below the floor, compact every free
@@ -1151,6 +1152,8 @@ pub(super) fn run_workspace_with_process_table(
                 // deny a lease for a reachable repo (issue #845 part 2b).
                 for (ws_id, ws_path) in &broken_empty {
                     if gc_broken_empty_workspace(process_table, &mut store, database_path, &repo, ws_id, ws_path)? {
+                        let husk = unregistered_record(&repo, ws_id, ws_path.clone());
+                        retire_registration(runner, &store, database_path, &husk);
                         candidates.retain(|c| &c.workspace_id != ws_id);
                     }
                 }
@@ -1190,7 +1193,7 @@ pub(super) fn run_workspace_with_process_table(
                     auto_create_workspace(runner, database_path, &repo_record, &candidates, &mut maintenance)?;
                 let new_id = new_candidate.workspace_id.clone();
                 candidates.push(new_candidate);
-                store.sync_workspaces(&repo, &candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &candidates)?;
                 // Claim the workspace we just created by id. A generic claim
                 // could otherwise grab a leftover free-but-dirty workspace and
                 // destructively reset it — the free dirty slots the reclaim
@@ -1230,6 +1233,7 @@ pub(super) fn run_workspace_with_process_table(
                     prior_state = workspace.state.as_str(),
                     lease_id = lease_id,
                 );
+                retire_registration(runner, &store, database_path, &workspace);
                 store.forget_workspace(&workspace.repo, &workspace.workspace_id)?;
                 return Err(CubeError::NoAvailableWorkspace(repo));
             }
@@ -1380,12 +1384,12 @@ pub(super) fn run_workspace_with_process_table(
                     &mut retry_candidates,
                     None,
                 )?;
-                store.sync_workspaces(&repo, &retry_candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &retry_candidates)?;
                 let new_candidate =
                     auto_create_workspace(runner, database_path, &repo_record, &retry_candidates, &mut maintenance)?;
                 let new_id = new_candidate.workspace_id.clone();
                 retry_candidates.push(new_candidate);
-                store.sync_workspaces(&repo, &retry_candidates)?;
+                super::provision::sync_workspaces(runner, &mut store, database_path, &repo, &retry_candidates)?;
                 workspace = store
                     .claim_specific_workspace(
                         &repo,
@@ -1408,6 +1412,7 @@ pub(super) fn run_workspace_with_process_table(
                         workspace.workspace_id,
                         workspace.workspace_path.display(),
                     );
+                    retire_registration(runner, &store, database_path, &workspace);
                     store.forget_workspace(&workspace.repo, &workspace.workspace_id)?;
                     return Err(CubeError::NoAvailableWorkspace(repo));
                 }
@@ -1582,6 +1587,7 @@ pub(super) fn run_workspace_with_process_table(
                     prior_state = workspace.state.as_str(),
                     lease_id = lease,
                 );
+                retire_registration(runner, &store, database_path, &workspace);
                 store.forget_workspace(&workspace.repo, &workspace.workspace_id)?;
                 return Err(CubeError::LeaseNotFound(lease));
             }
@@ -1948,7 +1954,7 @@ pub(super) fn run_workspace_with_process_table(
         }
         WorkspaceCommand::Setup { workspace } => {
             let path = PathBuf::from(&workspace);
-            let record = find_workspace_record(&mut store, &path)?
+            let record = find_workspace_record(runner, &mut store, database_path, &path)?
                 .ok_or_else(|| CubeError::WorkspaceNotFound(workspace.clone()))?;
             let report = run_setup_for_workspace(&store, runner, &record)?;
             let payload = json!({
@@ -1982,7 +1988,7 @@ pub(super) fn run_workspace_with_process_table(
             // a row that the next `lease` is going to fail on. Scope the
             // reconcile to the same repo filter the user asked for.
             let now = current_epoch_s()?;
-            let reconciled = reconcile_missing_workspaces(&mut store, database_path, repo.as_deref(), now)?;
+            let reconciled = reconcile_missing_workspaces(runner, &mut store, database_path, repo.as_deref(), now)?;
             let filter = WorkspaceListFilter {
                 repo: repo.as_deref(),
                 effective_state: parsed_effective_state,
@@ -2146,7 +2152,14 @@ pub(super) fn run_workspace_with_process_table(
 
             if expunge {
                 super::fs_util::remove_workspace_tree(&record.workspace_path)?;
+            }
+            // A directory left on disk is rediscovered as a pool workspace, so
+            // it keeps its registration.
+            if !workspace_path_exists(&record) {
+                retire_registration(runner, &store, database_path, &record);
+            }
 
+            if expunge {
                 // Probe the repo's canonical source checkout — a stable,
                 // always-present bazel workspace cube never tears down —
                 // rather than the workspace just removed.
@@ -2436,6 +2449,17 @@ pub(super) fn run_workspace_with_process_table(
                 0
             };
 
+            let registrations_forgotten = if !dry_run && workspace.is_none() {
+                reconcile_jj_registrations(
+                    runner,
+                    &store,
+                    database_path,
+                    Some(super::jj_registrations::retirement_deadline()),
+                )
+            } else {
+                0
+            };
+
             // Repo-declared workspace cleanup: the same disk-pressure-driven
             // pass the periodic GC runs, unbounded. With `--dry-run` it lists
             // the workspaces it would clean, least recently used first, and
@@ -2469,7 +2493,7 @@ pub(super) fn run_workspace_with_process_table(
                 };
                 format!(
                     "{} workspace(s): {} bookmark(s) forgotten, {} unhealthy workspace(s) recycled;{cleared} \
-                     workspace cleanup: {}.",
+                     workspace cleanup: {}. {registrations_forgotten} jj registration(s) forgotten.",
                     results.len(),
                     total_forgotten,
                     unhealthy_recycled,
@@ -2481,6 +2505,7 @@ pub(super) fn run_workspace_with_process_table(
                 json!({
                     "results": results,
                     "unhealthy_recycled": unhealthy_recycled,
+                    "registrations_forgotten": registrations_forgotten,
                     "cleanup_marks_cleared": cleanup_marks_cleared,
                     "workspace_cleanup": cleanup,
                 }),

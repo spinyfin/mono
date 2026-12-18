@@ -265,9 +265,23 @@ pub struct PoolConfig {
     /// [`DEFAULT_CLEANUP_HEADROOM_BYTES`].
     #[serde(rename = "cleanup-headroom-bytes")]
     pub cleanup_headroom_bytes: Option<u64>,
+    /// Kill switch for forgetting jj workspace registrations that no cube
+    /// workspace accounts for. On unless set to `false`.
+    #[serde(rename = "reconcile-jj-workspaces")]
+    pub reconcile_jj_workspaces: Option<bool>,
 }
 
 impl PoolConfig {
+    /// Whether cube retires stale jj workspace registrations.
+    /// `CUBE_POOL_RECONCILE_JJ_WORKSPACES` (`0`/`false` or `1`/`true`) wins
+    /// over the config file.
+    pub fn reconcile_jj_workspaces(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_RECONCILE_JJ_WORKSPACES")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env.or(self.reconcile_jj_workspaces).unwrap_or(true)
+    }
+
     /// The free-workspace high-water mark for `repo`: its own override, else
     /// the configured default, else [`DEFAULT_MAX_FREE_WORKSPACES`].
     ///
@@ -326,6 +340,14 @@ impl PoolConfig {
             .or(self.cleanup_headroom_bytes)
             .unwrap_or(DEFAULT_CLEANUP_HEADROOM_BYTES);
         self.free_space_floor_bytes(total_bytes).saturating_add(headroom)
+    }
+}
+
+fn parse_switch(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" => Some(false),
+        "1" | "true" | "on" => Some(true),
+        _ => None,
     }
 }
 
@@ -392,6 +414,16 @@ pub fn load_config() -> Result<CubeConfig, CubeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jj_registration_reconcile_is_on_unless_switched_off() {
+        let off: CubeConfig = toml::from_str("[pool]\nreconcile-jj-workspaces = false\n").expect("parse");
+        assert!(!off.pool.reconcile_jj_workspaces());
+        assert!(CubeConfig::default().pool.reconcile_jj_workspaces());
+        assert_eq!(parse_switch("off"), Some(false));
+        assert_eq!(parse_switch("1"), Some(true));
+        assert_eq!(parse_switch(""), None);
+    }
 
     #[test]
     fn default_config_has_no_resolvers() {

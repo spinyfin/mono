@@ -16,6 +16,7 @@ use crate::app::disk::human_bytes;
 use crate::app::errors::Result;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, run_jj, run_jj_network, workspace_path_exists};
+use crate::app::jj_registrations::reconcile_jj_registrations;
 use crate::app::pr_head;
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes_or};
 use crate::app::reclaim::{compact_free_workspaces, has_free_workspace_surplus, trim_free_workspaces_to_mark};
@@ -503,6 +504,18 @@ fn run_pool_gc_background(
     if Instant::now() >= deadline {
         eprintln!("cube: auto gc: time budget exhausted after compaction, deferring the rest to the next pass");
         return;
+    }
+
+    // Local jj commands only (no network): salvage and forget stale registrations,
+    // stopping with a quarter of the pass budget left for the passes below.
+    let forgotten = reconcile_jj_registrations(
+        runner,
+        &store,
+        database_path.as_deref(),
+        Some(deadline.checked_sub(POOL_GC_TIME_BUDGET / 4).unwrap_or(deadline)),
+    );
+    if forgotten > 0 {
+        eprintln!("cube: auto gc: forgot {forgotten} stale jj workspace registration(s)");
     }
 
     // The aged-unhealthy recycler runs next: it salvages and resets workspaces

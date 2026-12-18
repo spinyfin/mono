@@ -15,6 +15,7 @@ use crate::store::{Store, WorkspaceListFilter};
 use crate::app::errors::Result;
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health};
 use crate::app::jj::workspace_path_exists;
+use crate::app::jj_registrations::{retire_registration_within, retirement_deadline};
 use crate::app::util::repo_lock_path;
 
 /// Summary of a workspace row touched by the missing-directory reconciler.
@@ -83,6 +84,7 @@ impl ReconcileReport {
 ///   or genuinely dead, so we defer to the operator (who can then
 ///   `cube workspace force-release <id>` and re-run).
 pub(super) fn reconcile_missing_workspaces_in_repo(
+    runner: &dyn CommandRunner,
     store: &mut Store,
     database_path: Option<&Path>,
     repo: &str,
@@ -93,6 +95,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
         ..Default::default()
     })?;
     let mut report = ReconcileReport::default();
+    let deadline = retirement_deadline();
     for row in workspaces {
         if workspace_path_exists(&row) {
             continue;
@@ -100,6 +103,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
         match row.state {
             WorkspaceState::Free => {
                 let summary = ReconciledRow::from_record(&row);
+                retire_registration_within(runner, store, database_path, &row, deadline);
                 store.forget_workspace(&row.repo, &row.workspace_id)?;
                 eprintln!(
                     "warning: cube workspace `{}/{}` directory is missing at {}; \
@@ -152,6 +156,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
                     if let Some(lease_id) = row.lease_id.clone() {
                         let _ = store.force_release_lease(&lease_id, Some("dir_missing"))?;
                     }
+                    retire_registration_within(runner, store, database_path, &row, deadline);
                     store.forget_workspace(&row.repo, &row.workspace_id)?;
                     eprintln!(
                         "warning: cube workspace `{}/{}` directory is missing at {} and its \
@@ -185,6 +190,7 @@ pub(super) fn reconcile_missing_workspaces_in_repo(
 /// repo that has at least one drifted row, so this is safe to call from
 /// commands that don't already hold a lock.
 pub(super) fn reconcile_missing_workspaces(
+    runner: &dyn CommandRunner,
     store: &mut Store,
     database_path: Option<&Path>,
     repo_filter: Option<&str>,
@@ -205,7 +211,7 @@ pub(super) fn reconcile_missing_workspaces(
     let mut report = ReconcileReport::default();
     for repo in repos {
         let _lock = RepoLock::acquire(&repo_lock_path(&repo, database_path)?)?;
-        let sub = reconcile_missing_workspaces_in_repo(store, database_path, &repo, now_epoch_s)?;
+        let sub = reconcile_missing_workspaces_in_repo(runner, store, database_path, &repo, now_epoch_s)?;
         report.merge(sub);
     }
     Ok(report)

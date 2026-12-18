@@ -8,7 +8,9 @@ use crate::command_runner::{CommandInvocation, CommandRunner};
 use crate::metadata::WorkspaceCandidate;
 use crate::store::Store;
 
-use super::support::{ExpectedCommand, FakeRunner, audit_events, seed_mono_repo, with_database_path, write_setup_yaml};
+use super::support::{
+    ExpectedCommand, FakeRunner, audit_events, retire_commands, seed_mono_repo, with_database_path, write_setup_yaml,
+};
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
 use crate::app::registration::{quarantine_obsolete, stamp_registration, stamp_workspace};
@@ -314,12 +316,14 @@ fn remove_purges_readonly_build_directories_without_following_symlinks() {
     store
         .set_pool_metadata_i("store_gc_consecutive_failures:mono", 9)
         .unwrap();
+    let retire_runner = FakeRunner::new(retire_commands(&temp.path().join("workspaces"), "mono-agent-001"));
     run_with_dependencies(
         Cli::parse_from(["cube", "repo", "remove", "mono", "--purge-workspaces"]),
         Some(&database),
-        &FakeRunner::default(),
+        &retire_runner,
     )
     .unwrap();
+    retire_runner.assert_exhausted();
     assert!(!workspace.workspace_path.exists());
     assert!(outside.join("keep").exists());
     assert_eq!(
@@ -474,6 +478,10 @@ fn source_setup_file_absent_from_main_stays_absent_through_lease() {
             &repo.workspace_root,
             &repo.workspace_root.join(".incoming-mono-agent-001"),
         ));
+    runner
+        .expectations
+        .borrow_mut()
+        .push_front(super::support::jj_workspace_list_command(&repo.workspace_root));
     let result = lease_command(&database, &runner, false).unwrap();
     assert_eq!(result.payload["workspace"]["workspace_id"], workspace.workspace_id);
     assert!(!workspace.workspace_path.join(".cube/setup.yaml").exists());

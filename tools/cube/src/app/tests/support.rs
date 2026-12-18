@@ -11,6 +11,7 @@ use crate::reuse_guard;
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::gc;
+use crate::app::salvage;
 
 /// Mutex serialising tests that touch the process environment — either
 /// mutating it (PATH, CUBE_CHECKLEFT_BIN) or depending on it, such as any
@@ -119,6 +120,48 @@ pub(super) fn lease_runner_for(workspace_path: &std::path::Path, head: &str) -> 
             head,
         ),
     ])
+}
+
+/// The pool-GC reconcile's listing of the shared store's registrations, here
+/// with nothing stale to forget.
+pub(super) fn jj_workspace_list_command(workspace_root: &std::path::Path) -> ExpectedCommand {
+    ExpectedCommand::ok(
+        mono_source_path(workspace_root),
+        "jj",
+        &["--ignore-working-copy", "workspace", "list"],
+        "default: abc1234 (empty)",
+    )
+}
+
+/// What retiring a registration with no unpublished work runs in the shared
+/// store: the salvage probe, then the forget.
+pub(super) fn retire_commands(workspace_root: &std::path::Path, workspace_id: &str) -> Vec<ExpectedCommand> {
+    let source = mono_source_path(workspace_root);
+    let revset = salvage::unpublished_revset(&format!("{workspace_id}@"), "main");
+    vec![
+        ExpectedCommand::ok(
+            source.clone(),
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-n",
+                &salvage::salvage_log_limit_arg(),
+                "-r",
+                &revset,
+                "-T",
+                salvage::SALVAGE_LOG_TEMPLATE,
+            ],
+            "",
+        ),
+        ExpectedCommand::ok(
+            source,
+            "jj",
+            &["--ignore-working-copy", "workspace", "forget", workspace_id],
+            "",
+        ),
+    ]
 }
 
 /// The dirty-reclaim guard's first probe: what `@` is and what bookmarks
@@ -356,12 +399,59 @@ pub(super) struct FakeRunner {
 
 impl FakeRunner {
     pub(super) fn new(expectations: Vec<ExpectedCommand>) -> Self {
+        // A mint reserves store-side names before adding its workspace. Retry
+        // attempts for the same name share that initial listing.
+        let mut mints: std::collections::HashSet<_> = expectations
+            .iter()
+            .filter(|command| {
+                command.args.get(2).map(String::as_str) == Some("workspace")
+                    && command.args.get(3).map(String::as_str) == Some("add")
+            })
+            .map(|command| (command.args[1].clone(), command.args[5].clone()))
+            .collect();
         Self {
-            expectations: RefCell::new(expectations.into()),
+            expectations: RefCell::new(
+                expectations
+                    .into_iter()
+                    .flat_map(|command| {
+                        let mut commands = Vec::new();
+                        let name_index = match command.args.get(3).map(String::as_str) {
+                            Some("add") => 5,
+                            Some("forget") => 4,
+                            _ => usize::MAX,
+                        };
+                        if command.args.get(2).map(String::as_str) == Some("workspace")
+                            && command
+                                .args
+                                .get(name_index)
+                                .is_some_and(|id| mints.remove(&(command.args[1].clone(), id.clone())))
+                        {
+                            commands.push(ExpectedCommand::ok(
+                                std::path::PathBuf::from(&command.args[1]),
+                                "jj",
+                                &["--ignore-working-copy", "workspace", "list"],
+                                "default: abc1234 (empty)",
+                            ));
+                        }
+                        commands.push(command);
+                        commands
+                    })
+                    .collect(),
+            ),
             observed_timeouts: RefCell::new(Vec::new()),
             detached_spawns: RefCell::new(Vec::new()),
             fail_unexpected: false,
         }
+    }
+
+    /// The same runner, expecting `commands` before everything already queued.
+    pub(super) fn preceded_by(self, commands: Vec<ExpectedCommand>) -> Self {
+        let mut expectations = self.expectations.borrow_mut();
+        for command in commands.into_iter().rev() {
+            expectations.push_front(command);
+        }
+        drop(expectations);
+        self
     }
 
     /// A runner with no expectations that fails every command it is handed

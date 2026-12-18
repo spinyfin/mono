@@ -30,13 +30,13 @@ const LONG_IDLE: i64 = NOW - 48 * 3_600;
 /// Point `CUBE_CONFIG_DIR` at a tempdir holding `body` as `cube.toml`, for the
 /// duration of the returned guard. Held together with [`ENV_MUTEX`] because
 /// `set_var` is not thread-safe and the config path is process-global.
-struct ConfigGuard {
+pub(super) struct ConfigGuard {
     _dir: TempDir,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl ConfigGuard {
-    fn new(body: &str) -> Self {
+    pub(super) fn new(body: &str) -> Self {
         let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("config tempdir");
         std::fs::write(dir.path().join("cube.toml"), body).expect("write cube.toml");
