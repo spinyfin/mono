@@ -10,6 +10,7 @@ use boss_engine::app::{ServeOverrides, serve_with_overrides};
 use boss_engine::config::WorkConfig;
 use boss_engine::work::WorkDb;
 use boss_protocol::{CreateChoreInput, CreateProductInput};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 struct LiveEngine {
     socket_path: std::path::PathBuf,
@@ -79,7 +80,7 @@ async fn dispatch_stuck_since_excludes_items_stuck_or_parked_before_cutoff() -> 
     )?;
 
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let old_parked = db.create_chore(
+    let old_parked = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Parked for three weeks")
@@ -88,14 +89,14 @@ async fn dispatch_stuck_since_excludes_items_stuck_or_parked_before_cutoff() -> 
     )?;
     db.park_work_item_as_actor(&old_parked.id, true, Some("deferred"), "human")?;
 
-    let old_stuck = db.create_chore(
+    let old_stuck = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Stuck three days ago")
             .autostart(false)
             .build(),
     )?;
-    let recent_stuck = db.create_chore(
+    let recent_stuck = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Stuck two hours ago")

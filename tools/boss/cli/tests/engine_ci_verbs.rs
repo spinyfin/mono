@@ -21,6 +21,7 @@ use boss_engine::ladder_lease_registry;
 use boss_engine::work::{CiRemediationInsertInput, ConflictResolutionInsertInput, WorkDb};
 use boss_host_execution::types::CubeWorkspaceLease;
 use boss_protocol::{CreateChoreInput, WorkItemPatch};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use common::{run_boss, run_boss_expect_failure, run_boss_human};
 use harness::{TestEngine, create_product};
@@ -31,7 +32,7 @@ async fn task_show_exposes_merge_state_and_ordered_history_after_request_ends() 
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
     let product = create_product(&mut client, "Merge history").await?;
     let db = engine.db()?;
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Merge history")
@@ -116,7 +117,7 @@ async fn task_and_chore_show_expose_engine_ci_state_without_github_calls() -> Re
     let product = create_product(&mut client, "CI state").await?;
     let db = engine.db()?;
 
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("Chore with failing CI")
@@ -265,7 +266,7 @@ async fn task_and_chore_show_expose_engine_ci_state_without_github_calls() -> Re
     assert_eq!(passing["ci_state"]["head_sha"], "cafebabe5678");
 
     // Task without a PR omits ci_state.
-    let no_pr = db.create_chore(
+    let no_pr = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("No PR")
@@ -291,7 +292,7 @@ async fn ci_state_does_not_attribute_prior_head_checks_after_head_moving_writers
     let product = create_product(&mut client, "CI head move").await?;
     let db = engine.db()?;
     let pr_url = "https://github.com/test/boss/pull/999";
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(&product.id)
             .name("PR with moving head")
@@ -491,7 +492,7 @@ fn seed_chore_with_ci_attempt(
     attempt_kind: &str,
     head_sha: &str,
 ) -> Result<(String, String)> {
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product_id)
             .name(name)
@@ -770,7 +771,7 @@ fn seed_chore_with_conflict_attempt(
     name: &str,
     pr_number: i64,
 ) -> Result<(String, String)> {
-    let chore = db.create_chore(
+    let chore = db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product_id)
             .name(name)

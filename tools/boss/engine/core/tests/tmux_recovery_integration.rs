@@ -8,6 +8,7 @@
 //! orphan-redispatch passes with short, injected time windows.
 
 use boss_engine::CoreCoordinatorConstructors;
+use boss_work_db_fixtures::WorkDbFixtures;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -380,7 +381,7 @@ async fn production_tmux_recovery_ignores_repaint_and_process_title_then_redispa
             .repo_remote_url("https://example.invalid/tmux-recovery.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id)
             .name("exercise tmux recovery")

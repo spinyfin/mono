@@ -28,6 +28,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
 boss-host-execution = { path = "../host-execution" }
 boss-tmux = { path = "../../tmux" }

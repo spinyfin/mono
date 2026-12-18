@@ -2,6 +2,7 @@ use super::*;
 use boss_engine_utility_model::UtilityModelError;
 use boss_protocol::{CreateChoreInput, CreateProductInput};
 use boss_work_db::{PrSourceCapturePersistOutcome, PrSourceCaptureTrigger};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 const STUCK_ITEM: &str = "Cards show 'Queued — reason unknown' for rows the engine has nothing queued for";
 const CACHED: &str = "fixing queued-reason labels on cards";
@@ -62,7 +63,7 @@ fn subject(db: &WorkDb, kind: &ExecutionKind) -> (WorkItem, String, String) {
         )
         .unwrap();
     let task = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name(STUCK_ITEM)

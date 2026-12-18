@@ -33,7 +33,7 @@ async fn mark_conflict_resolution_failed_flips_attempt_status() -> Result<()> {
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -163,7 +163,7 @@ async fn mark_ci_remediation_noop_pre_probe_guards() -> Result<()> {
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -334,7 +334,7 @@ async fn mark_ci_remediation_succeeded_via_rebase_pre_probe_guards() -> Result<(
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -496,7 +496,7 @@ async fn seed_and_claim_via_rebase(
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -652,7 +652,7 @@ async fn mark_ci_remediation_succeeded_via_rebase_rejects_merge_queue_rebounce()
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -737,7 +737,7 @@ async fn mark_ci_remediation_succeeded_via_rebase_rejects_trunk_queue_eviction()
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -836,7 +836,7 @@ async fn mark_ci_remediation_retriggered_rejects_queue_side_failures() -> Result
         ),
         (1, "merge_queue_rebounce", "synthetic-merge-sha-900"),
     ] {
-        let chore = work_db.create_chore(
+        let chore = work_db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name(format!("C{idx}"))
@@ -969,7 +969,7 @@ async fn mark_ci_remediation_retriggered_rejects_queue_side_failures() -> Result
 
     // Control: an ordinary `pr_branch_ci` attempt is still accepted, so the
     // guard is scoped to queue-side kinds rather than disabling the verb.
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C-ordinary")
@@ -1277,7 +1277,7 @@ async fn seed_two_conflict_resolutions(
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -1352,7 +1352,7 @@ async fn architectural_mismatch_requires_evidence_and_never_fails_the_attempt() 
             .repo_remote_url("git@example.invalid:foo/bar.git")
             .build(),
     )?;
-    let chore = work_db.create_chore(
+    let chore = work_db.fixture_chore(
         CreateChoreInput::builder()
             .product_id(product.id.clone())
             .name("C")
@@ -1380,7 +1380,7 @@ async fn architectural_mismatch_requires_evidence_and_never_fails_the_attempt() 
             head_sha_before: Some("def456".to_owned()),
         })?
         .expect("insert should succeed on a fresh row");
-    let revision = work_db.create_revision(
+    let revision = work_db.fixture_revision(
         boss_protocol::CreateRevisionInput::builder()
             .parent_task_id(chore.id.clone())
             .description("Resolve merge conflict against main")

@@ -65,6 +65,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"], opti
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-metrics = { path = "../metrics", features = ["test-support"] }
 boss-prose-vocabulary = { path = "../prose-vocabulary" }
 libc = { workspace = true }

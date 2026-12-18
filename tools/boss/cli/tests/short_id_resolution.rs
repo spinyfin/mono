@@ -22,6 +22,7 @@ use std::process::Command;
 use anyhow::{Result, anyhow};
 use boss_client::BossClient;
 use boss_protocol::{CreateProductInput, FrontendEvent, FrontendRequest, WorkItem};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use common::{boss_binary, run_boss, run_boss_expect_failure};
 use harness::{TestEngine, create_chore, create_product_with, create_project, create_task};
@@ -70,7 +71,7 @@ async fn list_filters_resolve_product_scope_and_reject_unknown_selectors() -> Re
         engine.socket_str(),
         &["task", "bind-pr", &task.id, "https://github.com/acme/repo/pull/1"],
     )?;
-    let revision = engine.db()?.create_revision(
+    let revision = engine.db()?.fixture_revision(
         boss_protocol::CreateRevisionInput::builder()
             .parent_task_id(&task.id)
             .description("Revision")

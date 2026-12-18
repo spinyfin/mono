@@ -260,6 +260,7 @@ rust_test(
         ":harness",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -476,6 +477,7 @@ rust_test(
         ":harness",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -504,6 +506,7 @@ rust_test(
         ":harness",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -615,6 +618,7 @@ rust_test(
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -661,6 +665,7 @@ rust_test(
         ":harness",
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

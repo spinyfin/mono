@@ -207,6 +207,7 @@ mod tests {
         SubmitWorkerProposalInput, WorkDb,
     };
     use boss_protocol::ProposalKind;
+    use boss_work_db_fixtures::WorkDbFixtures;
 
     use crate::resolve_db_path;
 
@@ -252,7 +253,7 @@ mod tests {
             )
             .unwrap();
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id)
                     .name("Smoke chore")

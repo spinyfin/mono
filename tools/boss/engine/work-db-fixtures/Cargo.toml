@@ -1,0 +1,10 @@
+[package]
+name = "boss-work-db-fixtures"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }

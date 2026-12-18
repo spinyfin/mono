@@ -437,6 +437,7 @@ rust_test(
         "//tools/boss/engine/design-doc-fetcher",
         "//tools/boss/engine/execution-contracts",
         "//tools/boss/engine/planner-validation",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -519,6 +520,7 @@ rust_test(
         ":test_cube_isolation",
         "//tools/boss/client",
         "//tools/boss/engine/attachments",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -768,6 +770,7 @@ rust_test(
         ":engine_lib",
         ":test_cube_isolation",
         "//tools/boss/client",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -1034,6 +1037,7 @@ rust_test(
         ":tmux_fixture",
         "//tools/boss/engine/execution-contracts",
         "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
@@ -1071,6 +1075,7 @@ rust_test(
         ":test_cube_isolation",
         ":tmux_fixture",
         "//tools/boss/client",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(

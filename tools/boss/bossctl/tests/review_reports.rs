@@ -12,6 +12,7 @@ use boss_protocol::{
     ProposalKind, ProposalState, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
     ReviewClassification, ReviewLanguageBucket, ReviewProfile,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 struct ScratchDir(PathBuf);
 
@@ -82,7 +83,7 @@ fn seed_partial_batch(label: &str) -> PartialBatchFixture {
         )
         .unwrap();
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("Test chore")
@@ -421,7 +422,7 @@ fn review_report_and_batches_handle_completed_batch_with_empty_findings() {
         )
         .unwrap();
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id)
                 .name("Clean chore")

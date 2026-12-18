@@ -92,6 +92,7 @@ rust_test(
         "//tools/boss/engine/execution-contracts",
         "//tools/boss/engine/host-enrollment",
         "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/github",
         "//tools/boss/log-files",
         "//tools/boss/protocol",
@@ -128,6 +129,7 @@ rust_test(
     env = {"BOSSCTL_TEST_BINARY": "$(rootpath :bossctl)"},
     deps = [
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -163,6 +165,7 @@ rust_test(
         "//tools/boss/engine/core:engine_lib",
         "//tools/boss/engine/core:test_cube_isolation",
         "//tools/boss/engine/utils",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 fn ev_from_json(s: &str) -> DispatchEvent {
     serde_json::from_str(s).expect("fixture DispatchEvent")
@@ -1125,7 +1126,7 @@ fn diagnose_wait_line_reports_the_engines_reason() {
         )
         .unwrap();
     let chore = |name: &str| {
-        db.create_chore(
+        db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name(name)
@@ -1267,7 +1268,7 @@ fn diagnose_resolves_items_without_execution_or_event_history() {
         ("in_review", 0, "unclassified"),
     ] {
         let item = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name(expected)
@@ -1303,7 +1304,7 @@ fn diagnose_header_reports_current_execution_state() {
         )
         .unwrap();
     let chore = |name: &str| {
-        db.create_chore(
+        db.fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name(name)

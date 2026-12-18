@@ -53,7 +53,7 @@ rust_test(
     size = "small",
     crate = ":pane-summary",
     edition = "2024",
-    deps = all_crate_deps(
+    deps = ["//tools/boss/engine/work-db-fixtures"] + all_crate_deps(
         cargo_only = True,
         normal = True,
         normal_dev = True,

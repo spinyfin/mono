@@ -33,6 +33,7 @@ rust_library(
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-custody:__pkg__",
         "//tools/boss/engine/spoke-hub:__pkg__",
+        "//tools/boss/engine/work-db-fixtures:__pkg__",
     ],
     deps = [
         "//lib/rust/git_utils",
@@ -338,6 +339,7 @@ rust_library(
     visibility = ["//visibility:private"],
     deps = [
         ":work-db",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
