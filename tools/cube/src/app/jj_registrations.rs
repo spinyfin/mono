@@ -73,13 +73,18 @@ fn salvage_and_forget(
         current_epoch_s()?,
         deadline,
     )?;
-    jj(
+    if let Err(error) = jj(
         runner,
         database_path,
         store_path,
         &["workspace", "forget", &record.workspace_id],
         deadline,
-    )?;
+    ) {
+        if let Some(path) = &salvaged_to {
+            crate::app::salvage::discard_salvage_record(path);
+        }
+        return Err(error);
+    }
     audit!(
         database_path,
         "workspace.jj_registration_forgotten",
@@ -119,6 +124,97 @@ pub(super) fn retirement_deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
+/// Cached `jj --ignore-working-copy workspace list` for a retirement sweep over
+/// one repo's shared store, so a sweep of N workspaces lists the store once and
+/// treats already-absent registrations as clean no-ops.
+pub(super) struct RetirementSweep {
+    deadline: Instant,
+    registered: Option<std::result::Result<HashSet<String>, String>>,
+}
+
+impl RetirementSweep {
+    pub(super) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            registered: None,
+        }
+    }
+
+    pub(super) fn retire(
+        &mut self,
+        runner: &dyn CommandRunner,
+        store: &Store,
+        database_path: Option<&Path>,
+        record: &WorkspaceRecord,
+    ) -> bool {
+        if !enabled() {
+            return true;
+        }
+        let repo = match store.get_repo(&record.repo) {
+            Ok(Some(repo)) => repo,
+            Ok(None) => return true,
+            Err(error) => {
+                report_failure(database_path, &record.repo, &record.workspace_id, &error);
+                return false;
+            }
+        };
+        let Some(store_path) = shared_store(&repo) else {
+            return true;
+        };
+        if self.registered.is_none() {
+            match jj(
+                runner,
+                database_path,
+                store_path,
+                &["workspace", "list"],
+                Some(self.deadline),
+            ) {
+                Ok(listing) => {
+                    let names = workspace_names(&listing).collect();
+                    self.registered = Some(Ok(names));
+                }
+                Err(error) => {
+                    report_failure(database_path, &record.repo, &record.workspace_id, &error);
+                    self.registered = Some(Err(error.to_string()));
+                    return false;
+                }
+            }
+        }
+        let registered = match self.registered.as_mut().expect("populated above") {
+            Ok(set) => set,
+            Err(message) => {
+                report_failure(
+                    database_path,
+                    &record.repo,
+                    &record.workspace_id,
+                    &CubeError::InvalidArgument(message.clone()),
+                );
+                return false;
+            }
+        };
+        if !registered.contains(&record.workspace_id) {
+            return true;
+        }
+        match salvage_and_forget(
+            runner,
+            database_path,
+            store_path,
+            &repo.main_branch,
+            record,
+            Some(self.deadline),
+        ) {
+            Ok(()) => {
+                registered.remove(&record.workspace_id);
+                true
+            }
+            Err(error) => {
+                report_failure(database_path, &record.repo, &record.workspace_id, &error);
+                false
+            }
+        }
+    }
+}
+
 /// Retire under the repo lock, sharing a deadline across a sweep.
 pub(super) fn retire_registration_within(
     runner: &dyn CommandRunner,
@@ -127,30 +223,7 @@ pub(super) fn retire_registration_within(
     record: &WorkspaceRecord,
     deadline: Instant,
 ) -> bool {
-    if !enabled() {
-        return true;
-    }
-    let result = store.get_repo(&record.repo).and_then(|repo| {
-        let Some(repo) = repo else {
-            return Ok(());
-        };
-        let Some(store_path) = shared_store(&repo) else {
-            return Ok(());
-        };
-        salvage_and_forget(
-            runner,
-            database_path,
-            store_path,
-            &repo.main_branch,
-            record,
-            Some(deadline),
-        )
-    });
-    if let Err(error) = result {
-        report_failure(database_path, &record.repo, &record.workspace_id, &error);
-        return false;
-    }
-    true
+    RetirementSweep::new(deadline).retire(runner, store, database_path, record)
 }
 
 /// A stand-in record for a registration that has no registry row.
@@ -178,11 +251,35 @@ pub(super) fn unregistered_record(repo: &str, workspace_id: &str, workspace_path
     }
 }
 
+/// Parse one `jj workspace list` line (`<name>: <commit summary>`).
+/// jj 0.46+ quotes names containing spaces or revset metacharacters with
+/// double-quote escaping (e.g. `"my:ws name": ...`).
+fn parse_workspace_list_line(line: &str) -> Option<String> {
+    if line.starts_with('"') {
+        let mut escaped = false;
+        for (idx, ch) in line.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    if line[idx + 1..].starts_with(": ") {
+                        return serde_json::from_str::<String>(&line[..=idx]).ok();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    line.split_once(": ").map(|(name, _)| name.to_string())
+}
+
 /// Names `jj workspace list` reports, one `<name>: <commit summary>` per line.
-fn workspace_names(listing: &str) -> impl Iterator<Item = &str> {
-    listing
-        .lines()
-        .filter_map(|line| line.split_once(": ").map(|(name, _)| name))
+fn workspace_names(listing: &str) -> impl Iterator<Item = String> + '_ {
+    listing.lines().filter_map(parse_workspace_list_line)
 }
 
 /// Reserve all store-side names, including registrations kept after failed salvage.
@@ -191,17 +288,23 @@ pub(super) fn registered_workspace_ids(
     database_path: Option<&Path>,
     repo: &RepoRecord,
 ) -> Result<Vec<String>> {
+    if !enabled() {
+        return Ok(vec![]);
+    }
     let Some(path) = shared_store(repo) else {
         return Ok(vec![]);
     };
-    let listing = jj(
-        runner,
-        database_path,
-        path,
-        &["workspace", "list"],
-        Some(retirement_deadline()),
-    )?;
-    Ok(workspace_names(&listing).map(str::to_owned).collect())
+    let deadline = Instant::now() + Duration::from_secs(30);
+    match jj(runner, database_path, path, &["workspace", "list"], Some(deadline)) {
+        Ok(listing) => Ok(workspace_names(&listing).collect()),
+        Err(error) => {
+            eprintln!(
+                "cube: warning: could not list jj workspace registrations for `{}` before minting: {error}",
+                repo.repo
+            );
+            Ok(vec![])
+        }
+    }
 }
 
 /// Every workspace id cube has a row for, in any repo and any state.
@@ -269,8 +372,8 @@ fn reconcile_store(
 ) -> Result<usize> {
     let listing = jj(runner, database_path, store_path, &["workspace", "list"], deadline)?;
     let known = known_workspace_ids(store)?;
-    let unknown: Vec<&str> = workspace_names(&listing)
-        .filter(|name| *name != PRIMARY_WORKSPACE && !known.contains(*name))
+    let unknown: Vec<String> = workspace_names(&listing)
+        .filter(|name| name != PRIMARY_WORKSPACE && !known.contains(name))
         .collect();
     if unknown.is_empty() {
         return Ok(0);
@@ -296,11 +399,11 @@ fn reconcile_store(
             .unwrap_or(&repos[0])
     };
     let mut forgotten = 0;
-    for name in unknown {
+    for name in &unknown {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
         }
-        if primary.contains(name) {
+        if primary.contains(name.as_str()) {
             continue;
         }
         let repo = owner(name);

@@ -1604,7 +1604,6 @@ pub(super) fn run_workspace_with_process_table(
                     )?
                     .ok_or_else(|| CubeError::NoAvailableWorkspace(repo.clone()))?;
                 was_auto_created = true;
-                drop(retry_lock);
 
                 if !workspace_path_exists(&workspace) {
                     eprintln!(
@@ -1618,6 +1617,7 @@ pub(super) fn run_workspace_with_process_table(
                     store.forget_workspace(&workspace.repo, &workspace.workspace_id)?;
                     return Err(CubeError::NoAvailableWorkspace(repo));
                 }
+                drop(retry_lock);
 
                 if let Err(error) = reset_workspace_guarded(
                     runner,

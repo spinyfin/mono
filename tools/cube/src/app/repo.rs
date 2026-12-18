@@ -25,7 +25,7 @@ use crate::app::errors::{
 };
 use crate::app::jj::network_cmd_timeout;
 use crate::app::jj::workspace_path_exists;
-use crate::app::jj_registrations::{retire_registration_within, retirement_deadline, unregistered_record};
+use crate::app::jj_registrations::{RetirementSweep, retirement_deadline, unregistered_record};
 use crate::app::process_guard::{audit_sweep, ensure_no_live_processes, sweep_json};
 use crate::app::store_gc::store_gc_lock_path;
 use crate::app::util::repo_lock_path;
@@ -347,13 +347,13 @@ pub(super) fn run_repo_with_process_table(
             // The shared store outlives the registration, so purged workspaces
             // must be forgotten now: no later pass will visit this store.
             if purge_workspaces {
-                let deadline = retirement_deadline();
+                let mut sweep = RetirementSweep::new(retirement_deadline());
                 for workspace in workspaces
                     .iter()
                     .chain(orphaned.iter())
                     .filter(|w| !workspace_path_exists(w))
                 {
-                    if !retire_registration_within(runner, &store, database_path, workspace, deadline) {
+                    if !sweep.retire(runner, &store, database_path, workspace) {
                         kept_registrations.push(workspace.workspace_id.clone());
                     } else {
                         store.forget_workspace(&repo, &workspace.workspace_id)?;
