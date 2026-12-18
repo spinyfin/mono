@@ -178,6 +178,7 @@ fn replacement(
     member: &ReviewBatchMember,
     execution_id: &str,
     current_pair: bool,
+    wait: &mut DriverAllocationWait,
 ) -> Result<Option<String>> {
     let split = crate::driver_allocation::load_driver_traffic_split_conn(conn)?;
     let pair = crate::review_drivers::load_review_drivers_conn(conn)?;
@@ -202,9 +203,25 @@ fn replacement(
         .collect();
     let available = match available_drivers_for_review_pool(conn, &funded, Some(execution_id)) {
         Ok(available) => available.available,
-        Err(error) if error.is::<DriverAllocationWait>() || error.is::<crate::DriverPacingSlotWait>() => {
+        Err(error) if error.is::<DriverAllocationWait>() => {
+            let fallback = error.downcast::<DriverAllocationWait>().expect("checked wait");
+            wait.drivers.extend(fallback.drivers);
+            wait.until_epoch_s = wait.until_epoch_s.min(fallback.until_epoch_s);
+            wait.credentials |= fallback.credentials;
+            wait.kiro_concurrency |= fallback.kiro_concurrency;
+            wait.bedrock_concurrency |= fallback.bedrock_concurrency;
+            if let Some(admission) = fallback.admission {
+                if let Some(existing) = &mut wait.admission {
+                    existing.drivers.extend(admission.drivers);
+                    existing.refusal.push_str("; ");
+                    existing.refusal.push_str(&admission.refusal);
+                } else {
+                    wait.admission = Some(admission);
+                }
+            }
             return Ok(None);
         }
+        Err(error) if error.is::<crate::DriverPacingSlotWait>() => return Ok(None),
         Err(error) => return Err(error),
     };
     let members = crate::review_batches::review_batch_members_in(conn, &member.batch_id)?;
@@ -215,7 +232,10 @@ fn replacement(
         .collect();
     // Insertion allocates each execution before the next member is inserted.
     // Include the configured pair so creation preserves diversity too.
-    if members.len() == 1 && !current_pair {
+    if members.len() == 1
+        && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
+            .is_some_and(|batch| !batch.single_reviewer)
+    {
         used.extend(pair.drivers.iter().map(String::as_str));
     }
     let diverse: Vec<&str> = available.iter().copied().filter(|d| !used.contains(d)).collect();
@@ -279,8 +299,9 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
     if !mutable || (!current_pair && (!enabled(conn)? || !long_hold(conn, &member.requested_driver, wait)?)) {
         return Err(error);
     }
-    let Some(driver) = replacement(conn, member, execution_id, current_pair)? else {
-        return Err(error);
+    let mut combined_wait = wait.clone();
+    let Some(driver) = replacement(conn, member, execution_id, current_pair, &mut combined_wait)? else {
+        return Err(combined_wait.into());
     };
     let batch = crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?.expect("member batch");
     let registry = boss_engine_driver::DriverRegistry::default();
