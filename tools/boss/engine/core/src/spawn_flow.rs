@@ -143,6 +143,8 @@ const WORKER_EXTRA_ENV_ALLOWLIST: &[&str] = &[
     // engine rather than a build-from-source shim in the user's `~/bin`.
     // See `boss_engine_worker_bin`.
     boss_engine_worker_bin::WORKER_BIN_DIR_ENV,
+    // Set by the runner behind the `checkleft_no_progress_ui` flag.
+    boss_feature_flags::flags::checkleft_no_progress_ui::CHECKLEFT_SHOW_PROGRESS_ENV,
     "CUBE_LEASE_ID",
     "CUBE_REPO",
 ];

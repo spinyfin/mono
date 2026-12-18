@@ -56,6 +56,9 @@ the exit code. Detection follows checkleft's existing color handling:
 - `--show-progress=false` forces it off; the resulting output is byte-identical
   to the non-interactive path. `--show-progress` (or `--show-progress=true`)
   forces it on.
+- `CHECKLEFT_SHOW_PROGRESS=false` (or `0`) forces the UI off from the
+  environment, and `true` (or `1`) forces it on. An explicit `--show-progress`
+  wins.
 
 ### Timing breakdown (`--timings`)
 
