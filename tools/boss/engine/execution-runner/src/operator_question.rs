@@ -212,7 +212,7 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
         ));
         if execution_kind == "revision_implementation" {
             out.push_str(
-                "\nRevisions re-run `checkleft run` before every push. If addressing review pushes the \
+                "\nThe cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass. If addressing review pushes the \
                  PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, \
                  report the count through the same proposal and push with the engine-returned \
                  small-overage directive. Past the allowance band, or with the kill switch off, stop \

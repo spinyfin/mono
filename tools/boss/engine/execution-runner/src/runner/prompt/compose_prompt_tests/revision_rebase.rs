@@ -46,8 +46,8 @@ fn every_revision_rebases_before_edits_and_preserves_the_existing_gate() {
             );
             assert!(prompt.contains("must retain every commit and its description"));
             assert!(prompt.contains("integrating the PR's intent and the base branch's changes"));
-            assert!(prompt.contains("Only `MERGEABLE` permits delivery"));
-            assert!(prompt.contains("at most three reads"));
+            assert!(prompt.contains("Only `mergeable` permits delivery"));
+            assert!(prompt.contains("`head_confirmed`"));
             assert!(prompt.contains("valid to have NO new commit"));
             assert!(!prompt.contains("Start making your changes directly"));
             assert!(!prompt.contains("continue making changes directly"));

@@ -667,7 +667,9 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
         // Only revisions receive the revision-specific footprint re-check paragraph.
         let expects_revision_recheck = case.execution.kind == ExecutionKind::RevisionImplementation;
         assert_eq!(
-            rules.contains("Revisions re-run `checkleft run` before every push."),
+            rules.contains(
+                "The cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass."
+            ),
             expects_revision_recheck,
             "[{}] revision re-check expected={expects_revision_recheck}",
             case.label,

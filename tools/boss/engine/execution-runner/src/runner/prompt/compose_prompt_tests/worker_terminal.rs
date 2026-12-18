@@ -72,7 +72,9 @@ fn registered_driver_prompts_and_rules_share_the_terminal_protocol() {
                         assert!(!text.contains("Print the PR URL on its own line"));
                         assert!(!text.contains("Final-response PR URL:"));
                         assert!(!text.contains("The driver-resolved boundary"));
-                        let verify = text.find("Verify with `gh pr view <PR URL> --json headRefOid").unwrap();
+                        let verify = text
+                            .find("Verify that the published PR head matches the commit you intended to ship")
+                            .unwrap();
                         let report = text.find("propose pr-created --url <PR URL>").unwrap();
                         assert!(verify < report);
                         assert!(text[report..].contains("Observe acceptance before continuing"));

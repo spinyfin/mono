@@ -183,7 +183,7 @@ fn load_file(path: &Path, workspace_root: &Path) -> Option<PrTemplate> {
 /// source document.
 ///
 /// This is the single heading tokenizer shared by this crate's
-/// required-heading extraction (H2/H3 only) and `boss-pr-review`'s
+/// required-heading extraction (H2/H3 only), Cube's PR-body editor, and `boss-pr-review`'s
 /// design-doc section locator (any level, plus the offset needed to slice
 /// out a section body). Keeping one tokenizer means a heading-detection fix
 /// — like the fence and indentation rules below — never has to be made
@@ -224,7 +224,7 @@ pub fn parse_all_headings(text: &str) -> Vec<HeadingToken> {
             // Closing fence: same character, at least as many as the opener,
             // with nothing else on the line (trailing spaces are fine).
             let n = unindented.chars().take_while(|&c| c == fence_char).count();
-            if n >= fence_min_len && unindented[n..].trim().is_empty() {
+            if leading_spaces <= 3 && n >= fence_min_len && unindented[n..].trim_matches([' ', '\t']).is_empty() {
                 in_fence = false;
             }
             continue;
@@ -241,6 +241,10 @@ pub fn parse_all_headings(text: &str) -> Vec<HeadingToken> {
         if unindented.starts_with("```") || unindented.starts_with("~~~") {
             fence_char = unindented.chars().next().unwrap();
             fence_min_len = unindented.chars().take_while(|&c| c == fence_char).count().max(3);
+            // Backtick info strings cannot contain a backtick.
+            if fence_char == '`' && unindented[fence_min_len..].contains('`') {
+                continue;
+            }
             in_fence = true;
             continue;
         }
@@ -257,7 +261,7 @@ pub fn parse_all_headings(text: &str) -> Vec<HeadingToken> {
 ///
 /// The caller passes a line with any indentation already stripped. Requires
 /// a space/tab after the hash run, or end of line (a bare `#` heading with
-/// no title is not a required section and is skipped).
+/// no title still marks a section boundary).
 fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
     let hash_count = line.chars().take_while(|&c| c == '#').count();
     if !(1..=6).contains(&hash_count) {
@@ -272,9 +276,6 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
         // Not a valid ATX heading (no space/tab after the hashes).
         return None;
     };
-    if title.is_empty() {
-        return None;
-    }
     Some((hash_count, title.to_owned()))
 }
 
@@ -284,7 +285,7 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
 fn parse_required_headings(text: &str) -> Vec<String> {
     parse_all_headings(text)
         .into_iter()
-        .filter(|h| (2..=3).contains(&h.level))
+        .filter(|h| (2..=3).contains(&h.level) && !h.title.is_empty())
         .map(|h| h.title)
         .collect()
 }
@@ -511,6 +512,22 @@ mod tests {
         let names: Vec<&str> = set.all_templates().map(|t| t.required_headings[0].as_str()).collect();
         // Default first, then named in sorted order (alpha < zebra).
         assert_eq!(names, vec!["Default", "Alpha", "Zebra"]);
+    }
+
+    #[test]
+    fn invalid_fence_openers_do_not_hide_required_sections() {
+        for line in ["\t```", "   \t```", "    ```", "```example```"] {
+            let text = format!("## Summary\n\n{line}\n\n## Evidence\n\nkeep\n");
+            assert_eq!(parse_required_headings(&text), vec!["Summary", "Evidence"], "{line:?}");
+            let headings = parse_all_headings(&text);
+            assert_eq!(&text[headings[1].start..], "## Evidence\n\nkeep\n");
+        }
+    }
+
+    #[test]
+    fn indented_fence_closers_do_not_expose_literal_headings() {
+        let text = "```\n    ```\n## Literal\n```\n## Evidence\n";
+        assert_eq!(parse_required_headings(text), vec!["Evidence"]);
     }
 
     // --- caching -------------------------------------------------------------

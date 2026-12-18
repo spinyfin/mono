@@ -13,7 +13,8 @@ use std::path::Path;
 const PR: &str = "https://github.com/org/repo/pull/77";
 const HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
-const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
+const CONTROL_FOOTPRINT_RECHECK: &str =
+    "The cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass.";
 const TREATED_FOOTPRINT_RECHECK: &str =
     "before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base";
 

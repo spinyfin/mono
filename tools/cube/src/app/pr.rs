@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use git_utils::pr_bookmark;
 use git_utils::repo_slug::parse_github_remote;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cli::{PrCreateArgs, PrPushArgs, PrUpdateArgs};
 use crate::command_runner::{CommandRunner, RealCommandRunner};
@@ -15,6 +15,8 @@ use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::gh_pr;
 use crate::app::jj::{is_bookkeeping_bookmark, run_jj, run_jj_push, track_untracked_remote_bookmark};
+use crate::app::pr_body::{SectionAction, apply_section};
+use crate::app::pr_confirm::{ConfirmSettings, PrConfirmation, confirm_pr_state};
 use crate::app::stage::run_stage;
 
 /// Resolved context for a PR create/update operation: the workspace, the
@@ -179,9 +181,9 @@ fn push_branch_to_github(ctx: &PrContext, runner: &dyn CommandRunner, pr_descrip
     verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)
 }
 
-/// Return the URL of the single open PR for `ctx.branch`, or `None` when
-/// there is no open PR. Errors when more than one open PR matches.
-fn list_open_pr(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, branch: &str) -> Result<Option<String>> {
+/// Return the single open PR for `ctx.branch` as GitHub's REST JSON, or
+/// `None` when there is no open PR. Errors when more than one open PR matches.
+fn find_open_pr(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, branch: &str) -> Result<Option<Value>> {
     let prs = gh_pr::list_open_prs_for_branch(runner, cwd, owner_repo, branch)
         .map_err(|e| CubeError::InvalidArgument(format!("failed to check for existing PR: {e}")))?;
 
@@ -194,8 +196,14 @@ fn list_open_pr(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, branch
         )));
     }
 
-    Ok(prs
-        .first()
+    Ok(prs.into_iter().next())
+}
+
+/// Return the URL of the single open PR for `ctx.branch`, or `None` when
+/// there is no open PR. Errors when more than one open PR matches.
+fn list_open_pr(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, branch: &str) -> Result<Option<String>> {
+    Ok(find_open_pr(runner, cwd, owner_repo, branch)?
+        .as_ref()
         .and_then(|pr| pr.get("html_url"))
         .and_then(|v| v.as_str())
         .map(str::to_string))
@@ -367,35 +375,190 @@ pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Resul
     publication_result(url.clone(), publication_payload("created", &url, number, head))
 }
 
+/// A PR body change requested on `cube pr update`.
+enum BodyEdit {
+    /// `--body-file`: the whole new body.
+    Replace(String),
+    /// `--body-section` + `--section-file`: one section's new content.
+    Section { heading: String, content: String },
+}
+
+impl BodyEdit {
+    fn from_args(args: &PrUpdateArgs) -> Result<Option<Self>> {
+        if let Some(path) = &args.body_file {
+            let text = read_text_arg(path, "--body-file")?;
+            if text.trim().is_empty() {
+                return Err(CubeError::InvalidArgument(format!(
+                    "--body-file `{path}` is empty; refusing to blank the PR description"
+                )));
+            }
+            return Ok(Some(Self::Replace(text)));
+        }
+        match (&args.body_section, &args.section_file) {
+            (Some(heading), Some(path)) => Ok(Some(Self::Section {
+                heading: heading.clone(),
+                content: read_text_arg(path, "--section-file")?,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(CubeError::InvalidArgument(
+                "--body-section and --section-file must be given together".to_string(),
+            )),
+        }
+    }
+
+    /// The full body this edit produces from the PR's `current` body, and
+    /// what happened to the section, if this is a section edit.
+    fn apply(&self, current: &str) -> Result<(String, Option<(String, SectionAction)>)> {
+        match self {
+            Self::Replace(text) => Ok((text.clone(), None)),
+            Self::Section { heading, content } => {
+                let edit = apply_section(current, heading, content)?;
+                Ok((edit.body, Some((edit.heading, edit.action))))
+            }
+        }
+    }
+}
+
+/// Read a `--body-file`/`--section-file` argument (a path, or `-` for stdin).
+fn read_text_arg(path: &str, flag: &str) -> Result<String> {
+    let (resolved, tmp) = resolve_body_file(path)?;
+    let text = std::fs::read_to_string(&resolved)
+        .map_err(|e| CubeError::InvalidArgument(format!("cannot read {flag} `{path}`: {e}")));
+    if let Some(tmp) = tmp {
+        let _ = std::fs::remove_file(tmp);
+    }
+    text
+}
+
+/// Set the PR body over REST (`gh pr edit` is GraphQL; see [`gh_pr`]). The
+/// text travels as a `gh api` raw field in argv, never through a shell.
+fn patch_pr_body(runner: &dyn CommandRunner, ctx: &PrContext, number: u64, body: &str) -> Result<()> {
+    let api_path = format!("repos/{}/pulls/{number}", ctx.owner_repo);
+    let field = format!("body={body}");
+    runner
+        .run(&RealCommandRunner::invocation(
+            &ctx.cwd,
+            "gh",
+            &["api", "--method", "PATCH", &api_path, "-f", &field],
+        ))
+        .map(|_| ())
+        .map_err(|e| CubeError::InvalidArgument(format!("failed to update the PR body: {e}")))
+}
+
 /// Push new commits to the existing GitHub PR for the current jj bookmark.
 ///
 /// Errors if no open PR exists for the branch — opening one is the job of
 /// `cube pr create`. Never creates a PR.
 ///
-/// No PR body to check here: `PrUpdateArgs` has no `--body`/`--body-file` —
-/// this verb only pushes commits, it never changes the PR description. The
-/// checkleft gate is called with `pr_description: None`; this is not the
-/// `pr create` hole, because the PR already exists by the time this runs,
-/// so checkleft's own Level-3 branch→PR lookup resolves the real,
+/// This is the whole publish step. The checkleft gate runs before the push
+/// (no separate `checkleft run` is needed); `--body-file` or
+/// `--body-section`/`--section-file` change the PR body in the same call,
+/// and the gate sees that new body; afterwards cube waits a bounded time for
+/// GitHub to report the pushed head and the PR's mergeable state (see
+/// [`crate::app::pr_confirm`]; `CUBE_PR_CONFIRM=0` skips it). Without a body
+/// option the gate is called with `pr_description: None`: the PR already
+/// exists, so checkleft's own Level-3 branch→PR lookup resolves the real,
 /// already-published description via the GitHub API.
 pub(super) fn pr_update(args: PrUpdateArgs, runner: &dyn CommandRunner) -> Result<RunResult> {
+    pr_update_with(args, runner, ConfirmSettings::from_env())
+}
+
+pub(super) fn pr_update_with(
+    args: PrUpdateArgs,
+    runner: &dyn CommandRunner,
+    confirm: ConfirmSettings,
+) -> Result<RunResult> {
+    // Read the body inputs first: stdin can only be consumed once, and a bad
+    // flag should fail before any network or push side effect.
+    let body_edit = BodyEdit::from_args(&args)?;
     let ctx = resolve_pr_context(args.branch, runner)?;
 
     if !args.allow_detached_push {
         assert_working_copy_matches_branch(&ctx, runner)?;
     }
 
-    let Some(url) = list_open_pr(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)? else {
+    let Some(pr) = find_open_pr(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)? else {
         return Err(CubeError::InvalidArgument(format!(
             "no open PR exists for branch `{branch}`. Open one with `cube pr create --branch {branch}` \
              — `cube pr update` only pushes commits to an existing PR and never creates one.",
             branch = ctx.branch
         )));
     };
+    let url = pr
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
 
-    let head = push_branch_to_github(&ctx, runner, None)?;
+    // Resolve the new body before pushing so the gate checks what the PR
+    // description will actually say.
+    let current_body = pr.get("body").and_then(|v| v.as_str()).unwrap_or_default();
+    let new_body = body_edit.as_ref().map(|edit| edit.apply(current_body)).transpose()?;
+    let pending_body = new_body.as_ref().filter(|(body, _)| body != current_body);
+
+    let head = push_branch_to_github(&ctx, runner, new_body.as_ref().map(|(body, _)| body.as_str()))?;
     let number = pr_number_from_url(&url);
-    publication_result(url.clone(), publication_payload("updated", &url, number, head))
+
+    if let (Some((body, _)), Some(number)) = (pending_body, number) {
+        let update_body = || -> Result<()> {
+            if matches!(body_edit, Some(BodyEdit::Section { .. })) {
+                let latest = gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
+                // Missing/unexpected data must never authorize a stale write.
+                let latest_body = match latest.get("body") {
+                    Some(Value::String(body)) => body.as_str(),
+                    Some(Value::Null) => "",
+                    _ => {
+                        return Err(CubeError::InvalidArgument(
+                            "the latest PR response has no body field".to_string(),
+                        ));
+                    }
+                };
+                if latest_body != current_body {
+                    return Err(CubeError::InvalidArgument(
+                        "the PR body changed during publication; refusing to overwrite concurrent edits".to_string(),
+                    ));
+                }
+            }
+            patch_pr_body(runner, &ctx, number, body)
+        };
+        update_body().map_err(|e| {
+            CubeError::InvalidArgument(format!(
+                "the push of `{}` landed at {head}, but the PR body was not updated: {e}. Re-run the same \
+                 `cube pr update` command to retry the body edit.",
+                ctx.branch
+            ))
+        })?;
+    }
+
+    let confirmation = match number {
+        Some(number) => confirm_pr_state(runner, &ctx.cwd, &ctx.owner_repo, number, &head, confirm),
+        None => PrConfirmation::disabled(),
+    };
+
+    let mut payload = publication_payload("updated", &url, number, &head);
+    merge_payload(&mut payload, confirmation.payload_fields());
+    if let Some((_, section)) = &new_body {
+        merge_payload(
+            &mut payload,
+            json!({
+                "body_updated": pending_body.is_some(),
+                "body_section": section.as_ref().map(|(heading, _)| heading),
+                "body_section_action": section.as_ref().map(|(_, action)| action.as_str()),
+            }),
+        );
+    }
+    let mut result = publication_result(url, payload)?;
+    if let Some(line) = confirmation.summary_line() {
+        result.message.push('\n');
+        result.message.push_str(&line);
+    }
+    Ok(result)
+}
+
+fn merge_payload(payload: &mut Value, extra: Value) {
+    if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+        payload.extend(extra);
+    }
 }
 
 /// Deprecated create-or-reuse alias. Kept for one transitional release so

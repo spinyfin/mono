@@ -18,7 +18,7 @@ impl WorkerTerminalProtocol {
             r#"
 ## Worker completion protocol
 
-Finish the work and required validation. Publish your commits with `"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`, then complete any required post-push validation. Verify with `gh pr view <PR URL> --json headRefOid -R owner/repo` that the published PR head matches the commit you intended to ship.
+Finish the work and required validation. Publish your commits with `"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`, then complete any required post-push validation. Verify that the published PR head matches the commit you intended to ship: `"$CUBE_BIN" pr update` prints the GitHub-confirmed head itself, and after `"$CUBE_BIN" pr create` you check it with `gh pr view <PR URL> --json headRefOid -R owner/repo`.
 
 Only after publishing and verifying that head, submit:
 

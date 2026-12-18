@@ -648,10 +648,21 @@ pub enum PrCommand {
     Create(PrCreateArgs),
     /// Push new commits to the existing PR for the current jj bookmark.
     ///
-    /// Resolves `owner/repo` from `jj git remote`, pushes the branch to its
-    /// open PR's head, and prints the PR URL. Errors if no open PR exists for
-    /// the branch — use `cube pr create` to open one (which is itself safe to
-    /// retry without duplicating the PR). Never creates a PR.
+    /// Resolves `owner/repo` from `jj git remote`, runs the pre-push checkleft
+    /// gate, pushes the branch to its open PR's head, and prints the PR URL.
+    /// Errors if no open PR exists for the branch — use `cube pr create` to
+    /// open one (which is itself safe to retry without duplicating the PR).
+    /// Never creates a PR.
+    ///
+    /// This is the whole publish step: do not run `checkleft run` first (the
+    /// gate already does) and do not re-check the head with `gh pr view`
+    /// afterwards. After pushing, cube waits a bounded time for GitHub to
+    /// reflect the push, then reports GitHub's head SHA and the PR's
+    /// mergeable state (`mergeable`, `merge_state`; `unknown` when GitHub has
+    /// not settled by the bound — never a guess). `--json` prints them as
+    /// fields. Set `CUBE_PR_CONFIRM=0` to skip that wait and the extra GitHub
+    /// reads. `--body-file` sets the PR body in the same call;
+    /// `--body-section`/`--section-file` replace one `## <heading>` section.
     Update(PrUpdateArgs),
     /// Deprecated alias for `cube pr create` / `cube pr update`.
     ///
@@ -726,6 +737,21 @@ pub struct PrUpdateArgs {
     /// gate validated the wrong tree.
     #[arg(long)]
     pub allow_detached_push: bool,
+    /// Also set the PR body from this file, in the same call as the push.
+    /// Replaces the whole body; use `--body-section` to change one section.
+    /// Pass `-` to read stdin.
+    #[arg(long, conflicts_with_all = ["body_section", "section_file"])]
+    pub body_file: Option<String>,
+    /// Replace (or insert, when absent) the `## <HEADING>` section of the PR
+    /// body with the contents of `--section-file`, leaving every other
+    /// section untouched. Errors when the heading appears more than once.
+    #[arg(long, requires = "section_file")]
+    pub body_section: Option<String>,
+    /// File holding the new content of the `--body-section` section (the
+    /// text under the heading; a leading `## <heading>` line is accepted and
+    /// ignored). Pass `-` to read stdin.
+    #[arg(long, requires = "body_section")]
+    pub section_file: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1595,10 +1621,14 @@ mod tests {
                     PrCommand::Update(PrUpdateArgs {
                         branch,
                         allow_detached_push,
+                        body_file,
+                        body_section,
+                        section_file,
                     }),
             } => {
                 assert_eq!(branch.as_deref(), Some("boss/exec_abc123_01"));
                 assert!(!allow_detached_push);
+                assert!(body_file.is_none() && body_section.is_none() && section_file.is_none());
             }
             _ => panic!("expected pr update command"),
         }

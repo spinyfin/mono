@@ -536,6 +536,16 @@ fn render_slim_standard_worker_rules(input: &WorkerSetupInput, preamble: &str, c
          none exists). `{cube} pr create` handles the push and `--allow-new`\n\
          automatically.\n\
          \n\
+         `{cube} pr update` is the whole publish step for an existing PR: the\n\
+         push gate already runs `checkleft run`, so do not run it separately\n\
+         first, and it waits for GitHub to reflect the push, then prints the\n\
+         GitHub-confirmed head and `mergeable` / `merge_state` (`unknown` when\n\
+         GitHub had not settled; add `--json` for structured output), so there is\n\
+         no `gh pr view` re-check. To change the description in the same call,\n\
+         pass `--body-file <path>` (replace the body) or `--body-section\n\
+         \"<heading>\" --section-file <path>` (replace or insert just that `##`\n\
+         section, leaving the others untouched); use these options for body edits.\n\
+         \n\
          {origin}\
          \n\
          ## Fix failing checks at the root cause\n\
