@@ -403,6 +403,12 @@ final class MergeClickHistoryTests: XCTestCase {
             XCTAssertTrue((button as? NSButton)?.accessibilityPerformPress() ?? AccessibilityTestHelpers.performPress(button))
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             XCTAssertEqual(records().filter { $0.event == "confirmation_shown" }.count, 1)
+            host.rootView = AnyView(WorkCardMergeNextStep(status: status,
+                handlers: WorkMergeActionHandlers(workItemID: task.id)).frame(width: 320, height: 200))
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(records().filter { $0.event == "confirmation_dismissed" }.count, 1,
+                           "removing the offered handler dismisses the unanswered decision")
             host.rootView = AnyView(EmptyView())
             host.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
