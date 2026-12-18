@@ -28,10 +28,19 @@ pub fn shared_repo_dir(cwd: &Path) -> Result<PathBuf, CubeError> {
         .map(|p| p.join(".jj/repo"))
         .find(|p| p.exists())
         .ok_or_else(|| CubeError::InvalidArgument(format!("no jj repository in {}", cwd.display())))?;
+    resolve_repo_marker(&marker)
+}
+
+/// Resolve only this workspace's marker, without walking its ancestors.
+pub(crate) fn workspace_repo_dir(workspace: &Path) -> Option<PathBuf> {
+    resolve_repo_marker(&workspace.join(".jj/repo")).ok()
+}
+
+fn resolve_repo_marker(marker: &Path) -> Result<PathBuf, CubeError> {
     let repo = if marker.is_dir() {
-        marker
+        marker.to_path_buf()
     } else {
-        let target = std::fs::read_to_string(&marker).map_err(CubeError::Io)?;
+        let target = std::fs::read_to_string(marker).map_err(CubeError::Io)?;
         marker.parent().unwrap().join(target.trim())
     };
     std::fs::canonicalize(repo).map_err(CubeError::Io)

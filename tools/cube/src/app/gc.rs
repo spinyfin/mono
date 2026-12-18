@@ -152,6 +152,15 @@ fn sweep_bookmarks(
     })?;
     if !dry_run {
         forget_bookmarks(runner, database_path, workspace_path, &exec_bookmarks)?;
+        if !exec_bookmarks.is_empty() {
+            audit!(
+                database_path,
+                "workspace.merged_bookmarks_forgotten",
+                workspace_path = workspace_path.display().to_string(),
+                bookmarks = exec_bookmarks.join(",")
+            );
+            eprintln!("cube: merged bookmarks forgotten: {}", exec_bookmarks.join(","));
+        }
     }
 
     // After the merged set, so a GitHub failure cannot hold that back.
@@ -656,7 +665,7 @@ fn run_pool_gc_background(
 
 /// Identifies the jj store behind a workspace, so siblings are swept once.
 pub(super) fn store_key(workspace_path: &Path) -> PathBuf {
-    squash_bookmark_gc::shared_store_dir(workspace_path).unwrap_or_else(|| workspace_path.to_path_buf())
+    crate::lock::workspace_repo_dir(workspace_path).unwrap_or_else(|| workspace_path.to_path_buf())
 }
 
 /// Where to run a store's sweep from: the repo's source checkout when it is on

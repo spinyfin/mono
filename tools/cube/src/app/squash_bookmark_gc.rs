@@ -6,8 +6,7 @@
 //! that branch is merged or closed, and its local commits are all contained in
 //! a PR head, so nothing on it is unpushed. Callers fetch first.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::app::errors::Result;
@@ -22,26 +21,12 @@ use crate::{audit, config};
 /// there, so a large backlog drains over many sweeps without spending the
 /// shared REST quota at once.
 pub(super) const MAX_LOOKUPS_PER_SWEEP: usize = 30;
+pub(super) const MIN_LOOKUP_INTERVAL_SECS: i64 = 5 * 60;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const LOCAL_NAMES_TEMPLATE: &str = r#"local_bookmarks.map(|b| b.name()).join("\n") ++ "\n""#;
 const REMOTE_NAMES_TEMPLATE: &str = r#"remote_bookmarks.map(|b| b.name() ++ "\t" ++ b.remote()).join("\n") ++ "\n""#;
-
-/// The `.jj/repo` directory a workspace's jj state lives in, following the
-/// pointer file of a secondary workspace. `None` when there is no store.
-pub(super) fn shared_store_dir(workspace_path: &Path) -> Option<PathBuf> {
-    let jj = workspace_path.join(".jj");
-    let repo = jj.join("repo");
-    if repo.is_file() {
-        let target = fs::read_to_string(&repo).ok()?;
-        return fs::canonicalize(jj.join(target.trim())).ok();
-    }
-    if repo.is_dir() {
-        return fs::canonicalize(repo).ok();
-    }
-    None
-}
 
 /// Forget (or with `dry_run`, list) the squash-merged and closed bookmarks.
 /// Does nothing when switched off or outside a GitHub-backed jj store.
@@ -54,7 +39,7 @@ pub(super) fn sweep(
 ) -> Result<Vec<String>> {
     // An unreadable config may be hiding the off switch, so it counts as off.
     let enabled = config::load_config().is_ok_and(|c| c.bookmark_gc.sweep_squash_merged());
-    let Some(store_dir) = shared_store_dir(workspace_path).filter(|_| enabled) else {
+    let Some(store_dir) = crate::lock::workspace_repo_dir(workspace_path).filter(|_| enabled) else {
         return Ok(Vec::new());
     };
     let jj = |args: &[&str]| {
@@ -70,7 +55,10 @@ pub(super) fn sweep(
     };
 
     let log = |revset: &str, template: &str| jj(&["log", "-r", revset, "--no-graph", "-T", template]);
-    let local = log(r#"bookmarks(glob:"boss/exec_*") ~ ::main"#, LOCAL_NAMES_TEMPLATE)?;
+    let local = log(
+        r#"(bookmarks(glob:"boss/exec_*") ~ ::main) ~ ::working_copies()"#,
+        LOCAL_NAMES_TEMPLATE,
+    )?;
     let remote = log(r#"remote_bookmarks(glob:"boss/exec_*")"#, REMOTE_NAMES_TEMPLATE)?;
     let on_remote: Vec<&str> = remote
         .lines()
@@ -93,6 +81,20 @@ pub(super) fn sweep(
         Some(path) => Store::open_at(path)?,
         None => Store::open_default()?,
     };
+    // Serialize rounds and stamp before lookup, including failed rounds.
+    let Some(_round_lock) = crate::lock::RepoLock::try_acquire(&store_dir.join("cube-bookmark-lookups.lock"))? else {
+        return Ok(Vec::new());
+    };
+    let round_key = format!("squash_bookmark_gc_last_lookup:{}", store_dir.display());
+    let now = crate::app::util::current_epoch_s()?;
+    if store
+        .get_pool_metadata_i(&round_key)?
+        .is_some_and(|last| now - last < MIN_LOOKUP_INTERVAL_SECS)
+        || deadline.is_some_and(|d| Instant::now() >= d)
+    {
+        return Ok(Vec::new());
+    }
+    store.set_pool_metadata_i(&round_key, now)?;
     let cursor_key = format!("squash_bookmark_gc_cursor:{}", store_dir.display());
     let start = store.get_pool_metadata_i(&cursor_key)?.unwrap_or(0).max(0) as usize % candidates.len();
 
@@ -157,7 +159,13 @@ pub(super) fn sweep(
         }
     }
     match lookup_error {
-        Some(error) => Err(error),
+        Some(error) => {
+            eprintln!(
+                "cube: squash bookmark lookup failed after forgetting {}: {error}",
+                consumed.join(",")
+            );
+            Err(error)
+        }
         None => Ok(consumed),
     }
 }
