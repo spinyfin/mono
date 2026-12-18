@@ -40,8 +40,18 @@ struct Harness {
 }
 
 fn harness() -> Harness {
+    harness_with_review_head("head")
+}
+
+fn harness_with_review_head(head: &str) -> Harness {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(
+        WorkDb::open(dir.path().join("boss.db"))
+            .unwrap()
+            .with_pr_state_checker(Arc::new(
+                crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open).with_head_sha(head),
+            )),
+    );
     let product = create_test_product(&db);
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner {
@@ -719,7 +729,7 @@ fn pre_merge_batch(db: &WorkDb, root_id: &str, target_sha: &str) -> (String, Vec
 /// dispatch, while the out-of-focus members are abandoned.
 #[tokio::test]
 async fn in_focus_pre_merge_batch_is_admitted_and_dispatches_after_out_of_focus_reservations_fill_the_pool() {
-    let h = harness();
+    let h = harness_with_review_head("head-in");
     for driver in ["claude", "codex"] {
         crate::test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
     }
