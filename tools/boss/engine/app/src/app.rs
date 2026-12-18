@@ -83,7 +83,7 @@ mod agent_launch_guard;
 mod app_session;
 mod approval_prompt;
 pub(crate) mod attachments;
-mod attention_report;
+use boss_rpc_reporting::attention_report;
 mod attentions;
 mod automations;
 mod background_confinement;
@@ -113,12 +113,13 @@ mod coordinator_history;
 mod coordinator_state;
 mod coordinator_thread_reconciliation;
 mod coordinator_threads;
-mod cost;
+use boss_rpc_reporting::cost;
 mod critical_requests;
 mod decision_notifications;
 mod decisions;
-mod dependencies;
-mod design_docs;
+use boss_rpc_work_catalog::dependencies;
+use boss_rpc_work_catalog::design_docs;
+mod cost_runtime;
 mod dispatch;
 mod dispatch_focus;
 mod doing_sections;
@@ -137,11 +138,12 @@ mod gatekeeper_pr_files;
 mod github_auth;
 pub(crate) mod handler_helpers;
 mod handoff;
-mod history;
+mod rpc_handlers;
+use boss_rpc_reporting::history;
 mod hook_derived_events;
 mod hosts;
 mod hung_wait_probe;
-mod ideas;
+use boss_rpc_work_catalog::ideas;
 /// Public so `tests/isolation_guard.rs` can drive `IsolationPaths::derive*`
 /// directly.
 pub mod isolation;
@@ -173,9 +175,9 @@ mod probe_interrupt;
 mod probe_reply_text;
 pub(crate) mod probes;
 mod process_signals;
-mod products;
+use boss_rpc_work_catalog::products;
 mod project_postmortem_ops;
-mod projects;
+use boss_rpc_work_catalog::projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
 mod quota_calibration;
@@ -2748,3 +2750,7 @@ use decision_notifications::DecisionNotifications;
 #[cfg(test)]
 use frontend_connection::handle_frontend_connection;
 use session_queue::*;
+
+#[cfg(test)]
+#[path = "app/design_docs/tests/socket_tests.rs"]
+mod design_doc_socket_tests;

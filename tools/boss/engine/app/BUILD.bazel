@@ -5,15 +5,45 @@ load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
 
 exports_files(["Cargo.toml"])
 
+RPC_REPORTING_SRCS = [
+    "src/app/attention_report.rs",
+    "src/app/cost.rs",
+    "src/app/history.rs",
+]
+
+RPC_REPORTING_TEST_SRCS = [
+    "src/app/cost_guide_tests.rs",
+    "src/app/cost_scale_tests.rs",
+]
+
+RPC_WORK_CATALOG_SRCS = [
+    "src/app/dependencies.rs",
+    "src/app/design_docs.rs",
+    "src/app/ideas.rs",
+    "src/app/products.rs",
+    "src/app/projects.rs",
+]
+
+RPC_WORK_CATALOG_TEST_SRCS = [
+    "src/app/design_docs/test_source.rs",
+    "src/app/design_docs/tests.rs",
+]
+
 filegroup(
     name = "srcs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = RPC_REPORTING_SRCS + RPC_REPORTING_TEST_SRCS + RPC_WORK_CATALOG_SRCS + RPC_WORK_CATALOG_TEST_SRCS,
+    ),
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/rpc-read-admission",
+    "//tools/boss/engine/rpc-reporting",
     "//tools/boss/engine/rpc-session-queue",
+    "//tools/boss/engine/rpc-work-catalog",
     "//tools/boss/engine/bedrock-throttle",
     "//tools/boss/engine/spoke-adapter",
     "//tools/boss/command-runner",
@@ -83,7 +113,10 @@ APP_DEPS = [
 
 rust_library(
     name = "app",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = RPC_REPORTING_SRCS + RPC_REPORTING_TEST_SRCS + RPC_WORK_CATALOG_SRCS + RPC_WORK_CATALOG_TEST_SRCS,
+    ),
     crate_name = "boss_engine_app",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -106,12 +139,18 @@ rust_test(
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
     aliases = TEST_ALIASES | {
+        "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
         "//tools/boss/engine/rpc-read-admission": "boss_rpc_read_admission_production",
         "//tools/boss/engine/rpc-read-admission:test_support": "boss_rpc_read_admission",
+        "//tools/boss/engine/rpc-reporting": "boss_rpc_reporting_production",
+        "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support": "boss_rpc_reporting",
         "//tools/boss/engine/rpc-session-queue": "boss_rpc_session_queue_production",
         "//tools/boss/engine/rpc-session-queue:test_support": "boss_rpc_session_queue",
         "//tools/boss/engine/coordinator-thread-reconciler": "boss_coordinator_thread_reconciler_production",
         "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support": "boss_coordinator_thread_reconciler",
+        "//tools/boss/engine/rpc-work-catalog": "boss_rpc_work_catalog_production",
+        "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support": "boss_rpc_work_catalog",
         "//tools/boss/engine/spoke-adapter": "boss_spoke_adapter_production",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support": "boss_spoke_adapter",
         "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
@@ -158,8 +197,11 @@ rust_test(
         "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
         "//tools/boss/engine/rpc-read-admission:test_support",
+        "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support",
         "//tools/boss/engine/rpc-session-queue:test_support",
+        "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
@@ -179,4 +221,28 @@ rust_binary(
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
     deps = ["@mono_crates_rs//serde_json"],
+)
+
+filegroup(
+    name = "rpc-reporting_srcs",
+    srcs = RPC_REPORTING_SRCS,
+    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
+)
+
+filegroup(
+    name = "rpc-reporting_test_srcs",
+    srcs = RPC_REPORTING_TEST_SRCS,
+    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
+)
+
+filegroup(
+    name = "rpc-work-catalog_srcs",
+    srcs = RPC_WORK_CATALOG_SRCS,
+    visibility = ["//tools/boss/engine/rpc-work-catalog:__pkg__"],
+)
+
+filegroup(
+    name = "rpc-work-catalog_test_srcs",
+    srcs = RPC_WORK_CATALOG_TEST_SRCS,
+    visibility = ["//tools/boss/engine/rpc-work-catalog:__pkg__"],
 )

@@ -924,8 +924,11 @@ dependencies = [
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-review-guide",
+ "boss-rpc-handler-context",
  "boss-rpc-read-admission",
+ "boss-rpc-reporting",
  "boss-rpc-session-queue",
+ "boss-rpc-work-catalog",
  "boss-single-flight",
  "boss-spoke-adapter",
  "boss-ssh-transport",
@@ -2359,11 +2362,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-rpc-handler-context"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-protocol",
+ "boss-work-db",
+]
+
+[[package]]
 name = "boss-rpc-read-admission"
 version = "0.1.0"
 dependencies = [
  "bon",
  "boss-engine-utils",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "boss-rpc-reporting"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-cost-pricing",
+ "boss-cost-report",
+ "boss-engine-storage-values",
+ "boss-engine-utils",
+ "boss-feature-flags",
+ "boss-protocol",
+ "boss-rpc-handler-context",
+ "boss-usage-report",
+ "boss-work-db",
+ "boss-work-item-history",
+ "chrono",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -2378,6 +2416,26 @@ dependencies = [
  "boss-protocol",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "boss-rpc-work-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-editorial",
+ "boss-engine-design-docs",
+ "boss-github",
+ "boss-http-retry",
+ "boss-protocol",
+ "boss-rpc-handler-context",
+ "boss-task-scope",
+ "boss-work-db",
+ "tempfile",
  "tokio",
  "tracing",
 ]

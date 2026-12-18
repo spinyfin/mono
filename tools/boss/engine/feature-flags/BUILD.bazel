@@ -126,6 +126,7 @@ rust_library(
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/pr-review:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/usage-report:__pkg__",
         "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",

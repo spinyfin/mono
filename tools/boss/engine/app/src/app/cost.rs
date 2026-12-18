@@ -2,163 +2,19 @@
 //!
 //! Each handler is a thin fetch-then-build shim: pull the flat
 //! `work_runs` rows the request needs via `WorkDb`, hand them to the pure
-//! builders in [`boss_engine_runtime::cost_report`] (or, for the usage rows
+//! builders in [`boss_cost_report`] (or, for the usage rows
 //! request, [`boss_usage_report`]), and send the result. See
 //! [`super::Dispatch`] for the per-request context every handler
 //! receives.
 
 use super::*;
 
-/// Minimum spacing between background coordinator usage refreshes.
-const COORDINATOR_USAGE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
-
-use boss_engine_runtime::cost_pricing::RateTableUsdEstimator;
+use boss_cost_pricing::RateTableUsdEstimator;
 use boss_usage_report::{
     UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report_with_coverage, build_usage_series_report,
 };
 
-impl ServerState {
-    /// Refresh coordinator usage in the background and return immediately, so
-    /// a cost request or a supervisor tick never waits on transcript reads.
-    /// Overlapping refreshes collapse into the one already running; readers
-    /// see the stored slices and pick up new turns on their next request.
-    pub(crate) fn spawn_coordinator_usage_refresh(self: &Arc<Self>) {
-        let state = self.clone();
-        tokio::spawn(async move {
-            state
-                .sync_coordinator_usage_best_effort(Some(COORDINATOR_USAGE_REFRESH_MIN_INTERVAL))
-                .await;
-        });
-    }
-
-    /// Best-effort sync of coordinator session token usage into `work_db`.
-    /// When `min_interval` is `Some`, skips if a sync completed more recently
-    /// than that bound. Never fails the caller: capture errors are logged so
-    /// cost reads and supervisor ticks remain resilient.
-    pub(crate) async fn sync_coordinator_usage_best_effort(&self, min_interval: Option<Duration>) {
-        let working_directory = self.resolved_coordinator_session_directory().ok();
-        let bg_working_directory = self.bg_coordinator_working_directory();
-        if working_directory.is_none() && bg_working_directory.is_none() {
-            return;
-        }
-        let db = self.work_db.clone();
-        let codex_usage = self
-            .feature_flags
-            .is_enabled(boss_feature_flags::COORDINATOR_CODEX_USAGE_FLAG);
-        let records = boss_work_db::db_diagnostics::spawn_blocking(move || {
-            let interactive = db.coordinator_tmux_record().ok().flatten();
-            let (bg_live, bg_retired) = bg_coordinator_usage_records(db.bg_coordinator_record().ok().flatten());
-            (interactive, bg_live, bg_retired)
-        })
-        .await
-        .ok();
-        let (live_record, bg_live_record, bg_retired_record) = records.unwrap_or((None, None, None));
-        if !should_sync_coordinator_usage(
-            working_directory.as_deref(),
-            live_record.is_some(),
-            bg_working_directory.as_deref(),
-            bg_live_record.is_some() || bg_retired_record.is_some(),
-        ) {
-            return;
-        }
-        // Arms come from the live tmux record written at spawn. A transcript
-        // with no matching launch stays unrecorded; live flags are not sampled.
-        let context = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
-            .maybe_chat_store_root(self.coordinator_chat_store_root())
-            .codex_capture_enabled(codex_usage)
-            .maybe_working_directory(working_directory)
-            .maybe_live_record(live_record)
-            .maybe_bg_working_directory(bg_working_directory)
-            .maybe_bg_live_record(bg_live_record)
-            .maybe_bg_retired_record(bg_retired_record)
-            .now_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-            .build();
-        let outcome = match min_interval {
-            Some(interval) => {
-                self.coordinator
-                    .usage_recorder
-                    .sync_if_stale(self.work_db.as_ref(), &context, interval)
-                    .await
-            }
-            None => {
-                self.coordinator
-                    .usage_recorder
-                    .sync(self.work_db.as_ref(), &context)
-                    .await
-            }
-        };
-        if let Err(error) = outcome {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "coordinator usage capture failed (best-effort)"
-            );
-        }
-    }
-
-    fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
-        if let Some(paths) = self
-            .background
-            .bg_coordinator
-            .lock()
-            .expect("background slot mutex poisoned")
-            .paths
-            .as_ref()
-        {
-            return Some(paths.directory.clone());
-        }
-        let socket = self
-            .coordinator
-            .fixture
-            .as_ref()
-            .map(|fixture| fixture.socket_path.as_path());
-        self.resolve_bg_coordinator_paths(socket).map(|paths| paths.directory)
-    }
-}
-
-fn lane_has_sync_work(directory: Option<&Path>, has_live_record: bool) -> bool {
-    directory.is_some_and(|path| has_live_record || path.is_dir())
-}
-
-fn should_sync_coordinator_usage(
-    working_directory: Option<&Path>,
-    has_live_record: bool,
-    bg_working_directory: Option<&Path>,
-    has_bg_live_record: bool,
-) -> bool {
-    lane_has_sync_work(working_directory, has_live_record)
-        || lane_has_sync_work(bg_working_directory, has_bg_live_record)
-}
-
-fn bg_coordinator_usage_records(
-    record: Option<boss_work_db::bg_coordinator::BgCoordinatorRecord>,
-) -> (
-    Option<boss_work_db::CoordinatorTmuxRecord>,
-    Option<boss_work_db::CoordinatorTmuxRecord>,
-) {
-    match record {
-        Some(record) if record.is_active() => (Some(bg_coordinator_live_record(record)), None),
-        Some(record) => (None, Some(bg_coordinator_live_record(record))),
-        None => (None, None),
-    }
-}
-
-fn bg_coordinator_live_record(
-    record: boss_work_db::bg_coordinator::BgCoordinatorRecord,
-) -> boss_work_db::CoordinatorTmuxRecord {
-    boss_work_db::CoordinatorTmuxRecord::builder()
-        .session_name(boss_engine_runtime::bg_coordinator::lifecycle::SESSION)
-        .spawn_token(record.spawn_token)
-        .spawn_state("created")
-        .model(record.model)
-        .maybe_effort(record.effort)
-        .maybe_effort_source(record.effort_source)
-        .spawned_at(record.started_at)
-        .maybe_pane_id(record.pane_id)
-        .chat_generation_id(record.generation_id)
-        .build()
-}
-
-pub(super) async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::GetStuckReport {
         minimum_age_secs,
         entered_since_epoch_s,
@@ -170,14 +26,14 @@ pub(super) async fn handle_stuck_report(ctx: Dispatch, req: FrontendRequest) {
         minimum_age_secs,
         entered_since_epoch_s,
         boss_engine_utils::epoch_time::now_epoch_secs(),
-        &|pid| boss_engine_runtime::durable_liveness::probe_recorded_pid(pid).is_alive(),
+        &|pid| ctx.services.probe_recorded_pid(pid),
     ) {
         Ok(report) => send_response(&ctx.sink, &ctx.request_id, FrontendEvent::StuckReport { report }),
         Err(error) => send_work_error(&ctx.sink, &ctx.request_id, error),
     }
 }
 
-pub(super) async fn handle_finding_disposition_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_finding_disposition_report(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::GetFindingDispositionReport { filter } = req else {
         unreachable!()
     };
@@ -196,9 +52,9 @@ pub(super) async fn handle_finding_disposition_report(ctx: Dispatch, req: Fronte
     }
 }
 
-pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_work_item_cost_report(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -212,7 +68,7 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
     else {
         unreachable!()
     };
-    let work_item_id = match server_state.resolve_work_item_id(&work_item_id).await {
+    let work_item_id = match services.resolve_work_item_id(&work_item_id).await {
         Ok(id) => id,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
@@ -245,7 +101,7 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
             }
         };
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let mut report = boss_engine_runtime::cost_report::build_task_cost_report(
+        let mut report = boss_cost_report::build_task_cost_report(
             &task.id,
             task.short_id,
             &task.name,
@@ -258,9 +114,9 @@ pub(super) async fn handle_get_work_item_cost_report(ctx: Dispatch, req: Fronten
     }
 }
 
-pub(super) async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -274,7 +130,7 @@ pub(super) async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRe
     else {
         unreachable!()
     };
-    server_state.spawn_coordinator_usage_refresh();
+    services.clone().spawn_coordinator_usage_refresh();
     {
         let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
             Ok(records) => records,
@@ -282,7 +138,7 @@ pub(super) async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRe
         };
         work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_engine_runtime::cost_report::build_window_cost_report(
+        let report = boss_cost_report::build_window_cost_report(
             since_epoch_s,
             until_epoch_s,
             &records,
@@ -293,9 +149,9 @@ pub(super) async fn handle_get_cost_window_report(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -310,7 +166,7 @@ pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRe
     else {
         unreachable!()
     };
-    server_state.spawn_coordinator_usage_refresh();
+    services.clone().spawn_coordinator_usage_refresh();
     {
         let mut records = match work_db.cost_records_for_window(since_epoch_s, until_epoch_s) {
             Ok(records) => records,
@@ -318,7 +174,7 @@ pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRe
         };
         work_db.resolve_cost_record_drivers(&mut records);
         let generated_at_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
-        let report = boss_engine_runtime::cost_report::build_top_cost_report(
+        let report = boss_cost_report::build_top_cost_report(
             since_epoch_s,
             until_epoch_s,
             limit,
@@ -330,9 +186,9 @@ pub(super) async fn handle_get_top_cost_consumers(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -352,7 +208,7 @@ pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) 
     };
 
     let resolved_work_item_id = match work_item_id {
-        Some(raw) => match server_state.resolve_work_item_id(&raw).await {
+        Some(raw) => match services.resolve_work_item_id(&raw).await {
             Ok(id) => Some(id),
             Err(err) => {
                 send_work_error(&sink, &request_id, &err);
@@ -384,9 +240,9 @@ pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) 
 
     let truncated = truncate_run_history_rows(&mut records, limit);
 
-    let report = boss_engine_runtime::cost_report::build_runs_list_report(
+    let report = boss_cost_report::build_runs_list_report(
         &records,
-        &boss_engine_runtime::cost_report::RunsListQuery::builder()
+        &boss_cost_report::RunsListQuery::builder()
             .maybe_since_epoch_s(since_epoch_s)
             .maybe_until_epoch_s(until_epoch_s)
             .maybe_driver_filter(driver)
@@ -405,9 +261,9 @@ pub(super) async fn handle_get_run_history(ctx: Dispatch, req: FrontendRequest) 
 /// registered experiments and where each stands. The flag store is read only for
 /// the listing: which arm a family is in comes from what its executions recorded
 /// at launch, never from the flags as they are now.
-pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -441,8 +297,8 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         );
     }
     let focus = experiment.as_deref().and_then(|key| {
-        server_state
-            .feature_flags
+        services
+            .feature_flags()
             .experiment_specs()
             .iter()
             .find(|spec| spec.key == key)
@@ -476,7 +332,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
     };
     let applicable_drivers = focus.and_then(|s| s.applicable_drivers.drivers());
     let run_predicate = focus.and_then(|s| s.run_predicate);
-    let listing = server_state.feature_flags.list_experiments();
+    let listing = services.feature_flags().list_experiments();
     let expected_treatment_share = listing
         .iter()
         .find(|entry| Some(entry.spec.key) == experiment.as_deref())
@@ -488,12 +344,10 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             }
         });
     let observed_at = boss_engine_utils::epoch_time::now_epoch_secs();
-    let quota_calibration = super::quota_calibration::load_stored(&work_db);
-    let kiro = super::quota_calibration::kiro_allowance(&server_state, &work_db);
-    let options = boss_engine_runtime::cost_report::outcomes::ExperimentOutcomesOptions {
-        legacy_live_verdict: !server_state
-            .feature_flags
-            .is_enabled("experiment_completed_run_verdict"),
+    let quota_calibration = services.quota_calibration();
+    let kiro = services.kiro_allowance();
+    let options = boss_cost_report::outcomes::ExperimentOutcomesOptions {
+        legacy_live_verdict: !services.feature_flags().is_enabled("experiment_completed_run_verdict"),
         event_records: Some(&event_records),
         guardrail: focus.and_then(|s| s.guardrail),
         qualification_source: focus.map(|s| s.qualification_source),
@@ -510,21 +364,20 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         quota_calibration: quota_calibration.as_ref(),
         kiro: Some(&kiro),
     };
-    let mut outcomes =
-        boss_engine_runtime::cost_report::outcomes::build_experiment_outcomes_with_options(&records, &options);
+    let mut outcomes = boss_cost_report::outcomes::build_experiment_outcomes_with_options(&records, &options);
     if let Some(key) = experiment.as_deref() {
-        let flags = &server_state.feature_flags;
+        let flags = &services.feature_flags();
         outcomes.experiment_description = listing
             .iter()
             .find(|entry| entry.spec.key == key)
             .map(|entry| entry.spec.description.to_owned());
         if flags.is_enabled("experiment_readout_intervals") {
-            boss_engine_runtime::cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
+            boss_cost_report::outcomes::attach_readout(&mut outcomes, &records, &options);
             let first_launch = match work_db.experiment_first_launch_epoch_s(key) {
                 Ok(first_launch) => first_launch,
                 Err(err) => return send_work_error(&sink, &request_id, &err),
             };
-            outcomes.timing = Some(boss_engine_runtime::cost_report::outcomes::experiment_timing(
+            outcomes.timing = Some(boss_cost_report::outcomes::experiment_timing(
                 first_launch,
                 flags.experiment_switch_time(key),
                 since_epoch_s,
@@ -538,7 +391,7 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             .since_epoch_s(since_epoch_s.unwrap_or(0))
             .until_epoch_s(until_epoch_s.unwrap_or(i64::MAX))
             .generated_at_epoch_s(observed_at)
-            .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+            .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
             .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
             .build();
         let (duration_records, off_stage_executions) = match work_db.usage_duration_records_for_window(
@@ -599,12 +452,12 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
             Err(err) => return send_work_error(&sink, &request_id, &err),
         };
         outcomes.execution_durations = Some(
-            boss_engine_runtime::cost_report::duration_outcomes::build_experiment_execution_outcomes(
+            boss_cost_report::duration_outcomes::build_experiment_execution_outcomes(
                 &duration_query,
                 &duration_records,
                 guardrails_since,
                 &guardrail_events,
-                boss_engine_runtime::cost_report::duration_outcomes::ExperimentExecutionCohort {
+                boss_cost_report::duration_outcomes::ExperimentExecutionCohort {
                     experiment: key,
                     focus,
                     family_enrolments: &family_enrolments,
@@ -655,12 +508,12 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
         outcomes.notes.insert(0, note);
     }
     let report = boss_protocol::ExperimentOutcomesReport {
-        master_switch_on: server_state
-            .feature_flags
+        master_switch_on: services
+            .feature_flags()
             .is_enabled(boss_feature_flags::TOKEN_EXPERIMENTS_FLAG),
         experiments: listing
             .into_iter()
-            .map(boss_engine_runtime::cost_report::outcomes::experiment_list_entry)
+            .map(boss_cost_report::outcomes::experiment_list_entry)
             .collect(),
         outcomes,
     };
@@ -670,9 +523,9 @@ pub(super) async fn handle_get_experiment_outcomes(ctx: Dispatch, req: FrontendR
 /// Run-grain usage rows for the window. The engine constants the report
 /// depends on (capture start, retention bound, rate table) are handed to the
 /// pure builder as data, so the builder crate owns none of them.
-pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -697,7 +550,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+        .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .filters(filters)
         .maybe_experiment(experiment)
@@ -707,7 +560,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
     if let Err(message) = query.validate() {
         return send_work_error(&sink, &request_id, message);
     }
-    server_state.spawn_coordinator_usage_refresh();
+    services.clone().spawn_coordinator_usage_refresh();
     let build = || {
         work_db
             .usage_records_for_window(since_epoch_s, until_epoch_s)
@@ -723,12 +576,12 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
     // With the flag off a page request is answered with every row, which the
     // app recognises by the missing aggregates.
     let paging = page.filter(|_| {
-        server_state
-            .feature_flags
+        services
+            .feature_flags()
             .is_enabled(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG)
     });
     let report = match paging {
-        Some(page) => server_state.usage_page_cache.reply(
+        Some(page) => services.usage_page_cache().reply(
             &query,
             estimate_usd,
             &page,
@@ -747,9 +600,9 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
 /// Spend by pipeline stage and driver for the window. Folds the same facts as
 /// the rows handler but through the stage-breakdown builder, which applies no
 /// run cap, so a long window is aggregated in full.
-pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -767,10 +620,10 @@ pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: F
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+        .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .build();
-    server_state.spawn_coordinator_usage_refresh();
+    services.clone().spawn_coordinator_usage_refresh();
     let mut records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
@@ -789,9 +642,9 @@ pub(super) async fn handle_get_token_usage_stage_breakdown(ctx: Dispatch, req: F
 
 /// Bucketed token usage series over time with engine-computed normalizers and
 /// range coverage notes.
-pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -815,8 +668,8 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
         .since_epoch_s(since_epoch_s)
         .until_epoch_s(until_epoch_s)
         .generated_at_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
-        .capture_start_epoch_s(boss_engine_runtime::cost_report::TOKEN_CAPTURE_START_EPOCH_S)
-        .completed_at_start_epoch_s(boss_engine_runtime::cost_report::COMPLETED_AT_MIGRATION_EPOCH_S)
+        .capture_start_epoch_s(boss_cost_report::TOKEN_CAPTURE_START_EPOCH_S)
+        .completed_at_start_epoch_s(boss_cost_report::COMPLETED_AT_MIGRATION_EPOCH_S)
         .retention_max_age_secs(boss_work_db::DEFAULT_RETENTION_MAX_AGE_SECS)
         .maybe_bucket(bucket)
         .maybe_group_by(group_by)
@@ -826,7 +679,7 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
     if let Err(message) = query.validate() {
         return send_work_error(&sink, &request_id, message);
     }
-    server_state.spawn_coordinator_usage_refresh();
+    services.clone().spawn_coordinator_usage_refresh();
     let records = match work_db.usage_series_records_for_window(since_epoch_s, until_epoch_s) {
         Ok(records) => records,
         Err(err) => return send_work_error(&sink, &request_id, &err),
@@ -834,7 +687,7 @@ pub(super) async fn handle_get_token_usage_series(ctx: Dispatch, req: FrontendRe
     let mut report = build_usage_series_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
     attach_quota_history(
         &mut report,
-        super::engine_meta::load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await,
+        load_quota_history(&work_db, Some(since_epoch_s), Some(until_epoch_s)).await,
     );
     send_response(&sink, &request_id, FrontendEvent::TokenUsageSeries { report });
 }
@@ -854,7 +707,7 @@ fn attach_quota_history(
     report.retention_days = Some(boss_work_db::DRIVER_QUOTA_RETENTION_DAYS);
     match history {
         Ok(Some(history)) => {
-            report.quota_buckets = boss_engine_runtime::cost_report::build_quota_usage_buckets(
+            report.quota_buckets = boss_cost_report::build_quota_usage_buckets(
                 &history,
                 report.bucket_width,
                 report.time_zone.as_deref(),
@@ -903,7 +756,7 @@ pub(crate) fn truncate_run_history_rows<T>(rows: &mut Vec<T>, limit: Option<u32>
 /// What automated reviews in the window found and what became of it. A
 /// fetch-then-build shim over one `WorkDb` read; the builder is pure and lives
 /// with the classifier it shares its definitions with.
-pub(super) async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,
@@ -932,6 +785,25 @@ pub(super) async fn handle_get_review_yield_report(ctx: Dispatch, req: FrontendR
     }
 }
 
+pub async fn load_quota_history(
+    work_db: &WorkDb,
+    since_epoch_s: Option<i64>,
+    until_epoch_s: Option<i64>,
+) -> anyhow::Result<Option<boss_protocol::DriverQuotaHistory>> {
+    let Some(since_epoch_s) = since_epoch_s else {
+        return Ok(None);
+    };
+    let until_epoch_s = until_epoch_s.unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs);
+    let reader = work_db.reader()?;
+    boss_work_db::db_diagnostics::spawn_blocking(move || {
+        let samples = reader.driver_quota_samples_with_ids_in_range(since_epoch_s, until_epoch_s)?;
+        let captures = reader.quota_token_captures(since_epoch_s, until_epoch_s)?;
+        Ok(Some(boss_cost_report::build_quota_history(&samples, &captures)))
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("quota history load task failed: {err}"))?
+}
+
 #[cfg(test)]
 #[path = "cost_guide_tests.rs"]
 mod guide_tests;
@@ -942,12 +814,12 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{make_session_sink, test_server_state, test_server_state_with_flag_registries};
+    use super::super::tests::{make_session_sink, test_services, test_services_with_flag_registries};
     use super::*;
     use boss_protocol::{UsageDimension, UsageFilter};
 
     async fn ask(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         request: FrontendRequest,
         request_id: &str,
     ) -> (Option<String>, FrontendEvent) {
@@ -955,7 +827,7 @@ mod tests {
     }
 
     async fn ask_handler<Handler, Done>(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         request: FrontendRequest,
         request_id: &str,
         handler: Handler,
@@ -966,13 +838,11 @@ mod tests {
     {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
-            .server_state(state.clone())
+            .services(state.clone())
             .work_db(state.work_db.clone())
             .sink(sink.clone())
             .session_id("session-usage")
             .request_id(request_id)
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
             .build();
         handler(dispatch, request).await;
         sink.close();
@@ -997,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_usage_rows_replies_correlated_with_the_windows_runs() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let conn = state.work_db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p', 'P', 'p', 'active', '1', '1');
@@ -1048,62 +918,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_usage_pages_and_pushes_only_while_the_flag_is_on() {
-        let (state, _dir) = test_server_state();
-        state
-            .work_db
-            .connect()
-            .unwrap()
-            .execute_batch(
-                "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p', 'P', 'p', 'active', '1', '1');
-                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at) VALUES ('t', 'p', 'chore', 'T', 'done', '1', '1');
-                 INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver)
-                   VALUES ('e1', 't', 'chore_implementation', 'running', 'u', '2000', 'claude');
-                 INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, input_tokens)
-                   VALUES ('r1', 'e1', 'w', 'active', '2000', 10);",
-            )
-            .unwrap();
-        let paged = || {
-            let FrontendRequest::GetTokenUsageRows(mut rows) = request(Vec::new(), Vec::new()) else {
-                unreachable!()
-            };
-            rows.page = Some(boss_protocol::UsagePageRequest::builder().limit(50).build());
-            FrontendRequest::GetTokenUsageRows(rows)
-        };
-        let watcher = make_session_sink();
-        state.topic_broker.register_session("watcher", watcher.clone()).await;
-        let topics = [boss_protocol::TOPIC_TOKEN_USAGE.to_owned()];
-        state.topic_broker.subscribe("watcher", &topics).await;
-
-        let mut seen = Default::default();
-        // The last step pushes nothing; turning the flag off pushes once.
-        for (enabled, input, pushed) in [(true, 20, 1), (false, 30, 1), (false, 40, 0)] {
-            state
-                .feature_flags
-                .set(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG, enabled)
-                .unwrap();
-            let (_, payload) = ask(&state, paged(), "req-paged").await;
-            let FrontendEvent::TokenUsageRows { report } = payload else {
-                panic!("expected TokenUsageRows, got {payload:?}");
-            };
-            assert_eq!(report.listing.is_some(), enabled);
-            assert_eq!(report.tasks[0].executions.is_empty(), enabled);
-
-            let snapshot = boss_engine_storage_values::RunCostSnapshot {
-                input_tokens: Some(input),
-                ..Default::default()
-            };
-            state.work_db.set_run_cost_snapshot("e1", snapshot).unwrap();
-            state.publish_token_usage_change(&mut seen).await;
-            // Drained per step: pending invalidations of one topic coalesce.
-            let pushes = std::iter::from_fn(|| watcher.try_next()).count();
-            assert_eq!(pushes, pushed, "enabled={enabled} input={input}");
-        }
-    }
-
-    #[tokio::test]
     async fn token_usage_rows_rejects_a_grouping_the_reply_cannot_express() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let (_, payload) = ask(
             &state,
             request(
@@ -1121,7 +937,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_usage_rows_usd_prices_cache_write_split_and_labels_unsplit() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let conn = state.work_db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p', 'P', 'p', 'active', '1', '1');
@@ -1189,19 +1005,17 @@ mod tests {
     }
 
     async fn ask_series(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         request: FrontendRequest,
         request_id: &str,
     ) -> (Option<String>, FrontendEvent) {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
-            .server_state(state.clone())
+            .services(state.clone())
             .work_db(state.work_db.clone())
             .sink(sink.clone())
             .session_id("session-usage-series")
             .request_id(request_id)
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
             .build();
         handle_get_token_usage_series(dispatch, request).await;
         sink.close();
@@ -1212,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn token_usage_series_replies_correlated_and_validates_window() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let conn = state.work_db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p', 'P', 'p', 'active', '1', '1');
@@ -1342,7 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn cost_handlers_include_coordinator_usage_in_window_top_rows_and_series() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         state
             .work_db
             .upsert_coordinator_session_usage(
@@ -1400,13 +1214,11 @@ mod tests {
         let window_sink = make_session_sink();
         handle_get_cost_window_report(
             Dispatch::builder()
-                .server_state(state.clone())
+                .services(state.clone())
                 .work_db(state.work_db.clone())
                 .sink(window_sink.clone())
                 .session_id("session-cost-window")
                 .request_id("req-coord-window")
-                .recv_instant(std::time::Instant::now())
-                .decode_ms(0.0)
                 .build(),
             FrontendRequest::GetCostWindowReport {
                 since_epoch_s: 1_000,
@@ -1426,13 +1238,11 @@ mod tests {
         let top_sink = make_session_sink();
         handle_get_top_cost_consumers(
             Dispatch::builder()
-                .server_state(state.clone())
+                .services(state.clone())
                 .work_db(state.work_db.clone())
                 .sink(top_sink.clone())
                 .session_id("session-cost-top")
                 .request_id("req-coord-top")
-                .recv_instant(std::time::Instant::now())
-                .decode_ms(0.0)
                 .build(),
             FrontendRequest::GetTopCostConsumers {
                 since_epoch_s: 1_000,
@@ -1452,7 +1262,7 @@ mod tests {
     }
 
     async fn ask_experiment(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         experiment: Option<&str>,
         request_id: &str,
     ) -> (Option<String>, FrontendEvent) {
@@ -1460,7 +1270,7 @@ mod tests {
     }
 
     async fn ask_experiment_window(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         experiment: Option<&str>,
         since_epoch_s: Option<i64>,
         until_epoch_s: Option<i64>,
@@ -1470,7 +1280,7 @@ mod tests {
     }
 
     async fn ask_experiment_opts(
-        state: &Arc<ServerState>,
+        state: &Arc<TestServices>,
         experiment: Option<&str>,
         since_epoch_s: Option<i64>,
         until_epoch_s: Option<i64>,
@@ -1479,13 +1289,11 @@ mod tests {
     ) -> (Option<String>, FrontendEvent) {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
-            .server_state(state.clone())
+            .services(state.clone())
             .work_db(state.work_db.clone())
             .sink(sink.clone())
             .session_id("session-experiment")
             .request_id(request_id)
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
             .build();
         let request = FrontendRequest::GetExperimentOutcomes {
             experiment: experiment.map(str::to_owned),
@@ -1501,7 +1309,7 @@ mod tests {
     }
 
     /// A family with a published PR whose first execution launched under `arms`.
-    fn seed_family(state: &Arc<ServerState>, product: &str, name: &str, arms: &str, merged: bool) -> String {
+    fn seed_family(state: &Arc<TestServices>, product: &str, name: &str, arms: &str, merged: bool) -> String {
         use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore};
         let db = &state.work_db;
         let root = create_test_chore(db, product, name);
@@ -1565,7 +1373,7 @@ mod tests {
             },
             ..experiment(LOCAL_CI_FIX, None)
         };
-        let (state, _dir) = test_server_state_with_flag_registries(
+        let (state, _dir) = test_services_with_flag_registries(
             vec![
                 test_support::token_experiments(),
                 test_support::experiment_switch(LOCAL_NO_PR),
@@ -1641,7 +1449,7 @@ mod tests {
     async fn experiment_readout_intervals_flag_gates_readout_and_timing() {
         use boss_feature_flags::test_support::{self, experiment};
         const LOCAL_EXP: &str = "local_readout_exp";
-        let (state, _dir) = test_server_state_with_flag_registries(
+        let (state, _dir) = test_services_with_flag_registries(
             vec![
                 test_support::token_experiments(),
                 test_support::flag("experiment_readout_intervals", true),
@@ -1650,7 +1458,7 @@ mod tests {
             ],
             vec![experiment(LOCAL_EXP, None)],
         );
-        state.feature_flags.set(LOCAL_EXP, true).unwrap();
+        state.feature_flags().set(LOCAL_EXP, true).unwrap();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         let treated_root = seed_family(
             &state,
@@ -1708,7 +1516,10 @@ mod tests {
         assert!(timing.switched_on_epoch_s.is_some());
         assert!(report.outcomes.experiment_description.is_some());
 
-        state.feature_flags.set("experiment_readout_intervals", false).unwrap();
+        state
+            .feature_flags()
+            .set("experiment_readout_intervals", false)
+            .unwrap();
         let (_, payload) = ask_experiment(&state, Some(LOCAL_EXP), "req-readout-off").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1721,7 +1532,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_reads_arms_from_the_launch_record_and_lists_every_experiment() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         seed_family(
             &state,
@@ -1844,7 +1655,7 @@ mod tests {
             .find(|entry| entry.key == "claude_lean_environment_v2")
             .expect("claude_lean_environment_v2 is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        state.feature_flags.set("claude_lean_environment_v2", true).unwrap();
+        state.feature_flags().set("claude_lean_environment_v2", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1859,7 +1670,7 @@ mod tests {
         );
         // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags.set("claude_lean_environment_v2", false).unwrap();
+        state.feature_flags().set("claude_lean_environment_v2", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1881,7 +1692,7 @@ mod tests {
     /// key says where its successor is reported.
     #[tokio::test]
     async fn experiment_outcomes_report_the_prompt_and_instruction_placements_separately() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         seed_family(
             &state,
@@ -1988,7 +1799,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_restricts_duration_cohort_to_matching_affected_stage_runs() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         let key = "ci_fix_standard_tier_v2";
         let arms = format!(r#"{{"{key}":"treatment"}}"#);
@@ -2083,7 +1894,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_without_a_key_reads_every_family_as_one_arm() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         seed_family(&state, &product, "no experiment", "{}", true);
         seed_family(&state, &product, "treated", r#"{"batched_search":"treatment"}"#, false);
@@ -2104,7 +1915,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_says_when_the_key_is_not_registered_and_rejects_a_malformed_one() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let (_, payload) = ask_experiment(&state, Some("batched_serach"), "req-experiment-typo").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -2130,7 +1941,7 @@ mod tests {
             ("worker_autocompact", "2026-12-01"),
             ("supervisor_standard_tier", "2026-12-08"),
         ] {
-            let (state, _dir) = test_server_state();
+            let (state, _dir) = test_services();
             let product = boss_work_db::test_support::create_product(&state.work_db);
             seed_family(
                 &state,
@@ -2170,7 +1981,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_filters_by_optional_since_and_until_and_rejects_invalid_range() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         let early = seed_family(&state, &product, "early", r#"{"batched_search":"treatment"}"#, false);
         let inside = seed_family(&state, &product, "inside", r#"{"batched_search":"control"}"#, false);
@@ -2207,7 +2018,7 @@ mod tests {
 
     #[test]
     fn the_listing_entry_carries_what_a_waiting_or_held_experiment_needs() {
-        use boss_engine_runtime::cost_report::outcomes::experiment_list_entry;
+        use boss_cost_report::outcomes::experiment_list_entry;
         use boss_feature_flags::{
             ApplicableDrivers, ExperimentFocus, ExperimentLane, ExperimentListState, ExperimentListing, ExperimentSpec,
         };
@@ -2241,7 +2052,7 @@ mod tests {
     }
     #[tokio::test]
     async fn lean_environment_versions_have_separate_readouts() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         for (name, arms) in [
             ("old treatment", r#"{"claude_lean_environment":"treatment"}"#),
@@ -2297,7 +2108,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_applies_declared_driver_scope_to_historical_records() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         // Seed one Claude-first family and one historical Grok-first family that both
         // recorded `treatment` for `claude_lean_environment_v2`.
@@ -2344,7 +2155,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_revision_gate_reports_primary_stage_and_merged_guardrail() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let product = boss_work_db::test_support::create_product(&state.work_db);
         seed_family(
             &state,
@@ -2382,7 +2193,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_rejects_reached_stage_without_key_or_registered_stage() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let (_, no_key) = ask_experiment_opts(&state, None, None, None, true, "req-rs-none").await;
         assert!(matches!(no_key, FrontendEvent::WorkError { message } if message.contains("experiment key")));
 
@@ -2419,7 +2230,7 @@ mod tests {
 
     #[tokio::test]
     async fn experiment_outcomes_reads_retired_post_merge_review_sonnet_stage() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let (_, payload) = ask_experiment_opts(
             &state,
             Some("post_merge_review_sonnet"),
@@ -2438,141 +2249,6 @@ mod tests {
         assert_eq!(report.outcomes.primary_stage.as_deref(), Some("post_merge_review"));
     }
 
-    #[test]
-    fn bg_coordinator_live_record_maps_spawn_identity_fields() {
-        let record = boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
-            .spawn_token("bg-tok-42")
-            .generation_id("gen-99")
-            .model("claude-opus-4-6")
-            .pane_id("%7")
-            .started_at(1_795_600_800)
-            .build();
-        let mapped = bg_coordinator_live_record(record);
-        assert_eq!(
-            mapped.session_name,
-            boss_engine_runtime::bg_coordinator::lifecycle::SESSION
-        );
-        assert_eq!(mapped.spawn_token, "bg-tok-42");
-        assert_eq!(mapped.spawn_state, "created");
-        assert_eq!(mapped.model, "claude-opus-4-6");
-        assert_eq!(mapped.spawned_at, Some(1_795_600_800));
-        assert_eq!(mapped.pane_id.as_deref(), Some("%7"));
-        assert_eq!(mapped.chat_generation_id.as_deref(), Some("gen-99"));
-    }
-
-    #[test]
-    fn should_sync_coordinator_usage_allows_background_lane_independently() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let existing = dir.path().join("exists");
-        std::fs::create_dir_all(&existing).unwrap();
-        let missing = dir.path().join("missing");
-
-        assert!(!should_sync_coordinator_usage(None, false, None, false));
-        assert!(!should_sync_coordinator_usage(
-            Some(&missing),
-            false,
-            Some(&missing),
-            false
-        ));
-        assert!(should_sync_coordinator_usage(Some(&existing), false, None, false));
-        assert!(should_sync_coordinator_usage(Some(&missing), true, None, false));
-        // Interactive directory unavailable (`None`): background lane still syncs.
-        assert!(should_sync_coordinator_usage(None, false, Some(&existing), false));
-        assert!(should_sync_coordinator_usage(None, false, Some(&missing), true));
-        // Interactive live record without interactive directory does not force a sync.
-        assert!(!should_sync_coordinator_usage(None, true, Some(&missing), false));
-    }
-
-    #[test]
-    fn bg_coordinator_working_directory_uses_stored_startup_paths() {
-        let (state, _dir) = test_server_state();
-        let custom_root = tempfile::TempDir::new().unwrap();
-        let expected = boss_engine_runtime::bg_coordinator::environment::Paths::under(custom_root.path());
-        state
-            .background
-            .bg_coordinator
-            .lock()
-            .expect("background slot mutex poisoned")
-            .paths = Some(expected.clone());
-        assert_eq!(state.bg_coordinator_working_directory(), Some(expected.directory));
-    }
-
-    #[tokio::test]
-    async fn sync_coordinator_usage_attributes_bg_generation_retired_before_first_capture() {
-        let (state, _dir) = test_server_state();
-        let bg_root = tempfile::TempDir::new().unwrap();
-        let bg_paths = boss_engine_runtime::bg_coordinator::environment::Paths::under(bg_root.path());
-        std::fs::create_dir_all(&bg_paths.directory).unwrap();
-        state
-            .background
-            .bg_coordinator
-            .lock()
-            .expect("background slot mutex poisoned")
-            .paths = Some(bg_paths.clone());
-
-        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude")))
-            .expect("test environment must set HOME or CLAUDE_CONFIG_DIR");
-        let encoded: String = bg_paths
-            .directory
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let projects_dir = config_dir.join("projects").join(encoded);
-        std::fs::create_dir_all(&projects_dir).unwrap();
-        let transcript = concat!(
-            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"m-cost-ret-1","model":"claude-opus-4-6","usage":{"input_tokens":60,"output_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
-            "\n",
-        );
-        std::fs::write(projects_dir.join("sess-retired-before-sync.jsonl"), transcript).unwrap();
-
-        state
-            .work_db
-            .save_bg_coordinator_record(
-                &boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
-                    .spawn_token("tok-bg-retired-sync")
-                    .generation_id("gen-ret-1")
-                    .model("claude-opus-4-6")
-                    .started_at(1_795_514_000)
-                    .build(),
-            )
-            .unwrap();
-        state.work_db.retire_bg_coordinator_record(1_795_601_500).unwrap();
-
-        let conn = state.work_db.connect().unwrap();
-        conn.execute_batch(
-            "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p-bg', 'P', 'p-bg', 'active', '1', '1');
-             INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at) VALUES ('t-bg', 'p-bg', 'chore', 'T', 'done', '1', '1');
-             INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver)
-               VALUES ('e-bg', 't-bg', 'chore_implementation', 'completed', 'u', '1795601000', 'claude');
-             INSERT INTO gatekeeper_events (id, work_item_id, product_id, execution_id, created_at,
-               original_payload_json, state, disposition, resolved_at, task_description_sha256,
-               task_snapshot_updated_at, trigger_kind, coordinator_spawn_token)
-               VALUES ('gk-ret-sync-1', 't-bg', 'p-bg', 'e-bg', '1795601000', '{}', 'resolved', 'answered', '1795601100', 'sha', '1795601000', 'operator_question', 'tok-bg-retired-sync');",
-        )
-        .unwrap();
-        drop(conn);
-
-        state.sync_coordinator_usage_best_effort(None).await;
-        let _ = std::fs::remove_dir_all(&projects_dir);
-
-        let tokens = state.work_db.bg_coordinator_session_spawn_tokens().unwrap();
-        assert_eq!(
-            tokens.get("sess-retired-before-sync").map(String::as_str),
-            Some("tok-bg-retired-sync"),
-        );
-        let usage = state.work_db.usage_records_for_window(0, i64::MAX).unwrap();
-        let bg_run = usage
-            .runs
-            .iter()
-            .find(|r| r.execution_id.ends_with("sess-retired-before-sync"))
-            .expect("retired background session must be captured");
-        assert_eq!(bg_run.run_status, "completed");
-        assert_eq!(bg_run.inbound_turns, Some(1));
-    }
     fn review_yield_request(since_epoch_s: i64, until_epoch_s: i64, experiment: Option<&str>) -> FrontendRequest {
         FrontendRequest::GetReviewYieldReport(boss_protocol::ReviewYieldRequest {
             since_epoch_s,
@@ -2583,7 +2259,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_yield_replies_with_the_windows_batches_split_by_the_recorded_arm() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         let conn = state.work_db.connect().unwrap();
         let classification = serde_json::json!({
             "changed_files": ["src/lib.rs"], "complexity_flags": [], "has_production_code": true,
@@ -2641,7 +2317,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_yield_rejects_an_empty_window_and_a_malformed_experiment_key() {
-        let (state, _dir) = test_server_state();
+        let (state, _dir) = test_services();
         for (request, expected) in [
             (review_yield_request(5, 5, None), "window is empty"),
             (review_yield_request(9, 5, None), "window is empty"),
@@ -2724,114 +2400,5 @@ mod run_history_tests {
         assert!(rows.is_empty());
         let mut empty: Vec<&str> = Vec::new();
         assert!(!truncate_run_history_rows(&mut empty, Some(0)));
-    }
-
-    #[test]
-    fn bg_coordinator_live_record_forwards_effort_and_effort_source() {
-        let bg = boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
-            .spawn_token("tok-bg")
-            .generation_id("gen-1")
-            .model("opus")
-            .effort("high")
-            .effort_source("coordinator_setting")
-            .started_at(1_700_000_000)
-            .build();
-        let live = super::bg_coordinator_live_record(bg);
-        assert_eq!(live.effort.as_deref(), Some("high"));
-        assert_eq!(live.effort_source.as_deref(), Some("coordinator_setting"));
-    }
-
-    #[tokio::test]
-    async fn interactive_and_background_coordinator_slices_persist_effort_value_and_source() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
-        let claude_config = dir.path().join("claude-config");
-        let working_dir = dir.path().join("boss-session");
-        let bg_working_dir = dir.path().join("bg-coordinator");
-        std::fs::create_dir_all(&working_dir).unwrap();
-        std::fs::create_dir_all(&bg_working_dir).unwrap();
-        let projects_dir_for = |cwd: &std::path::Path| {
-            let encoded: String = cwd
-                .to_string_lossy()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect();
-            claude_config.join("projects").join(encoded)
-        };
-        let projects_dir = projects_dir_for(&working_dir);
-        let bg_projects_dir = projects_dir_for(&bg_working_dir);
-        std::fs::create_dir_all(&projects_dir).unwrap();
-        std::fs::create_dir_all(&bg_projects_dir).unwrap();
-
-        let line = concat!(
-            r#"{"type":"assistant","timestamp":"2026-11-25T10:05:00Z","message":{"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":25,"cache_creation_input_tokens":0,"cache_read_input_tokens":500}}}"#,
-            "\n",
-        );
-        std::fs::write(projects_dir.join("sess-interactive-default.jsonl"), line).unwrap();
-        std::fs::write(bg_projects_dir.join("sess-bg-default.jsonl"), line).unwrap();
-
-        let interactive_rec = boss_work_db::CoordinatorTmuxRecord::builder()
-            .session_name("boss-coordinator")
-            .spawn_token("tok-int")
-            .spawn_state("created")
-            .model("opus")
-            .effort_source("driver_default")
-            .spawned_at(1_795_514_000)
-            .build();
-        let bg_rec = super::bg_coordinator_live_record(
-            boss_work_db::bg_coordinator::BgCoordinatorRecord::builder()
-                .spawn_token("tok-bg")
-                .generation_id("gen-1")
-                .model("opus")
-                .effort("medium")
-                .effort_source("coordinator_default")
-                .started_at(1_795_514_000)
-                .build(),
-        );
-
-        let recorder = boss_engine_runtime::coordinator_usage::CoordinatorUsageRecorder::for_claude_transcripts();
-        let ctx = boss_engine_runtime::coordinator_usage::CoordinatorUsageContext::builder()
-            .working_directory(working_dir)
-            .claude_config_dir(claude_config)
-            .live_record(interactive_rec)
-            .bg_working_directory(bg_working_dir)
-            .bg_live_record(bg_rec)
-            .now_epoch_s(1_795_520_000)
-            .build();
-        assert_eq!(recorder.sync(&db, &ctx).await.unwrap(), 2);
-
-        let conn = db.connect().unwrap();
-        let slice_effort = |session_id: &str| -> (Option<String>, Option<String>) {
-            conn.query_row(
-                "SELECT effort_value, effort_source FROM coordinator_usage_slices WHERE session_id = ?1",
-                [session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-        };
-        let state_effort = |session_id: &str| -> (Option<String>, Option<String>) {
-            conn.query_row(
-                "SELECT effort_value, effort_source FROM coordinator_usage_capture_state WHERE session_id = ?1",
-                [session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            slice_effort("sess-interactive-default"),
-            (Some("default".to_owned()), Some("driver_default".to_owned()))
-        );
-        assert_eq!(
-            state_effort("sess-interactive-default"),
-            (Some("default".to_owned()), Some("driver_default".to_owned()))
-        );
-        assert_eq!(
-            slice_effort("sess-bg-default"),
-            (Some("medium".to_owned()), Some("coordinator_default".to_owned()))
-        );
-        assert_eq!(
-            state_effort("sess-bg-default"),
-            (Some("medium".to_owned()), Some("coordinator_default".to_owned()))
-        );
     }
 }

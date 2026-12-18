@@ -1,6 +1,11 @@
-use super::*;
+use crate::app::*;
+use boss_engine_design_docs::DesignDocsService;
+use std::sync::atomic::AtomicUsize;
+#[path = "../test_source.rs"]
+mod test_source;
 use crate::app::read_admission::ReadAdmission;
 use boss_protocol::FrontendRequestEnvelope;
+use test_source::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -198,9 +203,7 @@ async fn cached_read_burst() {
     // the last handler can start a second ladder after the first one finishes.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let registered = registry.in_flight.lock().unwrap()[&key(PATH)]
-                .registered_requests
-                .load(Ordering::SeqCst);
+            let registered = registry.registered_requests(FLUNGE, PATH, GIT_REF);
             if registered == 32 {
                 break;
             }
@@ -214,10 +217,10 @@ async fn cached_read_burst() {
         2,
         "one prime and one background fetch"
     );
-    assert_eq!(registry.in_flight.lock().unwrap().len(), 1);
+    assert_eq!(registry.in_flight_count(), 1);
     source.gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !registry.in_flight.lock().unwrap().is_empty() {
+        while registry.in_flight_count() != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -227,26 +230,6 @@ async fn cached_read_burst() {
     drop(lines);
     drop(write);
     handler.await.unwrap().unwrap();
-}
-
-#[test]
-fn revalidation_capacity_is_global_and_released_on_drop() {
-    let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-    let sink = Arc::new(SessionSink::new(
-        shutdown_tx,
-        crate::app::frontend_metrics::test_registry(),
-    ));
-    let registry = Arc::new(RevalidationRegistry::default());
-    let mut guards = Vec::new();
-    for index in 0..4 {
-        guards.push(owner(&registry, &format!("{index}.md"), &sink));
-    }
-    assert!(matches!(registry.try_begin(key("extra.md"), &sink), Begin::AtCapacity));
-    assert!(matches!(registry.try_begin(key("0.md"), &sink), Begin::Coalesced));
-    guards.pop();
-    assert!(matches!(registry.try_begin(key("extra.md"), &sink), Begin::Owner(_)));
-    drop(guards);
-    assert!(registry.in_flight.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

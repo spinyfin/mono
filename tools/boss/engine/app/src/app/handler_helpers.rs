@@ -4,6 +4,7 @@
 //! handler modules live here. Pure structural move — no behavioural change.
 
 use super::*;
+pub(super) use boss_rpc_handler_context::{send_push, send_response, send_response_with_revision, send_work_error};
 
 use boss_engine_utils::iso8601::{format_epoch_iso8601, format_paused_since_phrase};
 use boss_protocol::DispatchPauseScope;
@@ -758,10 +759,6 @@ pub(super) fn duplicate_or_work_error(err: anyhow::Error) -> FrontendEvent {
     }
 }
 
-pub(super) fn send_response(sink: &SessionSink, request_id: &str, payload: FrontendEvent) {
-    sink.enqueue(FrontendEventEnvelope::response(request_id.to_owned(), payload));
-}
-
 /// Enqueue a response whose caller needs proof that the session writer has
 /// flushed it before proceeding with a destructive follow-up action.
 pub(super) fn send_response_awaiting_delivery(
@@ -770,20 +767,6 @@ pub(super) fn send_response_awaiting_delivery(
     payload: FrontendEvent,
 ) -> oneshot::Receiver<bool> {
     sink.enqueue_response_awaiting_delivery(FrontendEventEnvelope::response(request_id.to_owned(), payload))
-}
-
-/// Reply to `request_id` with a `WorkError` carrying `err`'s display
-/// string. Factors out the identical error-response arm repeated across
-/// every `FrontendRequest` handler module. The `impl Display` bound lets
-/// callers pass an `anyhow::Error` (`&err`), a `String`, or a `&str`.
-pub(super) fn send_work_error(sink: &SessionSink, request_id: &str, err: impl std::fmt::Display) {
-    send_response(
-        sink,
-        request_id,
-        FrontendEvent::WorkError {
-            message: err.to_string(),
-        },
-    );
 }
 
 /// A board gesture the engine refused or reverted: what to tell the user
@@ -1016,14 +999,6 @@ pub(super) fn send_refusal(sink: &SessionSink, request_id: &str, board_gesture: 
     }
 }
 
-pub(super) fn send_response_with_revision(sink: &SessionSink, request_id: &str, revision: u64, payload: FrontendEvent) {
-    sink.enqueue(FrontendEventEnvelope::response_with_revision(
-        request_id.to_owned(),
-        revision,
-        payload,
-    ));
-}
-
 /// Products other than `product_id` that are joined to one of `item_ids` by a
 /// dependency edge. A failed read costs those boards a refresh, so it is logged
 /// and treated as none.
@@ -1034,10 +1009,6 @@ pub(super) fn dependency_peer_products(work_db: &WorkDb, product_id: &str, item_
             tracing::warn!(?err, product_id, "failed to find dependency peer products");
             Vec::new()
         })
-}
-
-pub(super) fn send_push(sink: &SessionSink, payload: FrontendEvent) {
-    sink.enqueue(FrontendEventEnvelope::push(payload));
 }
 
 pub(super) async fn publish_work_invalidation(
@@ -1398,13 +1369,7 @@ pub(super) async fn transport_default_created_via(server_state: &Arc<ServerState
     }
 }
 
-pub(super) fn work_item_id(item: &WorkItem) -> String {
-    match item {
-        WorkItem::Product(product) => product.id.clone(),
-        WorkItem::Project(project) => project.id.clone(),
-        WorkItem::Task(task) | WorkItem::Chore(task) => task.id.clone(),
-    }
-}
+pub(super) use boss_rpc_handler_context::work_item_id;
 
 /// Validate a kind-specific external tracker config JSON.
 /// Returns `Err` with a human-readable message when validation fails.

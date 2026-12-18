@@ -7,9 +7,9 @@
 
 use super::*;
 
-pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -19,7 +19,7 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::AddDependency { mut input } = req else {
         unreachable!()
     };
-    input.dependent = match server_state.resolve_work_item_id(&input.dependent).await {
+    input.dependent = match services.resolve_work_item_id(&input.dependent).await {
         Ok(id) => id,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
@@ -29,7 +29,7 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
     // Dependency operations must see a tombstoned prerequisite: `add` can
     // then reject an archived target explicitly instead of misreporting it as
     // missing, while `rm` can clean up an existing historical edge.
-    input.prerequisite = match server_state
+    input.prerequisite = match services
         .resolve_work_item_id_including_deleted(&input.prerequisite)
         .await
     {
@@ -61,14 +61,7 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
                          cancelled the execution and releasing its pane + cube lease",
                     );
                     let active_runs = work_db.active_run_ids_for_execution(&execution.id).unwrap_or_default();
-                    let handler = server_state.completion_handler.clone();
-                    let exec_for_release = execution.id.clone();
-                    boss_task_scope::spawn(async move {
-                        for run_id in active_runs {
-                            handler.force_release(&run_id).await;
-                        }
-                        handler.force_release(&exec_for_release).await;
-                    });
+                    services.release_execution(execution.id, active_runs);
                 }
                 // Publish a work-invalidation so subscribers re-render
                 // the dependency surfaces (kanban badge, show view) and
@@ -79,7 +72,7 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
                 };
                 let revision = if let Some(pid) = product_id.as_deref() {
                     publish_work_invalidation(
-                        &server_state,
+                        &services,
                         &session_id,
                         &request_id,
                         vec![work_product_topic(pid)],
@@ -89,7 +82,7 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
                     )
                     .await
                 } else {
-                    server_state.current_work_revision()
+                    services.current_work_revision()
                 };
                 send_response_with_revision(&sink, &request_id, revision, FrontendEvent::DependencyAdded { edge });
             }
@@ -108,9 +101,9 @@ pub(super) async fn handle_add_dependency(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -120,7 +113,7 @@ pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest
     let FrontendRequest::RemoveDependency { mut input } = req else {
         unreachable!()
     };
-    input.dependent = match server_state.resolve_work_item_id(&input.dependent).await {
+    input.dependent = match services.resolve_work_item_id(&input.dependent).await {
         Ok(id) => id,
         Err(err) => {
             send_work_error(&sink, &request_id, &err);
@@ -130,7 +123,7 @@ pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest
     // Dependency operations must see a tombstoned prerequisite: `add` can
     // reject an archived target explicitly and `rm` can clean up an existing
     // historical edge, without widening the shared live-work-item resolver.
-    input.prerequisite = match server_state
+    input.prerequisite = match services
         .resolve_work_item_id_including_deleted(&input.prerequisite)
         .await
     {
@@ -152,7 +145,7 @@ pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest
                 };
                 let revision = if let Some(pid) = product_id.as_deref() {
                     publish_work_invalidation(
-                        &server_state,
+                        &services,
                         &session_id,
                         &request_id,
                         vec![work_product_topic(pid)],
@@ -162,7 +155,7 @@ pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest
                     )
                     .await
                 } else {
-                    server_state.current_work_revision()
+                    services.current_work_revision()
                 };
                 send_response_with_revision(
                     &sink,
@@ -183,7 +176,7 @@ pub(super) async fn handle_remove_dependency(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_list_dependencies(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_dependencies(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,
@@ -199,7 +192,7 @@ pub(super) async fn handle_list_dependencies(ctx: Dispatch, req: FrontendRequest
     }
 }
 
-pub(super) async fn handle_list_dependencies_detailed(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_dependencies_detailed(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,

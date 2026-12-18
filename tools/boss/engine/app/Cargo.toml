@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
+boss-rpc-reporting = { path = "../rpc-reporting" }
 boss-rpc-session-queue = { path = "../rpc-session-queue" }
 boss-coordinator-thread-reconciler = { path = "../coordinator-thread-reconciler" }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
@@ -88,8 +91,11 @@ rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
+boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
 rcgen = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }

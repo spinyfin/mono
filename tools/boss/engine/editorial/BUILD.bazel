@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/cli:__pkg__",
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
     ],
     deps = [
         "//tools/boss/protocol",

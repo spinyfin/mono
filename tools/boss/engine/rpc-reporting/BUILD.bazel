@@ -1,0 +1,96 @@
+load("@mono_crates_rs//boss-rpc-reporting:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+_DEPS = [
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/engine/cost-report",
+    "//tools/boss/engine/cost-pricing",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/usage-report",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/work-item-history",
+    "//tools/boss/protocol",
+]
+
+rust_library(
+    name = "rpc-reporting",
+    srcs = [
+        "src/lib.rs",
+        "//tools/boss/engine/app:rpc-reporting_srcs",
+    ],
+    crate_name = "boss_rpc_reporting",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "rpc-reporting_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+        "//tools/boss/engine/app:rpc-reporting_srcs",
+        "//tools/boss/engine/app:rpc-reporting_test_srcs",
+        "//tools/boss/engine/rpc-handler-context:src/test_support.rs",
+    ],
+    aliases = {
+        "//tools/boss/engine/work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+        "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
+    },
+    compile_data = [
+        "//tools/boss/engine/usage-report:token_usage_seed_sql",
+        "//tools/boss/engine/work-db:experiment_comparison_seed",
+    ],
+    crate_name = "boss_rpc_reporting",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
+        "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
+    },
+    deps = _DEPS + [
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+        "//tools/boss/engine/work-db:work_db_test_support",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_library(
+    name = "rpc_reporting_test_support",
+    testonly = True,
+    srcs = [
+        "src/lib.rs",
+        "//tools/boss/engine/app:rpc-reporting_srcs",
+    ],
+    aliases = {
+        "//tools/boss/engine/work-db": "boss_work_db_production",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+        "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
+    },
+    crate_features = ["test-support"],
+    crate_name = "boss_rpc_reporting_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + [
+        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+        "//tools/boss/engine/work-db:work_db_test_support",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

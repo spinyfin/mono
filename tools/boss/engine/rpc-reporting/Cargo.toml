@@ -1,0 +1,30 @@
+[package]
+name = "boss-rpc-reporting"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+boss-protocol = { path = "../../protocol" }
+boss-rpc-handler-context = { path = "../rpc-handler-context" }
+boss-work-db = { path = "../work-db" }
+boss-cost-report = { path = "../cost-report" }
+boss-cost-pricing = { path = "../cost-pricing" }
+boss-feature-flags = { path = "../feature-flags" }
+boss-usage-report = { path = "../usage-report" }
+boss-engine-utils = { path = "../utils" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-work-item-history = { path = "../work-item-history" }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+boss-work-db = { path = "../work-db", features = ["test-support"] }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+
+[features]
+test-support = ["boss-work-db/test-support", "boss-rpc-handler-context/test-support"]
