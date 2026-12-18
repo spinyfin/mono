@@ -20,10 +20,10 @@ use std::collections::HashSet;
 
 use super::helpers::*;
 
-use crate::coordinator::DISPATCH_WAIT_REASON_DISPATCH_PAUSED;
-use crate::dispatch_events::RecordingDispatchEventSink;
-use crate::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
-use crate::work::{ReviewBatchCreateInput, ReviewBatchDispatch};
+use boss_engine_runtime::coordinator::DISPATCH_WAIT_REASON_DISPATCH_PAUSED;
+use boss_engine_runtime::dispatch_events::RecordingDispatchEventSink;
+use boss_engine_runtime::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
+use boss_engine_runtime::work::{ReviewBatchCreateInput, ReviewBatchDispatch};
 use boss_protocol::{
     DISPATCH_WAIT_REASON_FOCUS_MODE, DispatchFocus, DispatchFocusTargetKind, DispatchPauseScope, ExecutionKind,
     OperatorAnswer, PauseReason, Project, ReviewBatchPhase, ReviewClassification, ReviewLanguageBucket, ReviewProfile,
@@ -282,7 +282,7 @@ async fn revision_and_followup_rows_follow_their_lineage_root() {
             .unwrap();
     let followup =
         h.db.create_review_findings_followup(
-            crate::work::ReviewFindingsFollowupInsert::builder()
+            boss_engine_runtime::work::ReviewFindingsFollowupInsert::builder()
                 .product_id(h.product_id.clone())
                 .name("Post-merge review findings")
                 .created_via("pr_review:post_merge:prop_focus")
@@ -502,7 +502,8 @@ async fn answering_a_question_on_an_in_scope_row_redispatches_it_automatically()
             explanation: "The worker is blocked on a product choice.".into(),
             answer_type: boss_protocol::OperatorAnswerType::YesNo,
         };
-        crate::work::insert_question(&h.db.connect().unwrap(), &execution.id, "proposal", &question).unwrap();
+        boss_engine_runtime::work::insert_question(&h.db.connect().unwrap(), &execution.id, "proposal", &question)
+            .unwrap();
         h.db.record_worker_awaiting_operator_answer(&execution.id, "needs a decision", &question)
             .unwrap();
         release_finished_execution_lease(&h.db, &execution.id);
@@ -721,7 +722,7 @@ fn pre_merge_batch(db: &WorkDb, root_id: &str, target_sha: &str) -> (String, Vec
 async fn in_focus_pre_merge_batch_is_admitted_and_dispatches_after_out_of_focus_reservations_fill_the_pool() {
     let h = harness();
     for driver in ["claude", "codex"] {
-        crate::test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
+        boss_engine_test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
     }
     let focused = h.project("Focused");
     let other = h.project("Other");

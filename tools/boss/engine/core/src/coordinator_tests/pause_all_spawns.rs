@@ -14,8 +14,10 @@ use super::helpers::*;
 
 use boss_protocol::{DispatchPauseScope, ExecutionKind, PauseReason};
 
-use crate::dispatch_events::RecordingDispatchEventSink;
-use crate::spawn_health::{SpawnHealthTracker, TripSignal, maybe_admit_recovery_probe, trip_spawn_capability_circuit};
+use boss_engine_runtime::dispatch_events::RecordingDispatchEventSink;
+use boss_engine_runtime::spawn_health::{
+    SpawnHealthTracker, TripSignal, maybe_admit_recovery_probe, trip_spawn_capability_circuit,
+};
 
 fn operator_pause(coordinator: &ExecutionCoordinator, scope: DispatchPauseScope) {
     coordinator.pause_dispatch_scoped(
@@ -29,7 +31,7 @@ fn operator_pause(coordinator: &ExecutionCoordinator, scope: DispatchPauseScope)
 fn ready_review_pool_execution(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> WorkExecution {
     seed_local_claude_driver(db);
     if kind == ExecutionKind::PrReviewGuide {
-        crate::test_support::insert_host_capability(db, "local", "driver=codex", "auto");
+        boss_engine_test_support::insert_host_capability(db, "local", "driver=codex", "auto");
         let (_, comparison) = seed_review_guide_series(db, work_item_id);
         return db
             .create_pr_review_guide_execution(&comparison, "https://github.com/test/repo")

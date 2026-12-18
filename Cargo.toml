@@ -76,6 +76,7 @@ members = [
   "tools/boss/engine/rpc-handler-context",
   "tools/boss/engine/rpc-reporting",
   "tools/boss/engine/rpc-work-catalog",
+  "tools/boss/engine/engine-test-support",
   "tools/boss/engine/app",
   "tools/boss/engine/execution-runner",
   "tools/boss/engine/pane-summary",

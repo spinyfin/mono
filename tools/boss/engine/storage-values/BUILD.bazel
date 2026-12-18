@@ -16,6 +16,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
+        "//tools/boss/engine/engine-test-support:__pkg__",
         "//tools/boss/engine/execution-contracts:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
