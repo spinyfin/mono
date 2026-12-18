@@ -73,9 +73,6 @@ pub(crate) fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &Has
     true
 }
 
-/// The engine services one sweep step may call. Each is absent when the sweep
-/// runs bare — a pass that only observes and promotes.
-#[derive(Clone, Copy)]
 /// Pre-probe freshness tokens carried into [`sweep_one`] so stale probes
 /// cannot outrank newer observations or supersede newer review batches.
 #[derive(Clone, Copy)]
@@ -84,6 +81,9 @@ pub(crate) struct ProbeObservationContext<'a> {
     pub(crate) head_observation_generations: &'a HashMap<String, i64>,
 }
 
+/// The engine services one sweep step may call. Each is absent when the sweep
+/// runs bare — a pass that only observes and promotes.
+#[derive(Clone, Copy)]
 pub struct SweepHandlers<'a> {
     /// Cube workspaces, for the conflict ladder's inline fallback and retire path.
     pub cube_client: Option<&'a dyn CubeClient>,
