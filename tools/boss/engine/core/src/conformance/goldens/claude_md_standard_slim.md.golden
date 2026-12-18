@@ -254,7 +254,7 @@ Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), 
 
 ## Long-running build and test commands
 
-Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests; do not wrap other build or test commands in a shell `timeout` either. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it. If a hard cap is ever unavoidable for some other command, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap. To diagnose a command, inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches.
+Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests; do not wrap other build or test commands in a shell `timeout` either. A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine. Run a long build or test in the background, writing its output and exit code to a log file; run `"$BOSS_BIN" propose wait --reason "<what you are waiting on>" --duration <expected>`; then end your turn. When you are next prompted, read the exit code and the log once. Never keep a turn open to poll a running command. To diagnose a command, inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches.
 
 ## Merge-conflict telemetry
 

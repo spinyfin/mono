@@ -460,34 +460,22 @@ fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<Pa
 /// cannot observe, so a worker that reaches for them gets a hard block. Saying
 /// so up front turns a wasted turn into a known constraint.
 ///
-/// The long-command rule is also Codex-specific, and it exists for one reason:
-/// the rollout correlator needs the command's real `exit_code`. `exec_command`'s
-/// initial yield is capped at 30 seconds by codex-cli 0.145.0 and has no
-/// config/env/CLI override (`--strict-config` rejects the corresponding
-/// candidate keys). Unified exec does, however, return a session id and
-/// supports empty `write_stdin` polls up to 300 seconds.
+/// The long-command rule is also Codex-specific. `exec_command`'s initial yield
+/// is capped at 30 seconds by codex-cli 0.145.0 and has no config/env/CLI
+/// override (`--strict-config` rejects the corresponding candidate keys), and
+/// every in-turn poll re-reads the whole conversation. So the rule has the
+/// worker declare a wait and end its turn, then read the real `exit_code` once
+/// from the same unified-exec session, which survives the end of the turn.
 ///
-/// The rule deliberately does **not** require the polls to stay in the
-/// originating JavaScript cell. The correlator uses the shell session, not the
-/// cell, as its durable unit (`driver/src/codex/rollout_calls.rs` module docs,
-/// L21-26): the chunk's `session_id` binds every later polling cell to the
-/// originating command (`RolloutCallTracker::observe_output`, covered by
-/// `multi_cell_session_is_observed_when_a_later_poll_reports_an_exit_code` in
-/// `rollout_calls.rs` and
-/// `multi_cell_session_is_not_flagged_after_a_later_poll_reports_its_exit_code`
-/// in `progress.rs`). What does need the worker's cooperation is getting a
-/// structured `exit_code` onto some chunk of that session: `text(r.output)`
-/// discards the `session_id`, so the call stays open, drains as abandoned at
-/// the turn boundary (`RolloutCallTracker::drain_open_calls`), surfaces as an
-/// `UNOBSERVED_COMMAND_MARKER`, and the engine refuses the run's
-/// `no-changes-needed` declaration (`refuse_no_op_declaration` in
-/// `core/src/completion/no_op.rs`). The injected example polls in one cell
-/// only because that is the simplest loop to write.
+/// The command is still open at that turn boundary, so it drains as abandoned
+/// (`RolloutCallTracker::drain_open_calls`) and surfaces as an
+/// `UNOBSERVED_COMMAND_MARKER`. The completion handler excuses it while a
+/// declared wait is active (`stage_unobserved_command`); without one, it files
+/// an attention item and refuses a `no-changes-needed` declaration.
 ///
-/// The block says nothing to discourage backgrounding: a job deliberately left
-/// running is covered by the engine-wide `propose wait` rule, which the block
-/// points at in one sentence.
-/// Poll yield the rules ask for when the launch leaves Codex's own
+/// How a worker waits on a long command is in [`crate::codex_waiting_rules`],
+/// which fills the `{waiting_rules}` and `{slow_command_rule}` placeholders.
+/// Long `write_stdin` yield the rules ask for when the launch leaves Codex's own
 /// `background_terminal_max_timeout` default (300000 ms) in place.
 const CODEX_DEFAULT_POLL_YIELD_MS: u64 = 300_000;
 
@@ -511,36 +499,7 @@ const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
      To diagnose any command, use only that invocation's output and logs;\n\
      never infer ownership or blockage from global process-name matches.\n\
      \n\
-     For any ordinary command expected to exceed roughly ten seconds, keep its\n\
-     session handle and poll it with `write_stdin` until the result carries\n\
-     `exit_code`.\n\
-     `exec_command` yields after at most 30 seconds; a result containing\n\
-     `session_id` means the command is still running — never that it passed or\n\
-     failed. `text(r.output)` discards that handle, so use this pattern instead\n\
-     (a later cell may keep polling the same `session_id`):\n\
-     \n\
-     ```js\n\
-     let r = await tools.exec_command({cmd: \"bazel test //backend/blob:blob_test //backend/admintasks:admintasks_test\",\n\
-     workdir: \"…\", yield_time_ms: 30000, max_output_tokens: 20000});\n\
-     while (!(\"exit_code\" in r)) {\n\
-       r = await tools.write_stdin({session_id: r.session_id, chars: \"\",\n\
-         yield_time_ms: {poll_yield_ms}, max_output_tokens: 20000});\n\
-     }\n\
-     text(JSON.stringify(r));\n\
-     ```\n\
-     \n\
-     Empty `write_stdin(session_id, chars: \"\")` polling is allowed for a\n\
-     session started by an ordinary command; writing commands through stdin\n\
-     is not. Do not claim a gate result without the real `exit_code`. Do not\n\
-     wrap `bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a\n\
-     shell `timeout`; poll those commands until they return a real\n\
-     `exit_code`. A build that is still compiling is making progress. If a\n\
-     hard cap is ever unavoidable for some other hanging command, it must be\n\
-     at least two hours, and a timeout must never be treated as a reason to\n\
-     rerun the same command under the same cap. A job you deliberately leave\n\
-     running rather than polling it to completion must be declared with\n\
-     `\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <bound>`\n\
-     before you end the turn.\n\
+     {waiting_rules}\n\
      \n\
      Every `boss propose ...` command, including `boss propose pr-created ...`,\n\
      `propose wait`, and terminal `propose done`, MUST run to completion.\n\
@@ -557,8 +516,7 @@ const CODEX_AGENT_RULES_PREAMBLE_TEMPLATE: &str = agent_rules_preamble!(
      them. Never infer a budget from your own context usage or from how long\n\
      the run has taken, and never shorten, narrow, defer, or abandon required\n\
      work — a full suite, a validation gate, a verification step — because it\n\
-     \"would take too long\" or because the session feels long. Wait for slow\n\
-     commands and poll them to their real `exit_code`. Ending the run with the\n\
+     \"would take too long\" or because the session feels long. {slow_command_rule} Ending the run with the\n\
      work unfinished is a failed run; a partial result reported as a blocker\n\
      is still a failed run. A blocker is reportable only when something\n\
      external forced it: a command that ran and failed, a missing credential,\n\
@@ -2621,6 +2579,7 @@ impl AgentDriver for CodexDriver {
     }
 
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
+        let (waiting_rules, slow_command_rule) = crate::codex_waiting_rules::select(options.restore_in_turn_polling);
         let poll_yield_ms = options
             .codex_background_terminal_timeout_ms
             .unwrap_or(CODEX_DEFAULT_POLL_YIELD_MS);
@@ -2629,6 +2588,8 @@ impl AgentDriver for CodexDriver {
                 "{checkleft}",
                 crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
             )
+            .replace("{waiting_rules}", waiting_rules)
+            .replace("{slow_command_rule}", slow_command_rule)
             .replace("{poll_yield_ms}", &poll_yield_ms.to_string())
     }
 

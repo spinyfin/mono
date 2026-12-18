@@ -12,10 +12,13 @@ use std::path::Path;
 
 use boss_protocol::ExecutionKind;
 
+use crate::turn_end_wording::{
+    CI_AS_CHECKLEFT_CLOSE, CI_AS_CHECKLEFT_STEP_PREFIX, CI_FOLLOW_BELOW, CI_RECHECK, CI_WAIT,
+};
 use crate::work::{TreatmentApplication, TreatmentApplications};
 use crate::worker_setup::{WorkerKind, worker_kind_for_execution};
 
-use super::ci_as_build::{CI_WAIT_COMMAND, RULES_FILE_NO_CI_WAIT_PHRASE};
+use super::ci_as_build::RULES_FILE_NO_CI_WAIT_PHRASE;
 
 /// Heading of the treated checkleft section.
 pub(crate) const HEADING: &str = "## CI is your checkleft gate";
@@ -57,7 +60,7 @@ pub(super) fn gate_text(run_done_seam_enabled: bool) -> String {
     format!(
         "\n{HEADING}\n\
          \n\
-         This repository runs checkleft in CI on every push. For this run, CI's checkleft step replaces the pre-push `checkleft run` gate (both cube's pre-push checkleft gate and the pre-push checkleft hook are off for this run). This section supersedes every other instruction in this prompt, the workspace rules file, and the repository's `AGENTS.md` that tells you to run `bin/checkleft run` (or `checkleft run`) before pushing, or to leave CI to the engine and not wait on it. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" does not apply: wait on CI as described below.\n\
+         This repository runs checkleft in CI on every push. For this run, CI's checkleft step replaces the pre-push `checkleft run` gate (both cube's pre-push checkleft gate and the pre-push checkleft hook are off for this run). This section supersedes every other instruction in this prompt, the workspace rules file, and the repository's `AGENTS.md` that tells you to run `bin/checkleft run` (or `checkleft run`) before pushing, or to leave CI to the engine and not wait on it. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" does not apply: {CI_FOLLOW_BELOW}.\n\
          \n\
          What stays the same:\n\
          - The pre-push build and test gate is unchanged: still run the required local builds, tests, and compiler lint checks (such as Clippy) before pushing.\n\
@@ -66,12 +69,12 @@ pub(super) fn gate_text(run_done_seam_enabled: bool) -> String {
          \n\
          What to do instead:\n\
          1. Once your change is built and tested, push with `{cube} pr create` or `{cube} pr update` without running a pre-push `checkleft run`.\n\
-         2. Wait for CI in this same run with `{CI_WAIT_COMMAND}` (add `-R <owner/repo>`, taken from the PR URL, because a jj workspace has no `.git`) until the required checks settle. The run does not end at the push. Do not poll in a loop of your own, and do not end your turn while the checks are still running.\n\
-         3. Treat CI's checkleft results like local lint output: if CI's checkleft step (or another check) fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the findings at the root cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, and wait again. Repeat until CI is green.\n\
+         {CI_AS_CHECKLEFT_STEP_PREFIX} {CI_WAIT}\n\
+         3. Treat CI's checkleft results like local lint output: if CI's checkleft step (or another check) fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the findings at the root cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
          4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in the PR and in your final response.\n\
          \n\
          If a CI checkleft or build check fails and the failure is attributable to your change but you cannot fix it (or it genuinely requires human approval), do NOT keep pushing and waiting in circles, and do NOT bypass checks. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\
          \n\
-         Do not wrap `bazel build`, `bazel test`, `bazel run`, `checkleft run`, or the CI wait in a shell `timeout`; a still-running wait is progress, so keep polling it. Prefer to run every long-running command in the FOREGROUND and read its exit code directly. {background_wait}\n"
+         {CI_AS_CHECKLEFT_CLOSE} {background_wait}\n"
     )
 }

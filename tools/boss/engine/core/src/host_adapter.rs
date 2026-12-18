@@ -1168,6 +1168,7 @@ impl HostAdapter for SshHostAdapter {
             settings_json,
             structured_output_kind,
             pr_url_output,
+            launch_options: _,
         } = crate::hub_spawn::prepare_remote_launch(
             crate::hub_spawn::RemoteLaunchInput::builder()
                 .db(&self.work_db)
@@ -1226,7 +1227,15 @@ impl HostAdapter for SshHostAdapter {
                 .build(),
         )?;
         let stage = async {
-            stage_remote_agent_rules(&self.transport, &settings_input, driver.as_ref()).await?;
+            stage_remote_agent_rules(
+                &self.transport,
+                &settings_input,
+                driver.as_ref(),
+                !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG),
+            )
+            .await?;
             let command = stage_remote_initial_input(
                 &self.transport,
                 &run_id,
@@ -1905,6 +1914,7 @@ pub(crate) async fn stage_remote_agent_rules(
     transport: &dyn crate::ssh_spawn::SshExec,
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
+    restore_in_turn_polling: bool,
 ) -> Result<()> {
     let path = driver.agent_rules_destination(&input.workspace_path, &input.run_id);
     let parent = path.parent().context("remote agent rules have no parent directory")?;
@@ -1912,15 +1922,24 @@ pub(crate) async fn stage_remote_agent_rules(
     // no CHECKLEFT_BIN there, so a remote worker keeps the repo-neutral
     // checkleft instruction.
     let descriptor = driver.descriptor();
+    let launch_options = crate::driver::LaunchOptions {
+        restore_in_turn_polling,
+        ..crate::driver::LaunchOptions::default()
+    };
     let rules = crate::worker_setup::with_compact_instructions_for_driver(
         crate::worker_setup::render_claude_md_with_invocation(
             input,
-            &driver.agent_rules_preamble(false),
+            &driver.agent_rules_preamble_with_options(false, &launch_options),
             descriptor.config_dir,
             crate::worker_setup::worker_boss_invocation(descriptor.name, &input.worker_kind),
         ),
         descriptor.name,
     );
+    let rules = if restore_in_turn_polling {
+        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&rules)
+    } else {
+        rules
+    };
     ship_file(
         transport,
         &input.run_id,

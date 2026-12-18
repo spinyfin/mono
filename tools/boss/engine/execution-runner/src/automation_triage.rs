@@ -158,7 +158,7 @@ citing the referenced id, e.g. `automation: skip — duplicate of the sibling's 
 /// `boss propose automation-outcome` instead.
 fn render_decision_section(create_cmd: &str, decision_artifact_path: &str, seam_enabled: bool) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
-    let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
+    let stop_ends_run = crate::turn_end_wording::STOP_ENDS_RUN;
     if !seam_enabled {
         return format!(
             "## You MUST report exactly one decision\n\n\
@@ -220,7 +220,7 @@ runs burn their whole budget and end with no marker.\n\
 test sweeps.** A sweep that has to be waited on consumes the entire session and \
 produces no decision — this is the dominant reason these runs fail. Run any \
 check you do launch in the foreground and read its exit code directly. \
-{background_wait}\n\
+{stop_ends_run}\n\
 - **If you cannot cheaply confirm that actionable work exists, `skip`.** An \
 inconclusive quick check is grounds to skip, not to escalate to a heavier \
 sweep — the automation fires again on its next schedule. A `skip` is a \
@@ -291,7 +291,7 @@ runs burn their whole budget and end with no declaration.\n\
 test sweeps.** A sweep that has to be waited on consumes the entire session and \
 produces no decision — this is the dominant reason these runs fail. Run any \
 check you do launch in the foreground and read its exit code directly. \
-{background_wait}\n\
+{stop_ends_run}\n\
 - **If you cannot cheaply confirm that actionable work exists, `skip`.** An \
 inconclusive quick check is grounds to skip, not to escalate to a heavier \
 sweep — the automation fires again on its next schedule. A `skip` is a \
@@ -440,7 +440,7 @@ pub fn render_triage_claude_md(lease_id: &str, automation_outcome_proposals_seam
 fn claude_md_decision_contract(seam_enabled: bool) -> String {
     let boss = boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
     let cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION;
-    let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
+    let stop_ends_run = crate::turn_end_wording::STOP_ENDS_RUN;
     if !seam_enabled {
         return format!(
             "## Triage mandate (HARD CONSTRAINT)\n\
@@ -495,7 +495,7 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
            sweeps.** A sweep that has to be waited on consumes the whole\n\
            session and yields no decision — the dominant failure mode here.\n\
            Run any check you do launch in the foreground and read its exit\n\
-           code directly. {background_wait}\n\
+           code directly. {stop_ends_run}\n\
          - **If you cannot cheaply confirm actionable work exists, `skip`.**\n\
            An inconclusive quick check is grounds to skip, not to escalate to\n\
            a heavier sweep — the automation re-fires on its schedule. A skip\n\
@@ -581,7 +581,7 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
            sweeps.** A sweep that has to be waited on consumes the whole\n\
            session and yields no decision — the dominant failure mode here.\n\
            Run any check you do launch in the foreground and read its exit\n\
-           code directly. {background_wait}\n\
+           code directly. {stop_ends_run}\n\
          - **If you cannot cheaply confirm actionable work exists, `--skip`.**\n\
            An inconclusive quick check is grounds to skip, not to escalate to\n\
            a heavier sweep — the automation re-fires on its schedule. A skip\n\

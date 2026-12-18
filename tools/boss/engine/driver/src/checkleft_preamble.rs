@@ -29,13 +29,13 @@ pub fn checkleft_preamble_sentence_for_options(
     }
     if checkleft_pinned {
         "Do NOT run a pre-push `bin/checkleft run` before pushing: CI runs checkleft\n\
-         on every push for this run. Wait for CI after pushing and fix any checkleft\n\
+         on every push for this run. Check CI after pushing, behind `propose wait`, and fix any checkleft\n\
          failures in the same session; you may still run individual checks locally\n\
          while fixing a specific lint failure (use `bin/checkleft --all` only when\n\
          modifying checkleft itself or with a strong stated justification)."
     } else {
         "Do NOT run a pre-push `checkleft run` before pushing: CI runs checkleft on\n\
-         every push for this run. Wait for CI after pushing and fix any checkleft\n\
+         every push for this run. Check CI after pushing, behind `propose wait`, and fix any checkleft\n\
          failures in the same session; you may still run individual checks locally\n\
          while fixing a specific lint failure (use its all-checks mode only when\n\
          modifying checkleft itself or with a strong stated justification)."

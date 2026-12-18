@@ -5,10 +5,7 @@
 
 use std::path::Path;
 
-/// The one command a worker waits on CI with. This is the wait
-/// method the CI-remediation brief already teaches, so the workflow does
-/// not depend on any other command that a separate experiment may block.
-pub(super) const CI_WAIT_COMMAND: &str = "gh pr checks <pr-number> --watch";
+use crate::turn_end_wording::{CI_AS_BUILD_CLOSE, CI_FOLLOW_BELOW, CI_RECHECK, CI_WAIT};
 
 /// Whether this launch's repository is one the CI workflow applies to: a
 /// Bazel workspace whose PRs run Buildkite CI, composed on the local
@@ -58,7 +55,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
     format!(
         "\n{HEADING} (Bazel workspace with Buildkite CI)\n\
          \n\
-         This repository is a Bazel workspace and its PRs run Buildkite CI, which rebuilds and retests everything on every push on the same remote-execution pool your local builds use. For this run the PR's CI replaces {what_goes_away}. This section supersedes every other instruction in this prompt and in the workspace rules file that tells you to run a full build and test before pushing, to re-run builds and tests after a rebase, or to leave CI to the engine and not wait on it; wherever one of them says \"the full pre-push build and test gate\", read it as this section. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" and \"{RULES_FILE_AFTER_REBASE_PHRASE}\" do not apply: wait on CI as described below, and push after a rebase without a full local rebuild.\n\
+         This repository is a Bazel workspace and its PRs run Buildkite CI, which rebuilds and retests everything on every push on the same remote-execution pool your local builds use. For this run the PR's CI replaces {what_goes_away}. This section supersedes every other instruction in this prompt and in the workspace rules file that tells you to run a full build and test before pushing, to re-run builds and tests after a rebase, or to leave CI to the engine and not wait on it; wherever one of them says \"the full pre-push build and test gate\", read it as this section. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" and \"{RULES_FILE_AFTER_REBASE_PHRASE}\" do not apply: {CI_FOLLOW_BELOW}, and push after a rebase without a full local rebuild.\n\
          \n\
          What stays the same:\n\
          - You may still build or test individual targets locally while you develop (one crate's tests while iterating, a quick `bazel build` of the target you are editing). What goes away is the full verify-everything pass before the push.\n\
@@ -67,13 +64,13 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
          \n\
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build.\n\
-         2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. Wait in this same run with `{CI_WAIT_COMMAND}` (add `-R <owner/repo>`, taken from the PR URL, because a jj workspace has no `.git`) and keep waiting until the required checks settle. Do not poll in a loop of your own, and do not end your turn while the checks are still running.\n\
-         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, and wait again. Repeat until CI is green.\n\
+         2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. {CI_WAIT}\n\
+         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
          4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in the PR and in your final response.\n\
          \n\
          If a CI check actually fails and the failure is attributable to your change but you cannot fix it, do NOT keep pushing and waiting in circles, and do NOT leave red code in the PR. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\
          \n\
-         Do not wrap `bazel build`, `bazel test`, `bazel run`, `checkleft run` or the CI wait in a shell `timeout`; a still-running wait is progress, so keep polling it. Prefer to run every long-running command in the FOREGROUND and read its exit code directly. {background_wait}\n"
+         {CI_AS_BUILD_CLOSE} {background_wait}\n"
     )
 }
 
@@ -100,7 +97,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
     format!(
         "\n{COMBINED_HEADING} (Bazel workspace with Buildkite CI)\n\
          \n\
-         This repository is a Bazel workspace and its PRs run Buildkite CI, which rebuilds, retests, and runs checkleft on every push on the same remote-execution pool your local builds use. For this run the PR's CI replaces {what_goes_away} and the pre-push `checkleft run` gate (both cube's pre-push checkleft gate and the pre-push checkleft hook are off for this run). This section supersedes every other instruction in this prompt, the workspace rules file, and the repository's `AGENTS.md` that tells you to run a full build and test before pushing, to re-run builds and tests after a rebase, to run `bin/checkleft run` (or `checkleft run`) before pushing, or to leave CI to the engine and not wait on it; wherever one of them says \"the full pre-push build and test gate\" or requires a pre-push checkleft pass, read it as this section. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" and \"{RULES_FILE_AFTER_REBASE_PHRASE}\" do not apply: wait on CI as described below, and push after a rebase without a full local rebuild or a pre-push `checkleft run`.\n\
+         This repository is a Bazel workspace and its PRs run Buildkite CI, which rebuilds, retests, and runs checkleft on every push on the same remote-execution pool your local builds use. For this run the PR's CI replaces {what_goes_away} and the pre-push `checkleft run` gate (both cube's pre-push checkleft gate and the pre-push checkleft hook are off for this run). This section supersedes every other instruction in this prompt, the workspace rules file, and the repository's `AGENTS.md` that tells you to run a full build and test before pushing, to re-run builds and tests after a rebase, to run `bin/checkleft run` (or `checkleft run`) before pushing, or to leave CI to the engine and not wait on it; wherever one of them says \"the full pre-push build and test gate\" or requires a pre-push checkleft pass, read it as this section. In particular, for this run the rules file's \"{RULES_FILE_NO_CI_WAIT_PHRASE}\" and \"{RULES_FILE_AFTER_REBASE_PHRASE}\" do not apply: {CI_FOLLOW_BELOW}, and push after a rebase without a full local rebuild or a pre-push `checkleft run`.\n\
          \n\
          What stays the same:\n\
          - You may still build or test individual targets locally while you develop (one crate's tests while iterating, a quick `bazel build` of the target you are editing). What goes away is the full verify-everything pass before the push.\n\
@@ -109,12 +106,12 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
          \n\
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build or a pre-push `checkleft run`.\n\
-         2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. Wait in this same run with `{CI_WAIT_COMMAND}` (add `-R <owner/repo>`, taken from the PR URL, because a jj workspace has no `.git`) and keep waiting until the required checks settle. Do not poll in a loop of your own, and do not end your turn while the checks are still running.\n\
-         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), treat CI's checkleft results like local lint output, fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, and wait again. Repeat until CI is green.\n\
+         2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. {CI_WAIT}\n\
+         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), treat CI's checkleft results like local lint output, fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
          4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in the PR and in your final response.\n\
          \n\
          If a CI check actually fails and the failure is attributable to your change but you cannot fix it, do NOT keep pushing and waiting in circles, and do NOT leave red code in the PR. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\
          \n\
-         Do not wrap `bazel build`, `bazel test`, `bazel run`, `checkleft run` or the CI wait in a shell `timeout`; a still-running wait is progress, so keep polling it. Prefer to run every long-running command in the FOREGROUND and read its exit code directly. {background_wait}\n"
+         {CI_AS_BUILD_CLOSE} {background_wait}\n"
     )
 }

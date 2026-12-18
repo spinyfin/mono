@@ -77,7 +77,7 @@ fn the_composed_control_prompt_carries_no_rule_and_keeps_the_foreground_text() {
     }
     // The foreground sentence is the control text the treatment sits beside.
     let prompt = compose(&base_execution(), &chore_without_pr());
-    let control = "Prefer to run every long-running build-class command (Bazel, checkleft, tests, etc.) in the FOREGROUND and read its exit code directly.";
+    let control = crate::turn_end_wording::BAZEL_GATE_FOREGROUND;
     assert_eq!(prompt.matches(control).count(), 1);
     assert_eq!(
         apply(&prompt, true, "claude", &ExecutionKind::TaskImplementation)

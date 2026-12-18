@@ -103,7 +103,7 @@ fn assert_combined_gate(label: &str, prompt: &str) {
         "{label}: control requirement must go"
     );
     for wanted in [
-        "gh pr checks <pr-number> --watch",
+        "check once with `gh pr checks <pr-number>`",
         "The run does not end at the push",
         "treat CI's checkleft results like local lint output",
         "individual checkleft checks locally",

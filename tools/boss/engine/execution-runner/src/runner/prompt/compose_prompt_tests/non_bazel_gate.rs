@@ -331,7 +331,7 @@ fn missing_local_path_without_override_is_not_treated_as_non_bazel() {
             "rdeps(//..., <changed-target>)",
             "except attr(tags, \"requires-credentials\", //...)",
             ".github/workflows/*.yml",
-            "until it returns `exit_code`",
+            "Run short commands in the FOREGROUND",
             "evidence-backed as pre-existing or environmental",
         ] {
             assert!(prompt.contains(requirement), "missing {requirement}");

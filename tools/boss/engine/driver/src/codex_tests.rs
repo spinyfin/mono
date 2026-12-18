@@ -220,20 +220,17 @@ fn codex_descriptor_matches_design() {
 }
 
 #[test]
-fn agent_rules_require_session_polling_until_a_real_exit_status() {
+fn agent_rules_wait_on_a_long_command_by_ending_the_turn() {
     let preamble = CodexDriver::default().agent_rules_preamble(true);
     for required in [
         "expected to exceed roughly ten seconds",
+        "do not poll it",
+        "and end your turn",
         "exec_command` yields after at most 30 seconds;",
-        "tools.write_stdin",
-        "chars: \"\"",
+        "`write_stdin(session_id, chars: \"\")` on the same session",
         "text(JSON.stringify(r))",
-        "poll it with `write_stdin` until the result carries\n`exit_code`.",
-        "let r = await tools.exec_command",
-        "session_id: r.session_id",
-        "yield_time_ms: 300000",
+        "const r = await tools.exec_command",
         "Do not wrap `bazel build`",
-        "at least two hours",
         "Every `boss propose ...` command, including `boss propose pr-created ...`",
         "`propose wait`, and terminal `propose done`, MUST run to completion.",
         "Inspect the exit code AND printed result.",
@@ -242,6 +239,16 @@ fn agent_rules_require_session_polling_until_a_real_exit_status() {
         assert!(
             preamble.contains(required),
             "Codex worker rules must preserve the long-command contract {required:?}: {preamble}"
+        );
+    }
+    for polling in [
+        "while (!(\"exit_code\" in r))",
+        "until the result carries",
+        "poll them to their real",
+    ] {
+        assert!(
+            !preamble.contains(polling),
+            "in-turn polling text {polling:?}: {preamble}"
         );
     }
     assert!(
@@ -267,15 +274,14 @@ fn agent_rules_require_session_polling_until_a_real_exit_status() {
 }
 
 #[test]
-fn agent_rules_point_a_deliberate_background_job_at_propose_wait_without_banning_it() {
+fn agent_rules_point_a_long_command_at_propose_wait_without_banning_backgrounding() {
     let preamble = CodexDriver::default().agent_rules_preamble(true);
     let flat = preamble.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(
-            "must be declared with `\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <bound>` \
-             before you end the turn."
+            "`\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <expected>`, and end your turn."
         ),
-        "a deliberately backgrounded job must be pointed at `propose wait`: {preamble}"
+        "a long command must be waited on behind `propose wait`: {preamble}"
     );
     let lower = flat.to_lowercase();
     for banned in [
@@ -464,6 +470,24 @@ fn treated_launch_options_append_only_the_background_terminal_timeout() {
 }
 
 #[test]
+fn the_kill_switch_launch_option_restores_the_in_turn_poll_loop() {
+    let driver = CodexDriver::default();
+    let restored =
+        driver.agent_rules_preamble_with_options(true, &LaunchOptions::builder().restore_in_turn_polling(true).build());
+    for polling in [
+        "while (!(\"exit_code\" in r))",
+        "until the result carries\n`exit_code`.",
+        "yield_time_ms: 300000",
+        "poll them to their real `exit_code`.",
+    ] {
+        assert!(restored.contains(polling), "missing {polling:?}: {restored}");
+    }
+    for placeholder in ["{waiting_rules}", "{slow_command_rule}", "{poll_yield_ms}"] {
+        assert!(!restored.contains(placeholder), "{placeholder}: {restored}");
+    }
+}
+
+#[test]
 fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
     let driver = CodexDriver::default();
     for pinned in [true, false] {
@@ -482,7 +506,7 @@ fn treated_launch_options_change_only_the_poll_yield_in_the_codex_rules() {
     let driver = CodexDriver::default();
     let control = driver.agent_rules_preamble(true);
     let treated = driver.agent_rules_preamble_with_options(true, &treated_launch_options());
-    assert!(treated.contains("yield_time_ms: 900000, max_output_tokens: 20000});"));
+    assert!(treated.contains("yield_time_ms: 900000"));
     assert!(!treated.contains("yield_time_ms: 300000"));
     assert!(!treated.contains("{poll_yield_ms}"));
     assert_eq!(

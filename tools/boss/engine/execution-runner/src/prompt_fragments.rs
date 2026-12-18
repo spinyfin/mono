@@ -103,23 +103,20 @@ pub(crate) fn check_bypass_prohibition_pointer() -> &'static str {
 ///
 /// `preamble` is the driver's agent-rules preamble, which sits directly above
 /// this section in the rules. A driver whose preamble already states the
-/// still-compiling rule or the two-hour hard-cap rule (Codex does) keeps that
-/// statement; this section omits its own copy so each rule appears once.
+/// still-compiling rule (Codex does) keeps that statement; this section omits
+/// its own copy so the rule appears once.
 pub(crate) fn long_running_commands_rules(preamble: &str) -> String {
     let still_compiling = if preamble.contains(STILL_COMPILING_RULE_MARKER) {
         ""
     } else {
         " A build that is still compiling with no errors is making progress, even when it is slow because other builds share the machine."
     };
-    let hard_cap = if preamble.contains(HARD_CAP_RULE_MARKER) {
-        ""
-    } else {
-        " If a hard cap is ever unavoidable for some other command, it must be at least two hours, and a timeout must never be treated as a reason to rerun the same command under the same cap."
-    };
+    let background_wait = background_wait_declaration(boss_engine_worker_bin::WORKER_BOSS_INVOCATION);
+    let diagnose = crate::turn_end_wording::DIAGNOSE_PREFIX;
     format!(
         "## Long-running build and test commands\n\
          \n\
-         Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests; do not wrap other build or test commands in a shell `timeout` either.{still_compiling} If a wait bound is needed (for example a polling yield), keep polling the running command instead of killing it.{hard_cap} To diagnose a command, inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches.\n"
+         Bazel's own per-test timeouts (test size and timeout attributes) are what bound tests; do not wrap other build or test commands in a shell `timeout` either.{still_compiling} {background_wait} {diagnose} inspect only this invocation's output base and logs; never infer ownership or blockage from global process-name matches.\n"
     )
 }
 
@@ -127,14 +124,14 @@ pub(crate) fn long_running_commands_rules(preamble: &str) -> String {
 /// still-compiling-is-progress rule.
 const STILL_COMPILING_RULE_MARKER: &str = "still compiling is making progress";
 
-/// Phrase by which a driver preamble is recognised as already carrying the
-/// two-hour hard-cap rule.
-const HARD_CAP_RULE_MARKER: &str = "at least two hours";
+/// Phrase by which text restored by the `end_turn_while_waiting` kill switch is
+/// recognised as already carrying the two-hour hard-cap rule.
+pub(crate) const HARD_CAP_RULE_MARKER: &str = "at least two hours";
 
 /// One-line pointer for treated pre-push build gates when
 /// [`long_running_commands_rules`] lives in the worker rules.
 pub(crate) fn long_running_commands_pointer() -> &'static str {
-    "Follow the \"Long-running build and test commands\" section in the worker rules (no shell `timeout`; keep polling a still-compiling build; inspect only this invocation's logs)."
+    crate::turn_end_wording::LONG_COMMANDS_POINTER
 }
 
 /// Whether a Standard execution kind can touch enough files to hit the
@@ -209,19 +206,17 @@ pub(crate) fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url:
         )
 }
 
-/// The one-sentence rule for a command a worker deliberately runs in the
-/// background: declare the wait, and never idle in a wait-loop without one.
+/// How a worker runs a long command: in the background behind a declared wait,
+/// with the turn ended rather than held open to poll.
 ///
-/// This is the single copy of that wording for the prompts that do not carry
-/// the full `## If you are waiting on a long-running job` section (triage, the
-/// conflict-resolution gate). Callers put
-/// their own "prefer the foreground" sentence in front of it, since what
-/// counts as a long command differs per prompt. `boss` is the worker's
-/// invocation of the boss binary
-/// ([`boss_engine_worker_bin::WORKER_BOSS_INVOCATION`]).
+/// This is the single copy of that wording, shared by the long-running command
+/// rules and by the prompts that carry their own gate (triage excepted: a
+/// triage run is finalised at its first stop). Callers put their own rule for
+/// short commands in front of it. `boss` is the worker's invocation of the boss
+/// binary ([`boss_engine_worker_bin::WORKER_BOSS_INVOCATION`]).
 pub fn background_wait_declaration(boss: &str) -> String {
     format!(
-        "If you do background a long-running command, declare it with `{boss} propose wait --reason \"<what you are waiting on>\" --duration <bound>` before ending your turn, and never idle in a wait-loop without that declaration."
+        "Run a long build or test in the background, writing its output and exit code to a log file; run `{boss} propose wait --reason \"<what you are waiting on>\" --duration <expected>`; then end your turn. When you are next prompted, read the exit code and the log once. Never keep a turn open to poll a running command."
     )
 }
 

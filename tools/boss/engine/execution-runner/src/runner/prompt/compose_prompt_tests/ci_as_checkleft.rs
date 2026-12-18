@@ -115,7 +115,7 @@ fn treated_standard_runs_combine_checkleft_with_the_default_ci_build_workflow() 
                 "{label} ({checks_file}): treated prompt must include heading once"
             );
             assert!(
-                prompt.contains("gh pr checks <pr-number> --watch"),
+                prompt.contains("check once with `gh pr checks <pr-number>`") && !prompt.contains("--watch"),
                 "{label}: treated prompt must instruct waiting on CI in the same run"
             );
             assert!(

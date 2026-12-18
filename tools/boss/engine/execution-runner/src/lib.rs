@@ -123,6 +123,7 @@ use boss_engine_storage_values::audit_text;
 pub mod boss_construct_scan;
 pub mod execution_bookmark_recovery;
 pub mod supersession_scan;
+pub mod turn_end_wording;
 use boss_ci_log_reader as ci_log_reader;
 use boss_conflict_diagnosis as conflict_diagnosis;
 use boss_engine_driver as driver;
