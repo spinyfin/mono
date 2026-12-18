@@ -9,12 +9,12 @@
     {
       "target": "//tools/boss/engine/app:app",
       "root": "tools/boss/engine/app/src/lib.rs",
-      "lines": 86233
+      "lines": 86389
     },
     {
       "target": "//tools/boss/engine/app:app_test",
       "root": "tools/boss/engine/app/src/lib.rs",
-      "lines": 193401,
+      "lines": 193559,
       "inherits": ["tools/boss/engine/app/src/lib.rs"]
     },
     {
@@ -89,23 +89,23 @@
     {
       "target": "//tools/boss/engine/driver:driver",
       "root": "tools/boss/engine/driver/src/lib.rs",
-      "lines": 63864
+      "lines": 64059
     },
     {
       "target": "//tools/boss/engine/driver:driver_test",
       "root": "tools/boss/engine/driver/src/lib.rs",
-      "lines": 96185,
+      "lines": 96486,
       "inherits": ["tools/boss/engine/driver/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/execution-runner:execution-runner",
       "root": "tools/boss/engine/execution-runner/src/lib.rs",
-      "lines": 18910
+      "lines": 18914
     },
     {
       "target": "//tools/boss/engine/execution-runner:runner_test",
       "root": "tools/boss/engine/execution-runner/src/lib.rs",
-      "lines": 35756,
+      "lines": 35760,
       "inherits": ["tools/boss/engine/execution-runner/src/lib.rs"]
     },
     {
@@ -133,24 +133,24 @@
     {
       "target": "//tools/boss/engine/work-db:work-db",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 232069
+      "lines": 232286
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_scale_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 400134,
+      "lines": 400390,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 400134,
+      "lines": 400390,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test_support",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 233047,
+      "lines": 233264,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     }
   ],
