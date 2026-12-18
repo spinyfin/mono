@@ -15,24 +15,126 @@ pub(super) struct WaitResumeRequest {
 #[error("wait fallback preflight refused before any write")]
 pub(super) struct WaitResumePreflight;
 
+struct PreparedWaitResume {
+    wait_id: String,
+    probe_id: String,
+    is_retry: bool,
+}
+
+struct WaitResumeDispatchGuard {
+    server: Arc<ServerState>,
+    run_id: String,
+}
+
+impl Drop for WaitResumeDispatchGuard {
+    fn drop(&mut self) {
+        self.server
+            .background
+            .wait_resume_dispatching
+            .lock()
+            .expect("wait_resume_dispatching mutex poisoned")
+            .remove(&self.run_id);
+    }
+}
+
 impl ServerState {
+    fn allocate_wait_resume_probe_id(&self) -> String {
+        format!(
+            "probe-{}-{}",
+            self.boot_id,
+            self.background.next_probe_id.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn try_claim_wait_resume_dispatch(self: &Arc<Self>, run_id: &str) -> Option<WaitResumeDispatchGuard> {
+        let mut guard = self
+            .background
+            .wait_resume_dispatching
+            .lock()
+            .expect("wait_resume_dispatching mutex poisoned");
+        if !guard.insert(run_id.to_owned()) {
+            return None;
+        }
+        Some(WaitResumeDispatchGuard {
+            server: Arc::clone(self),
+            run_id: run_id.to_owned(),
+        })
+    }
+
+    /// Acquire eligibility and durable ownership for expired waits on the
+    /// shared liveness sweep, scheduling transport delivery asynchronously per
+    /// run so one stalled transport never blocks later workers or sweeps.
     pub(super) async fn resume_expired_waits(self: &Arc<Self>, now: i64) {
         for state in self.live_worker_states.snapshot() {
-            self.resume_expired_wait(&state.run_id, now).await;
+            let run_id = state.run_id;
+            match self.prepare_expired_wait_resume(&run_id, now).await {
+                Ok(Some(prepared)) => {
+                    let Some(dispatch_guard) = self.try_claim_wait_resume_dispatch(&run_id) else {
+                        tracing::debug!(
+                            run_id,
+                            wait_id = %prepared.wait_id,
+                            probe_id = %prepared.probe_id,
+                            "declared wait resume: async delivery already scheduled for run"
+                        );
+                        continue;
+                    };
+                    let server = Arc::clone(self);
+                    boss_task_scope::spawn(async move {
+                        let _dispatch_guard = dispatch_guard;
+                        let outcome = super::worker_events::dispatch_probe_now(&server, &run_id).await;
+                        tracing::info!(
+                            run_id,
+                            wait_id = %prepared.wait_id,
+                            probe_id = %prepared.probe_id,
+                            is_retry = prepared.is_retry,
+                            ?outcome,
+                            "declared wait resume: async delivery attempt"
+                        );
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(run_id, %error, "declared wait resume: recheck failed; retry on next observation");
+                }
+            }
         }
     }
 
-    pub(super) async fn resume_expired_wait(self: &Arc<Self>, run_id: &str, now: i64) {
-        if let Err(error) = self.try_resume_expired_wait(run_id, now).await {
-            tracing::warn!(run_id, %error, "declared wait resume: recheck failed; retry on next observation");
+    pub(super) async fn resume_expired_wait(
+        self: &Arc<Self>,
+        run_id: &str,
+        now: i64,
+    ) -> Option<super::probes::ProbeDispatchOutcome> {
+        match self.prepare_expired_wait_resume(run_id, now).await {
+            Ok(Some(prepared)) => {
+                let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
+                tracing::info!(
+                    run_id,
+                    wait_id = %prepared.wait_id,
+                    probe_id = %prepared.probe_id,
+                    is_retry = prepared.is_retry,
+                    ?outcome,
+                    "declared wait resume: delivery attempt"
+                );
+                Some(outcome)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(run_id, %error, "declared wait resume: recheck failed; retry on next observation");
+                None
+            }
         }
     }
 
-    async fn try_resume_expired_wait(self: &Arc<Self>, run_id: &str, now: i64) -> anyhow::Result<()> {
+    async fn prepare_expired_wait_resume(
+        self: &Arc<Self>,
+        run_id: &str,
+        now: i64,
+    ) -> anyhow::Result<Option<PreparedWaitResume>> {
         let lock = self.wait_registry.submit_lock(run_id);
-        let guard = lock.lock().await;
+        let _guard = lock.lock().await;
         let Some(wait) = self.work_db.latest_declared_wait(run_id)? else {
-            return Ok(());
+            return Ok(None);
         };
         if !self.feature_flags.is_enabled("declared_wait_resume") {
             self.drain_pending_probes_matching(
@@ -41,10 +143,10 @@ impl ServerState {
                 "wait resume kill switch disabled",
                 |p| matches!(p.origin, ProbeOrigin::WaitResume(_)),
             );
-            return Ok(());
+            return Ok(None);
         }
         if wait.proposal_id.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         if self
             .work_db
@@ -57,7 +159,7 @@ impl ServerState {
                 "worker already resumed after expiry",
                 |p| matches!(p.origin, ProbeOrigin::WaitResume(_)),
             );
-            return Ok(());
+            return Ok(None);
         }
         self.wait_registry.restore_if_missing(&wait)?;
         let idle = self.live_worker_states.wait_resume_token(run_id);
@@ -65,12 +167,12 @@ impl ServerState {
             matches!(&p.origin, ProbeOrigin::WaitResume(request) if request.wait_id != wait.id || idle.as_ref() != Some(&request.idle))
         });
         if !matches!(wait.state, DurableWaitState::Active | DurableWaitState::Expired) || wait.expires_at > now {
-            return Ok(());
+            return Ok(None);
         }
         self.work_db.record_wait_expired_by_id(&wait.id, now)?;
         if let Some(reason) = self.completion_handler.wait_resume_suppression(run_id)? {
             tracing::info!(run_id, wait_id = %wait.id, %reason, "declared wait resume: skipped");
-            return Ok(());
+            return Ok(None);
         }
         let Some(idle) = idle else {
             let observations: Vec<_> = self
@@ -89,34 +191,41 @@ impl ServerState {
                 .collect();
             tracing::info!(run_id, wait_id = %wait.id, ?observations,
                 "declared wait resume: skipped; no eligible idle boundary");
-            return Ok(());
+            return Ok(None);
         };
         if let Some(record) = self.work_db.wait_resume_record(&wait.id)? {
             if record.state == "resumed" {
-                return Ok(());
+                return Ok(None);
             }
             if let Some(probe_id) = record.probe_id.as_deref()
                 && let Some(probe) = self.probe_record(probe_id)
                 && probe.state == ProbeDeliveryState::Queued
+                && probe.run_id == run_id
+                && matches!(
+                    &probe.origin,
+                    ProbeOrigin::WaitResume(request)
+                        if request.wait_id == wait.id && request.probe_id == probe_id
+                )
             {
-                drop(guard);
-                let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
-                tracing::info!(run_id, wait_id = %wait.id, probe_id, ?outcome, "declared wait resume: retry same queued delivery");
-                return Ok(());
+                return Ok(Some(PreparedWaitResume {
+                    wait_id: wait.id,
+                    probe_id: probe_id.to_owned(),
+                    is_retry: true,
+                }));
             }
             if !matches!(record.state.as_str(), "queued" | "failed") {
                 tracing::debug!(run_id, wait_id = %wait.id, probe_id = ?record.probe_id, state = %record.state, detail = %record.detail,
                     "declared wait resume: awaiting observed resumption; no duplicate delivery");
-                return Ok(());
+                return Ok(None);
             }
         }
         if self.has_pending_probe(run_id) || self.has_in_flight_probe(run_id) {
             tracing::info!(run_id, wait_id = %wait.id, "declared wait resume: skipped; another probe owns delivery");
-            return Ok(());
+            return Ok(None);
         }
-        let probe_id = self.allocate_probe_id();
+        let probe_id = self.allocate_wait_resume_probe_id();
         if !self.work_db.queue_wait_resume(&wait.id, &probe_id, now)? {
-            return Ok(());
+            return Ok(None);
         }
         let text = format!(
             "This worker is idle and its declared wait has expired: {}. Check the pending command or CI result with your driver's native tools, observe the actual result, and continue the task.",
@@ -139,10 +248,11 @@ impl ServerState {
         );
         tracing::info!(run_id, wait_id = %wait.id, generation = wait.generation, expires_at = wait.expires_at, observed_at = now, %probe_id,
             "declared wait resume: queued at eligible idle observation");
-        drop(guard);
-        let outcome = super::worker_events::dispatch_probe_now(self, run_id).await;
-        tracing::info!(run_id, wait_id = %wait.id, %probe_id, ?outcome, "declared wait resume: delivery attempt");
-        Ok(())
+        Ok(Some(PreparedWaitResume {
+            wait_id: wait.id,
+            probe_id,
+            is_retry: false,
+        }))
     }
 
     /// Used at reservation and again after async transport preparation, just
@@ -244,6 +354,11 @@ impl ServerState {
             .work_db
             .wait_resume_record(&request.wait_id)
             .is_ok_and(|record| record.is_some_and(|record| record.state == "queued"))
+    }
+
+    pub(super) fn settle_uncertain_wait_resume_probe(&self, run_id: &str, probe_id: &str, detail: String) {
+        self.take_in_flight_probe_if(run_id, probe_id, |_| true);
+        self.set_probe_lifecycle_detail(probe_id, ProbeDeliveryState::Unconfirmed, Some(detail));
     }
 
     pub(super) fn settle_unwritten_wait_resume(&self, probe_id: &str, detail: &str) {

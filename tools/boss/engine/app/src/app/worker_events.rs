@@ -297,6 +297,19 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
                     .consume_socket_probe_boundary(run_id, boundary_seq)
         });
     on_heap(|| dispatch_probe_reply_on_stop_for_boundary(server_state, incoming, pre_probe_interrupt_boundary)).await;
+    // Dispatch expired-wait fallback AFTER collecting the triggering Stop's
+    // reply so the reply-before-dispatch invariant holds for every transport
+    // (ACP, spoke, and local tmux).
+    let wait_resume_outcome = if !stale_boundary
+        && !incoming.connection.from_subagent
+        && let Some(run_id) = incoming.run_id.as_deref()
+        && server_state.live_worker_states.wait_resume_token(run_id).is_some()
+    {
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        on_heap(|| server_state.resume_expired_wait(run_id, now)).await
+    } else {
+        None
+    };
     // **Probe dispatch runs on both sides of completion, and that is
     // load-bearing in each direction.**
     //
@@ -368,6 +381,7 @@ pub(super) async fn dispatch_staged_worker_event_fanout(
     // not the worker stopping, and the probe is about to be written. The
     // worker is owed the same turn, for the same reason.
     let defer_finalization = pre_pass_delivered_a_probe(pre_pass)
+        || wait_resume_outcome.is_some_and(pre_pass_delivered_a_probe)
         || pre_probe_interrupt_boundary
         || acp_continuation_deferred
         || (incoming.is_turn_boundary()
@@ -927,12 +941,6 @@ async fn dispatch_live_worker_state_outcome(
     let changed = applied.repaired || matches!(applied.outcome, ApplyEventOutcome::Applied { changed: true });
     let new_state = server_state.live_worker_states.get(slot_id);
     let new_activity = new_state.as_ref().map(|s| s.activity);
-    if !stale_event
-        && !incoming.connection.from_subagent
-        && server_state.live_worker_states.wait_resume_token(run_id).is_some()
-    {
-        Box::pin(server_state.resume_expired_wait(run_id, now)).await;
-    }
     let is_hung = new_state
         .as_ref()
         .and_then(|state| server_state.worker_hung_since(state, has_background_task, now));

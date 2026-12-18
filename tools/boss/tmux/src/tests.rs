@@ -967,6 +967,51 @@ async fn send_keys_with_submit_settle_waits_before_the_return_only() {
     assert_eq!(started.elapsed(), DEFAULT_SEND_CHUNK_DELAY + settle);
 }
 
+#[tokio::test(start_paused = true)]
+async fn send_keys_tags_pre_write_capture_failure_but_not_post_write_failure() {
+    let markers = || vec!["Trust this folder".to_owned()];
+
+    let (client, _runner) = tmux([failure("transient capture-pane error")]);
+    let client = client.with_blocking_dialog_markers(markers());
+    let err = client
+        .send_keys_with_submit_settle("boss-1", "hello", std::time::Duration::ZERO)
+        .await
+        .expect_err("first capture-pane failure should error");
+    assert!(
+        err.is::<PreWriteFailure>(),
+        "capture-pane before the first send-keys must be tagged PreWriteFailure: {err:?}"
+    );
+
+    // Once the first send-keys invocation fails (or runs), the failure is no longer pre-write.
+    let (client, _runner) = tmux([success("clean pane"), failure("send-keys transport error")]);
+    let client = client.with_blocking_dialog_markers(markers());
+    let err = client
+        .send_keys_with_submit_settle("boss-1", "hello", std::time::Duration::ZERO)
+        .await
+        .expect_err("send-keys failure should error");
+    assert!(
+        !err.is::<PreWriteFailure>(),
+        "send-keys failure must not be tagged PreWriteFailure: {err:?}"
+    );
+
+    // A capture-pane failure before the second chunk is after chunk 0 was already written.
+    let long = "a".repeat(DEFAULT_SEND_CHUNK_BYTES + 10);
+    let (client, _runner) = tmux([
+        success("clean pane"),
+        success(""),
+        failure("second chunk capture-pane error"),
+    ]);
+    let client = client.with_blocking_dialog_markers(markers());
+    let err = client
+        .send_keys_with_submit_settle("boss-1", &long, std::time::Duration::ZERO)
+        .await
+        .expect_err("second-chunk capture-pane failure should error");
+    assert!(
+        !err.is::<PreWriteFailure>(),
+        "failure after the first chunk must not be tagged PreWriteFailure: {err:?}"
+    );
+}
+
 /// A pane in a mode has its keys consumed by tmux, so the mode is left
 /// before anything is sent; a pane outside one costs a single read.
 #[tokio::test]

@@ -745,7 +745,7 @@ pub(super) struct InFlightProbe {
     /// A turn boundary arrived while the claim still awaited evidence, so the
     /// reply reader refused it; confirmation must finish that boundary's work.
     #[builder(default)]
-    stop_seen_while_awaiting: bool,
+    pub(super) stop_seen_while_awaiting: bool,
     /// Text whose submission must be proved before releasing verification.
     pub(super) awaiting_turn_text: Option<String>,
     /// A Stop decision is waiting for this write to settle.

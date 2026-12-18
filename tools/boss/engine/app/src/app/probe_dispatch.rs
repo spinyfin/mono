@@ -98,13 +98,15 @@ pub(super) async fn write_claimed_probe(
             ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Dropped)
         }
         Err(err) => {
-            if server_state.wait_resume_write_uncertain(&probe_id) {
-                server_state.set_probe_lifecycle_detail(
+            let confirmed_pre_write = matches!(
+                &err,
+                PaneSendFailure::Tmux(error) if error.is::<boss_tmux::PreWriteFailure>()
+            );
+            if !confirmed_pre_write && server_state.wait_resume_write_uncertain(&probe_id) {
+                server_state.settle_uncertain_wait_resume_probe(
+                    run_id,
                     &probe_id,
-                    ProbeDeliveryState::Unconfirmed,
-                    Some(format!(
-                        "wait resume write may have reached the pane; not redelivered: {err:?}"
-                    )),
+                    format!("wait resume write may have reached the pane; not redelivered: {err:?}"),
                 );
                 return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed);
             }

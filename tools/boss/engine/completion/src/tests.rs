@@ -497,18 +497,29 @@ struct RecordingProbeFlags {
     without_turn_boundary_asks: std::sync::atomic::AtomicUsize,
 }
 
-#[derive(Default)]
+#[derive(Default, bon::Builder)]
 pub struct RecordingProbeQueuer {
+    #[builder(default)]
     pub calls: std::sync::Mutex<Vec<(String, String)>>,
+    #[builder(default)]
     pub clear_calls: std::sync::Mutex<Vec<String>>,
+    #[builder(default)]
     pub deliver_calls: std::sync::Mutex<Vec<String>>,
+    #[builder(default)]
+    pub recheck_expired_wait_calls: std::sync::Mutex<Vec<String>>,
     /// What [`ProbeQueuer::nudge_delivery`] answers. `None` is the trait
     /// default (`Settled`): every nudge arrived.
+    #[builder(default)]
     pub delivery: std::sync::Mutex<Option<NudgeDelivery>>,
+    #[builder(default)]
     flags: RecordingProbeFlags,
 }
 
 impl ProbeQueuer for RecordingProbeQueuer {
+    fn recheck_expired_wait(&self, run_id: &str) {
+        self.recheck_expired_wait_calls.lock().unwrap().push(run_id.to_owned());
+    }
+
     fn queue_probe_at_turn_boundary(&self, run_id: &str, text: &str) -> bool {
         if self
             .flags

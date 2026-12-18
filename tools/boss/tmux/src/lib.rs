@@ -34,6 +34,33 @@ use tokio::time::sleep;
 
 use crate::types::validate_value;
 
+/// Error wrapper indicating a tmux text-delivery call failed strictly before
+/// any bytes or keys were written to the target pane (for example during input
+/// validation, `load-buffer`, or a pre-write blocking-dialog `capture-pane`).
+/// Callers may treat the pane as untouched and safely retry.
+#[derive(Debug)]
+pub struct PreWriteFailure(pub anyhow::Error);
+
+impl std::fmt::Display for PreWriteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for PreWriteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn tag_pre_write_failure(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<BlockingDialogOnScreen>() || error.is::<PreWriteFailure>() {
+        error
+    } else {
+        anyhow::Error::new(PreWriteFailure(error))
+    }
+}
+
 /// Environment variable carrying the durable spawn token that identifies
 /// which execution a session belongs to. The sole thing
 /// [`Tmux::kill_session_verified`] trusts to decide whether a session is
@@ -692,18 +719,22 @@ impl Tmux {
         text: &str,
         submit_settle: std::time::Duration,
     ) -> Result<()> {
-        validate_value("session name", session)?;
+        validate_value("session name", session).map_err(tag_pre_write_failure)?;
         if text.contains('\0') {
-            bail!("tmux key input cannot contain NUL");
+            return Err(tag_pre_write_failure(anyhow::anyhow!(
+                "tmux key input cannot contain NUL"
+            )));
         }
         let text = text.trim_end_matches(['\r', '\n']);
-        if text.contains(['\r', '\n']) {
-            self.check_blocking_dialog(session).await?;
+        let wrote_any = if text.contains(['\r', '\n']) {
+            self.check_blocking_dialog(session)
+                .await
+                .map_err(tag_pre_write_failure)?;
             let buffer_name = format!(
                 "boss-deliver-{session}-{}",
                 PASTE_BUFFER_SEQ.fetch_add(1, Ordering::Relaxed)
             );
-            validate_value("buffer name", &buffer_name)?;
+            validate_value("buffer name", &buffer_name).map_err(tag_pre_write_failure)?;
             let mut args = self.server_args();
             args.extend([
                 "load-buffer".into(),
@@ -711,7 +742,9 @@ impl Tmux {
                 buffer_name.clone().into(),
                 "-".into(),
             ]);
-            self.invoke_with_stdin(args, text.as_bytes()).await?;
+            self.invoke_with_stdin(args, text.as_bytes())
+                .await
+                .map_err(tag_pre_write_failure)?;
             let mut args = self.server_args();
             args.extend([
                 "paste-buffer".into(),
@@ -726,16 +759,17 @@ impl Tmux {
                 let mut cleanup = self.server_args();
                 cleanup.extend(["delete-buffer".into(), "-b".into(), buffer_name.into()]);
                 let _ = self.invoke(cleanup).await;
-                return Err(error);
+                return Err(tag_pre_write_failure(error));
             }
             self.invoke(args).await?;
+            true
         } else {
-            self.send_literal_chunks(session, text).await?;
-        }
+            self.send_literal_chunks(session, text).await?
+        };
         if !submit_settle.is_zero() {
             sleep(submit_settle).await;
         }
-        self.send_key_excluding(session, SUBMIT_KEY, text).await
+        self.send_key_excluding(session, SUBMIT_KEY, text, !wrote_any).await
     }
 
     /// Takes `session`'s pane out of any tmux mode, so the keys sent next
@@ -762,7 +796,8 @@ impl Tmux {
         Ok(true)
     }
 
-    async fn send_literal_chunks(&self, session: &str, text: &str) -> Result<()> {
+    async fn send_literal_chunks(&self, session: &str, text: &str) -> Result<bool> {
+        let mut wrote_any = false;
         for chunk in utf8_chunks(text, DEFAULT_SEND_CHUNK_BYTES) {
             let chunk = if chunk == ";" { "\\;" } else { chunk };
             let mut args = self.server_args();
@@ -774,11 +809,15 @@ impl Tmux {
                 "--".into(),
                 chunk.into(),
             ]);
-            self.check_blocking_dialog(session).await?;
+            let check = self.check_blocking_dialog(session).await;
+            if let Err(error) = check {
+                return Err(if wrote_any { error } else { tag_pre_write_failure(error) });
+            }
             self.invoke(args).await?;
+            wrote_any = true;
             sleep(DEFAULT_SEND_CHUNK_DELAY).await;
         }
-        Ok(())
+        Ok(wrote_any)
     }
 
     /// Sends one named tmux key without submitting text. This is for control
@@ -786,15 +825,18 @@ impl Tmux {
     /// [`Self::send_keys`], which deliberately follows the literal text with
     /// a separate Return keypress.
     pub async fn send_key(&self, session: &str, key: &str) -> Result<()> {
-        self.send_key_excluding(session, key, "").await
+        self.send_key_excluding(session, key, "", true).await
     }
 
-    async fn send_key_excluding(&self, session: &str, key: &str, payload: &str) -> Result<()> {
-        validate_value("session name", session)?;
-        validate_value("tmux key", key)?;
+    async fn send_key_excluding(&self, session: &str, key: &str, payload: &str, pre_write: bool) -> Result<()> {
+        let map_pre_write = |err| if pre_write { tag_pre_write_failure(err) } else { err };
+        validate_value("session name", session).map_err(map_pre_write)?;
+        validate_value("tmux key", key).map_err(map_pre_write)?;
         let mut args = self.server_args();
         args.extend(["send-keys".into(), "-t".into(), session.into(), key.into()]);
-        self.check_blocking_dialog_excluding(session, payload).await?;
+        self.check_blocking_dialog_excluding(session, payload)
+            .await
+            .map_err(map_pre_write)?;
         self.invoke(args).await.map(|_| ())
     }
 

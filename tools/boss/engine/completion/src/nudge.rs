@@ -63,9 +63,6 @@ impl WorkerCompletionHandler {
         bound_pr_url: Option<&str>,
         proceed_outcome: StopOutcome,
     ) -> StopOutcome {
-        if let Some(outcome) = self.hold_for_expired_wait(&execution.id) {
-            return outcome;
-        }
         let proposal_observation = fingerprint == PROPOSAL_OBSERVATION_FINGERPRINT;
         // Retain concrete recovery before any explicit hold can return. The
         // recurring sweep retries it after the hold clears, even without a Stop.
@@ -125,6 +122,9 @@ impl WorkerCompletionHandler {
                 )
                 .await;
             return StopOutcome::EscalationPending { reason };
+        }
+        if let Some(outcome) = self.hold_for_expired_wait(&execution.id) {
+            return outcome;
         }
         // Worker-declared wait (`boss propose wait`): a structured, bounded
         // "I am deliberately waiting" signal. Holds the produce-a-PR nudge

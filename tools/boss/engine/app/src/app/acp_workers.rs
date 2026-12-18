@@ -719,7 +719,7 @@ impl super::ServerState {
             return ProbeDispatchOutcome::NotADeliveryBoundary;
         }
         self.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Injected);
-        self.mark_probe_written(&probe_id);
+        self.mark_probe_written_in_memory(&probe_id);
         let dispatch_result = match controller
             .enqueue_prompt(probe.text.clone(), boss_engine_acp_worker::PromptPriority::Normal)
             .await
@@ -751,6 +751,11 @@ impl super::ServerState {
         };
         match dispatch_result {
             Ok(acp_prompt_id) => {
+                self.record_wait_resume_probe(
+                    &probe_id,
+                    "written",
+                    "ACP prompt dispatched; awaiting observed turn resumption",
+                );
                 self.set_probe_submission(&probe_id, true, Some(ProbeResumeEvidence::Confirmed));
                 self.set_probe_lifecycle(&probe_id, ProbeDeliveryState::Consumed);
                 tracing::info!(
@@ -763,7 +768,7 @@ impl super::ServerState {
             }
             Err(error) => {
                 if self.wait_resume_write_uncertain(&probe_id) {
-                    self.set_probe_lifecycle_detail(&probe_id, ProbeDeliveryState::Unconfirmed, Some(error));
+                    self.settle_uncertain_wait_resume_probe(run_id, &probe_id, error);
                     return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed);
                 }
                 tracing::warn!(run_id, probe_id = %probe_id, %error, "ACP probe delivery failed; requeueing");
@@ -2213,5 +2218,351 @@ mod tests {
             vec!["opencode buffered brief", ACP_MAX_TOKENS_CONTINUATION_PROMPT],
             "response buffered during takeover must preserve usage truncation evidence and continue"
         );
+    }
+
+    #[tokio::test]
+    async fn acp_wait_resume_records_written_only_after_confirmed_dispatch_and_preserves_writing_on_failure() {
+        use crate::app::tests::{register_idle_worker_with_driver, test_server_state_with_fakes};
+        use boss_engine_completion::wait_registry::DeclareWaitInput;
+        use boss_protocol::{StopReason, WorkerEvent};
+
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+
+        // 1. Confirmed ACP dispatch records `written` with transport-accurate detail.
+        let host_ok = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn"), ScriptedTurn::held("end_turn")]).await;
+        let (server_ok, _dir_ok) = test_server_state_with_fakes();
+        let run_ok = register_idle_worker_with_driver(&server_ok, 18, Some("opencode"));
+        server_ok
+            .work_db
+            .start_execution_run(&run_ok, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        // Hold completion with an unexpired wait while Turn 1 finishes so Turn 1's
+        // Stop does not enqueue an unrelated completion nudge.
+        server_ok
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_ok)
+                    .reason("setup hold")
+                    .duration_secs(600)
+                    .now_epoch_secs(now)
+                    .proposal_id("acp-ok-hold")
+                    .build(),
+            )
+            .unwrap();
+        server_ok
+            .start_acp_worker_session(&run_ok, host_ok.launch(false), "initial brief".to_owned())
+            .await
+            .expect("ACP start");
+        host_ok.wait_for_prompt_count(1).await;
+        host_ok.release_held_turn();
+        let controller_ok = server_ok.acp_workers.controller(&run_ok).expect("controller");
+        wait_until_idle(&controller_ok).await;
+        server_ok.live_worker_states.apply_event(
+            18,
+            &WorkerEvent::Stop {
+                session_id: TEST_SESSION_ID.into(),
+                stop_hook_active: false,
+                stop_reason: StopReason::Completed,
+            },
+        );
+        let wait_ok = server_ok
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_ok)
+                    .reason("CI running")
+                    .duration_secs(60)
+                    .now_epoch_secs(now - 120)
+                    .proposal_id("acp-ok")
+                    .build(),
+            )
+            .unwrap()
+            .wait_id
+            .unwrap();
+        assert_eq!(
+            server_ok.completion_handler.wait_resume_suppression(&run_ok).unwrap(),
+            None,
+            "suppression"
+        );
+        assert!(
+            server_ok.live_worker_states.wait_resume_token(&run_ok).is_some(),
+            "wait_resume_token"
+        );
+        assert!(!server_ok.has_pending_probe(&run_ok), "pending_probe");
+        assert!(!server_ok.has_in_flight_probe(&run_ok), "in_flight_probe");
+        let outcome = server_ok.resume_expired_wait(&run_ok, now).await;
+        assert_eq!(
+            outcome,
+            Some(ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Consumed))
+        );
+        let record_ok = server_ok
+            .work_db
+            .wait_resume_record(&wait_ok)
+            .unwrap()
+            .expect("wait resume record");
+        assert_eq!(record_ok.state, "written");
+        assert!(
+            record_ok.detail.contains("ACP prompt dispatched"),
+            "expected ACP-accurate detail, got: {}",
+            record_ok.detail
+        );
+        host_ok.release_held_turn();
+
+        // 2. Enqueue failure keeps durable state at `writing` (not `written`),
+        // marks lifecycle Unconfirmed, and releases the in-flight claim.
+        let host_err = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server_err, _dir_err) = test_server_state_with_fakes();
+        let run_err = register_idle_worker_with_driver(&server_err, 19, Some("opencode"));
+        server_err
+            .work_db
+            .start_execution_run(&run_err, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        server_err
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_err)
+                    .reason("setup hold")
+                    .duration_secs(600)
+                    .now_epoch_secs(now)
+                    .proposal_id("acp-err-hold")
+                    .build(),
+            )
+            .unwrap();
+        server_err
+            .start_acp_worker_session(&run_err, host_err.launch(false), "initial brief".to_owned())
+            .await
+            .expect("ACP start");
+        host_err.wait_for_prompt_count(1).await;
+        host_err.release_held_turn();
+        let controller_err = server_err.acp_workers.controller(&run_err).expect("controller");
+        wait_until_idle(&controller_err).await;
+        // Close the controller directly while keeping it registered so enqueue_prompt fails
+        // inside `deliver_queued_probe_via_acp` rather than falling back to tmux.
+        let _ = controller_err.close().await;
+        if !server_err.acp_workers.contains(&run_err) {
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+            assert!(server_err.acp_workers.insert(
+                &run_err,
+                host_err.launch(false),
+                controller_err.clone(),
+                StopDelivery::AcpClose,
+                0,
+                0,
+                std::collections::HashSet::new(),
+                shutdown_tx,
+            ));
+        }
+        server_err.live_worker_states.apply_event(
+            19,
+            &WorkerEvent::Stop {
+                session_id: TEST_SESSION_ID.into(),
+                stop_hook_active: false,
+                stop_reason: StopReason::Completed,
+            },
+        );
+        let wait_err = server_err
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_err)
+                    .reason("CI running")
+                    .duration_secs(60)
+                    .now_epoch_secs(now - 120)
+                    .proposal_id("acp-enqueue-err")
+                    .build(),
+            )
+            .unwrap()
+            .wait_id
+            .unwrap();
+        let outcome = server_err.resume_expired_wait(&run_err, now).await;
+        assert_eq!(
+            outcome,
+            Some(ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed))
+        );
+        let record_err = server_err
+            .work_db
+            .wait_resume_record(&wait_err)
+            .unwrap()
+            .expect("wait resume record");
+        assert_eq!(
+            record_err.state, "writing",
+            "enqueue failure must not persist false `written` evidence"
+        );
+        assert!(
+            !server_err.has_in_flight_probe(&run_err),
+            "uncertain ACP failure must release the in-flight delivery claim"
+        );
+
+        // 3. Dispatch failure (session drops while queued) also preserves `writing`
+        // and releases the in-flight claim without persisting `written`.
+        let host_disp = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn")]).await;
+        let (server_disp, _dir_disp) = test_server_state_with_fakes();
+        let run_disp = register_idle_worker_with_driver(&server_disp, 20, Some("opencode"));
+        server_disp
+            .work_db
+            .start_execution_run(&run_disp, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        server_disp
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_disp)
+                    .reason("setup hold")
+                    .duration_secs(600)
+                    .now_epoch_secs(now)
+                    .proposal_id("acp-disp-hold")
+                    .build(),
+            )
+            .unwrap();
+        server_disp
+            .start_acp_worker_session(&run_disp, host_disp.launch(false), "initial brief".to_owned())
+            .await
+            .expect("ACP start");
+        host_disp.wait_for_prompt_count(1).await;
+        host_disp.release_held_turn();
+        let controller_disp = server_disp.acp_workers.controller(&run_disp).expect("controller");
+        wait_until_idle(&controller_disp).await;
+        let launch_disp = host_disp.launch(false);
+        drop(host_disp);
+        if !server_disp.acp_workers.contains(&run_disp) {
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+            assert!(server_disp.acp_workers.insert(
+                &run_disp,
+                launch_disp,
+                controller_disp.clone(),
+                StopDelivery::AcpClose,
+                0,
+                0,
+                std::collections::HashSet::new(),
+                shutdown_tx,
+            ));
+        }
+        server_disp.live_worker_states.apply_event(
+            20,
+            &WorkerEvent::Stop {
+                session_id: TEST_SESSION_ID.into(),
+                stop_hook_active: false,
+                stop_reason: StopReason::Completed,
+            },
+        );
+        let wait_disp = server_disp
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_disp)
+                    .reason("CI running")
+                    .duration_secs(60)
+                    .now_epoch_secs(now - 120)
+                    .proposal_id("acp-dispatch-err")
+                    .build(),
+            )
+            .unwrap()
+            .wait_id
+            .unwrap();
+        let outcome = server_disp.resume_expired_wait(&run_disp, now).await;
+        assert_eq!(
+            outcome,
+            Some(ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed))
+        );
+        let record_disp = server_disp
+            .work_db
+            .wait_resume_record(&wait_disp)
+            .unwrap()
+            .expect("wait resume record");
+        assert_eq!(
+            record_disp.state, "writing",
+            "dispatch failure must not persist false `written` evidence"
+        );
+        assert!(!server_disp.has_in_flight_probe(&run_disp));
+    }
+
+    #[tokio::test]
+    async fn acp_wait_resume_dispatched_on_stop_fanout_survives_triggering_stop_without_spurious_reply() {
+        use crate::app::tests::{register_idle_worker_with_driver, test_server_state_with_fakes};
+        use crate::app::worker_events;
+        use boss_engine_completion::wait_registry::DeclareWaitInput;
+        use boss_engine_runtime::events_socket::IncomingHookEvent;
+        use boss_protocol::{StopReason, WorkerEvent};
+
+        let host = FakeAcpHost::start(vec![ScriptedTurn::held("end_turn"), ScriptedTurn::held("end_turn")]).await;
+        let (server, _dir) = test_server_state_with_fakes();
+        let run_id = register_idle_worker_with_driver(&server, 21, Some("opencode"));
+        server
+            .work_db
+            .start_execution_run(&run_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
+            .unwrap();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        server
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_id)
+                    .reason("setup hold")
+                    .duration_secs(600)
+                    .now_epoch_secs(now)
+                    .proposal_id("acp-fanout-hold")
+                    .build(),
+            )
+            .unwrap();
+        server
+            .start_acp_worker_session(&run_id, host.launch(false), "initial brief".to_owned())
+            .await
+            .expect("ACP start");
+        host.wait_for_prompt_count(1).await;
+        host.release_held_turn();
+        let controller = server.acp_workers.controller(&run_id).expect("controller");
+        wait_until_idle(&controller).await;
+
+        server.live_worker_states.apply_event(
+            21,
+            &WorkerEvent::UserPromptSubmit {
+                session_id: TEST_SESSION_ID.into(),
+                prompt: "work".into(),
+            },
+        );
+        let wait_id = server
+            .wait_registry
+            .declare_with(
+                DeclareWaitInput::builder()
+                    .execution_id(&run_id)
+                    .reason("CI running")
+                    .duration_secs(60)
+                    .now_epoch_secs(now - 120)
+                    .proposal_id("acp-stop-fanout")
+                    .build(),
+            )
+            .unwrap()
+            .wait_id
+            .unwrap();
+
+        let stop_event = IncomingHookEvent::for_test(
+            WorkerEvent::Stop {
+                session_id: TEST_SESSION_ID.into(),
+                stop_hook_active: false,
+                stop_reason: StopReason::Completed,
+            },
+            Some(run_id.clone()),
+            None,
+        );
+        worker_events::dispatch_worker_event_fanout(&server, &stop_event).await;
+
+        let record = server
+            .work_db
+            .wait_resume_record(&wait_id)
+            .unwrap()
+            .expect("wait resume record");
+        assert_eq!(record.state, "written");
+        let probe_id = record.probe_id.expect("probe id");
+        assert!(
+            server.has_in_flight_probe(&run_id),
+            "triggering Stop must not immediately remove the newly dispatched ACP WaitResume claim as a reply"
+        );
+        assert_eq!(
+            server.probe_lifecycle_state(&probe_id),
+            Some(ProbeDeliveryState::Consumed)
+        );
+        host.release_held_turn();
     }
 }

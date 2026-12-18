@@ -32,8 +32,7 @@ impl WorkerCompletionHandler {
         &self,
         execution_id: &str,
     ) -> anyhow::Result<Option<boss_work_db::DurableWaitRow>> {
-        if !self.feature_flags.is_enabled("declared_wait_resume")
-            || self.work_db.execution_run_done_outcome(execution_id)?.is_some()
+        if self.wait_resume_suppression(execution_id)?.is_some()
             || self
                 .live_worker_states
                 .as_ref()
