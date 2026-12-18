@@ -613,7 +613,12 @@ fn run_pool_gc_background(
     // so a slow child is never doubled by the next lease, and the child
     // itself takes the repo's store-gc lock.
     if let (Ok(now), Ok(repos)) = (current_epoch_s(), store.list_repos()) {
-        for record in repos.iter().filter(|r| r.source.is_some()) {
+        // A repo whose source store is missing has nothing to maintain; it is
+        // reported as "repo source missing", not as a failed upkeep run.
+        for record in repos
+            .iter()
+            .filter(|r| r.source.is_some() && !crate::app::repo_source::source_store_missing(r))
+        {
             if store_gc_due(&store, &record.repo, now) {
                 spawn_detached_store_gc(runner, &store, database_path.as_deref(), &record.repo, now);
             }

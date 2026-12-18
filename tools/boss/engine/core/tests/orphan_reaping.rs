@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
 use boss_engine::app::serve;
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const ORPHAN_TIMEOUT: Duration = Duration::from_secs(8);
@@ -49,7 +49,7 @@ async fn serve_exits_when_watched_parent_dies() -> Result<()> {
         .cwd(temp.path().to_path_buf())
         .db_path(db_path)
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
 
     let sock = socket_path.clone();
     let join = tokio::spawn(async move { serve(cfg, sock, None, None, None, Some(parent_pid)).await });
@@ -94,7 +94,7 @@ async fn serve_without_parent_watch_is_unaffected_by_subprocess_death() -> Resul
         .cwd(temp.path().to_path_buf())
         .db_path(db_path)
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
 
     let sock = socket_path.clone();
     let join = tokio::spawn(async move {

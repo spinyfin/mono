@@ -31,6 +31,7 @@ mod registration;
 mod release_bookmark_gc;
 mod repo;
 mod repo_reclone;
+mod repo_source;
 mod reset;
 mod resolution_build_gate;
 mod rewrite_scratch;

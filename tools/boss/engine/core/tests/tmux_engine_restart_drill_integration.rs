@@ -34,7 +34,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use boss_client::{BossClient, wait_for_socket};
 use boss_engine::app::{SendToAppError, ServeOverrides, process_is_alive, serve_with_overrides};
-use boss_engine::config::{RuntimeConfig, WorkConfig, tmux_socket_path_beside_db};
+use boss_engine::config::{WorkConfig, tmux_socket_path_beside_db};
 use boss_engine::driver::ClaudeDriver;
 use boss_engine::engine_control::ControlTokenFile;
 use boss_engine::spawn_flow::{StartWorkerInput, TmuxSpawnStore, TmuxWorkerHost, WorkerSpawner, start_worker};
@@ -310,7 +310,7 @@ async fn engine_restart_preserves_and_reattaches_a_live_tmux_worker() -> Result<
     // --- Engine #1: real boot, real adoption of the pre-existing worker ---
     let socket_path = temp.path().join("engine.sock");
     let control_token_path = temp.path().join("engine.control-token");
-    let cfg1 = Arc::new(RuntimeConfig::from_parts(
+    let cfg1 = Arc::new(boss_engine_test_isolation::runtime_config(
         WorkConfig::builder()
             .cwd(temp.path().to_path_buf())
             .db_path(db_path.clone())
@@ -411,7 +411,7 @@ async fn engine_restart_preserves_and_reattaches_a_live_tmux_worker() -> Result<
 
     // --- Engine #2: the actual restart, against the same durable state
     // and the same still-running tmux session. ---
-    let cfg2 = Arc::new(RuntimeConfig::from_parts(
+    let cfg2 = Arc::new(boss_engine_test_isolation::runtime_config(
         WorkConfig::builder()
             .cwd(temp.path().to_path_buf())
             .db_path(db_path.clone())

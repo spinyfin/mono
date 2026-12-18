@@ -123,7 +123,7 @@ impl TestEngine {
             // frontend socket rather than the production default.
             .tmux_socket_path(root.join("tmux.sock"))
             .build();
-        Arc::new(RuntimeConfig::from_parts(work_config, None))
+        Arc::new(boss_engine_test_isolation::runtime_config(work_config, None))
     }
 
     /// Restart the server over the same on-disk DB, with the default merge

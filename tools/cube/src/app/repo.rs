@@ -165,6 +165,19 @@ pub(super) fn run_repo_with_process_table(
             let record = store
                 .get_repo(&repo)?
                 .ok_or_else(|| CubeError::RepoNotFound(repo.clone()))?;
+            // A missing store is not an upkeep failure: nothing is recorded
+            // against the failure streak, and the error names the remedy.
+            if let Some(missing) = crate::app::repo_source::missing_source(&record) {
+                audit!(
+                    database_path,
+                    "repo.store_gc",
+                    repo = record.repo,
+                    source = record.source,
+                    dry_run = dry_run,
+                    outcome = "source_missing",
+                );
+                return Err(CubeError::InvalidArgument(missing.error_message()));
+            }
             let keep = keep_hours
                 .map(|hours| std::time::Duration::from_secs(hours * 60 * 60))
                 .unwrap_or(crate::app::store_gc::DEFAULT_KEEP);
@@ -234,6 +247,30 @@ pub(super) fn run_repo_with_process_table(
                 ))
             })?;
 
+            // A pool with no store cannot be leased from, so a lease past its
+            // expiry is stale: sweep it the way a lease of the repo would
+            // have, and let removal proceed without --force. Unexpired leases
+            // still count as live and still need --force.
+            let source_missing = crate::app::repo_source::source_store_missing(&record);
+            let expired_leases = if source_missing {
+                store.expire_stale_leases(&repo, crate::app::util::current_epoch_s()?)?
+            } else {
+                Vec::new()
+            };
+            for lease in &expired_leases {
+                audit!(
+                    database_path,
+                    "lease.expired",
+                    repo = repo,
+                    workspace_id = lease.workspace_id,
+                    lease_id = lease.lease_id,
+                    holder = lease.holder,
+                    task = lease.task,
+                    lease_expires_at_epoch_s = lease.lease_expires_at_epoch_s,
+                    reason = "repo_source_missing",
+                );
+            }
+
             // Collect workspace info before deletion (needed for lease check + purge).
             let workspaces = store.list_workspaces(&repo)?;
             let leased: Vec<&WorkspaceRecord> = workspaces
@@ -282,6 +319,7 @@ pub(super) fn run_repo_with_process_table(
                 workspace_count = workspace_count,
                 forced = force,
                 purged_workspaces = purge_workspaces,
+                source_missing = source_missing,
             );
 
             let message = if !removed {
@@ -307,6 +345,8 @@ pub(super) fn run_repo_with_process_table(
                     "removed": removed,
                     "forced": force,
                     "purged_workspaces": purge_workspaces,
+                    "source_missing": source_missing,
+                    "expired_leases": expired_leases.iter().map(|lease| &lease.lease_id).collect::<Vec<_>>(),
                     "purged_dirs": purged_dirs,
                     "refused_dirs": refused_dirs,
                 }),

@@ -161,6 +161,7 @@ rust_test(
     deps = [
         "//tools/boss/client",
         "//tools/boss/engine/core:engine_lib",
+        "//tools/boss/engine/core:test_cube_isolation",
         "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(

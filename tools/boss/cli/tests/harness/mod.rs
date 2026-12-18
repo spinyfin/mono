@@ -21,7 +21,7 @@ use anyhow::{Result, anyhow};
 use boss_client::BossClient;
 use boss_client::wait_for_socket;
 use boss_engine::app::{ServeOverrides, serve_with_overrides};
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 use boss_engine::work::WorkDb;
 use boss_engine::worker_registry::WorkerRegistry;
 use boss_protocol::{
@@ -48,7 +48,7 @@ impl TestEngine {
             .cwd(temp.path().to_path_buf())
             .db_path(db_path.clone())
             .build();
-        let cfg = Arc::new(RuntimeConfig::from_parts(work_config, None));
+        let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work_config, None));
         // Cloneable (Arc inner): this handle and the engine's ServerState
         // share the pid → run map, so tests can register the test process
         // as a worker shell the way pane spawn does.

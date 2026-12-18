@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use boss_client::{BossClient, wait_for_socket};
 use boss_engine::app::serve;
-use boss_engine::config::{RuntimeConfig, WorkConfig};
+use boss_engine::config::WorkConfig;
 use boss_engine::work::{
     EngineAvailabilityKind, EngineHostSession, EngineHostSessionExitKind, HostClockSampleTrigger,
     HostTimingWindowQuery, WorkDb,
@@ -114,7 +114,7 @@ async fn isolated_engine_crash_restart_records_uncertain_availability() -> Resul
         .db_path(db_path.clone())
         .tmux_socket_path(temp.path().join("tmux.sock"))
         .build();
-    let cfg = Arc::new(RuntimeConfig::from_parts(work, None));
+    let cfg = Arc::new(boss_engine_test_isolation::runtime_config(work, None));
     let first_join = tokio::spawn({
         let cfg = Arc::clone(&cfg);
         let socket = first_socket.clone();

@@ -2007,15 +2007,27 @@ pub(super) fn run_workspace_with_process_table(
             let cleanup_marks = cleanup_marks_by_workspace(&store, repo.as_deref())?;
             let retention = retention_summary(&retention_source, &cleanup_marks, now, ttl_secs);
 
-            let in_scope: Vec<String> = match repo.as_deref() {
-                Some(repo) => vec![repo.to_owned()],
-                None => store.list_repos()?.into_iter().map(|r| r.repo).collect(),
-            };
+            let in_scope_records: Vec<_> = store
+                .list_repos()?
+                .into_iter()
+                .filter(|r| repo.as_deref().is_none_or(|repo| r.repo == repo))
+                .collect();
+            // A repo with no store is reported once as missing; its upkeep
+            // streak is not reported as a failure on top of that.
+            let source_missing = crate::app::repo_source::missing_sources(&in_scope_records);
+            let in_scope: Vec<String> = in_scope_records
+                .into_iter()
+                .map(|r| r.repo)
+                .filter(|r| !source_missing.iter().any(|missing| &missing.repo == r))
+                .collect();
             let store_gc = crate::app::store_gc::store_gc_attention(&store, &in_scope);
 
             let mut message = format_workspace_list(&records, &cleanup_marks, now);
             if let Some(block) = format_retention_summary(&retention) {
                 message.push_str(&block);
+            }
+            for missing in &source_missing {
+                message.push_str(&format!("\n{}", missing.summary()));
             }
             for attention in &store_gc {
                 message.push_str(&format!("\n{}", attention.summary()));
@@ -2027,6 +2039,7 @@ pub(super) fn run_workspace_with_process_table(
                     "reconciled": reconciled,
                     "retention": retention,
                     "store_gc_attention": store_gc,
+                    "repo_source_missing": source_missing,
                 }),
             )
         }

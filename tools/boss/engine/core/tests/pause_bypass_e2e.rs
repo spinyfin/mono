@@ -11,7 +11,8 @@
 //! cube/runner — this file only exercises the RPC shape and refusals that
 //! never touch cube (dependency gating, the pause snapshot), which are
 //! deterministic even against the real spawn path this harness leaves
-//! unstubbed.
+//! unstubbed. That spawn path runs cube against cube state under the
+//! engine's temp root (`boss_engine_test_isolation::runtime_config`), never the caller's registry.
 
 use anyhow::{Result, anyhow};
 use boss_client::BossClient;
