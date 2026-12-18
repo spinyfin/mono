@@ -15,7 +15,11 @@ fn independent_fetch_caller() {
         config: string("config").into(),
         trace: Some(string("trace").into()),
     };
-    let mut fetch = RealCommandRunner::invocation(Path::new(string("workspace")), string("binary"), &["git", "fetch"]);
+    let args: Vec<&str> = plan["args"]
+        .as_array()
+        .map(|items| items.iter().map(|v| v.as_str().unwrap()).collect())
+        .unwrap_or_else(|| vec!["git", "fetch"]);
+    let mut fetch = RealCommandRunner::invocation(Path::new(string("workspace")), string("binary"), &args);
     // Configuration is inherited, just as it is in independent Cube processes.
     fetch.env.clear();
     let enabled = || {
@@ -67,6 +71,39 @@ pub(super) fn spawn_fetch(
     )
     .unwrap();
     spawn_plan(&plan, &store.config, None)
+}
+
+pub(super) fn spawn_fetch_with_args(
+    store: &Store,
+    index: usize,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Child {
+    let plan = store.marker(&format!("plan-{index}.json"));
+    std::fs::write(
+        &plan,
+        serde_json::to_vec(&serde_json::json!({
+            "workspace": store.workspaces[index], "binary": store.binary, "config": store.config,
+            "trace": store.trace_dir().join(format!("caller-{index}")), "enabled": true,
+            "head": store.marker(&format!("head-{index}")),
+            "args": args,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "app::tests::fetch_coalesce_tests::process_tests::independent_fetch_caller",
+            "--nocapture",
+        ])
+        .env("CUBE_FETCH_TEST_PLAN", &plan)
+        .env("JJ_CONFIG", &store.config);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.process_group(0).spawn().unwrap()
 }
 
 fn spawn_plan(plan: &Path, config: &Path, flags: Option<&Path>) -> std::process::Child {

@@ -215,17 +215,7 @@ fn base_repo_url(runner: &dyn CommandRunner, database_path: Option<&Path>, cwd: 
 
 /// The git directory behind the shared jj store.
 fn store_git_dir(cwd: &Path) -> Result<PathBuf> {
-    let store = crate::lock::shared_repo_dir(cwd)?.join("store");
-    let pointer = store.join("git_target");
-    let target = std::fs::read_to_string(&pointer)
-        .map_err(|error| io_context(error, format!("reading {}", pointer.display())))?;
-    let path = store.join(target.trim());
-    std::fs::canonicalize(&path).map_err(|error| {
-        io_context(
-            error,
-            format!("resolving {} (from {})", path.display(), pointer.display()),
-        )
-    })
+    crate::lock::shared_git_dir(cwd)
 }
 
 /// Wrap an I/O error with context, keeping it an I/O failure of the same kind.

@@ -37,12 +37,22 @@ const COORDINATION_DIR: &str = "cube-fetch-coalesce";
 const WAIT_SLACK: Duration = Duration::from_secs(30);
 
 pub(super) fn coalescing_enabled() -> bool {
-    if let Some(path) = std::env::var_os("CUBE_FETCH_COALESCING_FLAGS") {
+    coalescing_enabled_from(
+        std::env::var(COALESCING_ENV).ok().as_deref(),
+        std::env::var_os("CUBE_FETCH_COALESCING_FLAGS").as_deref(),
+    )
+}
+
+pub(super) fn coalescing_enabled_from(explicit: Option<&str>, flags_path: Option<&std::ffi::OsStr>) -> bool {
+    if let Some(value) = explicit.filter(|value| !value.trim().is_empty()) {
+        return enabled_by(Some(value));
+    }
+    if let Some(path) = flags_path.filter(|path| !path.is_empty()) {
         // The engine atomically replaces this file on every runtime change.
         // An unreadable control file conservatively restores independent fetches.
-        return enabled_from_flags(Path::new(&path));
+        return enabled_from_flags(Path::new(path));
     }
-    enabled_by(std::env::var(COALESCING_ENV).ok().as_deref())
+    true
 }
 
 pub(super) fn enabled_from_flags(path: &Path) -> bool {
@@ -137,7 +147,7 @@ pub(super) fn coalesced_fetch_with(
 
 /// Snapshot effective jj/git configuration as well as the inherited environment.
 /// If either cannot be inspected, fetching independently preserves correctness.
-fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant>) -> Option<String> {
+pub(super) fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant>) -> Option<String> {
     let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
     for (key, value) in &invocation.env {
         env.insert(key.into(), value.into());
@@ -159,14 +169,14 @@ fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant>) -> Optio
     if !config.status.success() {
         return None;
     }
-    let store = crate::lock::shared_repo_dir(&invocation.cwd).ok()?;
+    let git_dir = crate::lock::shared_git_dir(&invocation.cwd).ok()?;
     let git = which::which_in("git", env.get(std::ffi::OsStr::new("PATH")), &invocation.cwd).ok()?;
     let git = std::fs::canonicalize(git).ok()?;
     let git_config = config_output(
         std::process::Command::new(&git)
             .arg("--git-dir")
-            .arg(store.join("store/git"))
-            .args(["config", "--list", "--show-origin"])
+            .arg(&git_dir)
+            .args(["config", "--list"])
             .current_dir(&invocation.cwd)
             .envs(&env),
         deadline,
@@ -174,30 +184,123 @@ fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant>) -> Optio
     if !git_config.status.success() {
         return None;
     }
+    let args = normalize_fetch_args(&invocation.args, &config.stdout);
+    let jj_config = effective_jj_fetch_config(&config.stdout);
     let env: Vec<_> = env
         .into_iter()
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
-            (key.starts_with("JJ_")
-                || key.starts_with("GIT_")
-                || key.starts_with("XDG_")
-                || matches!(key.as_ref(), "HOME" | "PATH")
-                || invocation.env.iter().any(|(name, _)| key == name.as_str()))
-                && !key.starts_with("GIT_TRACE")
+            is_key_env_var(&key, invocation)
         })
         .map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect::<Option<_>>()?;
     let request = serde_json::json!({
         "program": program,
         "git_program": git,
-        "args": invocation.args,
+        "args": args,
         "env": env,
-        "jj_config": config.stdout,
+        "jj_config": jj_config,
         "git_config": git_config.stdout,
     })
     .to_string();
     // Effective configuration may contain credentials; never persist it.
     Some(format!("{:x}", Sha256::digest(request.as_bytes())))
+}
+
+/// Whether an environment variable can affect fetch behavior beyond the
+/// resolved executables and effective jj/git config already captured in the key.
+fn is_key_env_var(key: &str, invocation: &CommandInvocation) -> bool {
+    if key.starts_with("GIT_TRACE")
+        || key.starts_with("XDG_")
+        || matches!(
+            key,
+            "HOME" | "PATH" | "JJ_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+        )
+    {
+        return false;
+    }
+    key.starts_with("JJ_")
+        || key.starts_with("GIT_")
+        || matches!(
+            key,
+            "SSH_AUTH_SOCK"
+                | "SSH_ASKPASS"
+                | "SSH_ASKPASS_REQUIRE"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "NO_PROXY"
+                | "ALL_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "no_proxy"
+                | "all_proxy"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "CURL_CA_BUNDLE"
+                | "NETRC"
+        )
+        || invocation.env.iter().any(|(name, _)| key == name.as_str())
+}
+
+/// Normalize `jj git fetch` without explicit remotes against effective
+/// `git.fetch` remotes so bare `jj git fetch` coalesces with equivalent
+/// `jj git fetch --remote <name>` calls.
+fn normalize_fetch_args(args: &[String], jj_config_stdout: &[u8]) -> Vec<String> {
+    if args.len() == 2
+        && args[0] == "git"
+        && args[1] == "fetch"
+        && let Some(remotes) = effective_jj_fetch_remotes(jj_config_stdout)
+    {
+        let mut normalized = Vec::with_capacity(2 + remotes.len() * 2);
+        normalized.push("git".to_owned());
+        normalized.push("fetch".to_owned());
+        for remote in remotes {
+            normalized.push("--remote".to_owned());
+            normalized.push(remote);
+        }
+        return normalized;
+    }
+    let mut normalized = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(remote) = arg.strip_prefix("--remote=") {
+            normalized.push("--remote".to_owned());
+            normalized.push(remote.to_owned());
+        } else {
+            normalized.push(arg.clone());
+        }
+    }
+    normalized
+}
+
+fn effective_jj_fetch_config(jj_config_stdout: &[u8]) -> serde_json::Value {
+    let Some(text) = std::str::from_utf8(jj_config_stdout).ok() else {
+        return serde_json::json!(jj_config_stdout);
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return serde_json::json!(jj_config_stdout);
+    };
+    let mut relevant = toml::Table::new();
+    for section in ["git", "remotes"] {
+        if let Some(value) = table.get(section) {
+            relevant.insert(section.to_owned(), value.clone());
+        }
+    }
+    serde_json::json!(relevant)
+}
+
+fn effective_jj_fetch_remotes(jj_config_stdout: &[u8]) -> Option<Vec<String>> {
+    let text = std::str::from_utf8(jj_config_stdout).ok()?;
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let fetch = table
+        .get("git")
+        .and_then(toml::Value::as_table)
+        .and_then(|git| git.get("fetch"));
+    match fetch {
+        None => Some(vec!["origin".to_owned()]),
+        Some(toml::Value::String(remote)) => Some(vec![remote.clone()]),
+        Some(toml::Value::Array(items)) => items.iter().map(|item| item.as_str().map(str::to_owned)).collect(),
+        Some(_) => None,
+    }
 }
 
 fn config_output(command: &mut std::process::Command, deadline: Option<Instant>) -> Option<std::process::Output> {

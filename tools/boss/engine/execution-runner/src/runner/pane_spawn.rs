@@ -511,16 +511,11 @@ fn checkleft_gate_env_directive(skip_prepush_checkleft_gate: bool) -> crate::dri
     }
 }
 
-/// The worker's `CUBE_FETCH_COALESCING` directive. Cube coalesces fetches by
-/// default, so an enabled flag unsets any ambient value and a disabled one
-/// sets `0`, which makes every cube command the worker runs fetch on its own.
-fn fetch_coalescing_env_directive(enabled: bool) -> crate::driver::EnvDirective {
-    let key = crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned();
-    if enabled {
-        crate::driver::EnvDirective::Unset(key)
-    } else {
-        crate::driver::EnvDirective::Set(key, "0".to_owned())
-    }
+/// The worker's `CUBE_FETCH_COALESCING` directive. Always unset any ambient
+/// override so the pane tracks the live `CUBE_FETCH_COALESCING_FLAGS` file
+/// across both off->on and on->off runtime toggles.
+fn fetch_coalescing_env_directive() -> crate::driver::EnvDirective {
+    crate::driver::EnvDirective::Unset(crate::feature_flags::CUBE_FETCH_COALESCING_ENV.to_owned())
 }
 
 /// Resolve per-run launch options, PreToolUse checkleft guard wiring, and the
@@ -1602,11 +1597,9 @@ impl ExecutionRunner for PaneSpawnRunner {
         );
         spawn_plan.env.push(checkleft_gate_env);
         // Cube commands the worker runs follow the fetch-coalescing kill
-        // switch, including changes made while this pane is running.
-        spawn_plan.env.push(fetch_coalescing_env_directive(
-            self.feature_flags
-                .is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG),
-        ));
+        // switch via the live flags file, including both off->on and on->off
+        // changes made while this pane is running.
+        spawn_plan.env.push(fetch_coalescing_env_directive());
         spawn_plan.env.push(crate::driver::EnvDirective::Set(
             "CUBE_FETCH_COALESCING_FLAGS".to_owned(),
             self.feature_flags.path().display().to_string(),
