@@ -1,5 +1,5 @@
 //! Durable provider availability, independent of the configured traffic split.
-mod credit_refusals;
+pub(crate) mod credit_refusals;
 pub(crate) mod credits;
 
 use crate::*;
@@ -349,7 +349,7 @@ pub(crate) fn record_exhaustion(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
-            .refusal_on_credits(credit_refusals::execution_had_credits(conn, execution_id, driver)?)
+            .refusal_on_credits(credit_refusals::execution_had_credits(conn, execution_id, driver, now)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(signal.provider_message.clone())
@@ -406,7 +406,7 @@ pub(crate) fn record_hard_driver_refusal_in(
             })
             .reset_reported(reset_reported)
             .maybe_window_label(window_label)
-            .refusal_on_credits(credit_refusals::execution_had_credits(conn, execution_id, driver)?)
+            .refusal_on_credits(credit_refusals::execution_had_credits(conn, execution_id, driver, now)?)
             .refusal_until_epoch_s(refusal_until)
             .refusal_reset_reported(reset.is_some())
             .refusal_message(refusal.reason.clone())
@@ -724,6 +724,7 @@ fn reserve_refusal_probe(conn: &Connection, execution_id: &str, driver: &str) ->
     let Some(entry) = entries.get_mut(driver) else {
         return Ok(false);
     };
+    credits::project_refusal_coverage(conn, driver, entry, now)?;
     let Some(refusal_until) = entry.active_refusal_until() else {
         return Ok(false);
     };

@@ -35,10 +35,45 @@ fn available(conn: &Connection, driver: &str, now: i64) -> Result<bool> {
     }
 }
 
+// A generation advances only for fresh, flag-enabled usable observations. The
+// launch baseline distinguishes new evidence even within the same clock second.
+fn generation(conn: &Connection, driver: &str) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1",
+            [format!("credit_evidence_generation:{driver}")],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub(crate) fn record_usable(conn: &Connection, driver: &str, now: i64) -> Result<()> {
+    if available(conn, driver, now)? {
+        conn.execute(
+            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                format!("credit_evidence_generation:{driver}"),
+                (generation(conn, driver)? + 1).to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Persist launch context separately from replaceable provider observations.
 pub(crate) fn remember_execution(conn: &Connection, execution: &str, driver: &str, now: i64) -> Result<()> {
     if supported(driver) {
         let credits = available(conn, driver, now)?;
+        if !crate::agy_credits::is_agy(driver) || crate::agy_credits::credit_aware(conn)? {
+            conn.execute(
+                "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![
+                    format!("{}_baseline", context_key(execution, driver)),
+                    generation(conn, driver)?.to_string()
+                ],
+            )?;
+        }
         conn.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![context_key(execution, driver), credits.to_string()],
@@ -47,7 +82,7 @@ pub(crate) fn remember_execution(conn: &Connection, execution: &str, driver: &st
     Ok(())
 }
 
-pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str) -> Result<bool> {
+pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str, now: i64) -> Result<bool> {
     if !supported(driver) {
         return Ok(false);
     }
@@ -61,10 +96,24 @@ pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: 
     if context.as_deref() == Some("true") {
         return Ok(true);
     }
-    // Keep Antigravity's previous launch-only policy when recovery is off.
-    // Usage-credit providers must still record evidence for a later re-enable.
-    if context.is_some() && crate::agy_credits::is_agy(driver) && !enabled(conn)? {
-        return Ok(false);
+    if context.as_deref() == Some("false") {
+        if crate::agy_credits::is_agy(driver) && (!enabled(conn)? || !crate::agy_credits::credit_aware(conn)?) {
+            return Ok(false);
+        }
+        let baseline: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1",
+                [format!("{}_baseline", context_key(execution, driver))],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return match baseline {
+            Some(baseline) => Ok(generation(conn, driver)? > baseline),
+            // Contexts persisted before generation tracking still require fresh,
+            // enabled evidence. Antigravity's spawn preference is fixed.
+            None if crate::agy_credits::is_agy(driver) => Ok(false),
+            None => available(conn, driver, now),
+        };
     }
     // Credits may become available during a run. Also conservatively cover
     // workers launched before context tracking, even if the sample has expired.

@@ -11,7 +11,7 @@ pub(crate) fn is_agy(driver: &str) -> bool {
     matches!(driver, "agy" | "agy-3p")
 }
 
-fn credit_aware(conn: &Connection) -> Result<bool> {
+pub(crate) fn credit_aware(conn: &Connection) -> Result<bool> {
     let flag: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |row| row.get(0))
         .optional()?;
@@ -68,6 +68,7 @@ pub(crate) fn record(conn: &Connection, entry: &boss_protocol::DriverQuotaEntry,
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![KEY, serde_json::to_string(&entries)?],
     )?;
+    crate::driver_exhaustion::credit_refusals::record_usable(conn, &entry.driver, now)?;
     let currently_available = available(conn, now)?.get(&entry.driver).copied().unwrap_or(false);
     Ok(previously_available != currently_available)
 }

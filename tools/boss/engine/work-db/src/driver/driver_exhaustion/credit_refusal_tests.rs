@@ -308,3 +308,160 @@ fn usage_credit_refusal_evidence_survives_recovery_disabled_mid_run() {
         assert_held(&db, driver, true);
     }
 }
+
+fn credit_snapshot(driver: &str, now: i64) -> DriverQuotaSnapshot {
+    let mut snapshot = weekly_snapshot(
+        if crate::agy_credits::is_agy(driver) {
+            "claude"
+        } else {
+            driver
+        },
+        now,
+        true,
+    );
+    if crate::agy_credits::is_agy(driver) {
+        snapshot.entries[0].driver = driver.into();
+        let DriverQuotaOutcome::Reading(reading) = &mut snapshot.entries[0].outcome else {
+            unreachable!()
+        };
+        reading.credits = Some(DriverCreditState {
+            enabled: Some(true),
+            remaining_credits: Some(20000),
+            claude: None,
+            codex: None,
+        });
+    }
+    snapshot
+}
+
+fn set_credit_aware(db: &WorkDb, driver: &str, enabled: bool) {
+    match driver {
+        "claude" => db.set_claude_credit_aware(enabled),
+        "codex" => db.set_codex_credit_aware(enabled),
+        _ => db.set_agy_credit_aware(enabled),
+    }
+    .unwrap();
+}
+
+#[test]
+fn expired_or_disabled_prelaunch_credits_do_not_stamp_credit_refusals() {
+    for driver in ["claude", "codex", "agy", "agy-3p"] {
+        for disabled in [false, true] {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            let observed = if disabled { now } else { now - 86400 };
+            if disabled {
+                set_credit_aware(&db, driver, false);
+            }
+            db.record_quota_snapshot(&credit_snapshot(driver, observed), now)
+                .unwrap();
+            // Exercise the exact stored launch context without requiring plan
+            // capacity from the deliberately exhausted subscription fixture.
+            super::super::credit_refusals::remember_execution(&db.connect().unwrap(), "subscription-run", driver, now)
+                .unwrap();
+            db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+                .unwrap();
+            assert_held(&db, driver, true);
+            if disabled {
+                set_credit_aware(&db, driver, true);
+            }
+            db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
+            assert_held(&db, driver, false);
+        }
+    }
+}
+
+#[test]
+fn mid_run_credit_evidence_survives_failed_probe_before_refusal() {
+    for driver in ["claude", "codex"] {
+        for hard in [false, true] {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            db.check_provider_before_launch("subscription-run", driver).unwrap();
+            db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+                .unwrap();
+            let mut failed = weekly_snapshot(driver, now, false);
+            failed.entries[0].outcome = DriverQuotaOutcome::Unavailable {
+                kind: DriverQuotaFailureKind::Timeout,
+                reason: "probe timed out".into(),
+            };
+            db.record_quota_snapshot(&failed, now).unwrap();
+            if hard {
+                super::super::record_hard_driver_refusal_in(
+                    &db.connect().unwrap(),
+                    driver,
+                    "subscription-run",
+                    &HardDriverRefusal {
+                        reason: weekly_refusal(now).provider_message,
+                        reset_epoch_s: Some(now + 86400),
+                    },
+                    now,
+                )
+                .unwrap();
+            } else {
+                db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+                    .unwrap();
+            }
+            db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+                .unwrap();
+            assert_held(&db, driver, true);
+        }
+    }
+}
+
+#[test]
+fn credit_covered_probe_reservations_preserve_expired_raw_refusal() {
+    for driver in ["claude", "codex"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        let mut refusal = weekly_refusal(now);
+        refusal.reset_epoch_s = None;
+        db.record_driver_exhaustion(driver, "subscription-run", &refusal, now - 86400)
+            .unwrap();
+        db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+            .unwrap();
+        let before = serde_json::to_value(db.list_driver_exhaustion().unwrap()).unwrap();
+        let conn = db.connect().unwrap();
+        assert!(!super::super::reserve_probe(&conn, "credit-run", driver).unwrap());
+        assert!(!super::super::reserve_review_probe(&conn, "credit-review", driver).unwrap());
+        drop(conn);
+        db.check_provider_before_launch("credit-run", driver).unwrap();
+        assert_eq!(
+            serde_json::to_value(db.list_driver_exhaustion().unwrap()).unwrap(),
+            before
+        );
+        db.set_usage_credit_refusal_recovery(false).unwrap();
+        assert_held(&db, driver, true);
+    }
+}
+
+#[test]
+fn disabled_mid_run_samples_are_not_credit_evidence() {
+    for driver in ["claude", "codex", "agy", "agy-3p"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.check_provider_before_launch("subscription-run", driver).unwrap();
+        set_credit_aware(&db, driver, false);
+        db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
+        db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+            .unwrap();
+        set_credit_aware(&db, driver, true);
+        db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
+        assert_held(&db, driver, false);
+    }
+}
+
+#[test]
+fn agy_spawn_without_credit_preference_stays_subscription_only_after_reenable() {
+    for driver in ["agy", "agy-3p"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.set_agy_credit_aware(false).unwrap();
+        db.check_provider_before_launch("subscription-run", driver).unwrap();
+        db.set_agy_credit_aware(true).unwrap();
+        db.record_quota_snapshot(&credit_snapshot(driver, now), now).unwrap();
+        db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+            .unwrap();
+        assert_held(&db, driver, false);
+    }
+}

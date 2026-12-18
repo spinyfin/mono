@@ -47,6 +47,7 @@ pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry, now: i64) -> R
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![provider.observation_key, value],
     )?;
+    super::credit_refusals::record_usable(conn, provider.driver, now)?;
     Ok(was_available != available(conn, provider.driver, now)?)
 }
 
@@ -106,17 +107,29 @@ pub(crate) fn covered_drivers(conn: &Connection, now: i64) -> Result<Vec<&'stati
     Ok(covered)
 }
 
+pub(super) fn project_refusal_coverage(
+    conn: &Connection,
+    driver: &str,
+    entry: &mut DriverExhaustion,
+    now: i64,
+) -> Result<()> {
+    if provider(driver).is_some() {
+        entry.credits_available = available(conn, driver, now)?
+            && super::credit_refusals::enabled(conn)?
+            && !boss_engine_driver::provider_limit::is_credit_refusal_text(entry.effective_refusal_message());
+    }
+    Ok(())
+}
+
 pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
-    let recover_refusals = super::credit_refusals::enabled(conn)?;
     for driver in covered_drivers(conn, now)? {
         let Some(entry) = entries.get_mut(driver) else {
             continue;
         };
         // Use the same pre-credit/refused-on-credits distinction as Antigravity.
         // Explicit billing failures cannot be paid by a stale positive balance.
-        entry.credits_available = recover_refusals
-            && !boss_engine_driver::provider_limit::is_credit_refusal_text(entry.effective_refusal_message());
+        project_refusal_coverage(conn, driver, entry, now)?;
         if let Some(until) = entry.active_refusal_until() {
             // Project only the runtime refusal; retain the raw plan for rollback.
             entry.until_epoch_s = until;
