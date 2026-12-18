@@ -368,3 +368,33 @@ test --test_env=BOSS_SHAKE_PRIVATE_KEY_PEM=
 
 # Import ci-specific configuration.
 import %workspace%/.ci.bazelrc
+
+# ==========================================
+# BOSS WORKER (AGENT) CONFIG
+# ==========================================
+# Quiet output for agent transcripts plus the exact Rust action-key settings CI
+# uses for PR verification (.buildkite/steps/bazel-step-flags.sh,
+# CI_BAZEL_VERIFY_ONLY=1: --config=ci-strip --compilation_mode=fastbuild
+# --@rules_rust//rust/settings:pipelined_compilation=true; fastbuild is already
+# the default). Sharing those keys lets a worker reuse Rust compiles CI cached
+# remotely, and keeps one analysis configuration across build, test and Clippy
+# so switching between them does not discard the analysis cache. Do not also
+# pass --config=ci-strip on the command line: extra_rustc_flag is repeatable,
+# so selecting it twice is a different configuration.
+#
+# --noshow_progress is safe because workers background long commands and end
+# the turn instead of polling them. Do not add --ui_event_filters=-info or
+# -stdout: test logs (INFO: From Testing ...) and compiler warnings arrive as
+# INFO events and must stay visible.
+common:agent --color=no
+common:agent --curses=no
+common:agent --noshow_progress
+common:agent --test_summary=terse
+test:agent --test_output=errors
+build:agent --@rules_rust//rust/settings:pipelined_compilation=true
+build:agent --config=ci-strip
+
+# The Boss engine writes `common --config=agent` into this file when it spawns
+# a worker in this checkout (feature flag `agent_bazel_config`). The file is
+# gitignored and absent in human checkouts, so only workers get the config.
+try-import %workspace%/.boss-agent.bazelrc

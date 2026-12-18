@@ -534,6 +534,11 @@ impl boss_engine_runtime::spawn_flow::WorkerSpawner for ServerState {
     fn non_opus_auto_mode(&self) -> bool {
         self.settings.is_enabled("workers.non_opus_permission_mode")
     }
+
+    fn agent_bazel_config_enabled(&self) -> bool {
+        self.feature_flags
+            .is_enabled(boss_feature_flags::AGENT_BAZEL_CONFIG_FLAG)
+    }
 }
 
 #[async_trait]

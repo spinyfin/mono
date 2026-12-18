@@ -60,6 +60,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod agent_bazelrc;
 pub mod environment;
 mod opencode;
 pub mod rust_tools;

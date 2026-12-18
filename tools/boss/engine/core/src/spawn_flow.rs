@@ -157,6 +157,25 @@ const WORKER_EXTRA_ENV_ALLOWLIST: &[&str] = &[
 /// forgotten `-m` into a fast, recoverable error.
 const WORKER_EDITOR_NOOP: &str = "false";
 
+/// Write or remove the worker's `.boss-agent.bazelrc` according to the
+/// `agent_bazel_config` kill switch. Best effort: a failure is logged and never
+/// blocks the spawn, because the worker still functions with ordinary Bazel
+/// output.
+fn sync_agent_bazel_config<S: WorkerSpawner + ?Sized>(spawner: &S, workspace_path: &Path, run_id: &str) {
+    match boss_engine_worker_bin::agent_bazelrc::sync_agent_bazelrc(
+        workspace_path,
+        spawner.agent_bazel_config_enabled(),
+    ) {
+        Ok(outcome) => tracing::debug!(run_id, ?outcome, "spawn_flow: synced agent bazel config"),
+        Err(err) => tracing::warn!(
+            run_id,
+            workspace = %workspace_path.display(),
+            error = %err,
+            "spawn_flow: could not sync .boss-agent.bazelrc; worker keeps default bazel output"
+        ),
+    }
+}
+
 /// Set `env[key] = value`, overwriting an existing entry rather than
 /// pushing a duplicate. A later duplicate wins for the shell env prefix a
 /// worker pane actually runs under, but any consumer that does
@@ -698,6 +717,14 @@ pub trait WorkerSpawner: Send + Sync {
         false
     }
 
+    /// Whether the `agent_bazel_config` kill switch is on. When `true`, the
+    /// spawn flow writes the gitignored `.boss-agent.bazelrc` into a worker's
+    /// workspace; when `false` it removes a stale one. Default `false` for
+    /// tests; production reads the feature flag.
+    fn agent_bazel_config_enabled(&self) -> bool {
+        false
+    }
+
     /// Verify and tear down the tmux session and its process tree for
     /// `run_id` (the execution id). Used by the spawn flow to reap a
     /// worker that was cancelled *during* its spawn window: at cancel
@@ -794,6 +821,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
     let written = write_workspace_files_with_options(&setup, input.driver.as_ref(), &input.launch_options)
         .map_err(StartWorkerError::WriteFiles)?;
     let workspace_files = workspace_files_began.elapsed();
+    sync_agent_bazel_config(spawner, &input.workspace_path, &input.run_id);
     spawner
         .prepare_progress_ingress(&input.run_id, input.driver.clone(), progress_ingress)
         .map_err(StartWorkerError::ProgressIngress)?;
@@ -1252,5 +1280,70 @@ mod bare_rust_refusal_env_tests {
                 .any(|e| e.key == boss_engine_worker_bin::REFUSE_BARE_RUST_ENV),
             "must not export BOSS_REFUSE_BARE_RUST when the launcher file was never written",
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_bazel_config_tests {
+    use super::*;
+    use boss_engine_worker_bin::agent_bazelrc::AGENT_BAZELRC_NAME;
+
+    struct Spawner {
+        enabled: bool,
+        registry: WorkerRegistry,
+    }
+
+    impl Spawner {
+        fn new(enabled: bool) -> Self {
+            Self {
+                enabled,
+                registry: WorkerRegistry::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerSpawner for Spawner {
+        async fn send_to_app_request(
+            &self,
+            _request: EngineToAppRequest,
+            _timeout: Duration,
+        ) -> Result<EngineToAppResponse, boss_execution_contracts::SendToAppError> {
+            unreachable!("agent bazel config sync never talks to the app")
+        }
+
+        fn worker_registry(&self) -> &WorkerRegistry {
+            &self.registry
+        }
+
+        fn agent_bazel_config_enabled(&self) -> bool {
+            self.enabled
+        }
+    }
+
+    fn opted_in_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".bazelrc"),
+            "try-import %workspace%/.boss-agent.bazelrc\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn spawn_writes_the_agent_config_while_the_flag_is_on() {
+        let workspace = opted_in_workspace();
+        sync_agent_bazel_config(&Spawner::new(true), workspace.path(), "run");
+        let written = std::fs::read_to_string(workspace.path().join(AGENT_BAZELRC_NAME)).unwrap();
+        assert!(written.contains("common --config=agent"), "{written}");
+    }
+
+    #[test]
+    fn spawn_removes_a_stale_agent_config_once_the_flag_is_off() {
+        let workspace = opted_in_workspace();
+        sync_agent_bazel_config(&Spawner::new(true), workspace.path(), "run");
+        sync_agent_bazel_config(&Spawner::new(false), workspace.path(), "run");
+        assert!(!workspace.path().join(AGENT_BAZELRC_NAME).exists());
     }
 }

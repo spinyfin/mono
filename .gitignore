@@ -40,3 +40,7 @@ __pycache__/
 
 # Conflict-resolution backup files
 *.orig
+
+# Written by the Boss engine into a worker's workspace (`common --config=agent`);
+# see the BOSS WORKER (AGENT) CONFIG section of .bazelrc.
+/.boss-agent.bazelrc
