@@ -61,7 +61,9 @@ pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: 
     if context.as_deref() == Some("true") {
         return Ok(true);
     }
-    if context.is_some() && !enabled(conn)? {
+    // Keep Antigravity's previous launch-only policy when recovery is off.
+    // Usage-credit providers must still record evidence for a later re-enable.
+    if context.is_some() && crate::agy_credits::is_agy(driver) && !enabled(conn)? {
         return Ok(false);
     }
     // Credits may become available during a run. Also conservatively cover

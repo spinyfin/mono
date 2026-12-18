@@ -291,3 +291,20 @@ fn refusal_after_credits_become_available_mid_run_still_holds() {
         assert_held(&db, driver, true);
     }
 }
+
+#[test]
+fn usage_credit_refusal_evidence_survives_recovery_disabled_mid_run() {
+    for driver in ["claude", "codex"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.check_provider_before_launch("subscription-run", driver).unwrap();
+        db.set_usage_credit_refusal_recovery(false).unwrap();
+        db.record_quota_snapshot(&weekly_snapshot(driver, now - 1, true), now)
+            .unwrap();
+        db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
+            .unwrap();
+        assert_held(&db, driver, true);
+        db.set_usage_credit_refusal_recovery(true).unwrap();
+        assert_held(&db, driver, true);
+    }
+}
