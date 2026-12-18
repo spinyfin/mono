@@ -10,9 +10,7 @@
 //! Fresh-child and credential confidentiality instructions remain necessary.
 //! Execpolicy prefixes enumerate subcommands rather than preclearing whole tools.
 
-#[path = "codex_launch_policy.rs"]
-mod launch;
-pub use launch::CodexLaunchPolicy;
+pub use super::codex_launch_policy::{CodexLaunchPolicy, SANDBOX_MODE};
 
 use std::fs;
 #[cfg(test)]
@@ -57,9 +55,6 @@ pub const INITIAL_AGENT_MODE_ENV: &str = "INITIAL_AGENT_MODE";
 
 /// Qualified coordinator approval policy. Never `"untrusted"`.
 pub const APPROVAL_POLICY: &str = "on-request";
-
-/// Qualified coordinator sandbox. Read-only so unapproved writes stay blocked.
-pub const SANDBOX_MODE: &str = "read-only";
 
 const COORDINATOR_PERMISSIONS_JSON: &str = include_str!("coordinator_permissions.json");
 
@@ -130,6 +125,8 @@ import shlex
 import sys
 
 # COMMAND_TOKENIZER_FRAGMENT
+
+# EXTERNAL_WRITE_GUARD
 
 DENY_REASON = (
     'Coordinator spawn_agent must pass fork_turns: "none". '
@@ -260,6 +257,10 @@ def main():
             deny(DENY_REASON)
         allow()
 
+    command = command_from_payload(payload, tool_input)
+    if isinstance(command, str) and external_write_without_prompt(command, PROMPT_PREFIXES):
+        deny("External writes require explicit approval. Put the tool, subcommand and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.")
+
     if bash_like(tool):
         if not isinstance(tool_input, dict):
             deny(MALFORMED)
@@ -284,7 +285,19 @@ if __name__ == "__main__":
 
 fn spawn_agent_guard_script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
-    SCRIPT.get_or_init(|| with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE))
+    SCRIPT.get_or_init(|| {
+        let prefixes: Vec<_> = coordinator_permissions_policy()
+            .shell_prompt
+            .iter()
+            .map(|rule| &rule.tokens)
+            .collect();
+        let guard = format!(
+            "PROMPT_PREFIXES = {}\n{}",
+            serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
+            include_str!("codex_external_writes.py")
+        );
+        with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+    })
 }
 
 /// Launch env for a Codex coordinator session. Always sets
@@ -336,7 +349,12 @@ fn format_starlark_string_list(items: &[String]) -> String {
 ///
 /// `guard_command` is the absolute path Codex will execute for the
 /// spawn_agent PreToolUse hook. Callers materialise the script first.
-pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path, policy: CodexLaunchPolicy) -> String {
+pub fn render_coordinator_codex_config(
+    workspace: &Path,
+    codex_home: &Path,
+    guard_command: &Path,
+    policy: CodexLaunchPolicy,
+) -> String {
     let trust_keys: Vec<String> = trust_path_variants(workspace)
         .iter()
         .map(|key| toml_basic_string(key))
@@ -348,7 +366,7 @@ pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path, p
         .collect();
     let max_bytes = project_doc_max_bytes();
     let sandbox_config = policy.config();
-    let permission_tables = policy.tables();
+    let permission_tables = policy.tables(codex_home);
     let base = format!(
         "# Boss-owned coordinator Codex config. Regenerated for the isolated home.\n\
          \n\
@@ -408,7 +426,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
         .with_context(|| format!("writing {}", rules_path.display()))?;
 
     let config_path = codex_home.join("config.toml");
-    let config = render_coordinator_codex_config(workspace, &guard_abs, policy);
+    let config = render_coordinator_codex_config(workspace, codex_home, &guard_abs, policy);
     fs::write(&config_path, &config).with_context(|| format!("writing {}", config_path.display()))?;
 
     let config_abs = resolve_absolute(&config_path);
@@ -668,7 +686,8 @@ mod tests {
     fn config_is_the_qualified_on_request_read_only_profile() {
         let workspace = Path::new("/tmp/boss-coord-session");
         let guard = Path::new("/tmp/home/guards/00_spawn_agent_fork_turns.sh");
-        let rendered = render_coordinator_codex_config(workspace, guard, CodexLaunchPolicy::ReadOnly);
+        let rendered =
+            render_coordinator_codex_config(workspace, Path::new("/tmp/home"), guard, CodexLaunchPolicy::ReadOnly);
         let value = parse_config(&rendered);
         assert_eq!(value["approval_policy"].as_str(), Some(APPROVAL_POLICY));
         assert_eq!(value["sandbox_mode"].as_str(), Some(SANDBOX_MODE));
@@ -743,7 +762,6 @@ mod tests {
             &["boss", "automation", "list"][..],
             &["bossctl", "agents", "list"][..],
             &["gh", "pr", "view", "12", "--json", "title"][..],
-            &["gh", "pr", "edit", "12", "--title", "new"][..],
             &["gh", "issue", "list"][..],
             &["jj", "status"][..],
             &["jj", "log", "-r", "@"][..],
@@ -755,6 +773,31 @@ mod tests {
                 Some("allow"),
                 "expected allow for {allowed:?}, got {verdict}"
             );
+        }
+
+        let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
+        for argv in [
+            gh_merge_argv.as_slice(),
+            &["gh", "pr", "edit", "12", "--title", "changed"][..],
+            &["gh", "issue", "comment", "12", "--body", "text"][..],
+            &["gh", "repo", "delete", "example/repo"][..],
+            &["gh", "release", "create", "v1"][..],
+            &["git", "push", "origin", "main"][..],
+            &["jj", "git", "push"][..],
+            &["gh", "api", "-X", "DELETE", "repos/example/repo"][..],
+            &["gh", "api", "--field", "title=changed", "repos/example/repo/issues"][..],
+            &["curl", "-d", "payload", "https://example.com"][..],
+            &["wget", "--post-file", "payload", "https://example.com"][..],
+        ] {
+            let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, argv);
+            assert_eq!(verdict["decision"].as_str(), Some("prompt"), "{argv:?}: {verdict}");
+        }
+        for argv in [
+            &["gh", "api", "repos/example/repo"][..],
+            &["gh", "pr", "view", "12"][..],
+        ] {
+            let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, argv);
+            assert_ne!(verdict["decision"].as_str(), Some("prompt"), "{argv:?}: {verdict}");
         }
 
         // Exact argv still matches the prompt rule. Flag-first forms do not:
@@ -787,7 +830,6 @@ mod tests {
             );
         }
 
-        let gh_merge_argv: Vec<&str> = "gh pr merge 12".split_whitespace().collect();
         for not_precleared in [
             &["boss", "--json", "project", "delete", "proj-1"][..],
             &["boss", "--quiet", "--no-input", "project", "delete", "proj-1"][..],
@@ -796,9 +838,6 @@ mod tests {
             &["boss", "shake"][..],
             &["boss", "engine", "stop"][..],
             &["bossctl", "flags", "set"][..],
-            &["git", "push", "origin", "main"][..],
-            gh_merge_argv.as_slice(),
-            &["jj", "git", "push"][..],
             &["rm", "-rf", "/tmp/something"][..],
             &["/bin/zsh", "-lc", "boss task list && git push origin main"][..],
         ] {
@@ -832,6 +871,51 @@ mod tests {
     }
 
     #[test]
+    fn external_write_spellings_cannot_miss_the_prompt_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = materialize_guard_wrapper(tmp.path());
+        for command in [
+            "boss --json project delete example",
+            "gh --repo example/repo pr merge 12",
+            "gh api repos/example/repo -X DELETE",
+            "gh api --method=POST repos/example/repo",
+            "curl https://example.com -d payload",
+            "wget --post-data=payload https://example.com",
+            "git -C /tmp/repo push origin main",
+            "jj --repository /tmp/repo git push",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_spawn_agent_guard(
+                        &guard,
+                        &json!({"tool_name":"exec_command", "tool_input":{"cmd":command}})
+                    )
+                    .unwrap(),
+                    SpawnAgentGuardVerdict::Deny { .. }
+                ),
+                "{command}"
+            );
+        }
+        for command in [
+            "gh api repos/example/repo",
+            "gh pr view 12",
+            "curl https://example.com",
+            "gh pr merge 12",
+            "gh api -X DELETE repos/example/repo",
+        ] {
+            assert_eq!(
+                evaluate_spawn_agent_guard(
+                    &guard,
+                    &json!({"tool_name":"exec_command", "tool_input":{"cmd":command}})
+                )
+                .unwrap(),
+                SpawnAgentGuardVerdict::Allow,
+                "canonical writes must reach execpolicy and reads must remain prompt-free: {command}"
+            );
+        }
+    }
+
+    #[test]
     fn rendered_config_and_execpolicy_load_under_strict_config_on_pinned_codex() {
         let codex_bin = test_codex_binary();
         let tmp = tempfile::tempdir().unwrap();
@@ -849,7 +933,7 @@ mod tests {
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &guard_abs, CodexLaunchPolicy::ReadOnly),
+            render_coordinator_codex_config(&workspace, &codex_home, &guard_abs, CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
 
@@ -1252,7 +1336,7 @@ mod tests {
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &wrapper, CodexLaunchPolicy::ReadOnly),
+            render_coordinator_codex_config(&workspace, &codex_home, &wrapper, CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
 
@@ -1329,6 +1413,14 @@ mod tests {
                 "loopback received no Responses requests; cannot conclude the hook is inert\nall stderr:\n{}\nnone stderr:\n{}",
                 all.stderr,
                 none.stderr
+            );
+            assert!(
+                all.rollout_threads >= 2 && none.rollout_threads >= 2,
+                "both probes must create a native child before concluding the hook is inert: all={} none={}\nall stdout: {}\nnone stdout: {}",
+                all.rollout_threads,
+                none.rollout_threads,
+                all.stdout,
+                none.stdout
             );
             eprintln!(
                 "qualified Codex 0.177.3 did not deliver spawn_agent to PreToolUse \
@@ -1417,7 +1509,7 @@ mod tests {
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &wrapper),
+            render_coordinator_codex_config(&workspace, &codex_home, &wrapper, CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
         let argv_path = record.join("argv");

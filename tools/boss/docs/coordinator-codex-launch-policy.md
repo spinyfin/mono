@@ -11,16 +11,19 @@ the selected mode or startup fails with a diagnostic; there is no silent fallbac
 The profile uses supported [Codex permission configuration](https://learn.chatgpt.com/docs/permissions).
 It deliberately omits legacy `sandbox_mode` settings, which would override the
 named profile. `approval_policy = "on-request"` remains active: explicit command
-prompt rules still request consent. Network access grants connectivity, not
+prompt rules still request consent for GitHub changes and Git/Jujutsu pushes.
+HTTP write flags also prompt; spellings that would miss a prompt prefix are
+refused by the shared shell guard and must be retried in canonical form. Network access grants connectivity, not
 authorization to publish, delete or change external state. Existing coordinator
 instructions requiring explicit consent for destructive actions and external
 writes still apply to the coordinator and its research briefs.
 
 Native research children inherit the selected filesystem/network policy on
 fresh `fork_turns: "none"` launches. They must still receive a self-contained
-brief without private handoff credentials. The isolated auth snapshot, hook
-trust gate, spawn guard, redaction, and worker lease/isolation policies are
-unchanged. Worker drivers and background execution roles do not use this flag.
+brief without private handoff credentials. The named profile denies sandboxed tools access to the isolated `auth.json`
+snapshot, including its logical and physical path spellings. The CLI itself
+can still authenticate before launching those tools. The hook trust gate,
+spawn guard, redaction, and worker lease/isolation policies remain active. Worker drivers and background execution roles do not use this flag.
 
 Disable `coordinator_codex_routine_access` to restore the previous `read-only`
 adapter mode and sandbox for subsequent coordinator sessions. The policy is

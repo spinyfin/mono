@@ -1257,7 +1257,7 @@ async fn failed_target_startup_retains_recovery_and_supports_retry_and_return_to
 }
 
 #[tokio::test]
-async fn routine_access_switch_is_sampled_for_each_launch_without_replacing_live_session() {
+async fn routine_access_switch_is_sampled_without_replacing_live_session() {
     let (state, _sink, _session_dir, _gen, _src_claude, _src_codex, _target_codex, _target_claude, _store, _temp) =
         setup_switch_fixture(CoordinatorDriver::Codex, true, false, true, Duration::from_secs(5)).await;
     let lifecycle = state.coordinator.tmux_lock.lock().await;
@@ -1270,10 +1270,6 @@ async fn routine_access_switch_is_sampled_for_each_launch_without_replacing_live
         .unwrap();
     let disabled = state.coordinator_chat_launch_context(&lifecycle);
     assert!(!disabled.codex_routine_access);
-    assert!(
-        enabled.codex_routine_access,
-        "an in-progress launch retains its policy snapshot"
-    );
     assert_eq!(
         state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
         original.spawn_token

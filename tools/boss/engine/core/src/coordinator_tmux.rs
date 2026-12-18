@@ -31,6 +31,7 @@ pub use version::coordinator_working_directory;
 
 mod claude_version;
 pub mod codex_backend;
+mod codex_launch_policy;
 pub mod codex_policy;
 mod prompt_nudge;
 mod restart_failures;

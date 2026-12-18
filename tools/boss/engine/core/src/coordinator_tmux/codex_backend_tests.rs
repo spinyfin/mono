@@ -393,6 +393,25 @@ async fn packaged_runtime_policy(enabled: bool) {
         .build();
     let generation = GenerationStore::new(dir.path().join("chat")).create().unwrap();
     let prepared = prepare(&cwd, generation.dir(), Some(&ctx)).await.unwrap();
+    let expected_mode = if enabled {
+        "permission-profile:boss-coordinator"
+    } else {
+        "read-only"
+    };
+    assert_eq!(prepared.policy.mode(), expected_mode);
+    let config: toml::Value = toml::from_str(&fs::read_to_string(prepared.home.join("config.toml")).unwrap()).unwrap();
+    if enabled {
+        assert_eq!(config["default_permissions"].as_str(), Some("boss-coordinator"));
+        assert!(config.get("sandbox_mode").is_none());
+        assert_eq!(
+            config["permissions"]["boss-coordinator"]["filesystem"][prepared.home.join("auth.json").to_str().unwrap()]
+                .as_str(),
+            Some("deny")
+        );
+    } else {
+        assert_eq!(config["sandbox_mode"].as_str(), Some("read-only"));
+        assert!(config.get("default_permissions").is_none());
+    }
     assert_eq!(prepared.version, "0.177.3");
     assert_eq!(fs::read_to_string(prepared.home.join("auth.json")).unwrap(), auth);
     assert!(
@@ -442,7 +461,7 @@ async fn packaged_runtime_policy(enabled: bool) {
     .unwrap();
     assert_eq!(
         service.fetch(0).await.unwrap().state.mode.as_deref(),
-        Some(prepared.policy.mode())
+        Some(expected_mode)
     );
     service.shutdown().await;
     close_endpoint(&endpoint).await.unwrap();
@@ -460,4 +479,39 @@ async fn packaged_runtime_policy(enabled: bool) {
         "host must exit without SIGKILL: {status}"
     );
     assert_eq!(fs::read_to_string(source).unwrap(), auth);
+}
+
+#[test]
+fn launch_command_keeps_the_generation_policy_when_later_launches_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("host");
+    fs::write(&host, "#!/bin/sh\nprintf '%s\\n' \"$INITIAL_AGENT_MODE\"\n").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let make = |enabled| PreparedCodex {
+        paths: CodexRuntimePaths {
+            host: host.clone(),
+            adapter: PathBuf::from("/fixture/adapter"),
+            cli: PathBuf::from("/fixture/codex-cli"),
+            auth_source: PathBuf::from("/fixture/auth.json"),
+        },
+        home: dir.path().to_owned(),
+        version: "0.177.3".to_owned(),
+        policy: codex_policy::CodexLaunchPolicy::from_enabled(enabled),
+    };
+    let running = make(true);
+    let replacement = make(false);
+    for (generation, expected) in [
+        (&replacement, "read-only"),
+        (&running, "permission-profile:boss-coordinator"),
+    ] {
+        // Execute the generated command with a harmless host to inspect the
+        // environment received by the adapter, rather than its source string.
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(generation.launch_command(Path::new("/tmp/host.sock"), Path::new("/tmp/journal")))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+    }
 }
