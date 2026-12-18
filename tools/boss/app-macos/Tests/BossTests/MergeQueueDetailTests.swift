@@ -4,7 +4,7 @@ import XCTest
 /// Pins the `merge_queue_detail` JSON parsing contract (`{"position",
 /// "state", "enqueued_at", "section_order"}`) the merge poller writes while
 /// a PR sits in GitHub's merge queue or has Merge When Ready armed, and the
-/// display-state vocabulary the Merging-section badge renders from it. Kept
+/// Trunk queue presentation the Merging-section badge renders from it. Kept
 /// free of SwiftUI (mirrors `AutomationTimeTests`).
 final class MergeQueueDetailTests: XCTestCase {
 
@@ -51,23 +51,6 @@ final class MergeQueueDetailTests: XCTestCase {
         XCTAssertNil(MergeQueueDetail.parse(""))
         XCTAssertNil(MergeQueueDetail.parse("not-json"))
         XCTAssertNil(MergeQueueDetail.parse("[]"))
-    }
-
-    func testDisplayStateMapsKnownGitHubEnumValues() {
-        XCTAssertEqual(MergeQueueDetail(state: "AWAITING_CHECKS").displayState, "awaiting checks")
-        XCTAssertEqual(MergeQueueDetail(state: "MERGEABLE").displayState, "mergeable")
-        XCTAssertEqual(MergeQueueDetail(state: "LOCKED").displayState, "locked")
-        XCTAssertEqual(MergeQueueDetail(state: "QUEUED").displayState, "queued")
-        XCTAssertEqual(MergeQueueDetail(state: "UNMERGEABLE").displayState, "unmergeable")
-    }
-
-    func testDisplayStateFallsBackForUnrecognisedValue() {
-        XCTAssertEqual(MergeQueueDetail(state: "SOME_NEW_STATE").displayState, "some new state")
-    }
-
-    func testDisplayStateNilForNilOrEmptyState() {
-        XCTAssertNil(MergeQueueDetail(state: nil).displayState)
-        XCTAssertNil(MergeQueueDetail(state: "").displayState)
     }
 
     // MARK: - source / queue_state (Trunk queue poller extension)

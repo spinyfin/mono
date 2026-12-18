@@ -120,7 +120,6 @@ struct WorkCardSnapshotContext: Equatable {
     /// unchanged).
     var gatingPrereqs: [WorkDependencyRow] = []
     var repoChip: RepoChipPresentation? = nil
-    var showsConflictClearedBadge: Bool = false
     var showsCIAutoFixedBadge: Bool = false
     var ciFailureBadge: CiFailureBadge? = nil
     var ciRepairStatus: String? = nil

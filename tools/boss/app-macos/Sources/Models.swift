@@ -522,19 +522,6 @@ enum WorkBlockedBadge {
         guard let reason = task.blockedReason else { return false }
         return !knownReasons.contains(reason)
     }
-
-    /// True when the "conflict cleared" badge may show: `cleared` is set
-    /// AND the task is not simultaneously displaying an active "Merge
-    /// Conflict" blocked badge. The two badges represent mutually exclusive
-    /// states: if engine state is contradictory or empty, the card shows
-    /// neither rather than both.
-    static func conflictClearedVisible(forTask task: WorkTask, cleared: Bool, isResolvingConflicts: Bool) -> Bool {
-        guard cleared else { return false }
-        let activeConflict = !isResolvingConflicts
-            && task.status == "blocked"
-            && task.blockedReason == "merge_conflict"
-        return !activeConflict
-    }
 }
 
 /// Canonical priority vocabulary shared by tasks, chores, and

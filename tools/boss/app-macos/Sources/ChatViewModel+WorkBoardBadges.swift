@@ -75,16 +75,5 @@ extension ChatViewModel {
         return ciFailureBadges[prURL]
     }
 
-    var badgeFreshnessWindow: TimeInterval { Self.conflictBadgeFreshnessWindow }
-
-    /// `true` when this PR's most recent successful conflict-resolution
-    /// landed inside the badge window. Cards bind to this on the
-    /// `Identifiable` task id; non-PR cards always return `false`.
-    func showsConflictClearedBadge(forPR prURL: String?) -> Bool {
-        guard let prURL,
-              let clearedAt = recentlyClearedConflictPRs[prURL] else {
-            return false
-        }
-        return Date().timeIntervalSince(clearedAt) < badgeFreshnessWindow
-    }
+    var badgeFreshnessWindow: TimeInterval { Self.ciBadgeFreshnessWindow }
 }

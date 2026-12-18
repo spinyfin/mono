@@ -19,7 +19,7 @@ final class WorkCardStatusTests: XCTestCase {
             "detail": "Boss is fixing the merge conflict.",
             "tone": "progress"
         ])
-        let merge = status(card, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
+        let merge = status(card, .merge, context: .init(column: .review))
         XCTAssertEqual(merge.summary, "Merge: resolving conflicts")
         XCTAssertEqual(merge.detail, card.mergePopoverStatus?.detail)
         XCTAssertEqual(merge.tone, .progress)
@@ -65,7 +65,7 @@ final class WorkCardStatusTests: XCTestCase {
                                         statusLine: "Removed from merge queue", tooltip: "Conflict")
         for state in ["in_review", "done", "archived"] {
             card.status = state
-            let merge = status(card, .merge, context: .init(column: .review, showsConflictClearedBadge: true))
+            let merge = status(card, .merge, context: .init(column: .review))
             XCTAssertTrue(merge.isAbsent, state)
             XCTAssertEqual(merge.tone, .neutral, state)
             XCTAssertEqual(merge.summary, "", state)
