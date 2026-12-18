@@ -404,6 +404,8 @@ struct ExecutionDurationReport: Codable, Equatable, Hashable, Sendable {
     var activeTiming: ActiveTimingSummary?
     var hostTimingSinceEpochS: Int64?
     var timing: [ExecutionDurationTimingRow]
+    /// Set when `timing` was cut short: how many rows there were.
+    var timingTotal: UInt32? = nil
 
     init(
         asOfEpochS: Int64,
@@ -462,6 +464,7 @@ struct ExecutionDurationReport: Codable, Equatable, Hashable, Sendable {
         activeTiming = try c.decodeIfPresent(ActiveTimingSummary.self, forKey: .activeTiming)
         hostTimingSinceEpochS = try c.decodeIfPresent(Int64.self, forKey: .hostTimingSinceEpochS)
         timing = try c.decodeIfPresent([ExecutionDurationTimingRow].self, forKey: .timing) ?? []
+        timingTotal = try c.decodeIfPresent(UInt32.self, forKey: .timingTotal)
     }
 }
 

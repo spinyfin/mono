@@ -208,6 +208,7 @@ mod tests;
 mod tmux_health;
 mod tmux_state;
 mod tmux_teardown;
+mod token_usage_push;
 mod transcript_persist;
 mod trunk_auth;
 mod trust;
@@ -1053,6 +1054,9 @@ struct ServerState {
     /// it. See [`selected_product`].
     #[builder(default)]
     selected_product: StdMutex<Option<selected_product::SelectedProductReport>>,
+    /// The usage tree last built for paged Token Usage reads.
+    #[builder(default)]
+    usage_page_cache: boss_usage_report::UsagePageCache,
     #[builder(default = StdMutex::new(Arc::new(boss_engine_coordinator_chat::DefaultConversationRedactor::new())))]
     conversation_redactor: StdMutex<Arc<dyn boss_engine_coordinator_chat::ConversationRedactor>>,
     /// Liveness signal for the engine→app push channel. Tracks the

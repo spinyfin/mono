@@ -381,6 +381,9 @@ enum TokenUsageFocusOutcome: Equatable, Sendable {
     case select
     /// Hold the request until that matching report arrives.
     case wait
+    /// A paged report was read without naming the item, which may sort beyond
+    /// its first page: ask again, naming it.
+    case read
     /// A complete matching report does not contain the item, so it has no runs.
     case drop
     /// A matching report was truncated and does not contain the item: absence
@@ -389,6 +392,15 @@ enum TokenUsageFocusOutcome: Equatable, Sendable {
 }
 
 enum TokenUsageFocus {
+    /// The work item an overview must include even beyond its first page: the
+    /// one a jump is waiting for, else the one owning the selected row.
+    static func workItemId(pending: TokenUsageFocusRequest?, selection: Set<String>) -> String? {
+        if let pending { return pending.workItemId }
+        // Row ids are paths; the innermost task segment owns the row.
+        let segment = selection.first?.split(separator: "/").last { $0.hasPrefix("task:") }
+        return segment.map { String($0.dropFirst("task:".count)) }
+    }
+
     /// Half-open `[since, until)` covering every run in the work-item cost
     /// report. `nil` when the report has no runs, in which case the jump keeps
     /// all-history.
@@ -423,10 +435,12 @@ enum TokenUsageFocus {
     static func outcome(
         itemPresent: Bool,
         report: TokenUsageRowsReport?,
-        matchesIntendedQuery: Bool
+        matchesIntendedQuery: Bool,
+        requestNamedItem: Bool = true
     ) -> TokenUsageFocusOutcome {
         guard matchesIntendedQuery, let report else { return .wait }
         if itemPresent { return .select }
+        if report.listing != nil, !requestNamedItem { return .read }
         if report.truncated { return .truncated }
         return .drop
     }

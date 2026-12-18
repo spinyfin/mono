@@ -13,6 +13,8 @@ struct TokenUsageTableNode: Identifiable, Hashable {
         case run
         case tasklessHeader
         case tasklessKind
+        /// Stands for rows not fetched yet; showing it fetches them.
+        case placeholder
     }
 
     let id: String
@@ -81,6 +83,16 @@ struct TokenUsageTableNode: Identifiable, Hashable {
     var runsExcludedCreditBilled: UInt32 = 0
     var runProviderCredits: RunProviderCredits? = nil
     var unpricedCauses: [UnpricedCauseCount] = []
+    /// What the engine says about the runs under a row that may not hold them.
+    var digest: UsageRowDigest? = nil
+    /// The rows a placeholder stands for.
+    var pageRequest: UsageNodeRef? = nil
+    var pageFailed = false
+
+    /// A row with a name and no figures of its own.
+    var isLabelOnly: Bool {
+        kind == .tasklessHeader || kind == .tasklessKind || kind == .placeholder
+    }
 
     var creditBilled: Bool {
         if kind == .run {
@@ -180,9 +192,23 @@ enum TokenUsageTree {
         kind == coordinatorKind || kind == bgCoordinatorKind
     }
 
-    static func build(_ report: TokenUsageRowsReport) -> [TokenUsageTableNode] {
+    /// `paging` holds the rows fetched beyond a paged report's overview.
+    static func build(_ report: TokenUsageRowsReport, paging: TokenUsagePaging = TokenUsagePaging()) -> [TokenUsageTableNode] {
         if !report.groups.isEmpty {
-            return report.groups.map { groupNode($0, path: []) }
+            return report.groups.map { groupNode($0, path: [], paging: paging) }
+        }
+        if let listing = report.listing {
+            return listedRows(
+                listing,
+                overview: report.tasks,
+                group: [],
+                measurement: report.coordinatorMeasurement,
+                context: report.coordinatorContext,
+                bgMeasurement: report.bgCoordinatorMeasurement,
+                bgContext: report.bgCoordinatorContext,
+                path: "root",
+                paging: paging
+            )
         }
         return coordinatorNodes(
             report.taskless,
@@ -200,10 +226,11 @@ enum TokenUsageTree {
                 context: report.bgCoordinatorContext,
                 path: "root"
             )
-            + taskNodes(report.tasks, path: "root")
+            + taskNodes(report.tasks, group: [], path: "root", paging: paging)
             + tasklessNodes(report.taskless.filter { !isCoordinatorUsageKind($0.kind) }, path: "root")
     }
 
+    /// Placeholders stay below their siblings whatever the sort.
     static func sort(_ nodes: [TokenUsageTableNode], by comparators: [KeyPathComparator<TokenUsageTableNode>]) -> [TokenUsageTableNode] {
         let mapped = nodes.map { node in
             var copy = node
@@ -212,15 +239,17 @@ enum TokenUsageTree {
             }
             return copy
         }
-        return comparators.isEmpty ? mapped : mapped.sorted(using: comparators)
+        guard !comparators.isEmpty else { return mapped }
+        return mapped.filter { $0.kind != .placeholder }.sorted(using: comparators)
+            + mapped.filter { $0.kind == .placeholder }
     }
 
     static func containsGrossInput(_ nodes: [TokenUsageTableNode]) -> Bool {
-        firstNode(in: nodes, where: { $0.inputConvention == .gross }) != nil
+        firstNode(in: nodes, where: { $0.inputConvention == .gross || $0.digest?.containsGross == true }) != nil
     }
 
     static func containsCredits(_ nodes: [TokenUsageTableNode]) -> Bool {
-        firstNode(in: nodes, where: { $0.hasCredits }) != nil
+        firstNode(in: nodes, where: { $0.hasCredits || $0.digest?.hasCredits == true }) != nil
     }
 
     static func mixesInputConventions(_ nodes: [TokenUsageTableNode]) -> Bool {
@@ -229,6 +258,7 @@ enum TokenUsageTree {
             if let convention = node.inputConvention, convention != .unknown {
                 seen.insert(convention)
             }
+            seen.formUnion(node.digest?.conventions ?? [])
             node.children?.forEach(walk)
         }
         nodes.forEach(walk)
@@ -287,13 +317,25 @@ enum TokenUsageTree {
 
     // MARK: - Groups
 
-    private static func groupNode(_ group: UsageGroup, path: [String]) -> TokenUsageTableNode {
+    private static func groupNode(_ group: UsageGroup, path: [String], paging: TokenUsagePaging) -> TokenUsageTableNode {
         let leaf = group.key.last
         let pathKey = (path + group.key.map(\.value)).joined(separator: "/")
         let id = "group:\(pathKey)"
         let children: [TokenUsageTableNode]
         if !group.subgroups.isEmpty {
-            children = group.subgroups.map { groupNode($0, path: path + [leaf?.value ?? ""]) }
+            children = group.subgroups.map { groupNode($0, path: path + [leaf?.value ?? ""], paging: paging) }
+        } else if let listing = group.listing {
+            children = listedRows(
+                listing,
+                overview: [],
+                group: group.key.map(\.value),
+                measurement: group.coordinatorMeasurement,
+                context: group.coordinatorContext,
+                bgMeasurement: group.bgCoordinatorMeasurement,
+                bgContext: group.bgCoordinatorContext,
+                path: id,
+                paging: paging
+            )
         } else {
             children = coordinatorNodes(
                 group.taskless,
@@ -311,7 +353,7 @@ enum TokenUsageTree {
                     context: group.bgCoordinatorContext,
                     path: id
                 )
-                + taskNodes(group.tasks, path: id)
+                + taskNodes(group.tasks, group: group.key.map(\.value), path: id, paging: paging)
                 + tasklessNodes(group.taskless.filter { !isCoordinatorUsageKind($0.kind) }, path: id)
         }
         return aggregateNode(
@@ -321,33 +363,185 @@ enum TokenUsageTree {
             kindLabel: leaf?.dimension.pickerLabel ?? "Group",
             measurement: group.measurement,
             children: children.isEmpty ? nil : children,
-            inputConvention: convention(of: children),
+            inputConvention: group.listing.map(\.digest.inputConvention) ?? convention(of: children),
             calls: group.calls,
-            toolCalls: group.toolCalls
+            toolCalls: group.toolCalls,
+            digest: group.listing?.digest
         )
+    }
+
+    // MARK: - Paged rows
+
+    /// Rows for the single runs fetched to be inspected.
+    static func fetchedRunRows(_ paging: TokenUsagePaging) -> [TokenUsageTableNode] {
+        paging.loaded.flatMap { ref, rows -> [TokenUsageTableNode] in
+            guard case .run = ref else { return [] }
+            return rows.executions.map { executionNode($0, path: "fetched") }
+        }
+    }
+
+    /// The rows of an overview's leaf level: the coordinator rows, the task
+    /// rows fetched so far and the task-less kinds. `overview` holds the task
+    /// rows the report itself carried.
+    private static func listedRows(
+        _ listing: UsageListing,
+        overview: [TaskUsageNode],
+        group: [String],
+        measurement: CostMeasurement?,
+        context: CoordinatorContextSummary?,
+        bgMeasurement: CostMeasurement?,
+        bgContext: CoordinatorContextSummary?,
+        path: String,
+        paging: TokenUsagePaging
+    ) -> [TokenUsageTableNode] {
+        var rows: [TokenUsageTableNode] = []
+        let coordinators = [
+            (coordinatorKind, coordinatorName, measurement, context),
+            (bgCoordinatorKind, bgCoordinatorName, bgMeasurement, bgContext),
+        ]
+        for (kind, name, measurement, context) in coordinators {
+            guard let stub = listing.kinds.first(where: { $0.kind == kind }) else { continue }
+            let id = "\(path)/\(kind)"
+            rows.append(coordinatorRow(
+                id: id,
+                kind: kind,
+                name: name,
+                children: kindChildren(stub, group: group, path: id, paging: paging),
+                driver: stub.digest.driverLabel,
+                model: stub.digest.modelLabel,
+                modelIsSynthetic: stub.digest.models.contains("<synthetic>"),
+                status: stub.active ? "active" : "completed",
+                measurement: measurement ?? .empty,
+                context: context,
+                inputConvention: stub.digest.inputConvention,
+                containsGross: stub.digest.containsGross,
+                dominantCaveat: stub.digest.dominantCaveat,
+                unpriceableCause: measurementCause(measurement ?? .empty) ?? stub.digest.sharedRunCause,
+                digest: stub.digest
+            ))
+        }
+
+        let ref = UsageNodeRef.tasks(group: group)
+        let fetched = paging.loaded[ref]
+        var seen = Set(overview.map(\.taskId))
+        let tasks = overview + (fetched?.tasks ?? []).filter { seen.insert($0.taskId).inserted }
+        rows += taskNodes(tasks, group: group, path: path, paging: paging)
+        let total = Int(listing.tasksTotal)
+        // Rows past the end of the last fetched page are still to come, even
+        // when a duplicate leaves fewer distinct rows than the total.
+        let fetchedAll = fetched.map { $0.start + $0.count >= $0.total } ?? false
+        if tasks.count < total, !fetchedAll {
+            // Carries the level's digest: the unfetched rows count towards the
+            // window's gross-input and credit notes.
+            var more = placeholder(ref, path: path, held: fetched?.count ?? 0, label: "more tasks (\(tasks.count) of \(total))", paging: paging)
+            more.digest = listing.digest
+            rows.append(more)
+        }
+
+        let kinds = listing.kinds.filter { !isCoordinatorUsageKind($0.kind) }
+        if !kinds.isEmpty {
+            let headerID = "\(path)/\(tasklessHeaderID)"
+            let kindRows = kinds.map { stub in
+                let kindID = "\(headerID)/kind:\(stub.kind)"
+                var row = labelRow(
+                    id: kindID,
+                    kind: .tasklessKind,
+                    name: stub.kind,
+                    kindLabel: stub.kind,
+                    children: kindChildren(stub, group: group, path: kindID, paging: paging),
+                    containsGross: stub.digest.containsGross
+                )
+                row.digest = stub.digest
+                return row
+            }
+            rows.append(tasklessHeaderRow(id: headerID, kinds: kindRows))
+        }
+        return rows
+    }
+
+    /// The fetched executions of a task-less kind, and a placeholder for the rest.
+    private static func kindChildren(
+        _ stub: UsageKindStub,
+        group: [String],
+        path: String,
+        paging: TokenUsagePaging
+    ) -> [TokenUsageTableNode] {
+        let ref = UsageNodeRef.kind(group: group, executionKind: stub.kind)
+        let executions = paging.loaded[ref]?.executions ?? []
+        var rows = executions.map { executionNode($0, path: path) }
+        if executions.count < Int(paging.loaded[ref]?.total ?? Int(stub.total)) {
+            rows.append(placeholder(ref, path: path, held: executions.count, label: "\(stub.total) executions", paging: paging))
+        }
+        return rows
+    }
+
+    /// Named for the epoch and the rows held, so that after a page arrives, or
+    /// the rows are dropped, it is a new row and loads again.
+    private static func placeholder(
+        _ ref: UsageNodeRef,
+        path: String,
+        held: Int,
+        label: String,
+        paging: TokenUsagePaging
+    ) -> TokenUsageTableNode {
+        let failed = paging.failed.contains(ref)
+        var row = labelRow(
+            id: "\(path)/placeholder:\(paging.epoch):\(held)",
+            kind: .placeholder,
+            name: failed ? "Could not load \(label)" : "Loading \(label)…",
+            kindLabel: "",
+            children: nil,
+            containsGross: false
+        )
+        row.pageRequest = ref
+        row.pageFailed = failed
+        return row
     }
 
     // MARK: - Tasks
 
-    private static func taskNodes(_ tasks: [TaskUsageNode], path: String) -> [TokenUsageTableNode] {
-        tasks.map { taskNode($0, path: path, isRevision: false) }
+    private static func taskNodes(
+        _ tasks: [TaskUsageNode],
+        group: [String],
+        path: String,
+        paging: TokenUsagePaging
+    ) -> [TokenUsageTableNode] {
+        tasks.map { taskNode($0, group: group, path: path, isRevision: false, paging: paging) }
     }
 
-    private static func taskNode(_ task: TaskUsageNode, path: String, isRevision: Bool) -> TokenUsageTableNode {
+    /// A row with a `detail` digest came without its executions: what the row
+    /// derives from them is read from the digest instead.
+    private static func taskNode(
+        _ task: TaskUsageNode,
+        group: [String],
+        path: String,
+        isRevision: Bool,
+        paging: TokenUsagePaging
+    ) -> TokenUsageTableNode {
         let id = "\(path)/task:\(task.taskId)"
-        let executionNodes = task.executions.map { executionNode($0, path: id) }
-        let revisionNodes = task.revisions.map { taskNode($0, path: id, isRevision: true) }
+        let ref = UsageNodeRef.executions(group: group, taskId: task.taskId)
+        let detail = task.detail
+        let fetched = detail == nil ? nil : paging.loaded[ref]
+        let executions = fetched?.executions ?? task.executions
+        var executionNodes = executions.map { executionNode($0, path: id) }
+        if let detail, !detail.drivers.isEmpty, fetched.map({ $0.count < $0.total }) ?? true {
+            let label = fetched.map { "more executions (\($0.count) of \($0.total))" } ?? "executions"
+            executionNodes.append(placeholder(ref, path: id, held: executions.count, label: label, paging: paging))
+        }
+        let revisionNodes = task.revisions.map {
+            taskNode($0, group: group, path: id, isRevision: true, paging: paging)
+        }
         let children = executionNodes + revisionNodes
-        let convention = convention(of: executionNodes)
+        let inclusiveDetail = detail?.including(revisionDigests(task))
         var node = TokenUsageTableNode(
             id: id,
             kind: isRevision ? .revision : .task,
             children: children.isEmpty ? nil : children,
             name: taskTitle(task),
             kindLabel: task.kind,
-            driver: uniqueDriver(task.executions),
+            driver: detail?.driverLabel ?? uniqueDriver(task.executions),
             driverSource: nil,
-            model: uniqueModel(task.executions),
+            model: detail?.modelLabel ?? uniqueModel(task.executions),
             modelIsSynthetic: false,
             launchedModel: nil,
             launchedEffort: nil,
@@ -368,14 +562,15 @@ enum TokenUsageTree {
             agentActiveMs: task.direct.agentActiveMs,
             estimatedUsd: task.direct.estimatedUsd,
             estimatedUsdPartial: task.direct.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: executionNodes, measurement: task.direct),
-            inputConvention: convention,
-            containsGross: executionNodes.contains(where: \.containsGross),
-            inclusiveContainsGross: containsGrossInput(children),
+            unpriceableCause: detail.map { measurementCause(task.direct) ?? $0.sharedRunCause }
+                ?? aggregateUnpriceableCause(of: executionNodes, measurement: task.direct),
+            inputConvention: detail.map(\.inputConvention) ?? convention(of: executionNodes),
+            containsGross: detail?.containsGross ?? executionNodes.contains(where: \.containsGross),
+            inclusiveContainsGross: inclusiveDetail?.containsGross ?? containsGrossInput(children),
             coverage: nil,
             caveats: [],
-            dominantCaveat: dominantCaveatCode(of: executionNodes),
-            inclusiveDominantCaveat: dominantCaveatCode(of: children),
+            dominantCaveat: detail.map(\.dominantCaveat) ?? dominantCaveatCode(of: executionNodes),
+            inclusiveDominantCaveat: inclusiveDetail.map(\.dominantCaveat) ?? dominantCaveatCode(of: children),
             usageUnavailable: task.direct.usageUnavailable.first,
             taskId: task.taskId,
             productId: task.productId,
@@ -400,7 +595,12 @@ enum TokenUsageTree {
             toolCalls: task.toolCalls
         )
         applyMeasurementCredits(&node, task.direct)
+        node.digest = detail
         return node
+    }
+
+    private static func revisionDigests(_ task: TaskUsageNode) -> [UsageRowDigest] {
+        task.revisions.flatMap { [$0.detail].compactMap { $0 } + revisionDigests($0) }
     }
 
     // MARK: - Executions and runs
@@ -613,16 +813,52 @@ enum TokenUsageTree {
         let effective = measurement
             ?? (coordinatorExecutions.count == 1 ? coordinatorExecutions[0].measurement : CostMeasurement.empty)
         let status = coordinatorExecutions.contains(where: { $0.status == "active" }) ? "active" : "completed"
+        return [coordinatorRow(
+            id: id,
+            kind: kind,
+            name: name,
+            children: children,
+            driver: uniqueDriver(coordinatorExecutions),
+            model: uniqueModel(coordinatorExecutions),
+            modelIsSynthetic: children.contains(where: \.modelIsSynthetic),
+            status: status,
+            measurement: effective,
+            context: context,
+            inputConvention: convention(of: children),
+            containsGross: containsGrossInput(children),
+            dominantCaveat: dominantCaveatCode(of: children),
+            unpriceableCause: aggregateUnpriceableCause(of: children, measurement: effective),
+            digest: nil
+        )]
+    }
+
+    private static func coordinatorRow(
+        id: String,
+        kind: String,
+        name: String,
+        children: [TokenUsageTableNode],
+        driver: String,
+        model: String,
+        modelIsSynthetic: Bool,
+        status: String,
+        measurement effective: CostMeasurement,
+        context: CoordinatorContextSummary?,
+        inputConvention: InputConvention?,
+        containsGross: Bool,
+        dominantCaveat: String?,
+        unpriceableCause: String?,
+        digest: UsageRowDigest?
+    ) -> TokenUsageTableNode {
         var node = TokenUsageTableNode(
             id: id,
             kind: .coordinator,
             children: children,
             name: name,
             kindLabel: kind,
-            driver: uniqueDriver(coordinatorExecutions),
+            driver: driver,
             driverSource: nil,
-            model: uniqueModel(coordinatorExecutions),
-            modelIsSynthetic: children.contains(where: \.modelIsSynthetic),
+            model: model,
+            modelIsSynthetic: modelIsSynthetic,
             launchedModel: nil,
             launchedEffort: nil,
             effort: "",
@@ -642,13 +878,13 @@ enum TokenUsageTree {
             agentActiveMs: effective.agentActiveMs,
             estimatedUsd: effective.estimatedUsd,
             estimatedUsdPartial: effective.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: children, measurement: effective),
-            inputConvention: convention(of: children),
-            containsGross: containsGrossInput(children),
+            unpriceableCause: unpriceableCause,
+            inputConvention: inputConvention,
+            containsGross: containsGross,
             inclusiveContainsGross: false,
             coverage: nil,
             caveats: [],
-            dominantCaveat: dominantCaveatCode(of: children),
+            dominantCaveat: dominantCaveat,
             inclusiveDominantCaveat: nil,
             usageUnavailable: effective.usageUnavailable.first,
             taskId: nil,
@@ -683,7 +919,8 @@ enum TokenUsageTree {
                 usageKind: kind
             )
         }
-        return [node]
+        node.digest = digest
+        return node
     }
 
     // MARK: - Taskless
@@ -699,127 +936,97 @@ enum TokenUsageTree {
             let rows = grouped[kind] ?? []
             let kindID = "\(headerID)/kind:\(kind)"
             let children = rows.map { executionNode($0, path: kindID) }
-            return TokenUsageTableNode(
+            return labelRow(
                 id: kindID,
                 kind: .tasklessKind,
-                children: children,
                 name: kind,
                 kindLabel: kind,
-                driver: "",
-                driverSource: nil,
-                model: "",
-                modelIsSynthetic: false,
-                launchedModel: nil,
-                launchedEffort: nil,
-                effort: "",
-                reasoning: "",
-                status: "",
-                runsMeasured: 0,
-                runsTotal: 0,
-                runsOutsideWindow: 0,
-                inputTokens: nil,
-                outputTokens: nil,
-                cacheCreationTokens: nil,
-                cacheCreation5m: nil,
-                cacheCreation1h: nil,
-                cacheReadTokens: nil,
-                totalTokens: nil,
-                tokensPartial: false,
-                agentActiveMs: nil,
-                estimatedUsd: nil,
-                estimatedUsdPartial: false,
-                unpriceableCause: nil,
-                inputConvention: nil,
-                containsGross: children.contains(where: \.containsGross),
-                inclusiveContainsGross: false,
-                coverage: nil,
-                caveats: [],
-                dominantCaveat: nil,
-                inclusiveDominantCaveat: nil,
-                usageUnavailable: nil,
-                taskId: nil,
-                productId: nil,
-                prUrl: nil,
-                inclusive: nil,
-                bySpendClass: [],
-                measurement: nil,
-                createdAtEpochS: nil,
-                startedAtEpochS: nil,
-                finishedAtEpochS: nil,
-                hostId: nil,
-                spendClass: nil,
-                rounds: nil,
-                models: [],
-                tokens: nil,
-                calls: nil,
-                peakContextTokens: nil,
-                firstCallContextTokens: nil,
-                firstCallCacheWriteTokens: nil,
-                compactions: nil,
-                experimentArms: nil
+                children: children,
+                containsGross: children.contains(where: \.containsGross)
             )
         }
-        return [
-            TokenUsageTableNode(
-                id: headerID,
-                kind: .tasklessHeader,
-                children: kindNodes,
-                name: tasklessHeaderName,
-                kindLabel: "overhead",
-                driver: "",
-                driverSource: nil,
-                model: "",
-                modelIsSynthetic: false,
-                launchedModel: nil,
-                launchedEffort: nil,
-                effort: "",
-                reasoning: "",
-                status: "",
-                runsMeasured: 0,
-                runsTotal: 0,
-                runsOutsideWindow: 0,
-                inputTokens: nil,
-                outputTokens: nil,
-                cacheCreationTokens: nil,
-                cacheCreation5m: nil,
-                cacheCreation1h: nil,
-                cacheReadTokens: nil,
-                totalTokens: nil,
-                tokensPartial: false,
-                agentActiveMs: nil,
-                estimatedUsd: nil,
-                estimatedUsdPartial: false,
-                unpriceableCause: nil,
-                inputConvention: nil,
-                containsGross: kindNodes.contains(where: \.containsGross),
-                inclusiveContainsGross: false,
-                coverage: nil,
-                caveats: [],
-                dominantCaveat: nil,
-                inclusiveDominantCaveat: nil,
-                usageUnavailable: nil,
-                taskId: nil,
-                productId: nil,
-                prUrl: nil,
-                inclusive: nil,
-                bySpendClass: [],
-                measurement: nil,
-                createdAtEpochS: nil,
-                startedAtEpochS: nil,
-                finishedAtEpochS: nil,
-                hostId: nil,
-                spendClass: nil,
-                rounds: nil,
-                models: [],
-                tokens: nil,
-                calls: nil,
-                peakContextTokens: nil,
-                firstCallContextTokens: nil,
-                firstCallCacheWriteTokens: nil,
-                compactions: nil,
-                experimentArms: nil
-            ),
-        ]
+        return [tasklessHeaderRow(id: headerID, kinds: kindNodes)]
+    }
+
+    private static func tasklessHeaderRow(id: String, kinds: [TokenUsageTableNode]) -> TokenUsageTableNode {
+        labelRow(
+            id: id,
+            kind: .tasklessHeader,
+            name: tasklessHeaderName,
+            kindLabel: "overhead",
+            children: kinds,
+            containsGross: kinds.contains(where: \.containsGross)
+        )
+    }
+
+    /// A row with a name and no figures of its own.
+    private static func labelRow(
+        id: String,
+        kind: TokenUsageTableNode.Kind,
+        name: String,
+        kindLabel: String,
+        children: [TokenUsageTableNode]?,
+        containsGross: Bool
+    ) -> TokenUsageTableNode {
+        TokenUsageTableNode(
+            id: id,
+            kind: kind,
+            children: children,
+            name: name,
+            kindLabel: kindLabel,
+            driver: "",
+            driverSource: nil,
+            model: "",
+            modelIsSynthetic: false,
+            launchedModel: nil,
+            launchedEffort: nil,
+            effort: "",
+            reasoning: "",
+            status: "",
+            runsMeasured: 0,
+            runsTotal: 0,
+            runsOutsideWindow: 0,
+            inputTokens: nil,
+            outputTokens: nil,
+            cacheCreationTokens: nil,
+            cacheCreation5m: nil,
+            cacheCreation1h: nil,
+            cacheReadTokens: nil,
+            totalTokens: nil,
+            tokensPartial: false,
+            agentActiveMs: nil,
+            estimatedUsd: nil,
+            estimatedUsdPartial: false,
+            unpriceableCause: nil,
+            inputConvention: nil,
+            containsGross: containsGross,
+            inclusiveContainsGross: false,
+            coverage: nil,
+            caveats: [],
+            dominantCaveat: nil,
+            inclusiveDominantCaveat: nil,
+            usageUnavailable: nil,
+            taskId: nil,
+            productId: nil,
+            prUrl: nil,
+            inclusive: nil,
+            bySpendClass: [],
+            measurement: nil,
+            createdAtEpochS: nil,
+            startedAtEpochS: nil,
+            finishedAtEpochS: nil,
+            hostId: nil,
+            spendClass: nil,
+            rounds: nil,
+            models: [],
+            tokens: nil,
+            calls: nil,
+            peakContextTokens: nil,
+            firstCallContextTokens: nil,
+            firstCallCacheWriteTokens: nil,
+            compactions: nil,
+            experimentArms: nil
+        )
     }
 
     private static func aggregateNode(
@@ -831,7 +1038,8 @@ enum TokenUsageTree {
         children: [TokenUsageTableNode]?,
         inputConvention: InputConvention?,
         calls: CallStats? = nil,
-        toolCalls: ToolCallStats? = nil
+        toolCalls: ToolCallStats? = nil,
+        digest: UsageRowDigest? = nil
     ) -> TokenUsageTableNode {
         let childList = children ?? []
         var node = TokenUsageTableNode(
@@ -863,13 +1071,14 @@ enum TokenUsageTree {
             agentActiveMs: measurement.agentActiveMs,
             estimatedUsd: measurement.estimatedUsd,
             estimatedUsdPartial: measurement.estimatedUsdPartial,
-            unpriceableCause: aggregateUnpriceableCause(of: childList, measurement: measurement),
+            unpriceableCause: digest.map { measurementCause(measurement) ?? $0.sharedRunCause }
+                ?? aggregateUnpriceableCause(of: childList, measurement: measurement),
             inputConvention: inputConvention,
-            containsGross: containsGrossInput(childList),
+            containsGross: digest?.containsGross ?? containsGrossInput(childList),
             inclusiveContainsGross: false,
             coverage: nil,
             caveats: [],
-            dominantCaveat: dominantCaveatCode(of: childList),
+            dominantCaveat: digest.map(\.dominantCaveat) ?? dominantCaveatCode(of: childList),
             inclusiveDominantCaveat: nil,
             usageUnavailable: measurement.usageUnavailable.first,
             taskId: nil,
@@ -895,6 +1104,7 @@ enum TokenUsageTree {
             toolCalls: toolCalls
         )
         applyMeasurementCredits(&node, measurement)
+        node.digest = digest
         return node
     }
 
@@ -947,17 +1157,22 @@ enum TokenUsageTree {
         node.unpricedCauses = measurement.unpricedCauses
     }
 
+    /// The cause the engine counted against every run of an unpriced measurement.
+    private static func measurementCause(_ measurement: CostMeasurement) -> String? {
+        guard measurement.unpricedCauses.count == 1,
+              measurement.estimatedUsd == nil,
+              measurement.runsTotal > 0,
+              measurement.unpricedCauses[0].runs == measurement.runsTotal
+        else { return nil }
+        return measurement.unpricedCauses[0].cause
+    }
+
     private static func aggregateUnpriceableCause(
         of nodes: [TokenUsageTableNode],
         measurement: CostMeasurement? = nil
     ) -> String? {
-        if let measurement,
-           measurement.unpricedCauses.count == 1,
-           measurement.estimatedUsd == nil,
-           measurement.runsTotal > 0,
-           measurement.unpricedCauses[0].runs == measurement.runsTotal
-        {
-            return measurement.unpricedCauses[0].cause
+        if let cause = measurement.flatMap(measurementCause) {
+            return cause
         }
         var sawRun = false
         var causes = Set<String>()

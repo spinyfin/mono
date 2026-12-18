@@ -487,10 +487,18 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = crate::usage_generation::session_usage_fingerprint(&tx, &snapshot.session_id)?;
+        let changed = |conn: &Connection| -> Result<bool> {
+            Ok(before != crate::usage_generation::session_usage_fingerprint(conn, &snapshot.session_id)?)
+        };
 
         if let Some(facts) = &snapshot.facts {
             let written = upsert_facts_snapshot(&tx, snapshot, facts, now)?;
+            let changed = changed(&tx)?;
             tx.commit()?;
+            if changed {
+                self.note_usage_changed();
+            }
             return Ok(written);
         }
 
@@ -556,7 +564,11 @@ impl WorkDb {
                 params![snapshot.session_id, reason],
             )?;
         }
+        let changed = changed(&tx)?;
         tx.commit()?;
+        if changed {
+            self.note_usage_changed();
+        }
         Ok(written)
     }
 
@@ -600,6 +612,9 @@ impl WorkDb {
             "DELETE FROM coordinator_usage_slices WHERE session_id = ?1",
             params![placeholder],
         )?;
+        if deleted > 0 {
+            self.note_usage_changed();
+        }
         Ok(deleted)
     }
 

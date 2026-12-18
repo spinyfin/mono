@@ -353,8 +353,9 @@ struct TokenUsageDurationReportBody: View {
                     }
                 }
             }
-            if report.timing.count > 10 {
-                Text("… \(report.timing.count - 10) more execution(s) omitted")
+            let total = report.timingTotal.map(Int.init) ?? report.timing.count
+            if total > 10 {
+                Text("… \(total - 10) more execution(s) omitted")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

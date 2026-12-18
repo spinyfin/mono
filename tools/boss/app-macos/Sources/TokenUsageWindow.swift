@@ -248,6 +248,9 @@ struct TokenUsageWindow: View {
     @State private var seriesInvalidated = false
     @State private var lastExperimentsFingerprint = ""
     @State private var experimentsInvalidated = false
+    @State private var windowVisible = true
+    @State private var refreshGate = TokenUsageRefreshGate()
+    @State private var refreshTask: Task<Void, Never>?
 
     private let captureScene: TokenUsageCaptureScene?
     private let pollTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
@@ -384,6 +387,9 @@ struct TokenUsageWindow: View {
             isOpen = true
             hasAppeared = true
             applyFocusRequest()
+            // Rows fetched by an earlier opening are not re-read.
+            chatModel.invalidatePendingTokenUsage()
+            chatModel.setTokenUsageWindowVisible(true)
             requestAll()
         }
         .onChange(of: chatModel.tokenUsageFocus) { _, _ in
@@ -391,14 +397,50 @@ struct TokenUsageWindow: View {
         }
         .onDisappear {
             isOpen = false
+            chatModel.setTokenUsageWindowVisible(false)
             debounceTask?.cancel()
+            refreshTask?.cancel()
         }
         .onReceive(pollTimer) { _ in
-            guard isOpen, chatModel.isConnected else { return }
-            requestAll()
+            // An engine that pages also says when usage changes, so only one
+            // that sends every row is polled. Review outcomes land without a
+            // usage change, so their tab polls either way.
+            guard isOpen, chatModel.isConnected, windowVisible else { return }
+            if chatModel.tokenUsage.report?.listing == nil {
+                requestAll()
+            } else if tab == .reviewYield {
+                requestReviews()
+            }
         }
+        .onChange(of: chatModel.tokenUsage.invalidations) { _, _ in
+            refreshGate.invalidated()
+            scheduleInvalidationRefresh()
+        }
+        .onChange(of: chatModel.tokenUsage.loading) { _, loading in
+            if !loading { scheduleInvalidationRefresh() }
+        }
+        .onChange(of: chatModel.tokenUsage.failures) { _, _ in
+            refreshGate.failed(now: Date())
+            scheduleInvalidationRefresh()
+        }
+        .onChange(of: selection) { _, _ in
+            chatModel.tokenUsage.paging.focus(focusedWorkItemId)
+        }
+        .onChange(of: chatModel.tokenUsage.paging.revision) { _, _ in
+            rebuildTree(from: chatModel.tokenUsage.report)
+            applyCaptureSelection()
+        }
+        .background(TokenUsageWindowVisibility { visible in
+            windowVisible = visible
+            chatModel.setTokenUsageWindowVisible(visible)
+            scheduleInvalidationRefresh()
+        })
         .onChange(of: chatModel.isConnected) { _, connected in
             guard connected, isOpen else { return }
+            guard windowVisible else {
+                refreshGate.invalidated()
+                return
+            }
             requestAll()
         }
         .onChange(of: tab) { _, newTab in
@@ -494,6 +536,10 @@ struct TokenUsageWindow: View {
         }
         .onChange(of: sortOrder) { _, _ in
             roots = TokenUsageTree.sort(roots, by: sortOrder)
+            // The engine picked which rows each page holds by the old order.
+            guard chatModel.tokenUsage.report?.listing != nil else { return }
+            chatModel.invalidatePendingTokenUsage()
+            resortRows()
         }
         .background(TokenUsageOutlineExpander(expand: captureScene == .tree || captureScene == .inspector || captureScene == .endReason || captureScene == .byArm || captureScene == .armThenStage))
     }
@@ -592,9 +638,10 @@ struct TokenUsageWindow: View {
             loading: chatModel.topRuns.loading,
             estimateUsd: estimateUsd,
             connected: chatModel.isConnected,
-            roots: roots,
+            roots: roots + TokenUsageTree.fetchedRunRows(chatModel.tokenUsage.paging),
             spansCaptureBoundary: spansCaptureBoundary,
-            selectFirstOnLoad: captureScene == .topRuns
+            selectFirstOnLoad: captureScene == .topRuns,
+            onSelectRun: { chatModel.requestTokenUsagePage(.run(runId: $0)) }
         )
         .opacity(chatModel.topRuns.error != nil && chatModel.topRuns.report != nil ? 0.55 : 1)
     }
@@ -991,12 +1038,19 @@ struct TokenUsageWindow: View {
                 // to redraw the window while the data sits unchanged.
                 TimelineView(.periodic(from: received, by: 15)) { _ in
                     let age = Date().timeIntervalSince(received)
-                    Text(age >= 60 ? "stale" : "live")
+                    // Where the engine pushes changes, data is current until
+                    // it says otherwise, however old the last read is.
+                    let pushed = tab != .reviewYield && chatModel.isConnected
+                        && chatModel.tokenUsage.report?.listing != nil
+                    let stale = pushed
+                        ? refreshGate.dirty || chatModel.tokenUsage.lastReadFailed
+                        : age >= 60
+                    Text(stale ? "stale" : "live")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(age >= 60 ? Color.orange : Color.secondary)
+                        .foregroundStyle(stale ? Color.orange : Color.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background((age >= 60 ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
+                        .background((stale ? Color.orange : Color.secondary).opacity(0.12), in: Capsule())
                         .help("Last updated \(Int(age))s ago")
                 }
                 .fixedSize()
@@ -1037,7 +1091,9 @@ struct TokenUsageWindow: View {
     @ViewBuilder
     private var table: some View {
         if toolColumns != .tokens {
-            TokenUsageToolCallTable(nodes: roots, columns: toolColumns, selection: $selection)
+            TokenUsageToolCallTable(nodes: roots, columns: toolColumns, selection: $selection) {
+                chatModel.requestTokenUsagePage($0)
+            }
         } else {
             tokenTable
         }
@@ -1083,7 +1139,7 @@ struct TokenUsageWindow: View {
         }
         .width(min: 70, ideal: 80)
         TableColumn("Runs", value: \.sortRuns) { node in
-            if node.kind == .tasklessHeader || node.kind == .tasklessKind {
+            if node.isLabelOnly {
                 EmptyView()
             } else {
                 Text(TokenUsageFormatter.runsRatio(
@@ -1122,7 +1178,7 @@ struct TokenUsageWindow: View {
         }
         .width(min: 90, ideal: 110)
         TableColumn("Credits", value: \.sortCredits) { node in
-            if node.kind == .tasklessHeader || node.kind == .tasklessKind {
+            if node.isLabelOnly {
                 EmptyView()
             } else {
                 Text(TokenUsageFormatter.creditsCell(for: node))
@@ -1132,7 +1188,7 @@ struct TokenUsageWindow: View {
         }
         .width(min: TokenUsageTree.containsCredits(roots) ? 110 : 1, ideal: TokenUsageTree.containsCredits(roots) ? 160 : 1)
         TableColumn("Active", value: \.sortActive) { node in
-            Text(node.kind == .tasklessHeader || node.kind == .tasklessKind ? "" : node.activeTimeDisplay)
+            Text(node.isLabelOnly ? "" : node.activeTimeDisplay)
                 .monospacedDigit()
         }
         .width(min: 150, ideal: 180)
@@ -1191,7 +1247,20 @@ struct TokenUsageWindow: View {
         .width(min: 100, ideal: 220)
     }
 
+    @ViewBuilder
     private func nameCell(_ node: TokenUsageTableNode) -> some View {
+        if node.kind == .placeholder {
+            TokenUsagePlaceholderCell(name: node.name, node: node.pageRequest, failed: node.pageFailed) {
+                chatModel.requestTokenUsagePage($0)
+            }
+            // A reused cell view must still appear for its new row.
+            .id(node.id)
+        } else {
+            namedCell(node)
+        }
+    }
+
+    private func namedCell(_ node: TokenUsageTableNode) -> some View {
         let timestampHelp: String = {
             guard node.kind == .run, node.coordinatorContext != nil else { return "" }
             return FriendlyDate.absolute(epochSeconds: node.startedAtEpochS ?? node.createdAtEpochS) ?? ""
@@ -1283,7 +1352,7 @@ struct TokenUsageWindow: View {
 
     @ViewBuilder
     private func usdCell(_ node: TokenUsageTableNode) -> some View {
-        if let figure = TokenUsageFormatter.usd(node: node) {
+        if node.kind != .placeholder, let figure = TokenUsageFormatter.usd(node: node) {
             Text(figure.display)
                 .help(figure.display)
                 .foregroundStyle(figure.isUnknown ? .secondary : .primary)
@@ -1490,7 +1559,8 @@ struct TokenUsageWindow: View {
 
     private var selectedNode: TokenUsageTableNode? {
         guard let id = selection.first else { return nil }
-        return TokenUsageTree.node(id: id, in: roots)
+        let node = TokenUsageTree.node(id: id, in: roots)
+        return node?.kind == .placeholder ? nil : node
     }
 
     private func makeQuery() -> TokenUsageQuery {
@@ -1524,8 +1594,48 @@ struct TokenUsageWindow: View {
             groupBy: groupBy,
             rollUpRevisions: rollUpRevisions,
             estimateUsd: estimateUsd,
-            experiment: selectedExperiment
+            experiment: selectedExperiment,
+            page: UsagePageRequest(
+                limit: UInt32(TokenUsagePaging.pageSize),
+                sort: sortedColumn,
+                ascending: sortOrder.first?.order != .reverse,
+                focusWorkItemId: focusedWorkItemId
+            )
         )
+    }
+
+    private var focusedWorkItemId: String? {
+        TokenUsageFocus.workItemId(pending: pendingFocus, selection: selection)
+    }
+
+    /// The sorted column as the engine names it: it picks each page's rows.
+    private var sortedColumn: UsageSortColumn {
+        let columns: [PartialKeyPath<TokenUsageTableNode>: UsageSortColumn] = [
+            \.sortName: .name,
+            \.sortDriver: .driver,
+            \.sortModel: .model,
+            \.sortEffort: .effort,
+            \.sortReasoning: .reasoning,
+            \.sortStatus: .status,
+            \.sortRuns: .runs,
+            \.sortInput: .input,
+            \.sortOutput: .output,
+            \.sortCacheWrite: .cacheWrite,
+            \.sortCacheRead: .cacheRead,
+            \.sortTotal: .total,
+            \.sortCredits: .credits,
+            \.sortActive: .active,
+            \.sortUsd: .usd,
+            \.sortRounds: .rounds,
+            \.sortTokensPerRound: .tokensPerRound,
+            \.sortFirstCallContext: .firstContext,
+            \.sortMedianPeakContext: .medianPeak,
+            \.sortPeakContext: .peakContext,
+            \.sortCompactions: .compactions,
+            \.sortInboundTurns: .inboundTurns,
+            \.sortCoverage: .coverage,
+        ]
+        return sortOrder.first.flatMap { columns[$0.keyPath] } ?? .name
     }
 
     private func debounceRefresh() {
@@ -1568,12 +1678,28 @@ struct TokenUsageWindow: View {
     /// series and experiment outcomes only while their respective tabs show.
     private func requestAll() {
         guard chatModel.isConnected else { return }
+        refreshGate.read(now: Date())
         issueRowsQuery()
         if tab == .overTime { requestSeries() }
         if tab == .topRuns { requestTopRuns() }
         if tab.usesStageBreakdown { requestStageBreakdown() }
         if tab == .experiments { requestExperimentComparison() }
         if tab == .reviewYield { requestReviews() }
+    }
+
+    /// Re-read after the engine reported a change, once the gate allows it.
+    private func scheduleInvalidationRefresh() {
+        refreshTask?.cancel()
+        guard isOpen, chatModel.isConnected,
+              let delay = refreshGate.delay(visible: windowVisible, inFlight: chatModel.tokenUsage.loading, now: Date())
+        else { return }
+        refreshTask = Task { @MainActor in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+            requestAll()
+        }
     }
 
     private func requestReviews() {
@@ -1583,7 +1709,20 @@ struct TokenUsageWindow: View {
     }
 
     private func issueRowsQuery() {
-        let query = makeQuery()
+        issueRowsQuery(makeQuery())
+    }
+
+    /// The engine orders paged rows, so a new sort is a read, but of the build
+    /// already on screen.
+    private func resortRows() {
+        issueRowsQuery(TokenUsagePaging.resortQuery(
+            issued: lastIssuedRowsQuery,
+            current: makeQuery(),
+            snapshot: chatModel.tokenUsage.report?.listing?.snapshot
+        ))
+    }
+
+    private func issueRowsQuery(_ query: TokenUsageQuery) {
         chatModel.requestTokenUsage(query)
         guard chatModel.tokenUsage.pendingRequestId != nil else { return }
         lastIssuedRowsQuery = query
@@ -1646,7 +1785,9 @@ struct TokenUsageWindow: View {
                 groupBy: [.experimentArm],
                 rollUpRevisions: true,
                 estimateUsd: estimateUsd,
-                experiment: key
+                experiment: key,
+                // The comparison reads group figures only.
+                page: UsagePageRequest()
             ), clearingReport: clearingReports)
             chatModel.requestExperimentOutcomes(ExperimentOutcomesQuery(
                 experiment: key,
@@ -1702,7 +1843,7 @@ struct TokenUsageWindow: View {
             roots = []
             return
         }
-        roots = TokenUsageTree.sort(TokenUsageTree.build(report), by: sortOrder)
+        roots = TokenUsageTree.sort(TokenUsageTree.build(report, paging: chatModel.tokenUsage.paging), by: sortOrder)
     }
 
     private func applyCaptureSelection() {
@@ -1776,10 +1917,14 @@ struct TokenUsageWindow: View {
         switch TokenUsageFocus.outcome(
             itemPresent: itemPresent,
             report: report,
-            matchesIntendedQuery: matchesIntendedQuery
+            matchesIntendedQuery: matchesIntendedQuery,
+            requestNamedItem: lastIssuedRowsQuery?.page?.focusWorkItemId == pending.workItemId
         ) {
         case .wait:
             return
+        case .read:
+            // Nothing in the query changed, so nothing else will ask.
+            issueRowsQuery()
         case .select:
             if let node = TokenUsageTree.workItemNode(workItemId: pending.workItemId, in: roots) {
                 selection = [node.id]
@@ -1869,7 +2014,7 @@ struct TokenUsageWindow: View {
 
     @ViewBuilder
     private func callStatCell(_ figure: TokenUsageFormatter.Figure?, node: TokenUsageTableNode) -> some View {
-        if node.kind == .tasklessHeader || node.kind == .tasklessKind {
+        if node.isLabelOnly {
             EmptyView()
         } else if let figure {
             Text(figure.display)
@@ -1925,6 +2070,8 @@ struct TokenUsageInspector: View {
                     Text("Executions with no task row (answer agent, review guide, automation triage). Totals live on each execution so this header does not add token counts.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                case .placeholder:
+                    EmptyView()
                 }
             }
             .padding(14)
@@ -1940,7 +2087,7 @@ struct TokenUsageInspector: View {
         case .execution: return node.kindLabel
         case .run: return "Run \(node.name)"
         case .group: return node.name
-        case .coordinator: return node.name
+        case .coordinator, .placeholder: return node.name
         case .tasklessHeader: return TokenUsageTree.tasklessHeaderName
         case .tasklessKind: return node.name
         }

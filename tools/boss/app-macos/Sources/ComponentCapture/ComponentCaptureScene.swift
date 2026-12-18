@@ -94,6 +94,7 @@ enum ComponentCaptureRegistry {
         WorkBoardCardComponentScene.scene,
         FlagCleanupComponentScene.scene,
         CoordinatorChatSelectionQuoteComponentScene.scene,
+        TokenUsageComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

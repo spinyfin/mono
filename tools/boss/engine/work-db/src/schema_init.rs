@@ -248,6 +248,7 @@ impl WorkDb {
             persona_metrics: super::personas::new_metrics_registry(),
             engine_build_identity: None,
             token_generator: super::default_token_generator(),
+            usage_generation: Default::default(),
         })
     }
 
@@ -292,6 +293,7 @@ impl WorkDb {
             persona_metrics: super::personas::new_metrics_registry(),
             engine_build_identity: None,
             token_generator: super::default_token_generator(),
+            usage_generation: Default::default(),
         })
     }
 

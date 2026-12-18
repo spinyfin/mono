@@ -565,6 +565,9 @@ pub struct WorkDb {
     /// or an alternate generator at the open boundary.
     #[builder(default = default_token_generator())]
     token_generator: Arc<dyn Fn() -> String + Send + Sync>,
+    /// See [`Self::usage_generation`].
+    #[builder(default)]
+    usage_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Clone for WorkDb {
@@ -584,6 +587,7 @@ impl Clone for WorkDb {
             dispatch_events: Arc::clone(&self.dispatch_events),
             persona_metrics: Arc::clone(&self.persona_metrics),
             token_generator: Arc::clone(&self.token_generator),
+            usage_generation: Arc::clone(&self.usage_generation),
         }
     }
 }
@@ -972,6 +976,7 @@ mod turn_timing;
 mod unscheduled_wait;
 mod unverified_local_workers;
 mod updates;
+mod usage_generation;
 pub mod utility_call_usage;
 mod wait_diagnostics;
 mod wait_root;

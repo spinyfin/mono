@@ -685,6 +685,7 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         experiment,
         roll_up_revisions,
         estimate_usd,
+        page,
     }) = req
     else {
         unreachable!()
@@ -705,12 +706,33 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
         return send_work_error(&sink, &request_id, message);
     }
     server_state.spawn_coordinator_usage_refresh();
-    let records = match work_db.usage_records_for_window(since_epoch_s, until_epoch_s) {
-        Ok(records) => records,
-        Err(err) => return send_work_error(&sink, &request_id, &err),
+    let build = || {
+        work_db
+            .usage_records_for_window(since_epoch_s, until_epoch_s)
+            .map(|records| build_usage_rows_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator)))
     };
-    let report = build_usage_rows_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator));
-    send_response(&sink, &request_id, FrontendEvent::TokenUsageRows { report });
+    // With the flag off a page request is answered with every row, which the
+    // app recognises by the missing aggregates.
+    let paging = page.filter(|_| {
+        server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG)
+    });
+    let report = match paging {
+        Some(page) => server_state.usage_page_cache.reply(
+            &query,
+            estimate_usd,
+            &page,
+            work_db.usage_generation(),
+            std::time::Instant::now(),
+            build,
+        ),
+        None => build(),
+    };
+    match report {
+        Ok(report) => send_response(&sink, &request_id, FrontendEvent::TokenUsageRows { report }),
+        Err(err) => send_work_error(&sink, &request_id, &err),
+    }
 }
 
 /// Spend by pipeline stage and driver for the window. Folds the same facts as
@@ -960,6 +982,7 @@ mod tests {
             experiment: None,
             roll_up_revisions: true,
             estimate_usd: false,
+            page: None,
         })
     }
 
@@ -1016,6 +1039,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_usage_pages_and_pushes_only_while_the_flag_is_on() {
+        let (state, _dir) = test_server_state();
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO products (id, name, slug, status, created_at, updated_at) VALUES ('p', 'P', 'p', 'active', '1', '1');
+                 INSERT INTO tasks (id, product_id, kind, name, status, created_at, updated_at) VALUES ('t', 'p', 'chore', 'T', 'done', '1', '1');
+                 INSERT INTO work_executions (id, work_item_id, kind, status, repo_remote_url, created_at, driver)
+                   VALUES ('e1', 't', 'chore_implementation', 'running', 'u', '2000', 'claude');
+                 INSERT INTO work_runs (id, execution_id, agent_id, status, created_at, input_tokens)
+                   VALUES ('r1', 'e1', 'w', 'active', '2000', 10);",
+            )
+            .unwrap();
+        let paged = || {
+            let FrontendRequest::GetTokenUsageRows(mut rows) = request(Vec::new(), Vec::new()) else {
+                unreachable!()
+            };
+            rows.page = Some(boss_protocol::UsagePageRequest::builder().limit(50).build());
+            FrontendRequest::GetTokenUsageRows(rows)
+        };
+        let watcher = make_session_sink();
+        state.topic_broker.register_session("watcher", watcher.clone()).await;
+        let topics = [boss_protocol::TOPIC_TOKEN_USAGE.to_owned()];
+        state.topic_broker.subscribe("watcher", &topics).await;
+
+        let mut seen = Default::default();
+        // The last step pushes nothing; turning the flag off pushes once.
+        for (enabled, input, pushed) in [(true, 20, 1), (false, 30, 1), (false, 40, 0)] {
+            state
+                .feature_flags
+                .set(boss_feature_flags::TOKEN_USAGE_PAGING_FLAG, enabled)
+                .unwrap();
+            let (_, payload) = ask(&state, paged(), "req-paged").await;
+            let FrontendEvent::TokenUsageRows { report } = payload else {
+                panic!("expected TokenUsageRows, got {payload:?}");
+            };
+            assert_eq!(report.listing.is_some(), enabled);
+            assert_eq!(report.tasks[0].executions.is_empty(), enabled);
+
+            let snapshot = boss_engine_storage_values::RunCostSnapshot {
+                input_tokens: Some(input),
+                ..Default::default()
+            };
+            state.work_db.set_run_cost_snapshot("e1", snapshot).unwrap();
+            state.publish_token_usage_change(&mut seen).await;
+            // Drained per step: pending invalidations of one topic coalesce.
+            let pushes = std::iter::from_fn(|| watcher.try_next()).count();
+            assert_eq!(pushes, pushed, "enabled={enabled} input={input}");
+        }
+    }
+
+    #[tokio::test]
     async fn token_usage_rows_rejects_a_grouping_the_reply_cannot_express() {
         let (state, _dir) = test_server_state();
         let (_, payload) = ask(
@@ -1063,6 +1140,7 @@ mod tests {
             experiment: None,
             roll_up_revisions: true,
             estimate_usd: true,
+            page: None,
         });
         let (_, payload) = ask(&state, req, "req-usage-usd").await;
         let FrontendEvent::TokenUsageRows { report } = payload else {

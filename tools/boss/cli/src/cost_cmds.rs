@@ -468,6 +468,7 @@ pub(crate) async fn run_cost_command(command: CostCommand, ctx: &RunContext) -> 
                         group_by: args.group_by.clone(),
                         roll_up_revisions: !args.no_roll_up,
                         estimate_usd: args.usd,
+                        page: None,
                     },
                 ))
                 .await

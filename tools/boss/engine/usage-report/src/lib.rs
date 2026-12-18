@@ -23,6 +23,7 @@ mod dimensions;
 pub mod duration;
 pub mod end_reason;
 pub mod fold;
+pub mod paging;
 pub mod record;
 pub mod rows;
 pub mod series;
@@ -41,6 +42,7 @@ pub use dimensions::{
 pub use duration::build_execution_duration_report;
 pub use end_reason::{EndReason, EndReasonInput, classify_end_reason, code as end_reason_code};
 pub use fold::{CallFold, RunCalls, RunFold, RunSample, RunTokens, ToolCallFold, UsdOutcome, median, trimmed_mean};
+pub use paging::UsagePageCache;
 pub use record::{
     ChainExecutionRecord, RecordedDriver, UsageDurationExecutionRecord, UsageDurationRunRecord, UsageExecutionInterval,
     UsageExecutionRecord, UsageRunRecord, UsageSeriesRecords, UsageTaskRecord, UsageWindowRecords,
@@ -55,6 +57,10 @@ pub use tool_class::tool_class_breakdown;
 
 #[cfg(test)]
 mod duration_tests;
+#[cfg(test)]
+mod paging_tests;
+#[cfg(test)]
+mod scale_tests;
 #[cfg(test)]
 mod series_experiment_tests;
 #[cfg(test)]
