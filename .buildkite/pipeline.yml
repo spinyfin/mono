@@ -40,22 +40,27 @@ steps:
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
 
-  # Evaluate changes against the main commit's first parent, not origin/main
-  # (which already contains this commit). Explicitly enable agent filtering.
-  # A webhook main build publishes after bazel-build-test, mac-app-build and
-  # checks succeed. Catch-up is a separate trigger: create a main build with
-  # NATIVELINK_GRAFANA_PUBLISH=1 (`bk build create -p mono -b main -e
-  # NATIVELINK_GRAFANA_PUBLISH=1`). That skips boss-release-decide and does
-  # not wait for the three verification steps.
+  # Evaluate changes against the last main build that published, not HEAD^:
+  # one push may land several commits and Buildkite builds only the tip. The
+  # selector reads Buildkite's GitHub statuses for the last publish (or the
+  # last passed main build once selection has run) and publishes when the base
+  # is unknown. A webhook main build publishes after bazel-build-test,
+  # mac-app-build and checks succeed. Catch-up is a separate trigger: create a
+  # main build with NATIVELINK_GRAFANA_PUBLISH=1 (`bk build create -p mono -b
+  # main -e NATIVELINK_GRAFANA_PUBLISH=1`). That skips boss-release-decide and
+  # does not wait for the three verification steps.
   - label: ":grafana: select NativeLink publication"
-    if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
-    command: buildkite-agent pipeline upload --apply-if-changed --git-diff-base=HEAD^ tools/remote-execution/grafana/pipeline.yml
+    if: build.branch == "main" && build.pull_request.id == null && build.source == "webhook" && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
+    command: python3 -B .buildkite/steps/nativelink_grafana_publish.py select
     depends_on:
       - "bazel-build-test"
       - "mac-app-build"
       - "checks"
     agents:
       queue: "${BUILDKITE_ANY_QUEUE:-bazel-any}"
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/nativelink-grafana-selection"
 
   - label: ":grafana: select NativeLink catch-up publication"
     if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") == "1"

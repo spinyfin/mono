@@ -12,3 +12,6 @@ steps:
     concurrency_group: "mono-nativelink-grafana"
     retry:
       automatic: false
+    notify:
+      - github_commit_status:
+          context: "buildkite/mono/publish-nativelink-grafana"

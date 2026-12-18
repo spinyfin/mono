@@ -684,6 +684,10 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('NATIVELINK_GRAFANA_PUBLISH") == "1"', condition(bootstrap[1]))
         self.assertIn('pipeline-force.yml', '\n'.join(bootstrap[1]))
         self.assertNotIn('pipeline-force.yml', '\n'.join(bootstrap[0]))
+        self.assertIn('nativelink_grafana_publish.py select', '\n'.join(bootstrap[0]))
+        self.assertIn('buildkite/mono/nativelink-grafana-selection', '\n'.join(bootstrap[0]))
+        self.assertIn('build.source == "webhook"', condition(bootstrap[0]))
+        self.assertFalse(any(line.startswith('        if:') for line in bootstrap[0]))
         self.assertTrue(
             any(':mag: select capture feasibility probe' in line for line in bootstrap[2]),
             bootstrap[2][:3],
@@ -795,6 +799,28 @@ class PipelineTest(unittest.TestCase):
             evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
                      branch='main', tag=None, source='schedule', env=preflight))
         grafana_publish = {'NATIVELINK_GRAFANA_PUBLISH': '1'}
+        grafana_selector = next(
+            lines for lines in steps('pipeline.yml')
+            if any(':grafana: select NativeLink publication' in line for line in lines)
+            and 'catch-up' not in '\n'.join(lines))
+        grafana_catch_up = next(
+            lines for lines in steps('pipeline.yml')
+            if any(':grafana: select NativeLink catch-up publication' in line for line in lines))
+        self.assertTrue(
+            evaluate(condition(grafana_selector), 'main', source='webhook'))
+        self.assertFalse(
+            evaluate(condition(grafana_selector), 'main', source='webhook', env=grafana_publish))
+        self.assertTrue(
+            evaluate(condition(grafana_catch_up), 'main', source='webhook', env=grafana_publish))
+        for source in ['schedule', 'ui', 'api']:
+            self.assertFalse(
+                evaluate(condition(grafana_selector), 'main', source=source), source)
+            self.assertFalse(
+                evaluate(condition(grafana_selector), 'main', source=source, env=grafana_publish),
+                source)
+            self.assertTrue(
+                evaluate(condition(grafana_catch_up), 'main', source=source, env=grafana_publish),
+                source)
         self.assertFalse(
             evaluate(condition(step('pipeline.yml', 'boss-release-decide')),
                      branch='main', tag=None, source='ui', env=grafana_publish))
