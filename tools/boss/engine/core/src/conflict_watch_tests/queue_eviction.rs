@@ -408,6 +408,68 @@ async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
 }
 
 #[tokio::test]
+async fn the_request_resolution_limit_is_not_reported_as_an_hourly_one() {
+    use crate::work::{MERGE_REQUEST_LIMIT_REASON, TrunkMergeIntentInsertInput};
+
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/2092";
+    let (product, chore) = make_in_review(&db, "C-queue-evict-limit", pr);
+    db.insert_trunk_merge_intent(
+        TrunkMergeIntentInsertInput::builder()
+            .work_item_id(chore.as_str())
+            .pr_url(pr)
+            .pr_number(2092)
+            .repo("foo/bar")
+            .target_branch("main")
+            .initial_trunk_state("failed")
+            .build(),
+    )
+    .unwrap()
+    .expect("no prior intent");
+    db.record_merge_intent(&chore, pr, Some("head-0")).unwrap();
+    // Ten resolutions that each moved the head, all for this request.
+    for round in 0..10 {
+        let attempt = db
+            .insert_conflict_resolution(
+                crate::work::ConflictResolutionInsertInput::builder()
+                    .product_id(&product)
+                    .work_item_id(&chore)
+                    .pr_url(pr)
+                    .pr_number(2092)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .base_sha_at_trigger(format!("base-{round}"))
+                    .head_sha_before(format!("head-{round}"))
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE conflict_resolutions SET status = 'succeeded', head_sha_after = ?2 WHERE id = ?1",
+                [attempt.id, format!("head-{}", round + 1)],
+            )
+            .unwrap();
+    }
+
+    let handoff = evict(&db, &RecordingPublisher::default(), &product, &chore, pr).await;
+
+    assert_eq!(
+        handoff,
+        QueueConflictHandoff::NotStarted {
+            reason: "Boss resolved conflicts ten times for this request; request the merge again".to_owned()
+        },
+    );
+    assert!(
+        attempts(&db, &chore)
+            .iter()
+            .any(|a| a.failure_reason.as_deref() == Some(MERGE_REQUEST_LIMIT_REASON)),
+    );
+}
+
+#[tokio::test]
 async fn a_transient_failure_that_never_clears_is_reported_after_a_bounded_number_of_tries() {
     let dir = tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();

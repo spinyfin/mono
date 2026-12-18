@@ -181,6 +181,9 @@ pub const MERGE_BLOCKING_KIND_CONFLICT: &str = "conflict";
 pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT: &str = "queue_rejected_conflict";
 /// A merge queue evicted the PR because required checks failed.
 pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI: &str = "queue_rejected_ci";
+/// Boss is fixing failing checks under a standing merge request, and no merge
+/// queue rejected anything.
+pub const MERGE_BLOCKING_KIND_REPAIRING_CHECKS: &str = "repairing_checks";
 /// A merge queue rejected the PR for another reason (wrong base, exhausted
 /// retries, submit failure, or a non-fix dequeue).
 pub const MERGE_BLOCKING_KIND_QUEUE_REJECTED: &str = "queue_rejected";
@@ -253,6 +256,7 @@ impl MergeBlockingState {
             MERGE_BLOCKING_KIND_QUEUE_REJECTED
                 | MERGE_BLOCKING_KIND_QUEUE_REJECTED_CI
                 | MERGE_BLOCKING_KIND_QUEUE_REJECTED_CONFLICT
+                | MERGE_BLOCKING_KIND_REPAIRING_CHECKS
         )
     }
 }

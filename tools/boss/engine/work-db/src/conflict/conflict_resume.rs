@@ -128,9 +128,9 @@ pub(crate) fn record_human_conflict_churn_reset_on(
             SET base_sha_at_trigger = NULL
           WHERE work_item_id = ?1
             AND status = 'abandoned'
-            AND failure_reason = ?2
+            AND failure_reason IN (?2, ?3)
             AND base_sha_at_trigger IS NOT NULL",
-        params![root_id, CHURN_GUARD_REASON],
+        params![root_id, CHURN_GUARD_REASON, MERGE_REQUEST_LIMIT_REASON],
     )?;
     resolve_attention_kind_in_tx(conn, &root_id, CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND)?;
     if released > 0 {

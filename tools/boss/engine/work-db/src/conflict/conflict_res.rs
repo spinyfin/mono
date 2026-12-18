@@ -220,8 +220,8 @@ impl WorkDb {
         let reset_watermark =
             crate::conflict_resume::human_conflict_churn_reset_watermark_on(&tx, &input.work_item_id)?;
         let (reset_created_at, reset_rowid) = reset_watermark.map_or((0, 0), |w| (w.created_at, w.rowid));
-        let churn_tripped = if is_ci_merge_rebase {
-            false
+        let tripped_guard = if is_ci_merge_rebase {
+            None
         } else {
             let recent_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM conflict_resolutions
@@ -269,28 +269,35 @@ impl WorkDb {
             )?;
             let request_limit_reached = resolved_for_request >= MERGE_REQUEST_RESOLUTION_LIMIT
                 && crate::merge_conflict_handoff::merge_waits_on_conflicts(&tx, &input.work_item_id)?;
-            let tripped = recent_count >= CHURN_GUARD_THRESHOLD || request_limit_reached;
-            if tripped {
+            // The request limit wins when both trip: waiting out the hourly
+            // window would not clear it.
+            let tripped = if request_limit_reached {
+                Some(MERGE_REQUEST_LIMIT_REASON)
+            } else {
+                (recent_count >= CHURN_GUARD_THRESHOLD).then_some(CHURN_GUARD_REASON)
+            };
+            if let Some(reason) = tripped {
                 tracing::warn!(
                     work_item_id = %input.work_item_id,
                     pr_url = %input.pr_url,
                     attempt_id = %id,
-                    failure_reason = CHURN_GUARD_REASON,
+                    failure_reason = reason,
                     recent_attempts = recent_count,
                     churn_guard_threshold = CHURN_GUARD_THRESHOLD,
                     churn_guard_window_secs = CHURN_GUARD_WINDOW_SECS,
                     human_resume_reset_created_at = reset_created_at,
                     human_resume_reset_rowid = reset_rowid,
-                    "conflict_resolutions: pre-abandoning conflict attempt because repeated-attempt churn limit (churn_threshold_exceeded) was reached",
+                    "conflict_resolutions: pre-abandoning conflict attempt because an attempt limit was reached",
                 );
             }
             tripped
         };
-        let (status, failure_reason, finished_at): (&str, Option<&str>, Option<&str>) = if churn_tripped {
-            ("abandoned", Some(CHURN_GUARD_REASON), Some(now.as_str()))
-        } else {
-            ("pending", None, None)
-        };
+        let (status, failure_reason, finished_at): (&str, Option<&str>, Option<&str>) =
+            if let Some(reason) = tripped_guard {
+                ("abandoned", Some(reason), Some(now.as_str()))
+            } else {
+                ("pending", None, None)
+            };
 
         let rows = tx.execute(
             "INSERT OR IGNORE INTO conflict_resolutions
@@ -331,12 +338,12 @@ impl WorkDb {
         // `revision_task_id`: an in-flight revision must be closed alongside
         // its attempt by the caller's supersede path, not orphaned here.
         // `running` rows are left alone: they hold a lease on a real worker.
-        if !churn_tripped && !is_ci_merge_rebase {
+        if tripped_guard.is_none() && !is_ci_merge_rebase {
             retire_superseded_pending_conflict_attempts_in_tx(&tx, &input.work_item_id, &id, &now)?;
         }
         // Live attempts point the card at ongoing work. A churn stop is
         // stamped with its full explanation by surface_conflict_stop below.
-        if !churn_tripped && !is_ci_merge_rebase {
+        if tripped_guard.is_none() && !is_ci_merge_rebase {
             tx.execute(
                 "UPDATE tasks
                     SET blocked_attempt_id = ?2,
@@ -348,7 +355,7 @@ impl WorkDb {
                 params![input.work_item_id, id, now],
             )?;
         }
-        if churn_tripped {
+        if tripped_guard.is_some() {
             crate::merge_conflict_merging::stop(
                 &tx,
                 &input.work_item_id,
@@ -369,7 +376,7 @@ impl WorkDb {
         }
         let inserted = query_conflict_resolution(&tx, &id)?
             .with_context(|| format!("unknown conflict_resolution after insert: {id}"))?;
-        if churn_tripped {
+        if tripped_guard.is_some() {
             conflict_stop::surface_conflict_stop(&tx, &id)?;
         }
         tx.commit()?;

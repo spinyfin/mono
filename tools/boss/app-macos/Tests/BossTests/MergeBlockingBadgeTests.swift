@@ -69,6 +69,8 @@ final class MergeBlockingBadgeTests: XCTestCase {
             (MergeBlockingKind.queueRejected, "Queue rejected", false, "exclamationmark.triangle.fill", .red),
             (MergeBlockingKind.mergeBlocked, "Merge blocked", false, "exclamationmark.triangle.fill", .red),
             (MergeBlockingKind.mergePaused, "Merge paused", false, "clock", .accentColor),
+            // The engine sends this one with Boss as the next actor.
+            (MergeBlockingKind.repairingChecks, "Fixing checks", false, "clock", .accentColor),
         ]
 
         for entry in cases {
@@ -76,7 +78,8 @@ final class MergeBlockingBadgeTests: XCTestCase {
                 kind: entry.kind,
                 badgeLabel: entry.label,
                 statusLine: "Status for \(entry.kind)",
-                tooltip: "Tooltip for \(entry.kind)"
+                tooltip: "Tooltip for \(entry.kind)",
+                nextActor: entry.kind == MergeBlockingKind.repairingChecks ? "boss" : nil
             )
             let badge = MergeBlockingBadge(state: state)
             XCTAssertEqual(badge.isResolving, entry.expectedResolving, "kind=\(entry.kind)")
@@ -223,5 +226,21 @@ final class MergeBlockingBadgeTests: XCTestCase {
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
         XCTAssertEqual(merge.tone, .pending)
         XCTAssertEqual(merge.symbol, "arrow.triangle.branch")
+    }
+
+    func testPlainCheckRepairDoesNotMentionAMergeQueue() throws {
+        var task = try makeReviewTask(mergeBlockingPayload: [
+            "kind": MergeBlockingKind.repairingChecks,
+            "badge_label": "Fixing checks",
+            "status_line": "Boss is repairing the failing checks",
+            "tooltip": "Boss is repairing the failing checks. Your merge request stands.",
+            "next_actor": "boss",
+        ])
+        task.ciRequiredState = "fail"
+        let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+        let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+        XCTAssertEqual(merge.summary, "Merge: repairing checks")
+        XCTAssertEqual(merge.tone, .pending)
+        XCTAssertFalse(merge.detail.lowercased().contains("queue"))
     }
 }

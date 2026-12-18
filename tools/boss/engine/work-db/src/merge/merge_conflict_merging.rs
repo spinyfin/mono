@@ -39,6 +39,9 @@ pub fn human_reason(reason: &str) -> String {
         crate::CHURN_GUARD_REASON => {
             "conflict resolution stopped after repeated attempts — request merge to retry the conflict fix"
         }
+        crate::MERGE_REQUEST_LIMIT_REASON => {
+            "Boss resolved conflicts ten times for this request; request the merge again"
+        }
         crate::REPEATED_DECLARED_BLOCKER_REASON => "conflict resolution hit the same blocker twice",
         _ => "conflict resolution didn't finish",
     }

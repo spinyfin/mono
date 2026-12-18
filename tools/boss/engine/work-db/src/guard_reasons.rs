@@ -9,6 +9,16 @@ pub const CHURN_GUARD_WINDOW_SECS: i64 = 60 * 60;
 pub const CHURN_GUARD_THRESHOLD: i64 = 3;
 /// `failure_reason` stamped on the pre-abandoned row.
 pub const CHURN_GUARD_REASON: &str = "churn_threshold_exceeded";
+/// `failure_reason` stamped on an attempt pre-abandoned because one merge
+/// request used all its successful resolutions. Unlike the hourly churn
+/// guard it has no time window: only a new request starts a new count.
+pub const MERGE_REQUEST_LIMIT_REASON: &str = "merge_request_resolution_limit";
+
+/// Whether an attempt was pre-abandoned by one of the attempt limits, which
+/// no automatic retry may get past.
+pub fn is_attempt_limit_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some(CHURN_GUARD_REASON | MERGE_REQUEST_LIMIT_REASON))
+}
 /// An inline ladder attempt interrupted by process restart, not a failed resolution.
 pub const CONFLICT_RESTART_ORPHAN_REASON: &str = "engine_restart_orphaned_ladder_attempt";
 /// `conflict_resolutions.event_source` stamped on mechanical-rebase rows

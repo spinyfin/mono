@@ -802,6 +802,7 @@ struct WorkCardStatus: Equatable, Identifiable {
 
     private static func requestedMergeReadiness(task: WorkTask, context: WorkCardSnapshotContext) -> RequestedMergeReadiness {
         let ciFailed = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
+            || task.mergeBlockingState?.kind == MergeBlockingKind.repairingChecks
             || task.ciRequiredState == "fail"
             || task.blockedReason == "ci_failure"
             || task.blockedReason == "ci_failure_exhausted"
@@ -927,6 +928,8 @@ struct WorkCardStatus: Equatable, Identifiable {
         } else if PrMergeability.isConflicting(task.prMergeableState)
                     || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
             result = Self(id: .merge, tone: .attention, symbol: "exclamationmark.triangle.fill", summary: "Merge: conflict needs attention")
+        } else if blocking?.kind == MergeBlockingKind.repairingChecks {
+            result = Self(id: .merge, tone: .pending, symbol: "clock", summary: "Merge: repairing checks")
         } else if blocking?.kind == MergeBlockingKind.queueRejectedCi {
             let repair = resolveCiRepair(task, context: context)
             let summary: String

@@ -315,7 +315,11 @@ fn insert_attempt(
     };
     if attempt.status == "abandoned" {
         return Err(not_started(
-            "too many rebase attempts were made for this PR in the last hour",
+            if attempt.failure_reason.as_deref() == Some(crate::work::MERGE_REQUEST_LIMIT_REASON) {
+                "Boss resolved conflicts ten times for this request; request the merge again"
+            } else {
+                "too many rebase attempts were made for this PR in the last hour"
+            },
         ));
     }
     Ok(attempt)

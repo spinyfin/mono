@@ -1058,6 +1058,8 @@ enum MergeBlockingKind {
     static let queueRejected = "queue_rejected"
     static let mergeBlocked = "merge_blocked"
     static let mergePaused = "merge_paused"
+    /// Boss is fixing failing checks and no merge queue rejected anything.
+    static let repairingChecks = "repairing_checks"
 
     static func conveysConflict(_ kind: String) -> Bool {
         kind == resolvingConflict || kind == conflict || kind == queueRejectedConflict
