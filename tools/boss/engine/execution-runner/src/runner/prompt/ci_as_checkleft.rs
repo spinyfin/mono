@@ -71,7 +71,7 @@ pub(super) fn gate_text(run_done_seam_enabled: bool) -> String {
          1. Once your change is built and tested, push with `{cube} pr create` or `{cube} pr update` without running a pre-push `checkleft run`.\n\
          {CI_AS_CHECKLEFT_STEP_PREFIX} {CI_WAIT}\n\
          3. Treat CI's checkleft results like local lint output: if CI's checkleft step (or another check) fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the findings at the root cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
-         4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in the PR and in your final response.\n\
+         4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in your final response and in the PR's evidence section (the observed base reproduction or passing rerun), never as a CI status line.\n\
          \n\
          If a CI checkleft or build check fails and the failure is attributable to your change but you cannot fix it (or it genuinely requires human approval), do NOT keep pushing and waiting in circles, and do NOT bypass checks. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\
          \n\

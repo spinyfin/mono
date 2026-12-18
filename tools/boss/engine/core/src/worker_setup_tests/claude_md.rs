@@ -269,6 +269,7 @@ fn claude_md_requires_concrete_pr_evidence_or_specific_limitations() {
     let rendered = claude_md_for(&sample_input());
     for rule in [
         "Every PR body must contain an evidence section.",
+        "Never write CI\nstatus, a Buildkite link,",
         "commands run and their results",
         "repeated-run counts for flake fixes",
         "measurements, before/after behavior",
