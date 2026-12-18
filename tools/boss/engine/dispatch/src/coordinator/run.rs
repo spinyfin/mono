@@ -213,6 +213,28 @@ impl ExecutionCoordinator {
             }
             #[cfg(any(test, feature = "test-support"))]
             self.note_spoke_pass_start(&execution.id);
+            if execution.kind == ExecutionKind::PrReview
+                && last_uncertain.is_none()
+                && let Err(error) = self.work_db.check_review_batch_head_before_start(&execution.id).await
+            {
+                #[cfg(any(test, feature = "test-support"))]
+                self.note_spoke_pass_complete(&execution.id);
+                let retired = self
+                    .work_db
+                    .get_execution(&execution.id)
+                    .is_ok_and(|row| row.status.is_terminal());
+                break Ok(RunOutcome {
+                    wait_state: if retired {
+                        RunWaitState::CancelledDuringSpawn
+                    } else {
+                        RunWaitState::Deferred
+                    },
+                    result_summary: Some(format!("Review head check deferred launch: {error:#}")),
+                    attention: None,
+                    slot_id: None,
+                    spawn_config: None,
+                });
+            }
             let outcome = adapter
                 .spawn_worker(
                     &worker_id,

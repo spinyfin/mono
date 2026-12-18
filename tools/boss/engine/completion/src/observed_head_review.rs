@@ -18,6 +18,7 @@ impl WorkerCompletionHandler {
     }
 
     async fn admit_observed_head_review(&self, root: &str, pr_url: &str, head: &str) -> anyhow::Result<()> {
+        self.work_db.supersede_review_batches_for_head(root, pr_url, head)?;
         if self
             .work_db
             .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)?
