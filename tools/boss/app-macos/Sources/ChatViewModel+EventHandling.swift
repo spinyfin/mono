@@ -762,33 +762,11 @@ extension ChatViewModel {
             failReviewGuideRequests(message: message, taskID: rootTaskId)
         case .conflictResolutionsList(let attempts):
             conflictResolutions = attempts.map(\.listEntry)
-            var seenPRs = Set<String>()
-            for row in attempts where seenPRs.insert(row.prURL).inserted {
-                if row.status == "succeeded",
-                   let finished = AutomationTime.parse(row.finishedAt ?? row.createdAt) {
-                    recentlyClearedConflictPRs[row.prURL] = finished
-                } else {
-                    recentlyClearedConflictPRs.removeValue(forKey: row.prURL)
-                }
-            }
-        case .conflictResolutionStarted(_, _, _, let prURL, let attempt):
-            if let attempt { applyRemediationPush(attempt); break }
-            // A (re)dispatch of the conflict resolver means the PR is
-            // conflicting again, so the prior "conflict cleared" badge is
-            // stale. Mirrors the ciRemediationStarted arm that clears
-            // recentlyClearedCIPRs for the same reason.
-            recentlyClearedConflictPRs.removeValue(forKey: prURL)
-        case .conflictResolutionFailed(_, _, _, _, _, let attempt),
-             .conflictResolutionAbandoned(_, _, _, _, _, let attempt):
+        case .conflictResolutionStarted(_, _, _, _, let attempt),
+             .conflictResolutionFailed(_, _, _, _, _, let attempt),
+             .conflictResolutionAbandoned(_, _, _, _, _, let attempt),
+             .conflictResolutionSucceeded(_, _, _, _, let attempt):
             if let attempt { applyRemediationPush(attempt) }
-        case .conflictResolutionSucceeded(_, _, _, let prURL, let attempt):
-            if let attempt { applyRemediationPush(attempt); break }
-            // Stamp the PR url so the kanban card shows the
-            // "🔧 conflict cleared" chip for the next 24h (#15). The
-            // engine doesn't carry a finished_at on the push, so we
-            // record the wall-clock observation time — close enough
-            // for an ageing window measured in hours.
-            recentlyClearedConflictPRs[prURL] = Date()
         case .ciRemediationsList(let attempts):
             ciRemediations = attempts.map(\.listEntry)
             reconcileCIFailureBadges(from:

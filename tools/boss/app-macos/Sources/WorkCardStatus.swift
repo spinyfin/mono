@@ -1,52 +1,6 @@
 import Foundation
 import os
 
-/// Logs PR cards whose Merge status popover falls back to `"Review state unknown"`
-/// because neither an AI review signal nor a GitHub branch-protection review
-/// state is present on the card.
-enum MergePopoverDiagnostics {
-    private static let log = Logger(subsystem: "dev.spinyfin.bossmacapp", category: "merge-popover")
-    private static let reporter = OncePerCardReporter<UnknownReviewRecord>()
-
-    struct UnknownReviewRecord: Equatable, Sendable {
-        let taskID: String
-        let prURL: String
-        let status: String
-        let aiReviewState: String?
-        let reviewRequiredState: String?
-    }
-
-    static func setObserverForTesting(_ handler: (@Sendable (UnknownReviewRecord) -> Void)?) {
-        reporter.setObserverForTesting(handler)
-    }
-
-    static func resetForTesting() {
-        reporter.resetForTesting()
-    }
-
-    static func reportUnknownReviewState(task: WorkTask, pr: URL) {
-        let record = UnknownReviewRecord(
-            taskID: task.id,
-            prURL: pr.absoluteString,
-            status: task.status,
-            aiReviewState: task.aiReviewState,
-            reviewRequiredState: task.reviewRequiredState
-        )
-        reporter.report(taskID: task.id, prURL: pr.absoluteString, record: record) {
-            log.notice(
-                """
-                Merge popover review state unknown: no AI or GitHub review signal on card \
-                id=\(task.id, privacy: .public) \
-                pr=\(pr.absoluteString, privacy: .public) \
-                status=\(task.status, privacy: .public) \
-                ai_review_state=\(task.aiReviewState ?? "nil", privacy: .public) \
-                review_required_state=\(task.reviewRequiredState ?? "nil", privacy: .public)
-                """
-            )
-        }
-    }
-}
-
 /// Logs PR cards whose Revision status popover encounters a blocked revision
 /// with no engine-reported block reason.
 enum RevisionPopoverDiagnostics {
@@ -144,7 +98,6 @@ struct WorkCardStatus: Equatable, Identifiable {
     var summary: String
     /// True when this status renders in the red needs-human-attention state on kanban cards.
     var needsHumanAttention: Bool { tone == .attention }
-    var popoverTitle: String? = nil
     var iconDescription: String? = nil
     var iconLabel: String { iconDescription ?? summary }
     /// Merge-queue position, or the attached-worker count when more than one.
@@ -164,7 +117,6 @@ struct WorkCardStatus: Equatable, Identifiable {
     var prCheck: LiveWorkerStateStore.CheckState? = nil
     var position: Int? = nil
     var detail: String = ""
-    var timestampTooltip: String?
     var retryReason: String?
     var retryAt: Int64?
     var retrySupplement: String?
@@ -174,6 +126,7 @@ struct WorkCardStatus: Equatable, Identifiable {
         return [FriendlyDate.scheduledAction(reason: retryReason, epochSeconds: retryAt, action: "retries", now: now),
                 retrySupplement].compactMap { $0 }.joined(separator: "\n")
     }
+    var timestampTooltip: String? = nil
 
     /// Composed hover text for `detail`: keeps the full detail, with engine
     /// instants localized, then appends their exact local times and any labeled
@@ -186,9 +139,6 @@ struct WorkCardStatus: Equatable, Identifiable {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
     }
-    var shaComparison: WorkMergeIntent.ShaComparison? = nil
-    var findingSummary: String? = nil
-    var findingDetails: [String] = []
     var repairReview: WorkMergeRepairReview? = nil
     var link: URL? = nil
     struct BuildLink: Equatable { let name: String; let url: URL }
@@ -200,19 +150,12 @@ struct WorkCardStatus: Equatable, Identifiable {
         let statusLabel: String
         let url: URL?
     }
-    struct DistinctBlockerLine: Equatable {
-        let tone: Tone
-        let symbol: String
-        let text: String
-        var builds: [BuildLink] = []
-    }
     var builds: [BuildLink] = []
     /// Concrete blocking PR links (e.g. a dependency PR a revision waits on).
     var blockerLinks: [BuildLink] = []
     var requestMerge: Bool = false
     var checks: [CheckItem] = []
     var footerNote: String? = nil
-    var distinctBlocker: DistinctBlockerLine? = nil
     var linkTitle: String = "Open pull request"
     var secondaryLink: URL? = nil
     var secondaryLinkTitle: String? = nil
@@ -249,10 +192,9 @@ struct WorkCardStatus: Equatable, Identifiable {
     /// Merge only: work-item id of the running conflict-fix revision while Boss is resolving conflicts.
     var runningRevisionID: String? = nil
 
-    private struct ResolvedReview {
-        let status: WorkCardStatus
-        let hasSignal: Bool
-    }
+    /// True when the engine sent nothing for this status. The position is
+    /// kept, so the other icons do not move, but nothing is drawn in it.
+    var isAbsent: Bool = false
 
     static func build(task: WorkTask, context: WorkCardSnapshotContext) -> [Self] {
         let prIdentity = [task.prURL, task.revisionParentPrUrl].compactMap { raw -> (org: String, repo: String, number: String)? in
@@ -264,20 +206,20 @@ struct WorkCardStatus: Equatable, Identifiable {
         }
         let checks = ci(task, context: context, pr: pr)
         let aiReview = resolveReview(task, context: context, pr: pr, prIdentity: prIdentity)
-        var merging = merge(task, context: context, pr: pr, aiReview: aiReview)
+        var merging = merge(task, pr: pr)
         if merging.mergeAction == .startReview {
             merging.startAIReviewPending = context.aiReviewStartInFlight
             merging.startAIReviewError = context.aiReviewStartError
         }
-        if task.mergeQueueState != nil {
-            if task.mergePopoverStatus == nil {
-                merging.detail = [merging.detail, checks.summary, checks.detail]
-                    .filter { !$0.isEmpty }
-                    .joined(separator: "\n")
+        if !merging.isAbsent {
+            let queueBuilds = parseCheckDetail(task.ciRequiredDetail).queueBuilds
+            if !queueBuilds.isEmpty {
+                merging.builds = queueBuilds
+            } else if task.mergeQueueState != nil {
+                merging.builds = checks.builds
             }
-            merging.builds = checks.builds
         }
-        return [checks, aiReview.status, merging, worker(task, context), revision(task, context: context, pr: pr)]
+        return [checks, aiReview, merging, worker(task, context), revision(task, context: context, pr: pr)]
     }
 
     private struct CiRepairPresentation {
@@ -305,7 +247,6 @@ struct WorkCardStatus: Equatable, Identifiable {
         var headBuilds: [BuildLink] = []
         var headLines: [String] = []
         var queueBuilds: [BuildLink] = []
-        var queueLines: [String] = []
         var prHeadCiState: String? = nil
     }
 
@@ -326,9 +267,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                 }
                 if let url = validURL {
                     out.queueBuilds.append(BuildLink(name: entry["name"] as? String ?? "Merge queue build", url: url))
-                }
-                if let name = entry["name"] as? String {
-                    out.queueLines.append((entry["conclusion"] as? String).map { "\(name): \($0)" } ?? name)
                 }
                 continue
             }
@@ -374,59 +312,6 @@ struct WorkCardStatus: Equatable, Identifiable {
             }
         }
         return out
-    }
-
-    private static func distinctCiCardBlocker(
-        _ task: WorkTask,
-        context: WorkCardSnapshotContext,
-        queueBuilds: [BuildLink]
-    ) -> DistinctBlockerLine? {
-        let blocking = task.mergeBlockingState
-        let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict
-            || task.mergeQueueState == "resolving_conflicts"
-            || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
-        if blocking?.kind == MergeBlockingKind.queueRejectedCi {
-            let repair = resolveCiRepair(task, context: context)
-            let suffix = repair.repairing ? " (repair in progress)"
-                : repair.stopped ? " (automatic repair stopped)"
-                : repair.exhausted ? " (automatic repair exhausted)"
-                : ""
-            return DistinctBlockerLine(
-                tone: repair.repairing ? .pending : .attention,
-                symbol: "nosign",
-                text: "Merge queue: rejected due to failing merge-group checks\(suffix)",
-                builds: queueBuilds
-            )
-        }
-        if resolving {
-            return DistinctBlockerLine(
-                tone: .progress,
-                symbol: "arrow.triangle.branch",
-                text: "Merge conflict: resolving conflicts with base branch"
-            )
-        }
-        if PrMergeability.isConflicting(task.prMergeableState)
-            || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
-            let deferred = task.conflictResolutionDeferred && task.blockedReason != "merge_conflict"
-            let text = blocking?.kind == MergeBlockingKind.queueRejectedConflict
-                ? "Merge queue: rejected due to merge conflict with base branch"
-                : deferred
-                    ? "Merge conflict: conflicts with base branch (resolves when merge is requested)"
-                    : "Merge conflict: pull request conflicts with base branch"
-            return DistinctBlockerLine(
-                tone: deferred ? .pending : .attention,
-                symbol: deferred ? "arrow.triangle.branch" : "exclamationmark.triangle.fill",
-                text: text
-            )
-        }
-        if blocking?.kind == MergeBlockingKind.queueRejected {
-            return DistinctBlockerLine(
-                tone: .attention,
-                symbol: "nosign",
-                text: "Merge queue: " + (blocking?.statusLine ?? "request rejected")
-            )
-        }
-        return nil
     }
 
     private static func ci(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?) -> Self {
@@ -491,7 +376,6 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.prCheck = context.prCheck
             result.link = pr?.appendingPathComponent("checks")
             result.linkTitle = "Open checks and builds"
-            result.distinctBlocker = distinctCiCardBlocker(task, context: context, queueBuilds: parsed.queueBuilds)
         }
         result.checks = parsed.headChecks
         result.builds = parsed.headBuilds
@@ -568,9 +452,8 @@ struct WorkCardStatus: Equatable, Identifiable {
         context: WorkCardSnapshotContext,
         pr: URL?,
         prIdentity: (org: String, repo: String, number: String)?
-    ) -> ResolvedReview {
+    ) -> Self {
         var result = Self(id: .aiReview, tone: .neutral, symbol: "checkmark.shield", summary: "AI review: not started")
-        var hasSignal = false
         var waitDetailLines: [String] = []
         let lastReviewedShort = task.lastReviewedSha.flatMap { raw -> String? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -585,16 +468,14 @@ struct WorkCardStatus: Equatable, Identifiable {
         let reviewCompleted = ["reviewed_all_clear", "reviewed_clean_pending", "reviewed_with_findings"]
             .contains(task.aiReviewState ?? "")
         if pr != nil && context.aiReviewStartQueued && !reviewActive && !reviewCompleted {
-            hasSignal = true
             result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
             result.detail = "Review queued for the current head."
             result.link = pr
-            return ResolvedReview(status: result, hasSignal: hasSignal)
+            return result
         }
         if pr != nil {
             switch task.aiReviewState {
             case "reviewed_all_clear", "reviewed_clean_pending":
-                hasSignal = true
                 // Clean describes review alone, independent of CI, mergeability and revisions.
                 let summary = finishedRevisions.map { "AI review: current head is clean (addressed by \($0))" }
                     ?? "AI review: current head is clean"
@@ -606,7 +487,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result.summary = "AI review: clean (unchanged from reviewed head)"
                 }
             case "reviewed_with_findings":
-                hasSignal = true
                 let summary: String
                 let base = task.aiReviewBadge.flatMap { $0.label.isEmpty ? nil : $0.label } ?? "AI review: findings"
                 if let finishedRevisions {
@@ -619,10 +499,8 @@ struct WorkCardStatus: Equatable, Identifiable {
                 }
                 result = Self(id: .aiReview, tone: .pending, symbol: "exclamationmark.shield.fill", summary: summary)
             case "reviewing":
-                hasSignal = true
                 result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
             case "review_queued":
-                hasSignal = true
                 if let wait = waitOverride {
                     result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                     waitDetailLines = wait.extraDetail
@@ -630,7 +508,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock", summary: "AI review: queued")
                 }
             case "stale":
-                hasSignal = true
                 if let wait = waitOverride {
                     result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                     waitDetailLines = wait.extraDetail
@@ -640,7 +517,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                         ?? "AI review: stale (older head, current head not reviewed)"
                 }
             case "review_not_required":
-                hasSignal = true
                 if let outcome = task.aiReviewBadge?.skipGateOutcome,
                    ["skipped_cycle_cap", "skipped_noop"].contains(outcome),
                    let label = task.aiReviewBadge?.label {
@@ -654,7 +530,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                     result.summary = "AI review: none scheduled"
                 }
             case "not_reviewed":
-                hasSignal = true
                 switch task.reviewBlockedCategory {
                 case "review_gave_up", "review_unreviewed_after_reap":
                     result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",
@@ -683,23 +558,18 @@ struct WorkCardStatus: Equatable, Identifiable {
             default:
                 switch task.reviewBlockedCategory {
                 case "review_gave_up", "review_unreviewed_after_reap":
-                    hasSignal = true
                     result = Self(id: .aiReview, tone: .attention, symbol: "exclamationmark.shield.fill",
                                   summary: "AI review: failed without a verdict; needs attention")
                 case "review_readmission_pending":
-                    hasSignal = true
                     result = Self(id: .aiReview, tone: .progress, symbol: "clock",
                                   summary: "AI review: replacement pending")
                 default:
                     if task.aiReviewing {
-                        hasSignal = true
                         result = Self(id: .aiReview, tone: .progress, symbol: "brain", summary: "AI review: running")
                     } else if let wait = waitOverride {
-                        hasSignal = true
                         result = Self(id: .aiReview, tone: wait.tone, symbol: wait.symbol, summary: wait.summary)
                         waitDetailLines = wait.extraDetail
                     } else if let sha = lastReviewedShort, task.aiReviewState == nil {
-                        hasSignal = true
                         result.summary = "AI review: stale (older head \(sha), current head not reviewed)"
                     }
                 }
@@ -747,7 +617,7 @@ struct WorkCardStatus: Equatable, Identifiable {
             result.startAIReviewPending = context.aiReviewStartInFlight
             result.startAIReviewError = context.aiReviewStartError
         }
-        return ResolvedReview(status: result, hasSignal: hasSignal)
+        return result
     }
 
     private static func trimmedAIReviewTooltip(_ tooltip: String?, outcome: String?) -> String? {
@@ -776,333 +646,54 @@ struct WorkCardStatus: Equatable, Identifiable {
         return ""
     }
 
-    private struct RequestedMergeReadiness {
-        let summary: String
-        var detail: String? = nil
-        var iconDescription: String? = nil
-        var tone: Tone = .progress
-    }
-
-    private static func reviewStartHoldLabel(task: WorkTask, context: WorkCardSnapshotContext) -> String? {
-        guard task.aiReviewState != "reviewing", !task.aiReviewing else { return nil }
-        guard let reason = context.runtime?.dispatchWaitReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !reason.isEmpty,
-              !["review_batch", "review_complete", "awaiting_merge", "conflict_deferred",
-                "human_review", "revision_pending", "unclassified"].contains(reason),
-              let label = context.runtime?.dispatchWaitLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !label.isEmpty
-        else { return nil }
-        return label
-    }
-
-    private static func isWaitingForCurrentHeadAIReview(_ task: WorkTask) -> Bool {
-        switch task.aiReviewState {
-        case "reviewing", "review_queued", "stale":
-            return true
-        case "not_reviewed":
-            return !(!task.hasInProgressRevision && task.aiReviewBadge?.label == "Findings addressed")
-        case nil:
-            if task.aiReviewing || task.reviewBlockedCategory == "review_readmission_pending" {
-                return true
-            }
-            let lastReviewed = task.lastReviewedSha?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return !lastReviewed.isEmpty
-        default:
-            return false
-        }
-    }
-
-    private static func requestedMergeReadiness(task: WorkTask, context: WorkCardSnapshotContext) -> RequestedMergeReadiness {
-        let ciFailed = task.mergeBlockingState?.kind == MergeBlockingKind.queueRejectedCi
-            || task.mergeBlockingState?.kind == MergeBlockingKind.repairingChecks
-            || task.ciRequiredState == "fail"
-            || task.blockedReason == "ci_failure"
-            || task.blockedReason == "ci_failure_exhausted"
-        if ciFailed {
-            let exhausted = context.ciFailureBadge?.state == .exhausted || task.blockedReason == "ci_failure_exhausted"
-                || ["ci_transient_exhausted", "ci_fix_exhausted"].contains(task.reviewBlockedCategory ?? "")
-            let repairEnded = ["failed", "abandoned"].contains(context.ciRepairStatus ?? "")
-            let infraRetrying = task.ciFailureClassifications.first?.isAutoRetry == true
-            let repairing = !exhausted && (task.hasInProgressCiFixRevision || infraRetrying || (!repairEnded && (
-                context.ciFailureBadge?.state == .inFlight || task.blockedReason == "ci_failure"
-                || ["ci_transient_retrying", "ci_fix_revision_live"].contains(task.reviewBlockedCategory ?? "")
-            )))
-            return RequestedMergeReadiness(
-                summary: repairing ? "Merge: waiting for CI repair" : "Merge: waiting for failing checks"
-            )
-        }
-        if task.hasInProgressRevision {
-            return RequestedMergeReadiness(
-                summary: task.inRevisionBlockedOnly ? "Merge: waiting for blocked revision" : "Merge: waiting for revision"
-            )
-        }
-        if ["review_gave_up", "review_unreviewed_after_reap"].contains(task.reviewBlockedCategory ?? "") {
-            return RequestedMergeReadiness(summary: "Merge: AI review failed; needs attention")
-        }
-        if task.aiReviewState == "reviewed_with_findings" {
-            return RequestedMergeReadiness(summary: "Merge: waiting for review findings")
-        }
-        if isWaitingForCurrentHeadAIReview(task) {
-            let summary = "Merge: waiting for AI review of the current head"
-            if let hold = reviewStartHoldLabel(task: task, context: context) {
-                return RequestedMergeReadiness(
-                    summary: summary,
-                    detail: "Review not started: \(hold)",
-                    iconDescription: "\(summary) — \(hold)"
-                )
-            }
-            return RequestedMergeReadiness(summary: summary)
-        }
-        if task.ciRequiredState == "in_progress" {
-            return RequestedMergeReadiness(summary: "Merge: waiting for required checks")
-        }
-        return RequestedMergeReadiness(summary: "Merge: requested, waiting for readiness")
-    }
-
-    private static func merge(_ task: WorkTask, context: WorkCardSnapshotContext, pr: URL?, aiReview: ResolvedReview) -> Self {
+    /// Renders the engine's merge status and nothing else: who acts next, the
+    /// tone and the copy are the engine's to decide, so raw mergeability and
+    /// blocking state are not read here.
+    private static func merge(_ task: WorkTask, pr: URL?) -> Self {
         let symbol = "arrow.triangle.branch"
-        if let status = task.mergePopoverStatus {
-            let tone: Tone = switch status.tone {
-            case "good": .good
-            case "attention": .attention
-            case "pending": .pending
-            case "progress": .progress
-            default: .neutral
-            }
-            let retryIntent = task.mergeIntent.flatMap {
-                $0.isActive && $0.retryAt != nil && status.detail == $0.detail ? $0 : nil
-            }
-            let retryDetail = retryIntent?.friendlyDetail
-            let detail = [retryDetail ?? status.detail, task.fileCountAllowance?.summary]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            let sanitizedDetail = sanitizeUnshownChangesCopy(
-                detail,
-                hasShownChanges: status.repairReview?.items.isEmpty == false
-            )
-            var result = Self(id: .merge, tone: tone, symbol: symbol,
-                              summary: status.summary, detail: sanitizedDetail,
-                              repairReview: status.repairReview, link: pr)
-            result.retryAt = retryIntent?.retryAt
-            result.retryReason = retryIntent?.detail?.replacingOccurrences(of: "; Boss will retry automatically", with: "")
-            result.retrySupplement = task.fileCountAllowance?.summary
-            result.requestMerge = status.requestMerge
-            result.nextStep = status.nextStep
-            result.waitsOnPerson = status.nextActor == "human"
-            result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
-                ?? (status.requestMerge ? .requestMerge : nil)
-            result.retryConflictFix = status.retryConflictFix
-            result.runningRevisionID = status.runningRevisionID
-            let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
-            if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
-                || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",
-               queue?.isTrunkTerminal != true, queue?.state != "merged" {
-                result.position = queue?.position
-                result.secondaryLink = queue?.parsedQueueURL
-                result.secondaryLinkTitle = "Open merge queue"
-            }
-            return result
+        guard let status = task.mergePopoverStatus else {
+            return Self(id: .merge, tone: .neutral, symbol: symbol, summary: "", isAbsent: true)
         }
-        // Completed history omits active merge prose to keep board snapshots small.
-        // With no current engine status, direct the user to the authoritative PR.
-        if ["done", "archived"].contains(task.status), pr != nil {
-            return Self(id: .merge, tone: .neutral, symbol: symbol,
-                        summary: "Merge: see pull request",
-                        detail: "Open the pull request to check its final merge status.", link: pr)
+        let tone: Tone = switch status.tone {
+        case "good": .good
+        case "attention": .attention
+        case "pending": .pending
+        case "progress": .progress
+        default: .neutral
         }
-        // Compatibility with engines that predate the complete status projection.
+        let retryIntent = task.mergeIntent.flatMap {
+            $0.isActive && $0.retryAt != nil && status.detail == $0.detail ? $0 : nil
+        }
+        let retryDetail = retryIntent?.friendlyDetail
+        let detail = [retryDetail ?? status.detail, task.fileCountAllowance?.summary]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let sanitizedDetail = sanitizeUnshownChangesCopy(
+            detail,
+            hasShownChanges: status.repairReview?.items.isEmpty == false
+        )
+        var result = Self(id: .merge, tone: tone, symbol: symbol,
+                          summary: status.summary, detail: sanitizedDetail,
+                          repairReview: status.repairReview, link: pr)
+        result.retryAt = retryIntent?.retryAt
+        result.retryReason = retryIntent?.detail?.replacingOccurrences(of: "; Boss will retry automatically", with: "")
+        result.retrySupplement = task.fileCountAllowance?.summary
+        result.requestMerge = status.requestMerge
+        result.nextStep = status.nextStep
+        result.waitsOnPerson = status.nextActor == "human"
+        result.mergeAction = status.action.flatMap(WorkMergePopoverAction.init(rawValue:))
+            ?? (status.requestMerge ? .requestMerge : nil)
+        result.retryConflictFix = status.retryConflictFix
+        result.runningRevisionID = status.runningRevisionID
         let queue = MergeQueueDetail.parse(task.mergeQueueDetail)
-        let blocking = task.mergeBlockingState
-        let resolving = blocking?.kind == MergeBlockingKind.resolvingConflict || task.mergeQueueState == "resolving_conflicts"
-            || (context.column == .doing && task.status == "blocked" && task.blockedReason == "merge_conflict")
-        var presentsQueueState = false
-        var presentsBlockingStatusLine = false
-        var readinessDetail: String? = nil
-        var result = Self(id: .merge, tone: .neutral, symbol: symbol, summary: "Merge: not requested", link: pr)
-        guard let pr else {
-            result.summary = "Merge: no pull request"
-            result.detail = "Merge has not been requested yet."
-            return result
-        }
-        let queueStateLabel = queue?.isTrunk == true ? queue?.trunkBadgeText : queue?.displayState
-        if let error = queue?.disarmError {
-            result = Self(id: .merge, tone: .attention, symbol: "nosign", summary: "Merge: could not pause merging", detail: error)
-        } else if queue?.state == "merged" {
-            result = Self(id: .merge, tone: .good, symbol: symbol, summary: "Merge: merged")
-            presentsQueueState = true
-        } else if resolving {
-            result = Self(id: .merge, tone: .progress, symbol: symbol, summary: "Merge: resolving conflicts")
-        } else if task.conflictResolutionDeferred && task.blockedReason != "merge_conflict"
-                    && (PrMergeability.isConflicting(task.prMergeableState)
-                        || blocking.map { MergeBlockingKind.conveysConflict($0.kind) } == true) {
-            result = Self(id: .merge, tone: .pending, symbol: symbol, summary: "Merge: conflicts resolve when merge is requested")
-        } else if PrMergeability.isConflicting(task.prMergeableState)
-                    || blocking.map({ MergeBlockingKind.conveysConflict($0.kind) }) == true {
-            result = Self(id: .merge, tone: .attention, symbol: "exclamationmark.triangle.fill", summary: "Merge: conflict needs attention")
-        } else if blocking?.kind == MergeBlockingKind.repairingChecks {
-            result = Self(id: .merge, tone: .pending, symbol: "clock", summary: "Merge: repairing checks")
-        } else if blocking?.kind == MergeBlockingKind.queueRejectedCi {
-            let repair = resolveCiRepair(task, context: context)
-            let summary: String
-            if repair.repairing {
-                summary = "Merge: merge queue rejected due to failing checks, repair in progress"
-            } else if repair.stopped {
-                summary = "Merge: merge queue rejected due to failing checks, automatic repair stopped"
-            } else if repair.exhausted {
-                summary = "Merge: merge queue rejected due to failing checks, automatic repair exhausted"
-            } else {
-                summary = "Merge: " + (blocking?.statusLine ?? "Merge queue rejected due to failing checks")
-            }
-            result = Self(id: .merge, tone: repair.repairing ? .pending : .attention, symbol: "nosign", summary: summary)
-            presentsBlockingStatusLine = !repair.repairing && !repair.stopped && !repair.exhausted
-        } else if blocking?.kind == MergeBlockingKind.queueRejected
-                    || blocking?.kind == MergeBlockingKind.mergeBlocked
-                    || blocking?.kind == MergeBlockingKind.mergePaused {
-            let rawReason = blocking?.statusLine ?? "request rejected"
-            let isMergeBlocked = blocking?.kind == MergeBlockingKind.mergeBlocked
-            let isMergePaused = blocking?.kind == MergeBlockingKind.mergePaused
-            let isBossActing = isMergePaused || blocking?.isBossNextActor == true
-            // Review-gate headline follows the blocking text, not merely a
-            // coexisting needs_review intent: a queue error can sit next to
-            // a distinct ended finding.
-            let isReviewGate = !isBossActing && (rawReason.hasPrefix("Review before merging")
-                || (isMergeBlocked && task.mergeIntent?.status == "needs_review"))
-            let defaultHeadline = blocking?.popoverTitle
-                ?? (isMergePaused ? "Merge paused" : (isMergeBlocked ? "Merge blocked" : "Merge: \(blocking?.badgeLabel ?? "request rejected")"))
-            let presentation = MergeGateFindingPresentation.parse(
-                rawText: rawReason,
-                isReviewGate: isReviewGate,
-                defaultHeadline: defaultHeadline
-            )
-            let shortTooltip = presentation.summary.map { "\(presentation.headline) — \($0)" } ?? presentation.headline
-            result = Self(id: .merge, tone: (isBossActing || task.mergeIntent?.isActive == true) ? .progress : .attention,
-                          symbol: isBossActing ? "clock" : "nosign", summary: shortTooltip,
-                          popoverTitle: presentation.headline,
-                          findingSummary: presentation.summary,
-                          findingDetails: presentation.details)
-            presentsBlockingStatusLine = blocking?.kind == MergeBlockingKind.queueRejected
-        } else if task.mergeQueueState == "queued" && queue?.isTrunkTerminal != true {
-            let position = queue?.position.map { ", position \($0)" } ?? ""
-            let waiting = queueStateLabel.map { ", \($0)" } ?? ""
-            result = Self(id: .merge, tone: .progress, symbol: symbol,
-                          summary: "Merge: in queue" + position + waiting, position: queue?.position)
-            presentsQueueState = queueStateLabel != nil
-        } else if (task.mergeQueueState == "auto_merge_enabled" || task.mergeIntent?.isActive == true) && queue?.isTrunkTerminal != true {
-            let readiness = requestedMergeReadiness(task: task, context: context)
-            result = Self(id: .merge, tone: readiness.tone, symbol: symbol,
-                          summary: readiness.summary, iconDescription: readiness.iconDescription)
-            readinessDetail = readiness.detail
-        }
-        if task.reviewRequiredState == "changes_requested" && result.tone != .good && result.tone != .attention {
-            result.tone = task.hasInProgressRevision ? .pending : .attention
-            result.summary = task.hasInProgressRevision ? "Merge: requested changes being revised" : "Merge: reviewer requested changes"
-            result.iconDescription = nil
-            readinessDetail = nil
-            presentsQueueState = false
-            presentsBlockingStatusLine = false
-        }
-        // Preserve every requested/ended intent and queue outcome. Only an
-        // unrequested PR uses GitHub's structured conflict signal here.
-        let unrequested = result.summary == "Merge: not requested" && task.mergeIntent == nil
-            && task.mergeQueueState == nil && queue == nil && blocking == nil
-        if unrequested {
-            result.tone = task.prMergeableState == "mergeable" ? .good : .neutral
-            result.summary = task.prMergeableState == "mergeable" ? "Merge: no conflicts" : "Merge: mergeability unknown"
-        }
-        // Suppress the ended-intent explanation only when the blocking
-        // presentation already is that explanation. A queue error must not
-        // erase a distinct needs_review finding.
-        var presentsEndedIntentFinding = blockingAlreadyPresentsIntent(blocking, intentDetail: task.mergeIntent?.detail)
-        if !presentsEndedIntentFinding,
-           let intent = task.mergeIntent,
-           shouldPresentEndedIntentFinding(intent, blocking: blocking),
-           let finding = endedIntentFinding(intent: intent, defaultHeadline: result.summary) {
-            result.findingSummary = finding.summary
-            result.findingDetails = finding.details
-            presentsEndedIntentFinding = true
-        }
-        // CI-caused rejection belongs to CI alone; an ended intent stays neutral.
-        let dequeued = [MergeBlockingKind.queueRejected, MergeBlockingKind.queueRejectedCi, MergeBlockingKind.queueRejectedConflict].contains(blocking?.kind ?? "")
-        let blockDetail: String? = if blocking?.kind == MergeBlockingKind.mergeBlocked
-            || blocking?.kind == MergeBlockingKind.mergePaused {
-            nil
-        } else if let blocking, !(presentsBlockingStatusLine && blocking.tooltip == blocking.statusLine) {
-            dequeued ? "Dequeued: " + blocking.tooltip : blocking.tooltip
-        } else {
-            nil
-        }
-        result.shaComparison = task.mergeIntent?.shaComparison
-        let intentDetail = presentsEndedIntentFinding
-            ? task.mergeIntent?.popoverDetailLinesWithoutShaComparison.joined(separator: "\n")
-            : task.mergeIntent?.popoverTextWithoutShaComparison
-        var detailLines: [String] = unrequested ? ["Merge has not been requested yet."] : []
-        let nextStepLine = blocking?.nextStep.flatMap { step -> String? in
-            let trimmed = step.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != blockDetail else { return nil }
-            return sanitizeUnshownChangesCopy(trimmed, hasShownChanges: !result.findingDetails.isEmpty)
-        }
-        detailLines.append(contentsOf: [
-            queue?.disarmError,
-            nextStepLine,
-            blockDetail,
-            queue?.statusLabel,
-            presentsQueueState ? nil : queueStateLabel,
-            readinessDetail,
-            intentDetail,
-        ].compactMap { $0 }.filter { !$0.isEmpty })
-        if let enqueuedAt = queue?.enqueuedAt {
-            detailLines.append(Self.formatPopoverTimestamp(enqueuedAt, prefix: "Queued"))
-            result.timestampTooltip = FriendlyDate.absolute(enqueuedAt).map { "Queued: \($0)" }
-        }
-        if blocking?.kind == MergeBlockingKind.queueRejectedCi {
-            let parsed = parseCheckDetail(task.ciRequiredDetail)
-            let effectiveCi = parsed.prHeadCiState ?? task.ciRequiredState
-            if effectiveCi == "success" {
-                detailLines.append("Current head checks passed on the pull request.")
-            }
-            if !parsed.queueLines.isEmpty {
-                result.builds = parsed.queueBuilds
-                detailLines.append(contentsOf: parsed.queueLines)
-            } else if effectiveCi != "fail" {
-                result.builds = parsed.headBuilds
-                detailLines.append(contentsOf: parsed.headLines)
-            }
-        }
-        if WorkBlockedBadge.conflictClearedVisible(forTask: task, cleared: context.showsConflictClearedBadge,
-                                                   isResolvingConflicts: resolving) {
-            detailLines.append("Conflict cleared automatically.")
-        }
-        let rawHumanReview = task.reviewRequiredState.flatMap {
-            PrReviewIndicator(state: $0, detail: task.reviewRequiredDetail).knownTooltipText
-        }
-        let humanReview = (result.summary == "Merge: reviewer requested changes" && rawHumanReview == "Changes requested")
-            ? nil : rawHumanReview
-        if aiReview.hasSignal {
-            detailLines.append(aiReview.status.summary)
-            if let humanReview {
-                detailLines.append(humanReview)
-            }
-        } else if let humanReview {
-            detailLines.append(humanReview)
-        } else if result.summary != "Merge: reviewer requested changes" {
-            MergePopoverDiagnostics.reportUnknownReviewState(task: task, pr: pr)
-            detailLines.append("Review state unknown")
-        }
-        if let allowance = task.fileCountAllowance {
-            detailLines.append(allowance.summary)
-        }
-        result.detail = detailLines.uniquedLines().joined(separator: "\n")
-        result.link = pr
-        let isQueuedOrPending = (task.mergeQueueState == "queued"
-            || task.mergeQueueState == "auto_merge_enabled"
-            || task.mergeIntent?.isActive == true)
-            && task.mergeQueueState != "merged"
-            && queue?.isTrunkTerminal != true
-            && queue?.state != "merged"
-        if isQueuedOrPending, let queueURL = queue?.parsedQueueURL {
-            result.secondaryLink = queueURL
-            result.secondaryLinkTitle = "Open merge queue"
+        result.timestampTooltip = queue?.enqueuedAt.flatMap { FriendlyDate.absolute($0) }.map { "Queued: \($0)" }
+        if (task.mergeQueueState == "queued" || task.mergeQueueState == "auto_merge_enabled"
+            || task.mergeIntent?.isActive == true), task.mergeQueueState != "merged",
+           queue?.isTrunkTerminal != true, queue?.state != "merged" {
+            result.position = queue?.position
+            result.secondaryLink = queue?.parsedQueueURL
+            result.secondaryLinkTitle = result.secondaryLink == nil ? nil : "Open merge queue"
         }
         return result
     }
@@ -1121,77 +712,6 @@ struct WorkCardStatus: Equatable, Identifiable {
                 of: "Review the changes above, then merge again.",
                 with: "Open the pull request’s changed files to compare the latest commits with the approved changes, then request the merge again."
             )
-    }
-
-    /// True when `merge_blocked` is the ended intent, or a queue rejection
-    /// reused that intent's own sentence as its status line.
-    private static func blockingAlreadyPresentsIntent(_ blocking: WorkMergeBlockingState?, intentDetail: String?) -> Bool {
-        guard let blocking else { return false }
-        if blocking.kind == MergeBlockingKind.mergeBlocked
-            || blocking.kind == MergeBlockingKind.mergePaused {
-            return true
-        }
-        guard let detail = intentDetail, !detail.isEmpty else { return false }
-        return blocking.statusLine == detail || blocking.tooltip == detail
-    }
-
-    private static func shouldPresentEndedIntentFinding(
-        _ intent: WorkMergeIntent,
-        blocking: WorkMergeBlockingState?
-    ) -> Bool {
-        guard !intent.isActive, let raw = intent.detail, !raw.isEmpty else { return false }
-        if intent.staleHeadSha != nil { return true }
-        if raw.hasPrefix("Review before merging") { return true }
-        // A queue (or other) block that is not the ended intent itself must
-        // still surface a distinct needs_review explanation.
-        return intent.status == "needs_review"
-            && blocking != nil
-            && blocking?.kind != MergeBlockingKind.mergeBlocked
-            && blocking?.kind != MergeBlockingKind.mergePaused
-    }
-
-    /// Structured summary plus disclosure for an ended review-gate finding
-    /// (or an engine-flagged stale head). Stale labelling comes only from
-    /// `staleHeadSha`; summary truncation is independent of that flag.
-    private static func endedIntentFinding(
-        intent: WorkMergeIntent,
-        defaultHeadline: String
-    ) -> (summary: String, details: [String])? {
-        guard !intent.isActive, let raw = intent.detail, !raw.isEmpty else { return nil }
-        let isReviewGate = intent.status == "needs_review" || raw.hasPrefix("Review before merging")
-        guard isReviewGate || intent.staleHeadSha != nil else { return nil }
-        let presentation = MergeGateFindingPresentation.parse(
-            rawText: raw,
-            isReviewGate: isReviewGate,
-            defaultHeadline: defaultHeadline
-        )
-        let headPrefix = intent.staleHeadPrefix
-        if let summary = presentation.summary, !summary.isEmpty {
-            return (headPrefix + summary, presentation.details)
-        }
-        if !headPrefix.isEmpty {
-            return (headPrefix + "previous merge check", presentation.details)
-        }
-        return (presentation.headline, presentation.details)
-    }
-
-    static func formatPopoverTimestamp(
-        _ raw: String,
-        prefix: String,
-        now: Date = Date(),
-        timeZone: TimeZone = .current,
-        locale: Locale = .current,
-        calendar: Calendar? = nil
-    ) -> String {
-        guard let date = AutomationTime.parse(raw) else {
-            return "\(prefix): time unavailable"
-        }
-        var cal = calendar ?? Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
-        cal.locale = locale
-        let absolute = FriendlyDate.format(date, now: now, calendar: cal)
-        let relative = FriendlyDate.relative(date, now: now)
-        return "\(prefix) \(absolute) (\(relative))"
     }
 
     private static func worker(_ task: WorkTask, _ context: WorkCardSnapshotContext) -> Self {

@@ -917,18 +917,8 @@ final class ChatViewModel: ObservableObject {
     /// `in_review` (observed via `ciRemediationSucceeded`).
     @Published var ciFailureBadges: [String: CiFailureBadge] = [:]
 
-    /// PR URLs whose most recent conflict-resolution attempt succeeded,
-    /// with the wall-clock timestamp the engine reported (or the local
-    /// observation time as a fallback). Drives the
-    /// `"🔧 conflict cleared"` PR-card badge: cards whose PR sits in
-    /// this map with an age under [[badgeFreshnessWindow]] render the
-    /// chip. Phase 5 #15.
-    @Published var recentlyClearedConflictPRs: [String: Date] = [:]
-
-    /// 24-hour rolling window for the PR-card "🔧 conflict cleared"
-    /// chip. Matches the auto-rebase-stacked-prs.md Q7 cadence so the
-    /// two surfaces feel symmetric.
-    static let conflictBadgeFreshnessWindow: TimeInterval = 24 * 60 * 60
+    /// Rolling freshness window for the CI auto-fixed badge.
+    static let ciBadgeFreshnessWindow: TimeInterval = 24 * 60 * 60
 
     /// Indirection for the OS URL opener used by [[openProjectDesignDoc(_:)]].
     /// Production defaults to `NSWorkspace.shared.open`; tests inject a

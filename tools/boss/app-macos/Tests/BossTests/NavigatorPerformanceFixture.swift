@@ -121,6 +121,9 @@ class NavigatorPerformanceFixture: XCTestCase {
                     tasks[index].ciRequiredState = "fail"
                 case 1:
                     tasks[index].prMergeableState = "conflicting"
+                    tasks[index].mergePopoverStatus = WorkMergePopoverStatus(
+                        summary: "Merge: conflicts", detail: "The pull request has merge conflicts.", tone: "attention"
+                    )
                 default:
                     tasks[index].aiReviewState = "not_reviewed"
                     tasks[index].reviewBlockedCategory = "review_gave_up"

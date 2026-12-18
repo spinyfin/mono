@@ -522,19 +522,6 @@ enum WorkBlockedBadge {
         guard let reason = task.blockedReason else { return false }
         return !knownReasons.contains(reason)
     }
-
-    /// True when the "conflict cleared" badge may show: `cleared` is set
-    /// AND the task is not simultaneously displaying an active "Merge
-    /// Conflict" blocked badge. The two badges represent mutually exclusive
-    /// states: if engine state is contradictory or empty, the card shows
-    /// neither rather than both.
-    static func conflictClearedVisible(forTask task: WorkTask, cleared: Bool, isResolvingConflicts: Bool) -> Bool {
-        guard cleared else { return false }
-        let activeConflict = !isResolvingConflicts
-            && task.status == "blocked"
-            && task.blockedReason == "merge_conflict"
-        return !activeConflict
-    }
 }
 
 /// Canonical priority vocabulary shared by tasks, chores, and
@@ -1001,48 +988,18 @@ struct WorkMergeIntent: Hashable {
     /// request, or the head a standing one was made for, then the two heads
     /// when a decision compared them and any automatic re-merges.
     var popoverText: String {
-        popoverText(includeShaComparison: true)
-    }
-
-    /// Same as `popoverText`, omitting the SHA comparison line when the caller
-    /// renders `shaComparison` in a dedicated monospaced row.
-    var popoverTextWithoutShaComparison: String {
-        popoverText(includeShaComparison: false)
-    }
-
-    private func popoverText(includeShaComparison: Bool) -> String {
         let headLine = isActive
             ? (approvedHeadSha.map { "Requested for \(Self.short($0)), still standing" } ?? "Requested, still standing")
             : (detail ?? "Ended: \(status.replacingOccurrences(of: "_", with: " "))")
-        let detailLines = includeShaComparison ? popoverDetailLines : popoverDetailLinesWithoutShaComparison
-        return ([headLine] + detailLines).joined(separator: "\n")
-    }
-
-    /// Metadata that supplements a merge reason already presented by the caller.
-    var popoverDetailLines: [String] {
-        var lines: [String] = []
+        var lines = [headLine]
         if let shaComparison {
             lines.append("\(shaComparison.approved) → \(shaComparison.decided)")
         }
-        lines.append(contentsOf: popoverDetailLinesWithoutShaComparison)
-        return lines
-    }
-
-    /// Metadata excluding the SHA comparison line, for callers rendering
-    /// `shaComparison` separately.
-    var popoverDetailLinesWithoutShaComparison: [String] {
-        var lines: [String] = []
         if retryAt != nil, let friendlyDetail { lines.append(friendlyDetail) }
         if automaticMerges > 0 {
             lines.append("Re-merged automatically \(automaticMerges)×")
         }
-        return lines
-    }
-
-    /// Prefix the engine wants on an older-head finding. Empty when the
-    /// finding applies to the current head or the engine did not flag it.
-    var staleHeadPrefix: String {
-        staleHeadSha.map { "Older head \(Self.short($0)): " } ?? ""
+        return lines.joined(separator: "\n")
     }
 
     private static func short(_ sha: String) -> String { String(sha.prefix(7)) }

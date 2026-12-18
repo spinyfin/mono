@@ -85,7 +85,6 @@ final class RemediationPushTests: XCTestCase {
                 }
             }
             XCTAssertNotNil(model.recentlyClearedCIPRs[pr])
-            XCTAssertNotNil(model.recentlyClearedConflictPRs[pr])
             XCTAssertNil(model.ciFailureBadges[pr])
             XCTAssertTrue(recorder.value.isEmpty, "16 delivered pushes must cost zero requests")
         }
@@ -123,7 +122,6 @@ final class RemediationPushTests: XCTestCase {
         ))
         XCTAssertTrue(model.ciFailureBadges.isEmpty)
         XCTAssertNotNil(model.recentlyClearedCIPRs[pr])
-        XCTAssertNotNil(model.recentlyClearedConflictPRs[pr])
         XCTAssertTrue(model.engineAttempts.isEmpty, "open-set recovery must not replace Activity history")
 
         model.refreshRemediationState()
@@ -133,7 +131,6 @@ final class RemediationPushTests: XCTestCase {
         ))
         XCTAssertEqual(model.ciFailureBadges[pr]?.state, .exhausted)
         XCTAssertNil(model.recentlyClearedCIPRs[pr])
-        XCTAssertNil(model.recentlyClearedConflictPRs[pr])
     }
 
     func testProductSwitchRecoversPushesMissedWhileUnsubscribedWithoutHistory() {
@@ -220,7 +217,6 @@ final class RemediationPushTests: XCTestCase {
         XCTAssertEqual(model.conflictResolutions.map(\.status), ["succeeded"])
         XCTAssertNil(model.ciFailureBadges[pr])
         XCTAssertNotNil(model.recentlyClearedCIPRs[pr])
-        XCTAssertNotNil(model.recentlyClearedConflictPRs[pr])
     }
 
     private func ciDetail(id: String) -> WorkCiRemediation {

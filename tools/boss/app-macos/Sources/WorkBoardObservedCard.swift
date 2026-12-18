@@ -65,8 +65,7 @@ final class WorkCardRenderState: ObservableObject {
         if mode == .clockTick && column == .done
             && task.parkedAt == nil
             && value?.snapshot.parked == nil
-            && model.recentlyClearedCIPRs.isEmpty
-            && model.recentlyClearedConflictPRs.isEmpty {
+            && model.recentlyClearedCIPRs.isEmpty {
             return
         }
         let resolved = model.attachedWorkersForStatus(for: task, column: column)

@@ -270,16 +270,6 @@ enum BossDisclosureCapture {
                 CGSize(width: 760, height: 700),
                 AnyView(TranscriptView(doc: doc).frame(width: 760, height: 700))
             )
-        case "disclosure-status-collapsed":
-            return (
-                CGSize(width: 520, height: 460),
-                AnyView(statusDetail(expanded: false))
-            )
-        case "disclosure-status-expanded":
-            return (
-                CGSize(width: 520, height: 560),
-                AnyView(statusDetail(expanded: true))
-            )
         default:
             let view = Text("Unknown disclosure capture: \(state)")
                 .frame(width: 500, height: 160)
@@ -348,23 +338,6 @@ enum BossDisclosureCapture {
                 ],
             ],
         ])
-    }
-
-    private static func statusDetail(expanded: Bool) -> some View {
-        var status = WorkCardStatus(
-            id: .ci, tone: .attention, symbol: "xmark.circle.fill",
-            summary: "2 checks failed"
-        )
-        status.popoverTitle = "CI failed"
-        status.detail = "Two required checks failed on the revision."
-        status.findingSummary = "The failure is in the disclosure behavior test."
-        status.findingDetails = [
-            "Label click did not toggle expansion",
-            "Chevron click did not toggle expansion",
-        ]
-        return WorkCardStatusDetail(status: status, detailsExpanded: expanded)
-            .padding(20)
-            .frame(width: 480, height: expanded ? 520 : 420, alignment: .topLeading)
     }
 }
 

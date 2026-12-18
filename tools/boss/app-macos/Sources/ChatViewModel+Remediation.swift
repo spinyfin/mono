@@ -85,19 +85,9 @@ extension ChatViewModel {
     }
 
     func reconcileRemediationBadge(_ row: EngineAttemptListEntry) {
+        guard row.kind != "conflict" else { return }
         let date = AutomationTime.parse(row.finishedAt ?? row.createdAt)
         let fresh = date.flatMap { Date().timeIntervalSince($0) < badgeFreshnessWindow ? $0 : nil }
-        if row.kind == "conflict" {
-            switch row.status {
-            case "pending", "running": recentlyClearedConflictPRs.removeValue(forKey: row.prURL)
-            case "succeeded": recentlyClearedConflictPRs[row.prURL] = fresh
-            default:
-                // The latest attempt did not succeed, so any earlier
-                // "conflict cleared" chip no longer describes the PR.
-                recentlyClearedConflictPRs.removeValue(forKey: row.prURL)
-            }
-            return
-        }
         let badge = CiFailureBadge(
             state: row.status == "exhausted" ? .exhausted : .inFlight,
             attemptsUsed: Int(row.extra["attempts_used"] ?? "") ?? 0,
@@ -142,7 +132,6 @@ extension ChatViewModel {
         ciRemediations = rows.filter { $0.kind == "ci" }
         ciFailureBadges.removeAll()
         recentlyClearedCIPRs.removeAll()
-        recentlyClearedConflictPRs.removeAll()
         for row in rows { reconcileRemediationBadge(row) }
         replayRemediationEvents(for: requestID)
     }

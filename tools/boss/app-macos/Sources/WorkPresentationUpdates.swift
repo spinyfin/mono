@@ -85,7 +85,6 @@ final class WorkPresentationUpdates {
         observeKeyed(model.$aiReviewStartErrorByTaskID) { $0.aiReviewStartErrorByTaskID }
         observeKeyedSet(model.$aiReviewStartQueuedTaskIDs) { $0.aiReviewStartQueuedTaskIDs }
         observe(model.$recentlyClearedCIPRs)
-        observe(model.$recentlyClearedConflictPRs)
         observe(model.$ciFailureBadges)
         observe(model.$conflictResolutions)
         observe(model.$ciRemediations)

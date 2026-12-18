@@ -52,16 +52,23 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var body: some View {
         HStack(spacing: style == .compact ? 4 : 12) {
             ForEach(statuses) { status in
-                WorkBoardCardStatusButton(
-                    status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
-                    onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
-                    onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
-                    onGrantCiFixAttempt: onGrantCiFixAttempt,
-                    onStartAIReview: onStartAIReview,
-                    mergeActions: mergeActions,
-                    didEvaluateStatus: didEvaluateStatus
-                )
-                .equatable()
+                if status.isAbsent {
+                    // Holds the position so the other icons never move.
+                    Color.clear
+                        .frame(width: style == .compact ? 16 : 24, height: style == .compact ? 16 : 18)
+                        .accessibilityHidden(true)
+                } else {
+                    WorkBoardCardStatusButton(
+                        status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
+                        onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
+                        onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                        onGrantCiFixAttempt: onGrantCiFixAttempt,
+                        onStartAIReview: onStartAIReview,
+                        mergeActions: mergeActions,
+                        didEvaluateStatus: didEvaluateStatus
+                    )
+                    .equatable()
+                }
             }
             if trailingSpacer && style == .regular {
                 Spacer(minLength: 0)
@@ -242,7 +249,6 @@ struct WorkCardStatusPopoverContent: View {
     let status: WorkCardStatus
     var onRequestMerge: (() -> Void)? = nil
     var repairReviewActions: MergeRepairReviewActions? = nil
-    var detailsExpanded: Bool = false
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
@@ -265,7 +271,7 @@ struct WorkCardStatusPopoverContent: View {
                     )
                 }
             } else {
-                WorkCardStatusDetail(status: status, detailsExpanded: detailsExpanded, repairReviewActions: repairReviewActions)
+                WorkCardStatusDetail(status: status, repairReviewActions: repairReviewActions)
             }
             if status.requestMerge, status.mergeAction == nil, let onRequestMerge {
                 Button("Request merge", action: onRequestMerge)
@@ -358,7 +364,7 @@ struct WorkCardStatusPopoverContent: View {
             }
         }
         .padding(14)
-        .frame(width: status.findingDetails.isEmpty ? 320 : 420, alignment: .leading)
+        .frame(width: 320, alignment: .leading)
     }
 }
 
@@ -522,39 +528,12 @@ extension WorkCardStatus.CheckItem {
 struct WorkCardStatusDetail: View {
     let status: WorkCardStatus
     var repairReviewActions: MergeRepairReviewActions? = nil
-    @State private var showingDetails: Bool
-
-    init(status: WorkCardStatus, detailsExpanded: Bool = false, repairReviewActions: MergeRepairReviewActions? = nil) {
-        self.repairReviewActions = repairReviewActions
-        self.status = status
-        _showingDetails = State(initialValue: detailsExpanded)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             popoverHeader
             if let review = status.repairReview {
                 MergeRepairReviewContent(review: review, explanation: status.detail, prURL: status.link, actions: repairReviewActions)
-            }
-            if let findingSummary = status.findingSummary, !findingSummary.isEmpty {
-                MergeGateFindingText(findingSummary, textStyle: .callout)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !status.findingDetails.isEmpty {
-                DisclosureGroup("Show details", isExpanded: $showingDetails) {
-                    DisclosureContentScrollView(maxHeight: 320) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(status.findingDetails.enumerated()), id: \.offset) { _, line in
-                                MergeGateFindingDetailLine(line)
-                            }
-                        }
-                        .padding(.top, 4)
-                        .padding(.trailing, 6)
-                    }
-                }
-                .disclosureGroupStyle(.fullRow)
-                .font(.caption.weight(.medium))
             }
             if status.workerCheck == .checking {
                 HStack { ProgressView().controlSize(.small); Text("Checking…") }
@@ -595,34 +574,14 @@ struct WorkCardStatusDetail: View {
                 if let note = status.footerNote, !note.isEmpty {
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
-            } else if status.workerCheck != .checking && (status.shaComparison != nil || showsDetailText) {
-                VStack(alignment: .leading, spacing: 2) {
-                    if let shaComparison = status.shaComparison {
-                        MergeGateShaComparisonRow(comparison: shaComparison)
-                            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+            } else if status.workerCheck != .checking && showsDetailText {
+                if status.id == .merge && status.detail.count > 600 {
+                    ScrollView {
+                        detailText
                     }
-                    if showsDetailText {
-                        if status.id == .merge && status.detail.count > 600 {
-                            ScrollView {
-                                detailText
-                            }
-                            .frame(maxHeight: 320)
-                        } else {
-                            detailText
-                        }
-                    }
-                }
-            }
-            if let blocker = status.distinctBlocker {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(blocker.text, systemImage: blocker.symbol)
-                        .font(.caption)
-                        .foregroundStyle(blocker.tone.color)
-                    ForEach(blocker.builds, id: \.url) { build in
-                        Link(build.name, destination: build.url)
-                            .font(.caption)
-                    }
+                    .frame(maxHeight: 320)
+                } else {
+                    detailText
                 }
             }
         }
@@ -640,13 +599,13 @@ struct WorkCardStatusDetail: View {
         }
             .help(status.detailHelpText)
             .font(.caption)
-            .foregroundStyle(status.findingSummary == nil ? .primary : .secondary)
+            .foregroundStyle(.primary)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private var headerTitle: String {
-        status.workerCheck == .checking ? "Worker" : status.popoverTitle ?? status.summary
+        status.workerCheck == .checking ? "Worker" : status.summary
     }
 
     static func headerAvatar(for status: WorkCardStatus) -> NSImage? {
@@ -673,49 +632,6 @@ struct WorkCardStatusDetail: View {
             Label(headerTitle, systemImage: status.symbol)
                 .font(.headline)
                 .foregroundStyle(status.tone.color)
-        }
-    }
-}
-
-private struct MergeGateShaComparisonRow: View {
-    let comparison: WorkMergeIntent.ShaComparison
-
-    var body: some View {
-        Text(MergeGateFindingPresentation.shaComparisonAttributedString(for: comparison, textStyle: .caption))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .help("\(comparison.approved) → \(comparison.decided)")
-    }
-}
-
-private struct MergeGateFindingDetailLine: View {
-    let line: String
-
-    init(_ line: String) {
-        self.line = line
-    }
-
-    var body: some View {
-        switch MergeGateFindingPresentation.lineKind(for: line) {
-        case .heading:
-            Text(line)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.top, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        case .bullet:
-            HStack(alignment: .top, spacing: 6) {
-                Text("•")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                MergeGateFindingText(MergeGateFindingPresentation.bulletText(line), textStyle: .caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        case .body:
-            MergeGateFindingText(line, textStyle: .caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

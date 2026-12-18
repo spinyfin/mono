@@ -444,7 +444,6 @@ extension ChatViewModel {
     struct WorkCardStatusInputs {
         let runtime: WorkTaskRuntime?
         let inReviewRevisions: [WorkCardRevisionRollup]
-        let showsConflictClearedBadge: Bool
         let showsCIAutoFixedBadge: Bool
         let ciFailureBadge: CiFailureBadge?
         let ciRepairStatus: String?
@@ -467,7 +466,6 @@ extension ChatViewModel {
         return WorkCardStatusInputs(
             runtime: runtime,
             inReviewRevisions: revisions,
-            showsConflictClearedBadge: showsConflictClearedBadge(forPR: task.prURL),
             showsCIAutoFixedBadge: showsCIAutoFixedBadge(forPR: task.prURL),
             ciFailureBadge: ciFailureBadge(forPR: task.prURL),
             ciRepairStatus: Self.effectiveCiRepairStatus(for: task, in: ciRemediations)
@@ -506,7 +504,6 @@ extension ChatViewModel {
             liveState: resolvedWorkers.live,
             attachedWorkers: resolvedWorkers.attached,
             workerCheck: resolvedWorkers.check,
-            showsConflictClearedBadge: inputs.showsConflictClearedBadge,
             showsCIAutoFixedBadge: inputs.showsCIAutoFixedBadge,
             ciFailureBadge: inputs.ciFailureBadge,
             ciRepairStatus: inputs.ciRepairStatus,
@@ -625,7 +622,6 @@ extension ChatViewModel {
                 isAutoBlocked: isAutoBlocked,
                 gatingPrereqs: cachedGating,
                 repoChip: repoChip(for: task),
-                showsConflictClearedBadge: statusInputs.showsConflictClearedBadge,
                 showsCIAutoFixedBadge: statusInputs.showsCIAutoFixedBadge,
                 ciFailureBadge: statusInputs.ciFailureBadge,
                 ciRepairStatus: statusInputs.ciRepairStatus,

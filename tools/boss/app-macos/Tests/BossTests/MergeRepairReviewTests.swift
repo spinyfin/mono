@@ -37,8 +37,6 @@ final class MergeRepairReviewTests: XCTestCase {
             let status = BossMergeRepairCapture.status(count: count)
             XCTAssertTrue(status.detail.contains("Accept the fix and request the merge, or request a revision."))
             XCTAssertTrue(status.detail.contains("allows requests"))
-            XCTAssertNil(status.findingSummary)
-            XCTAssertTrue(status.findingDetails.isEmpty)
             XCTAssertEqual(status.repairReview?.visibleItems.count, min(5, count))
             XCTAssertEqual(status.repairReview?.remainingCount, max(0, count - 5))
             XCTAssertEqual(status.linkTitle, "Open pull request")
@@ -212,25 +210,6 @@ final class MergeRepairReviewTests: XCTestCase {
             .compactMap { $0 as? String }.joined(separator: " ")
         let children = property("accessibilityChildren") as? [Any] ?? []
         return ([ownText] + children.map { accessibilityText(in: $0) }).joined(separator: " ")
-    }
-
-    func testCompatibilityFallbackNeverReferencesChangesAboveWhenNoChangesAreShown() {
-        var task = WorkTask(id: "compat", productID: "product", projectID: nil,
-                            kind: "chore", name: "Compat review", description: "", status: "in_review",
-                            priority: "medium", ordinal: nil, prURL: "https://github.com/example/repo/pull/4494",
-                            deletedAt: nil, createdAt: "", updatedAt: "")
-        task.mergeBlockingState = WorkMergeBlockingState(
-            kind: MergeBlockingKind.mergeBlocked,
-            badgeLabel: "Merge blocked",
-            statusLine: "Review before merging: The conflict fix needs your review before merging.",
-            tooltip: "Review before merging",
-            nextActor: "human",
-            nextStep: "Your action: review the changes above, then merge again.",
-            popoverTitle: "Merge blocked: review needed"
-        )
-        let merge = WorkCardStatus.build(task: task, context: WorkCardSnapshotContext(column: .review)).first { $0.id == .merge }!
-        XCTAssertFalse(merge.detail.localizedCaseInsensitiveContains("changes above"), merge.detail)
-        XCTAssertTrue(merge.detail.contains("changed files"), merge.detail)
     }
 
     func testDetailBodyRendersMarkdownWithoutLiteralBackticksOrDashBullets() throws {

@@ -91,8 +91,7 @@ final class NavigatorRowLiveState: ObservableObject {
         let task = model.task(withID: row.id) ?? row.task
         if mode == .clockTick
             && task.prURL == nil
-            && model.recentlyClearedCIPRs.isEmpty
-            && model.recentlyClearedConflictPRs.isEmpty {
+            && model.recentlyClearedCIPRs.isEmpty {
             return
         }
         let nextActive = NavigatorRowPresentation.isWorkerActive(row: row, liveStates: model.liveWorkerStates.byRunID)

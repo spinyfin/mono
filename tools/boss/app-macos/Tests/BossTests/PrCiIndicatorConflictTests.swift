@@ -57,7 +57,7 @@ final class PrCiIndicatorConflictTests: XCTestCase {
     }
 
     @MainActor
-    func testEngineDeferralPayloadReachesStatusIconAndDefaultsToError() throws {
+    func testMergeStatusIconComesFromTheEnginePayloadNotRawConflictSignals() throws {
         let client = EngineClient(socketPath: "/tmp/boss-test-\(UUID().uuidString).sock")
         var payload: [String: Any] = [
             "id": "conflict-card", "product_id": "product", "kind": "chore",
@@ -71,8 +71,15 @@ final class PrCiIndicatorConflictTests: XCTestCase {
             let task = try XCTUnwrap(client.parseTask(payload))
             let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
             let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
-            XCTAssertEqual(merge.tone, deferred == true ? .pending : .attention)
-            XCTAssertEqual(merge.symbol, deferred == true ? "arrow.triangle.branch" : "exclamationmark.triangle.fill")
+            XCTAssertTrue(merge.isAbsent, "no engine status, so no merge status (deferred: \(String(describing: deferred)))")
+        }
+        for (tone, expected) in [("pending", WorkCardStatus.Tone.pending), ("attention", .attention)] {
+            payload["merge_popover_status"] = ["summary": "Merge: conflicts", "detail": "Conflicts.", "tone": tone]
+            let task = try XCTUnwrap(client.parseTask(payload))
+            let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
+            let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
+            XCTAssertEqual(merge.tone, expected)
+            XCTAssertEqual(merge.summary, "Merge: conflicts")
         }
     }
 

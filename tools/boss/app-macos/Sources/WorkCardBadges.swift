@@ -84,34 +84,9 @@ struct ExternalRefLinkView: View {
     }
 }
 
-/// "🔧 conflict cleared" PR-card chip. Phase 5 #15 of the merge-
-/// conflict design. Rendered on parent cards whose PR was the target
-/// of a successful conflict-resolution attempt in the last 24h
-/// (the freshness window lives on
-/// [[ChatViewModel.badgeFreshnessWindow]]). The tooltip names the
-/// action so a glance tells a reader *what* the engine cleared, not
-/// just that something happened.
-
-struct ConflictClearedBadge: View {
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.caption2.weight(.semibold))
-            Text("conflict cleared")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .foregroundStyle(Color.green)
-        .help("The engine cleared a merge conflict on this PR within the last 24 hours.")
-        .accessibilityLabel("Conflict cleared by the engine")
-    }
-}
-
 /// "✅ ci auto-fixed" PR-card chip. Phase 11 #37 / design Q11.
-/// Parallels [[ConflictClearedBadge]] — green, 24-hour freshness
-/// window — for cards whose PR was the target of a successful CI
-/// auto-fix attempt.
+/// Green, with a 24-hour freshness window, for cards whose PR was
+/// the target of a successful CI auto-fix attempt.
 
 struct CIAutoFixedBadge: View {
     var body: some View {
@@ -372,23 +347,6 @@ struct MergeQueueDetail: Equatable {
             statusLabel: obj["status_label"] as? String,
             queueURL: obj["queue_url"] as? String
         )
-    }
-
-    /// Human-readable form of `state` for tooltips (e.g.
-    /// `"AWAITING_CHECKS"` → `"awaiting checks"`). Falls back to a
-    /// lowercased, underscore-stripped rendering of any unrecognised value
-    /// so a future GitHub enum addition still reads sensibly. GitHub-path
-    /// only — Trunk entries render through `trunkBadgeText` instead.
-    var displayState: String? {
-        guard let state, !state.isEmpty else { return nil }
-        switch state.uppercased() {
-        case "AWAITING_CHECKS": return "awaiting checks"
-        case "MERGEABLE": return "mergeable"
-        case "LOCKED": return "locked"
-        case "QUEUED": return "queued"
-        case "UNMERGEABLE": return "unmergeable"
-        default: return state.lowercased().replacingOccurrences(of: "_", with: " ")
-        }
     }
 
     /// Whether this entry was written by the Trunk queue poller rather
@@ -724,17 +682,6 @@ struct PrReviewIndicator: View {
         case "approved":           return .green
         case "changes_requested":  return .orange
         default:                   return .secondary
-        }
-    }
-
-    /// Known GitHub branch-protection review state text, or `nil` when GitHub
-    /// reported no branch-protection verdict (`"unknown"`, empty, or unrecognised).
-    nonisolated var knownTooltipText: String? {
-        switch state {
-        case "required", "approved", "changes_requested":
-            return tooltipText
-        default:
-            return nil
         }
     }
 

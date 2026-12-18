@@ -357,7 +357,6 @@ enum BossCardStatusCapture {
         let waitingContext = WorkCardSnapshotContext(
             column: .review, projectName: "Boss", runtime: waitingRuntime,
             liveStatus: "Waiting — waiting for a review reservation",
-            showsConflictClearedBadge: true,
             showsTerminalButton: true, showsMergeWhenReady: true
         )
 
@@ -391,7 +390,7 @@ enum BossCardStatusCapture {
             tooltip: longFinding
         )
         let longGateContext = WorkCardSnapshotContext(
-            column: .review, projectName: "Boss", showsConflictClearedBadge: true,
+            column: .review, projectName: "Boss",
             showsTerminalButton: true, showsMergeWhenReady: true
         )
 
@@ -687,7 +686,7 @@ enum BossCardStatusCapture {
                         .padding(.top, 20)
                     if statusFile == nil && capabilityState == nil && (index == 6 || mergeStatus.mergeAction == .requestMerge) {
                         WorkCardStatusPopoverContent(
-                            status: mergeStatus, detailsExpanded: true,
+                            status: mergeStatus,
                             mergeActions: mergeActions, confirmingMergeRequest: true
                         )
                             .background(
