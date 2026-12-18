@@ -8,6 +8,13 @@ defs="${workspace}/tools/test-sandbox/defs.bzl"
 wrapper="${workspace}/tools/test-sandbox/hermetic_test_wrapper.sh"
 remote_sandbox="${workspace}/tools/test-sandbox/linux_remote_action_sandbox.sh"
 
+# Each `[[ ]]` assertion calls this explicitly: macOS's bash 3.2 does not apply
+# errexit to a failing `[[ ]]`.
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
 grep -Fqx 'test:linux --strategy=TestRunner=linux-sandbox' "${bazelrc}"
 grep -Fqx 'test:linux --sandbox_tmpfs_path=/tmp' "${bazelrc}"
 grep -Fqx 'test --sandbox_default_allow_network=false' "${bazelrc}"
@@ -19,7 +26,8 @@ grep -Fq 'mktemp" -d /tmp/mono-test.XXXXXX' "${wrapper}"
 # remotely run under some local strategy instead and still report a result.
 grep -Fqx 'test:remote-tests --strategy=TestRunner=remote' "${bazelrc}"
 remote_strategy_lines="$(grep -c -E '^[a-z]+:remote-tests .*strategy' "${bazelrc}" || true)"
-[[ "${remote_strategy_lines}" == "1" ]]
+[[ "${remote_strategy_lines}" == "1" ]] ||
+  fail "expected one remote-tests strategy line, found ${remote_strategy_lines}"
 # Remote and local results must not share a cache key.
 grep -Fqx 'test:remote-tests --test_env=MONO_TEST_REMOTE_EXECUTION=1' "${bazelrc}"
 
@@ -43,8 +51,10 @@ grep -Fqx 'umask 022' "${remote_sandbox}"
 grep -Fq 'network_env["MONO_TEST_ALLOW_NETWORK"] = "1"' "${defs}"
 network_macro_defs="$(grep -c -E '^def network_enabled_[a-z0-9_]+\(' "${defs}" || true)"
 network_opt_in_calls="$(grep -c -F 'network_env, network_tags = _network_opt_in(env, tags)' "${defs}" || true)"
-[[ "${network_macro_defs}" -ge 2 ]]
-[[ "${network_opt_in_calls}" == "${network_macro_defs}" ]]
+[[ "${network_macro_defs}" -ge 2 ]] ||
+  fail "expected at least two network_enabled_* macros, found ${network_macro_defs}"
+[[ "${network_opt_in_calls}" == "${network_macro_defs}" ]] ||
+  fail "${network_macro_defs} network_enabled_* macros but ${network_opt_in_calls} _network_opt_in calls"
 
 for key in \
   BOSS_SHAKE_APP_ID \
@@ -74,8 +84,10 @@ sed "s|^BWRAP=/usr/bin/bwrap$|BWRAP=${fixture}/bwrap|" "${remote_sandbox}" > "${
 physical_cwd="$(pwd -P)"
 ln -s "${physical_cwd}" "${fixture}/logical-cwd"
 actual="$(PWD="${fixture}/logical-cwd" NL_ACTION_DIRECTORY="${fixture}" bash "${fixture}/sandbox.sh" /bin/true)"
-[[ "${actual}" == "${physical_cwd}" ]]
+[[ "${actual}" == "${physical_cwd}" ]] ||
+  fail "logical PWD was not resolved: got '${actual}', want '${physical_cwd}'"
 if [[ -d /proc/self/cwd ]]; then
   actual="$(PWD=/proc/self/cwd NL_ACTION_DIRECTORY="${fixture}" bash "${fixture}/sandbox.sh" /bin/true)"
-  [[ "${actual}" == "${physical_cwd}" ]]
+  [[ "${actual}" == "${physical_cwd}" ]] ||
+    fail "/proc/self/cwd was not resolved: got '${actual}', want '${physical_cwd}'"
 fi

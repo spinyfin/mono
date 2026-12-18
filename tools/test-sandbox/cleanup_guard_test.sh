@@ -214,7 +214,10 @@ run_interruption_case() {
 
   cat "${log}" >&2
   if [[ "${mode}" == "dropped" ]]; then
-    [[ ! -e "${outputs}" ]]
+    [[ ! -e "${outputs}" ]] || {
+      printf 'dropped outputs directory was recreated: %s\n' "${outputs}" >&2
+      return 1
+    }
     grep -q "timeout stacks pid=${child_pid} .*Thread_" "${log}"
     grep -q "timeout stacks pid=${descendant_pid} .*Thread_" "${log}"
     grep -q "test thread backtraces: not retained (output directory unavailable)" "${log}"
@@ -228,7 +231,10 @@ run_interruption_case() {
       grep -q 'Thread_' "${report}"
       grep -q 'stack capture exit=0' "${report}"
     done
-    [[ -s "${outputs}/timeout-${child_pid}/complete" ]]
+    [[ -s "${outputs}/timeout-${child_pid}/complete" ]] || {
+      printf 'missing capture completion file: %s\n' "${outputs}/timeout-${child_pid}/complete" >&2
+      return 1
+    }
   fi
 
   [[ ! -e "${inner_root}" ]] || {
