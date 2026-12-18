@@ -15,6 +15,14 @@ pub(super) fn render(text: &str) -> String {
         "{OBSERVE} For a legitimate long-running job, declare `{} propose wait --reason \"<what you are waiting on>\" --duration <expected>` as needed. {WAIT_PURPOSE}",
         WORKER_BOSS_INVOCATION,
     );
+    let claude_bg_wait = format!("{wait} Then end your turn. You are resumed when the background command exits");
+    let native_claude_bg_wait = format!(
+        "For a legitimate long-running job, declare `{} propose wait --reason \"<what you are waiting on>\" --duration <expected>` for liveness protection. Then end your turn. You are resumed when the background command exits",
+        WORKER_BOSS_INVOCATION,
+    );
+    let bazel_gate_wait = format!("{BAZEL_GATE_FOREGROUND} {wait}");
+    let native_bazel_gate_wait =
+        format!("Run short commands in the FOREGROUND and read each exit code directly. {native_wait}");
     let repo_gate = format!("{OBSERVE} Report the commands and their exit codes in your final response.");
     let queue_ci = format!(
         ". Every captured failed Buildkite job must pass on that exact head. {CI} Then run the delivery command below; the engine verifies the jobs itself. If it reports a job has not passed, inspect that job and observe its completion or fix its failure before retrying delivery."
@@ -30,6 +38,7 @@ pub(super) fn render(text: &str) -> String {
             LONG_COMMANDS_POINTER,
             "Follow the \"Long-running build and test commands\" section in the worker rules: use native command waiting, obtain the real exit status, avoid shell `timeout`, and inspect only this invocation's logs.",
         ),
+        (bazel_gate_wait.as_str(), native_bazel_gate_wait.as_str()),
         (BAZEL_GATE_FOREGROUND, OBSERVE),
         (
             STILL_RUNNING_INSTEAD,
@@ -41,6 +50,7 @@ pub(super) fn render(text: &str) -> String {
         ),
         (CI_RECHECK, "observe the new head's CI to completion."),
         (CHECKLEFT_PREAMBLE_CI, "Observe CI completion after pushing"),
+        (claude_bg_wait.as_str(), native_claude_bg_wait.as_str()),
         (wait.as_str(), native_wait.as_str()),
         (
             "run this command rather than ending the turn in prose:",

@@ -229,7 +229,31 @@ fn generated_rules_allow_native_sessions_and_preserve_first_stop_runs() {
 fn native_policy_preserves_claudes_background_completion_mechanism() {
     let prompt = super::super::tool_use::long_command_directive();
     let native = crate::turn_end_wording::apply(&prompt, &crate::driver::LaunchOptions::default());
-    assert!(native.contains("Bash tool's `run_in_background` option"));
-    assert!(native.contains("You are resumed when the background command exits"));
-    assert!(native.contains("read its exit code and log"));
+    assert!(native.contains("Bash tool's `run_in_background` option"), "{native}");
+    assert!(native.contains("propose wait"), "{native}");
+    assert!(native.contains("liveness protection"), "{native}");
+    assert!(
+        native.contains("You are resumed when the background command exits"),
+        "{native}"
+    );
+    assert!(native.contains("read its exit code and log"), "{native}");
+    assert!(!native.contains("Do not end a turn"), "{native}");
+    assert!(!native.contains("normal tool polling"), "{native}");
+}
+
+#[test]
+fn bazel_prepush_gate_does_not_duplicate_native_observe_block() {
+    let prompt = super::super::bazel_prepush_gate_text(true);
+    let rendered = crate::turn_end_wording::apply(&prompt, &crate::driver::LaunchOptions::default());
+    let observe_lead = "Use the installed runtime's native long-running command mechanism.";
+    assert_eq!(
+        rendered.matches(observe_lead).count(),
+        1,
+        "OBSERVE block should appear once in rendered Bazel pre-push gate:\n{rendered}",
+    );
+    assert!(
+        rendered.contains("Run short commands in the FOREGROUND and read each exit code directly."),
+        "{rendered}",
+    );
+    assert!(rendered.contains("propose wait"), "{rendered}");
 }
