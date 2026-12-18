@@ -1,0 +1,27 @@
+[package]
+name = "capture-client"
+version.workspace = true
+edition.workspace = true
+workspace = "../../.."
+
+[dependencies]
+anyhow.workspace = true
+boss-backoff = { path = "../backoff" }
+capture-protocol = { path = "../../capture-service/protocol" }
+clap = { workspace = true, features = ["derive"] }
+futures.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+capture-service = { path = "../../capture-service" }
+tempfile.workspace = true

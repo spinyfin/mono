@@ -3,6 +3,25 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
+rust_library(
+    name = "client_test_support",
+    testonly = True,
+    srcs = glob(["tests/support/*.rs"]),
+    crate_name = "capture_test_support",
+    crate_root = "tests/support/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/capture-client:__pkg__"],
+    deps = [
+        ":capture_service",
+        "//tools/capture-service/protocol",
+        "//tools/capture-service/runner",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 exports_files(
     ["profiles/boss.json"],
     visibility = ["//tools/capture-service/runner:__pkg__"],
@@ -26,6 +45,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env_files = [":version_env"],
+    visibility = ["//tools/boss/capture-client:__pkg__"],
     deps = [
         "//tools/capture-service/protocol",
         "//tools/capture-service/runner",
