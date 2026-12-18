@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import Boss
 
@@ -39,6 +41,89 @@ final class NavigatorModeRegressionTests: XCTestCase {
         XCTAssertNotEqual(model.navigator.revealGeneration, generation)
         model.confirmNavigatorReveal(rootID: "root")
         XCTAssertTrue(completed)
+    }
+
+    func testRevealsExpandACollapsedSidebar() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task(section: "landed")])
+        model.setWorkViewMode(.navigator)
+        model.selectWorkCard("root")
+
+        model.isWorkSidebarHidden = true
+        model.revealNavigatorSelection()
+        XCTAssertFalse(model.isWorkSidebarHidden, "the detail pane's Reveal button")
+        XCTAssertEqual(model.navigator.pendingRevealScrollID, "root")
+
+        model.isWorkSidebarHidden = true
+        model.revealWorkCard("root", productID: "product")
+        XCTAssertFalse(model.isWorkSidebarHidden, "a reveal from elsewhere in the app")
+    }
+
+    /// The main window mounts the list and the pane in different split-view
+    /// columns sharing one focus state. A list that mounts after the reveal
+    /// (the sidebar was collapsed) must still pick the reveal up.
+    func testListMountedAfterARevealConsumesItBesideTheSeparatePane() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task(section: "landed")])
+        model.setWorkViewMode(.navigator)
+        model.selectWorkCard("root")
+        model.isWorkSidebarHidden = true
+        model.revealNavigatorSelection()
+        model.presentationUpdates.flush()
+
+        let host = NSHostingView(rootView: SplitNavigatorHost(model: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        let deadline = Date().addingTimeInterval(5)
+        while model.navigator.pendingRevealScrollID != nil && Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertNil(model.navigator.pendingRevealScrollID)
+    }
+
+    func testSidebarListsOnlyALoadedBoard() {
+        func presentation(_ main: WorkMainPresentation, loaded: Bool = false) -> NavigatorSidebarPresentation {
+            navigatorSidebarPresentation(main: main, isBoardLoaded: { _ in loaded })
+        }
+        XCTAssertEqual(presentation(.board(productID: "product"), loaded: true), .list)
+        XCTAssertEqual(presentation(.board(productID: "product")), .loading)
+        XCTAssertEqual(presentation(.loadingProducts(since: nil)), .loading)
+        XCTAssertEqual(presentation(.productsFailed(message: "boom")), .empty)
+        XCTAssertEqual(presentation(.noProducts), .empty)
+        XCTAssertEqual(presentation(.selectProduct), .empty)
+    }
+
+    func testSwitcherReachesEveryProductBeyondTheRecentOnes() {
+        let model = NavigatorTestFixture.model([])
+        let products = (1...9).map {
+            WorkProduct(id: "p\($0)", name: "p\($0)", slug: "p\($0)", description: "", repoRemoteURL: nil,
+                        status: "active", createdAt: "", updatedAt: "")
+        }
+        model.products = products
+        model.selectWorkProduct("p1")
+        XCTAssertFalse(model.moreWorkProducts.isEmpty)
+        let choices = WorkSwitcherMenu.choices(for: model)
+        for product in products {
+            XCTAssertEqual(choices.filter { $0 == .product(product.id) }.count, 1, product.id)
+        }
+    }
+
+    func testSwitcherOffersTheSidebarsProductAndProjectActions() {
+        let model = NavigatorTestFixture.model([NavigatorTestFixture.task("root", project: "alpha")])
+        model.isConnected = true
+        model.setWorkViewMode(.navigator)
+        model.selectedProjectFilterIDs = ["alpha"]
+        let choices = WorkSwitcherMenu.choices(for: model)
+        for choice: WorkSwitcherSelection in [.editProduct, .parkProject, .archiveProject, .toggleArchivedProjects] {
+            XCTAssertTrue(choices.contains(choice), "\(choice)")
+        }
+        WorkSwitcherSelection.parkProject.apply(to: model)
+        XCTAssertEqual(model.pendingParkRequest?.id, "alpha")
+        model.pendingWorkEditRequest = nil
+        WorkSwitcherSelection.editProduct.apply(to: model)
+        XCTAssertNotNil(model.pendingWorkEditRequest)
     }
 
     func testAutomationRevealSwitchesToKanban() {
@@ -231,5 +316,17 @@ final class NavigatorModeRegressionTests: XCTestCase {
         model.selectionHistory.rememberRoot("root", scope: "product")
         model.selectionHistory.pruneProducts(validIDs: [])
         XCTAssertNil(model.selectionHistory.root(scope: "product"))
+    }
+}
+
+private struct SplitNavigatorHost: View {
+    let model: ChatViewModel
+    @FocusState private var focus: NavigatorFocus?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            WorkNavigatorList(model: model, focus: $focus).frame(width: 280)
+            WorkNavigatorPane(model: model, focus: $focus)
+        }
     }
 }

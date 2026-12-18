@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 /// Everything the navigator list derives from the model,
-/// as one value. `WorkNavigatorView` renders from this behind a
+/// as one value. `WorkNavigatorList` renders from this behind a
 /// `WorkPresentationValue`, so a model publish that leaves it unchanged (a
 /// worker live-status tick, an unrelated notice) never re-evaluates the list.
 struct NavigatorChromeValue: Equatable {
@@ -16,6 +16,7 @@ struct NavigatorChromeValue: Equatable {
     let isSearchActive: Bool
     let searchText: String
     let historyPaging: DoneHistoryPagingValue?
+    let attentionItems: [WorkAttentionItem]
 
     var sections: [NavigatorSectionRows] { list.sections }
     var projectNames: [String: String] { list.projectNames }
@@ -29,7 +30,7 @@ struct NavigatorChromeValue: Equatable {
             && lhs.list == rhs.list && lhs.isSearchActive == rhs.isSearchActive && lhs.searchText == rhs.searchText
             && lhs.isConnected == rhs.isConnected && lhs.scopeKey == rhs.scopeKey
             && lhs.compatibilityMessage == rhs.compatibilityMessage && lhs.collapsed == rhs.collapsed
-            && lhs.historyPaging == rhs.historyPaging
+            && lhs.historyPaging == rhs.historyPaging && lhs.attentionItems == rhs.attentionItems
     }
 
     @MainActor
@@ -41,6 +42,7 @@ struct NavigatorChromeValue: Equatable {
         collapsed = model.navigatorCollapsed
         selectedRootID = model.navigator.selectedRootID
         revealGeneration = model.navigator.revealGeneration
+        attentionItems = model.selectedProductOpenAttentionItems
         isSearchActive = model.isWorkSearchActive
         searchText = model.workSearchText
         let history = model.doneHistory
@@ -48,6 +50,21 @@ struct NavigatorChromeValue: Equatable {
             loaded: history.loaded, loading: history.loading, error: history.error, page: history.previous.count + 1,
             count: history.rootIDs.count, hasOlder: history.nextCursor != nil,
             hasNewer: !history.previous.isEmpty, revealed: history.revealID != nil) : nil
+    }
+}
+
+/// What the main-area pane reads; kept apart from the list's value so list
+/// changes never re-evaluate the pane.
+struct NavigatorPaneValue: Equatable {
+    let isConnected: Bool
+    let compatibilityMessage: String?
+    let scopeKey: String
+
+    @MainActor
+    init(model: ChatViewModel) {
+        isConnected = model.isConnected
+        compatibilityMessage = model.navigatorCompatibilityMessage
+        scopeKey = model.navigatorScopeKey
     }
 }
 

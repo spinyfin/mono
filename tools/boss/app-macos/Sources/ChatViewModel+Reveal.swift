@@ -10,6 +10,8 @@ extension ChatViewModel {
                 selectedWorkCardID = root.id
                 selectNavigatorRoot(root.id, askID: taskID != root.id ? taskID : nil)
                 navigatorRevealRootID = root.id
+                // The list lives in the sidebar and has to be on screen to confirm.
+                isWorkSidebarHidden = false
                 revealNavigatorSelection()
                 armRevealDeadline(taskID: taskID, waitingForTree: false)
                 return .revealed(cardID: root.id)

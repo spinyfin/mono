@@ -99,9 +99,9 @@ final class NavigatorRowTests: XCTestCase {
         task.ciRequiredState = "fail"
         task.reviewRequiredState = "changes_requested"
         let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)
-        for width: CGFloat in [260, 360, 520] {
+        for (width, showsIndicators): (CGFloat, Bool) in [(220, false), (280, true), (360, true), (520, true)] {
             let presentation = NavigatorRowPresentation(row: row, project: "Navigation", width: width)
-            XCTAssertEqual(presentation.showsSecondaryIndicators, width >= 340)
+            XCTAssertEqual(presentation.showsSecondaryIndicators, showsIndicators)
             XCTAssertTrue(presentation.accessibilityLabel.contains("Merge conflict"))
             XCTAssertTrue(presentation.accessibilityLabel.contains("CI fail"))
             XCTAssertTrue(presentation.accessibilityLabel.contains("Review changes requested"))
@@ -112,7 +112,11 @@ final class NavigatorRowTests: XCTestCase {
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(origin: .zero, size: host.fittingSize)
             XCTAssertEqual(host.bounds.width, width, accuracy: 1)
-            XCTAssertEqual(host.bounds.height, 30, accuracy: 1)
+            // The project sidebar's row, under the insets its List applies.
+            let sidebarRow = NSHostingView(rootView: WorkSidebarFilterRow(
+                title: "Navigation", subtitle: nil, systemImage: "folder", isSelected: true, trailing: nil
+            ).padding(SidebarRowStyle.rowInsets).frame(width: width))
+            XCTAssertEqual(host.bounds.height, sidebarRow.fittingSize.height, accuracy: 1)
             try capture(host, name: "navigator-row-\(Int(width))")
         }
         let large = NSHostingView(rootView: WorkNavigatorRow(row: row, project: "Navigation", width: 260, isSelected: false, isWorkerActive: false)
@@ -456,7 +460,7 @@ final class NavigatorRowTests: XCTestCase {
         ).frame(width: 360).background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingView(rootView: rowView)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
-        XCTAssertEqual(host.bounds.height, 30, accuracy: 1, "Red-state icons must keep row height compact")
+        XCTAssertEqual(host.bounds.height, 35, accuracy: 1, "Red-state icons must keep row height compact")
         try capture(host, name: "navigator-row-red-icons")
     }
 

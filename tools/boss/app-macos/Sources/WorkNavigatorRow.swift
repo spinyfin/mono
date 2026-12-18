@@ -32,7 +32,11 @@ struct NavigatorRowPresentation {
         }
     }
 
-    var showsSecondaryIndicators: Bool { width >= 340 }
+    /// Minimum list width to show project name and revision count; fits the
+    /// default 280pt sidebar while hiding them near the 220pt minimum width.
+    static let secondaryIndicatorMinWidth: CGFloat = 260
+
+    var showsSecondaryIndicators: Bool { width >= Self.secondaryIndicatorMinWidth }
     var health: NavigatorRowHealth? {
         if row.task.prMergeableState == "conflicting" {
             return NavigatorRowHealth(label: "Merge conflict", symbol: "arrow.triangle.branch", tint: .warning)
@@ -155,9 +159,14 @@ struct WorkNavigatorRow: View {
             }
             .frame(width: 8)
             .accessibilityHidden(true)
-            Image(systemName: presentation.symbol).frame(width: 18)
+            SidebarRowIcon(systemName: presentation.symbol, isSelected: isSelected)
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.task.name).font(.system(size: textSize.isAccessibilitySize ? 17 : 13)).lineLimit(1)
+                Text(row.task.name)
+                    .font(SidebarRowStyle.titleFont(
+                        isSelected: isSelected,
+                        isAccessibilitySize: textSize.isAccessibilitySize
+                    ))
+                    .lineLimit(1)
                 if textSize.isAccessibilitySize {
                     Text(row.projection.reasonLabel).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -166,7 +175,7 @@ struct WorkNavigatorRow: View {
             .layoutPriority(1)
             if presentation.showsSecondaryIndicators, let project {
                 Text(project).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .frame(maxWidth: 80, alignment: .trailing)
+                    .frame(maxWidth: width < 320 ? 56 : 80, alignment: .trailing)
             }
             if presentation.showsSecondaryIndicators, row.projection.revisions.open > 0 {
                 Text("↻ \(row.projection.revisions.open)").font(.caption).fixedSize()
@@ -194,10 +203,7 @@ struct WorkNavigatorRow: View {
                     .font(.caption).fixedSize()
             }
         }
-        .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: textSize.isAccessibilitySize ? 52 : 30, alignment: .leading)
-        .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .sidebarRowFrame(isAccessibilitySize: textSize.isAccessibilitySize)
         .contentShape(Rectangle())
         .accessibilityElement(children: resolvedAttention.isEmpty ? .ignore : .contain)
         .accessibilityLabel(presentation.accessibilityLabel)

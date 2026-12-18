@@ -12,7 +12,10 @@ struct WorkSwitcherToolbar: View {
     @State private var isPresented = false
 
     static func isVisible(model: ChatViewModel) -> Bool {
-        model.navigationMode == .work && model.isWorkSidebarHidden
+        // Navigator mode replaces the project list, so the switcher is the only
+        // product and project picker there even with the sidebar expanded.
+        model.navigationMode == .work
+            && (model.isWorkSidebarHidden || model.navigator.mode == .navigator)
     }
 
     var body: some View {
@@ -36,25 +39,44 @@ struct WorkSwitcherToolbar: View {
 /// Both mouse and keyboard activation call the sidebar's existing commands.
 enum WorkSwitcherSelection: Hashable {
     case product(String)
+    case editProduct
+    case editorialRules
     case allProjects
     case noProject
     case project(String)
     case projectInfo
+    case projectDesignDoc
+    case unparkProject
+    case parkProject
+    case archiveProject
     case projectNotifications
     case toggleParked
+    case toggleArchivedProjects
 
     /// `openAttentions` opens the global notifications window, which only the
     /// calling view can do (it owns the `openWindow` action).
     @MainActor func apply(to model: ChatViewModel, openAttentions: () -> Void = {}) {
         switch self {
         case .product(let id): model.selectWorkProduct(id)
+        case .editProduct: model.presentEditSelectedProduct()
+        case .editorialRules:
+            if let productID = model.selectedProduct?.id { model.openEditorialControls(productID: productID) }
         case .allProjects: model.clearProjectFilters()
         case .noProject: model.setFilterToChoresOnly(true)
         case .projectInfo:
             if let project = model.selectedProject { model.pendingWorkEditRequest = WorkEditRequest(item: .project(project)) }
+        case .projectDesignDoc:
+            if let project = model.selectedProject { model.openProjectDesignDoc(project) }
+        case .unparkProject:
+            if let project = model.selectedProject { model.unpark(id: project.id) }
+        case .parkProject:
+            if let project = model.selectedProject { model.requestPark(project: project) }
+        case .archiveProject:
+            if let project = model.selectedProject { model.archiveProject(id: project.id) }
         case .projectNotifications: openAttentions()
         case .project(let id): model.toggleProjectFilter(id)
         case .toggleParked: model.setShowParked(!model.showParked)
+        case .toggleArchivedProjects: model.setShowArchivedProjects(!model.showArchivedProjects)
         }
     }
 }
@@ -65,23 +87,62 @@ struct WorkSwitcherMenu: View {
     @State private var highlighted: WorkSwitcherSelection?
     @Environment(\.openWindow) private var openWindow
 
+    private var hasEditProduct: Bool { Self.showsEditProduct(model) }
+    private var hasEditorialRules: Bool { Self.showsEditorialRules(model) }
     private var hasProjectInfo: Bool { Self.showsProjectInfo(model) }
+    private var hasProjectDesignDoc: Bool { Self.showsProjectDesignDoc(model) }
+    private var hasUnparkProject: Bool { Self.showsUnparkProject(model) }
+    private var hasParkProject: Bool { Self.showsParkProject(model) }
+    private var hasArchiveProject: Bool { Self.showsArchiveProject(model) }
     private var attentionCount: Int { model.navigatorProjectAttentionCount }
+
+    static func showsEditProduct(_ model: ChatViewModel) -> Bool {
+        model.isConnected && model.selectedProduct != nil
+    }
+
+    static func showsEditorialRules(_ model: ChatViewModel) -> Bool {
+        model.isConnected && model.selectedProduct != nil && model.isEditorialControlsEnabled
+    }
 
     /// Project information needs exactly one selected project and a live connection.
     static func showsProjectInfo(_ model: ChatViewModel) -> Bool {
         model.isConnected && model.selectedProject != nil
     }
 
+    static func showsProjectDesignDoc(_ model: ChatViewModel) -> Bool {
+        model.selectedProject.flatMap { ProjectDesignDocAffordancePresentation.from(project: $0) } != nil
+    }
+
+    static func showsUnparkProject(_ model: ChatViewModel) -> Bool {
+        model.isConnected && (model.selectedProject?.isParked ?? false)
+    }
+
+    static func showsParkProject(_ model: ChatViewModel) -> Bool {
+        guard model.isConnected, let project = model.selectedProject else { return false }
+        return !project.isParked && project.status != "archived" && project.status != "done"
+    }
+
+    static func showsArchiveProject(_ model: ChatViewModel) -> Bool {
+        guard model.isConnected, let project = model.selectedProject else { return false }
+        return project.status != "archived" && !model.archivingProjectIDs.contains(project.id)
+    }
+
     private var choices: [WorkSwitcherSelection] { Self.choices(for: model) }
 
     static func choices(for model: ChatViewModel) -> [WorkSwitcherSelection] {
         model.recentWorkProducts.map { .product($0.id) }
+            + model.moreWorkProducts.map { .product($0.id) }
             + (model.selectedProduct == nil ? [] : [.allProjects, .noProject] + model.recentWorkProjects.map { .project($0.id) }
                 + model.moreWorkProjects.map { .project($0.id) }
+                + (showsEditProduct(model) ? [.editProduct] : [])
+                + (showsEditorialRules(model) ? [.editorialRules] : [])
                 + (showsProjectInfo(model) ? [.projectInfo] : [])
+                + (showsProjectDesignDoc(model) ? [.projectDesignDoc] : [])
+                + (showsUnparkProject(model) ? [.unparkProject] : [])
+                + (showsParkProject(model) ? [.parkProject] : [])
+                + (showsArchiveProject(model) ? [.archiveProject] : [])
                 + (model.navigatorProjectAttentionCount > 0 ? [.projectNotifications] : [])
-                + [.toggleParked])
+                + [.toggleParked, .toggleArchivedProjects])
     }
 
     var body: some View {
@@ -120,6 +181,12 @@ struct WorkSwitcherMenu: View {
             ForEach(model.recentWorkProducts) { product in
                 row(product.name, choice: .product(product.id), selected: model.selectedWorkProductID == product.id)
             }
+            if !model.moreWorkProducts.isEmpty {
+                heading("More products")
+                ForEach(model.moreWorkProducts) { product in
+                    row(product.name, choice: .product(product.id), selected: model.selectedWorkProductID == product.id)
+                }
+            }
             if model.recentWorkProducts.isEmpty {
                 Text("No active products").foregroundStyle(.secondary).padding(8)
             }
@@ -129,24 +196,76 @@ struct WorkSwitcherMenu: View {
                 row("All projects", choice: .allProjects, selected: !model.hasProjectFilters)
                 row("No project", choice: .noProject, selected: model.filterToChoresOnly)
                 ForEach(model.recentWorkProjects) { project in
-                    row(project.name, choice: .project(project.id), selected: model.selectedProjectFilterIDs.contains(project.id))
+                    projectRow(project)
                 }
                 if !model.moreWorkProjects.isEmpty {
                     heading("More projects")
                     ForEach(model.moreWorkProjects) { project in
-                        row(project.name, choice: .project(project.id), selected: model.selectedProjectFilterIDs.contains(project.id))
+                        projectRow(project)
                     }
                 }
                 Divider().padding(.vertical, 5)
+                if hasEditProduct {
+                    row("Edit product", choice: .editProduct, selected: false)
+                }
+                if hasEditorialRules {
+                    row("Editorial rules", choice: .editorialRules, selected: false)
+                }
                 if hasProjectInfo {
                     row("Project information", choice: .projectInfo, selected: false)
+                }
+                if hasProjectDesignDoc {
+                    row("Open design doc", choice: .projectDesignDoc, selected: false)
+                }
+                if hasUnparkProject {
+                    row("Unpark project", choice: .unparkProject, selected: false)
+                }
+                if hasParkProject {
+                    row("Park project…", choice: .parkProject, selected: false)
+                }
+                if hasArchiveProject {
+                    row("Archive project", choice: .archiveProject, selected: false)
                 }
                 if attentionCount > 0 {
                     row("Project notifications (\(attentionCount))", choice: .projectNotifications, selected: false)
                 }
                 row("Show parked", choice: .toggleParked, selected: model.showParked)
+                row("Show archived projects", choice: .toggleArchivedProjects, selected: model.showArchivedProjects)
             }
         }
+    }
+
+    private func projectRow(_ project: WorkProject) -> some View {
+        let isArchived = project.status == "archived"
+        let isArchiving = model.archivingProjectIDs.contains(project.id)
+        let hasDesignDoc = ProjectDesignDocAffordancePresentation.from(project: project) != nil
+        return row(project.name, choice: .project(project.id), selected: model.selectedProjectFilterIDs.contains(project.id))
+            .contextMenu {
+                if hasDesignDoc {
+                    Button("Open Design Doc") {
+                        model.openProjectDesignDoc(project)
+                        dismiss()
+                    }
+                }
+                if project.isParked {
+                    Button("Unpark") {
+                        model.unpark(id: project.id)
+                        dismiss()
+                    }
+                } else if !isArchived && project.status != "done" {
+                    Button("Park…") {
+                        model.requestPark(project: project)
+                        dismiss()
+                    }
+                }
+                if !isArchived {
+                    Button("Archive") {
+                        model.archiveProject(id: project.id)
+                        dismiss()
+                    }
+                    .disabled(isArchiving)
+                }
+            }
     }
 
     private func heading(_ title: String) -> some View {

@@ -197,6 +197,9 @@ struct WorkNavigatorState {
     var collapsedByScope: [String: Set<NavigatorSection>] = [:]
     var scrollByScope: [String: String] = [:]
     var revealGeneration = UUID()
+    /// Root id waiting for `WorkNavigatorList` to scroll and focus when the
+    /// list mounts after expanding a collapsed sidebar.
+    var pendingRevealScrollID: String?
     /// Explicit per-root choice (picker, History, reveal). Absent means the
     /// default derived from the projection; see `navigatorDocument(for:)`.
     var draftDocumentByRoot: [String: String] = [:]

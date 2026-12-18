@@ -58,6 +58,8 @@ private struct WindowContentView: View, @MainActor Equatable {
     #endif
     @StateObject private var updateQuitRequest = UpdateQuitRequest()
     @FocusState private var workSearchFocused: Bool
+    // Shared by the navigator list (sidebar column) and its detail pane.
+    @FocusState private var navigatorFocus: NavigatorFocus?
     // The hidden Work tree still contributes to the shared window toolbar.
     private var workSearchBinding: Binding<String> {
         Binding(
@@ -749,8 +751,31 @@ private struct WindowContentView: View, @MainActor Equatable {
         #endif
     }
 
+    /// The Work sidebar column holds one navigator: the project list in
+    /// Kanban mode, the work navigator in Navigator mode (once the selected
+    /// product's board has loaded).
+    @ViewBuilder
     private var workSidebar: some View {
-        WorkSidebarView(model: model).equatable()
+        if model.navigator.mode == .navigator {
+            let main = workMainPresentation(
+                load: model.productListLoad,
+                activeProductIDs: model.activeProducts.map(\.id),
+                selectedProductID: model.selectedProduct?.id
+            )
+            switch navigatorSidebarPresentation(main: main, isBoardLoaded: { model.isBoardLoaded($0) }) {
+            case .list:
+                WorkNavigatorList(model: model, focus: $navigatorFocus).equatable()
+            case .loading:
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .empty:
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            WorkSidebarView(model: model).equatable()
+        }
     }
 
     private var workDetail: some View {
@@ -800,7 +825,9 @@ private struct WindowContentView: View, @MainActor Equatable {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Select a product")
                         .font(.title3.weight(.semibold))
-                    Text("Choose a product from the sidebar to open its board.")
+                    Text(model.navigator.mode == .navigator
+                        ? "Choose a product from the switcher in the toolbar."
+                        : "Choose a product from the sidebar to open its board.")
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -827,9 +854,10 @@ private struct WindowContentView: View, @MainActor Equatable {
                             .accessibilityHidden(model.navigator.mode != .kanban)
                         if model.navigator.mode == .navigator {
                             #if canImport(GhosttyKit)
-                            WorkNavigatorView(model: model, workspace: workersWorkspace).equatable()
+                            WorkNavigatorPane(model: model, workspace: workersWorkspace, focus: $navigatorFocus)
+                                .equatable()
                             #else
-                            WorkNavigatorView(model: model).equatable()
+                            WorkNavigatorPane(model: model, focus: $navigatorFocus).equatable()
                             #endif
                         }
                     }

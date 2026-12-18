@@ -205,15 +205,12 @@ struct WorkSidebarFilterRow: View {
             if showsCheckbox {
                 Image(systemName: isCheckboxOn ? "checkmark.square.fill" : "square")
                     .foregroundStyle(isCheckboxOn ? Color.accentColor : .secondary)
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 15, alignment: .center)
+                    .font(.system(size: SidebarRowStyle.iconSize, weight: SidebarRowStyle.iconWeight))
+                    .frame(width: SidebarRowStyle.iconWidth, alignment: .center)
                     .padding(.top, 2)
                     .opacity(dimmed && !isCheckboxOn ? 0.6 : 1.0)
             } else {
-                Image(systemName: systemImage)
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 15, alignment: .center)
+                SidebarRowIcon(systemName: systemImage, isSelected: isSelected, dimmed: dimmed)
                     .padding(.top, 2)
             }
             VStack(alignment: .leading, spacing: subtitle != nil && !subtitle!.isEmpty ? 2 : 0) {
@@ -226,7 +223,7 @@ struct WorkSidebarFilterRow: View {
                             .help("Archived")
                     }
                     Text(title)
-                        .font(.body.weight(isSelected ? .semibold : .regular))
+                        .font(SidebarRowStyle.titleFont(isSelected: isSelected))
                         .foregroundStyle(dimmed ? .secondary : .primary)
                         .lineLimit(2)
                         .truncationMode(.tail)
@@ -282,9 +279,9 @@ struct WorkSidebarFilterRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 8)
-        .padding(.trailing, 4)
-        .padding(.vertical, hasExtraRow ? 7 : 6)
+        .padding(.leading, SidebarRowStyle.contentPadding.leading)
+        .padding(.trailing, SidebarRowStyle.contentPadding.trailing)
+        .padding(.vertical, hasExtraRow ? 7 : SidebarRowStyle.contentPadding.top)
         .contentShape(Rectangle())
         .frame(maxWidth: .infinity, alignment: .leading)
     }

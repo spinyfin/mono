@@ -112,6 +112,15 @@ extension ChatViewModel {
             .compactMap { id in fallback.first { $0.id == id } }
     }
 
+    /// Every active product not already in the recent list, sorted by name, so
+    /// the toolbar switcher can reach all products when the sidebar picker is hidden.
+    var moreWorkProducts: [WorkProduct] {
+        let recent = Set(recentWorkProducts.map(\.id))
+        return activeProducts
+            .filter { !recent.contains($0.id) }
+            .sorted { ($0.name.localizedLowercase, $0.id) < ($1.name.localizedLowercase, $1.id) }
+    }
+
     var recentWorkProjects: [WorkProject] {
         guard let productID = selectedWorkProductID else { return [] }
         let fallback = allProjectsForSelectedProduct.filter { $0.status != "archived" }
