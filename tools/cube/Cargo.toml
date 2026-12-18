@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../.."
 
 [dependencies]
+boss-pr-template = { path = "../boss/engine/pr-template" }
 process-runner = { path = "../../lib/rust/process_runner" }
 bazel-support = { path = "../../lib/rust/bazel_support" }
 bon = { workspace = true }

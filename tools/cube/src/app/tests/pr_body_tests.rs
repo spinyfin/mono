@@ -148,3 +148,31 @@ fn appending_preserves_existing_trailing_blank_lines() {
     let (out, _) = edit(original, "Evidence", "new");
     assert_eq!(out, format!("{original}## Evidence\n\nnew\n"));
 }
+
+#[test]
+fn tab_indented_backticks_do_not_hide_the_following_section() {
+    let body = "## Evidence\n\nold\n\n\t```\n\n## Notes\n\nkeep\n";
+    let (out, _) = edit(body, "Evidence", "new");
+    assert_eq!(out, "## Evidence\n\nnew\n\n## Notes\n\nkeep\n");
+}
+
+#[test]
+fn backticks_in_an_info_string_do_not_hide_the_following_section() {
+    let body = "## Summary\n\n```example```\n\n## Evidence\n\nkeep this\n";
+    let (out, _) = edit(body, "Summary", "new");
+    assert_eq!(out, "## Summary\n\nnew\n\n## Evidence\n\nkeep this\n");
+}
+
+#[test]
+fn tilde_fences_with_backtick_info_preserve_literal_headings() {
+    let body = "## Summary\n\n~~~ `example`\n## Evidence\nliteral\n~~~\n\n## Evidence\n\nold\n";
+    let (out, _) = edit(body, "Evidence", "new");
+    assert_eq!(out, body.replace("\nold\n", "\nnew\n"));
+}
+
+#[test]
+fn an_empty_heading_still_ends_a_section() {
+    let body = "## Evidence\n\nold\n\n##\n\nkeep\n";
+    let (out, _) = edit(body, "Evidence", "new");
+    assert_eq!(out, "## Evidence\n\nnew\n\n##\n\nkeep\n");
+}

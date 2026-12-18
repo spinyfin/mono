@@ -500,7 +500,28 @@ pub(super) fn pr_update_with(
     let number = pr_number_from_url(&url);
 
     if let (Some((body, _)), Some(number)) = (pending_body, number) {
-        patch_pr_body(runner, &ctx, number, body).map_err(|e| {
+        let update_body = || -> Result<()> {
+            if matches!(body_edit, Some(BodyEdit::Section { .. })) {
+                let latest = gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
+                // Missing/unexpected data must never authorize a stale write.
+                let latest_body = match latest.get("body") {
+                    Some(Value::String(body)) => body.as_str(),
+                    Some(Value::Null) => "",
+                    _ => {
+                        return Err(CubeError::InvalidArgument(
+                            "the latest PR response has no body field".to_string(),
+                        ));
+                    }
+                };
+                if latest_body != current_body {
+                    return Err(CubeError::InvalidArgument(
+                        "the PR body changed during publication; refusing to overwrite concurrent edits".to_string(),
+                    ));
+                }
+            }
+            patch_pr_body(runner, &ctx, number, body)
+        };
+        update_body().map_err(|e| {
             CubeError::InvalidArgument(format!(
                 "the push of `{}` landed at {head}, but the PR body was not updated: {e}. Re-run the same \
                  `cube pr update` command to retry the body edit.",

@@ -243,6 +243,7 @@ fn update_with_body_section_replaces_only_that_section() {
     let cwd = std::env::current_dir().unwrap();
     let mut cmds = lookup(&cwd, current);
     cmds.extend(push(&cwd));
+    cmds.push(pr_read(&cwd, &serde_json::json!({"body": current}).to_string()));
     cmds.push(patch_body(&cwd, expected));
     cmds.push(pr_read(&cwd, SETTLED));
     let runner = FakeRunner::new(cmds);
@@ -267,6 +268,7 @@ fn update_with_body_section_inserts_when_the_pr_body_is_empty() {
     let cwd = std::env::current_dir().unwrap();
     let mut cmds = lookup(&cwd, "");
     cmds.extend(push(&cwd));
+    cmds.push(pr_read(&cwd, r#"{"body":null}"#));
     cmds.push(patch_body(&cwd, "## Evidence\n\nran it\n"));
     cmds.push(pr_read(&cwd, SETTLED));
     let runner = FakeRunner::new(cmds);
@@ -341,4 +343,54 @@ fn update_body_flags_conflict_and_section_flags_come_together() {
     assert!(parse(&["--body-section", "Evidence"]).is_err());
     assert!(parse(&["--section-file", "e.md"]).is_err());
     assert!(parse(&["--body-file", "b.md", "--body-section", "E", "--section-file", "e.md"]).is_err());
+}
+
+#[test]
+fn section_edit_refuses_concurrent_changes_after_the_push_even_without_confirmation() {
+    let dir = TempDir::new().unwrap();
+    let file = write(&dir, "evidence.md", "new evidence");
+    let current = "## Summary\n\nold summary\n\n## Evidence\n\nold evidence\n";
+    let concurrent = current.replace("old summary", "concurrent summary");
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmds = lookup(&cwd, current);
+    cmds.extend(push(&cwd));
+    cmds.push(pr_read(&cwd, &serde_json::json!({"body": concurrent}).to_string()));
+    // No PATCH is permitted after the read detects the unrelated edit.
+    let runner = FakeRunner::new(cmds);
+    let err = run(
+        &runner,
+        &["--body-section", "Evidence", "--section-file", &file],
+        ConfirmSettings {
+            enabled: false,
+            ..quick()
+        },
+    )
+    .expect_err("must preserve the concurrent summary");
+    runner.assert_exhausted();
+    let message = err.to_string();
+    assert!(message.contains("push of `my-feature` landed at abc123"), "{message}");
+    assert!(message.contains("body changed during publication"), "{message}");
+    assert!(message.contains("Re-run the same"), "{message}");
+}
+
+#[test]
+fn section_edit_refuses_an_unreadable_post_push_body() {
+    let dir = TempDir::new().unwrap();
+    let file = write(&dir, "evidence.md", "new evidence");
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmds = lookup(&cwd, "## Evidence\n\nold\n");
+    cmds.extend(push(&cwd));
+    cmds.push(pr_read(&cwd, "{}"));
+    let runner = FakeRunner::new(cmds);
+    let err = run(
+        &runner,
+        &["--body-section", "Evidence", "--section-file", &file],
+        quick(),
+    )
+    .expect_err("missing body must refuse");
+    runner.assert_exhausted();
+    assert!(
+        err.to_string().contains("latest PR response has no body field"),
+        "{err}"
+    );
 }
