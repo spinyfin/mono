@@ -51,7 +51,7 @@ def app_test_shards(srcs, principal_srcs, linkopts):
             visibility = ["//visibility:private"],
         )
 
-def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs, support_srcs, linkopts):
+def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs, support_srcs, linkopts, partitions = {}):
     """Runs each expensive board scenario in its own small XCTest bundle.
 
     Args:
@@ -61,9 +61,22 @@ def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs
         principal_srcs: Shared XCTest bundle initialization sources.
         support_srcs: Shared navigator model fixtures.
         linkopts: Linker options, including coverage configuration.
+        partitions: Optional scenario partition counts, passed to the test via environment.
     """
     suite_tests = []
+    bundles = []
     for scenario, test_src in shards.items():
+        count = partitions.get(scenario, 1)
+        if count > 1:
+            native.test_suite(
+                name = name + scenario,
+                tests = [":" + name + scenario + "Part%d" % (index + 1) for index in range(count)],
+                visibility = ["//visibility:private"],
+            )
+        for index in range(count):
+            suffix = scenario + ("Part%d" % (index + 1) if count > 1 else "")
+            bundles.append((suffix, test_src, index, count))
+    for scenario, test_src, index, count in bundles:
         bundle = name + scenario
         library = bundle + "_lib"
         suite_tests.append(":" + bundle)
@@ -80,7 +93,11 @@ def navigator_performance_test_shards(name, shards, fixture_srcs, principal_srcs
         macos_unit_test(
             name = bundle,
             size = "small",
-            env = XCODE_TEST_ENV,
+            env = dict(
+                XCODE_TEST_ENV,
+                NAVIGATOR_PERFORMANCE_PARTITION_INDEX = str(index),
+                NAVIGATOR_PERFORMANCE_PARTITION_COUNT = str(count),
+            ),
             infoplists = ["Tests/BossTests/Info.plist"],
             minimum_os_version = "15.0",
             runner = "//tools/test-sandbox:macos_direct_test_runner",

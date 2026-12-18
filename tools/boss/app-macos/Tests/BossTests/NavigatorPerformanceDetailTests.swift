@@ -6,6 +6,11 @@ import XCTest
 @MainActor
 final class NavigatorPerformanceDetailTests: NavigatorPerformanceFixture {
     func testSelectedDetailIgnoresUnrelatedPublishesOnEveryTab() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let partitionCount = try XCTUnwrap(Int(environment["NAVIGATOR_PERFORMANCE_PARTITION_COUNT"] ?? "")
+            .flatMap { $0 > 0 ? $0 : nil })
+        let partitionIndex = try XCTUnwrap(Int(environment["NAVIGATOR_PERFORMANCE_PARTITION_INDEX"] ?? "")
+            .flatMap { (0..<partitionCount).contains($0) ? $0 : nil })
         let model = largeBoard()
         model.navigationMode = .work
         model.setWorkViewMode(.navigator)
@@ -25,9 +30,13 @@ final class NavigatorPerformanceDetailTests: NavigatorPerformanceFixture {
         for kind: NavigatorWork in [.agentBody, .attentionBody, .reviewBody, .historyBody] {
             XCTAssertEqual(mounted[kind, default: 0], 0, "Unvisited tabs must not be built")
         }
-        for tab in NavigatorDetailSlot.allCases {
+        for (index, tab) in NavigatorDetailSlot.allCases.enumerated() {
             model.navigator.tab = tab
             try await settle(model, host)
+            // Every partition visits every tab, preserving the retained hidden
+            // tab state before the selected update below. Only the unrelated
+            // publish probes are divided across independent timeout budgets.
+            guard index % partitionCount == partitionIndex else { continue }
             let unrelated = try await measure("detail_unrelated_\(tab)", model, host, (0..<5).map { step in
                 {
                     model.workErrorMessage = "Unrelated notice \(step)"

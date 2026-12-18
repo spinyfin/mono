@@ -307,6 +307,8 @@ navigator_performance_test_shards(
     name = "BossTestsNavigatorPerformance",
     fixture_srcs = _NAVIGATOR_PERFORMANCE_FIXTURE_SRCS,
     linkopts = _COVERAGE_LINKOPTS,
+    # Six tab probes together can exhaust the small test's 60-second limit.
+    partitions = {"Detail": 3},
     principal_srcs = _BOSS_TESTS_PRINCIPAL_SRCS,
     shards = _NAVIGATOR_PERFORMANCE_SHARDS,
     support_srcs = _NAVIGATOR_SUPPORT_SRCS,
