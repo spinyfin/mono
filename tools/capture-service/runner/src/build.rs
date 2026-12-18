@@ -160,6 +160,9 @@ impl NativeHost {
         fs::create_dir_all(&record.output)?;
         fs::create_dir_all(record.runtime.join("scratch"))?;
         fs::create_dir_all(record.runtime.join("home"))?;
+        // The bound covers the whole phase; each state also has its own. Read it
+        // before helper verification narrows the deadline for itself.
+        let capture_deadline = record.phase_deadline_ms;
         if plan
             .states
             .iter()
@@ -167,8 +170,6 @@ impl NativeHost {
         {
             self.verify_window_helper(journal, record)?;
         }
-        // The bound covers the whole phase; each state also has its own.
-        let capture_deadline = record.phase_deadline_ms;
         // An app kept running because the next state reuses it.
         let mut running = None;
         for (index, state) in plan.states.iter().enumerate() {

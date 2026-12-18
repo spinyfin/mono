@@ -1245,6 +1245,7 @@ esac
         "symlink-parent",
         "nested-repo",
         "before-deletion",
+        "long-path",
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let j = Journal::open(tmp.path().join("job")).unwrap();
@@ -1271,10 +1272,13 @@ esac
             ],
             _ => vec![file_entry("remove.txt", b"partial\n")],
         };
+        // Every name is legal, but the joined path exceeds any host's PATH_MAX.
+        let long_path = vec!["n".repeat(255); 16].join("/");
         let rejected_path = match scenario {
             "file-parent" => Some("tracked.txt/child"),
             "symlink-parent" => Some("parent-link/child"),
             "nested-repo" => Some("repo.ignored/child"),
+            "long-path" => Some(long_path.as_str()),
             _ => None,
         };
         if let Some(path) = rejected_path {

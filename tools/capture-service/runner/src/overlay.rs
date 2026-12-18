@@ -67,8 +67,15 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if absent(&error) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("inspect {}", path.display()))),
     }
+}
+
+/// The host refuses the name itself (ENAMETOOLONG), so nothing can exist there.
+fn unnameable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == ErrorKind::InvalidFilename)
 }
 
 /// `root/path`, provided every existing parent is a real directory belonging
@@ -86,8 +93,16 @@ fn discard_target(root: &Path, path: &str) -> Result<Option<PathBuf>> {
     let mut current = root.to_path_buf();
     for part in &parts[..parts.len() - 1] {
         current.push(part);
-        let Some(found) = metadata(&current)? else { break };
-        if !found.is_dir() || metadata(&current.join(".git"))?.is_some() {
+        let found = match metadata(&current) {
+            Err(error) if unnameable(&error) => return Ok(None),
+            found => found?,
+        };
+        let Some(found) = found else { break };
+        let nested = match metadata(&current.join(".git")) {
+            Err(error) if unnameable(&error) => return Ok(None),
+            git => git?.is_some(),
+        };
+        if !found.is_dir() || nested {
             return Ok(None);
         }
     }
@@ -307,7 +322,11 @@ pub fn discard_paths(workspace: &Path, manifest: &SourceManifest) -> Result<()> 
         let Some(target) = discard_target(&root, &entry.path)? else {
             continue;
         };
-        let Some(found) = metadata(&target)? else {
+        let found = match metadata(&target) {
+            Err(error) if unnameable(&error) => continue,
+            found => found?,
+        };
+        let Some(found) = found else {
             continue;
         };
         if found.is_dir() {

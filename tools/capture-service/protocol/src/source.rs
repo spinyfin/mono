@@ -56,6 +56,9 @@ pub fn link_destination(path: &str, target: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The longest file name the capture hosts' filesystems accept.
+const MAX_NAME_BYTES: usize = 255;
+
 pub fn validate_entries(entries: &[SourceEntry]) -> Result<(), SourceError> {
     require(!entries.is_empty() && entries.len() <= MAX_SOURCE_ENTRIES, || {
         format!("expected 1..{MAX_SOURCE_ENTRIES} entries")
@@ -65,6 +68,9 @@ pub fn validate_entries(entries: &[SourceEntry]) -> Result<(), SourceError> {
     for entry in entries {
         let path = &entry.path;
         require(crate::plan::relative_path(path), || format!("unsafe path {path:?}"))?;
+        require(path.split('/').all(|part| part.len() <= MAX_NAME_BYTES), || {
+            format!("path component exceeds {MAX_NAME_BYTES} bytes: {path}")
+        })?;
         require(!path.split('/').any(reserved), || {
             format!("version-control or submodule metadata is unsupported: {path}")
         })?;
@@ -164,6 +170,7 @@ mod tests {
             file("../x"),
             file("/x"),
             file("a//b"),
+            file(&format!("d/{}", "n".repeat(256))),
             file(".git/config"),
             file("vendor/.GIT/HEAD"),
             file(".gitmodules"),
