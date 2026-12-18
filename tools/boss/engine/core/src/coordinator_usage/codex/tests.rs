@@ -88,7 +88,7 @@ fn fixture() -> (tempfile::TempDir, Generation, CoordinatorUsageContext) {
 #[tokio::test]
 async fn hourly_model_usage_survives_replay_reconnect_and_provider_rotation() {
     let (_temp, generation, mut context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let root = rollout(&generation, "root", "gpt-6.2-sol");
     let child = rollout(&generation, "child", "gpt-6.1-terra");
     let first = usage("2026-11-25T10:01:00Z", 100, 60, 10, 100);
@@ -149,7 +149,7 @@ async fn hourly_model_usage_survives_replay_reconnect_and_provider_rotation() {
 #[tokio::test]
 async fn unavailable_then_measured_and_missing_rollout_retains_known_usage() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let recorder = CoordinatorUsageRecorder::for_provider_transcripts();
     recorder.sync(&db, &context).await.unwrap();
     let unknown = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
@@ -175,7 +175,7 @@ async fn unavailable_then_measured_and_missing_rollout_retains_known_usage() {
 #[tokio::test]
 async fn codex_does_not_claim_a_claude_transcript_or_another_generations_context() {
     let (temp, generation, mut context) = fixture();
-    let projects = transcript_projects_dir_in_config(context.claude_config_dir.as_ref().unwrap(), temp.path());
+    let projects = claude_projects_dir(context.claude_config_dir.as_ref().unwrap(), temp.path());
     std::fs::create_dir_all(&projects).unwrap();
     append(
         &projects.join("old-claude.jsonl"),
@@ -217,7 +217,7 @@ fn malformed_usage_is_unknown_and_replayed_totals_do_not_move_hours() {
 #[tokio::test]
 async fn a_truncated_prefix_after_restart_does_not_turn_cumulative_history_into_new_spend() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let root = rollout(&generation, "root", "gpt-6.2-sol");
     append(&root, usage("2026-11-25T10:01:00Z", 100, 60, 10, 100));
     let mut second = usage("2026-11-25T11:01:00Z", 180, 100, 30, 80);
@@ -243,9 +243,9 @@ async fn a_truncated_prefix_after_restart_does_not_turn_cumulative_history_into_
 #[tokio::test]
 async fn kill_switch_preserves_active_usage_and_fact_identity_across_restart() {
     let (temp, generation, mut context) = fixture();
-    let projects = transcript_projects_dir_in_config(context.claude_config_dir.as_ref().unwrap(), temp.path());
+    let projects = claude_projects_dir(context.claude_config_dir.as_ref().unwrap(), temp.path());
     std::fs::create_dir_all(projects).unwrap();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let root = rollout(&generation, "root", "gpt-6.2-sol");
     append(&root, usage("2026-11-25T10:01:00Z", 100, 60, 10, 100));
     let recorder = CoordinatorUsageRecorder::for_provider_transcripts();
@@ -268,7 +268,7 @@ async fn kill_switch_preserves_active_usage_and_fact_identity_across_restart() {
 #[tokio::test]
 async fn unknown_to_measured_retires_standin_and_lifecycle_only_stays_unmeasured() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let recorder = CoordinatorUsageRecorder::for_provider_transcripts();
 
     // No rollout yet: stand-in slice marks the session unmeasured.
@@ -309,7 +309,7 @@ async fn unknown_to_measured_retires_standin_and_lifecycle_only_stays_unmeasured
 #[tokio::test]
 async fn child_sessions_in_shared_and_separate_buckets_preserve_root_context() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let root = rollout(&generation, "root", "gpt-6.2-sol");
     let shared_child = rollout(&generation, "child-shared", "gpt-6.2-sol");
     let separate_child = rollout(&generation, "child-separate", "gpt-6.1-terra");
@@ -347,7 +347,7 @@ async fn child_sessions_in_shared_and_separate_buckets_preserve_root_context() {
 #[tokio::test]
 async fn inbound_turns_count_only_delivered_engine_intents_not_user_turns() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let root = rollout(&generation, "root", "gpt-6.2-sol");
     append(
         &root,
@@ -380,7 +380,7 @@ async fn inbound_turns_count_only_delivered_engine_intents_not_user_turns() {
 #[tokio::test]
 async fn missing_rollout_and_transient_listing_errors_only_dirty_on_change() {
     let (_temp, generation, context) = fixture();
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let source = CodexSource::default();
 
     // Transient listing error: `codex-home` is a regular file instead of a dir.

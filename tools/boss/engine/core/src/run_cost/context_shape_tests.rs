@@ -2,7 +2,6 @@
 //! write, peak context, compactions, and where each is `None` instead of zero.
 
 use super::*;
-use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -420,65 +419,4 @@ fn only_model_authored_planner_steps_are_calls() {
         "input_tokens":1,"cache_read_tokens":1,"output_tokens":1});
     let text = format!("{user_step}\n{AGY}");
     assert_eq!(figures(&snapshot_of(&text)).0, Some(9_413));
-}
-
-// ── Persistence ───────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn the_captured_context_shape_reaches_the_usage_rows_and_follows_the_transcript() {
-    let (dir, db) = open_db();
-    let product = create_product(&db);
-    let task = create_test_chore(&db, &product, "context shape");
-    let execution = create_ready_chore_execution(&db, &task.id);
-    db.create_run(
-        boss_protocol::CreateRunInput::builder()
-            .execution_id(&execution.id)
-            .agent_id("worker")
-            .status("completed")
-            .build(),
-    )
-    .unwrap();
-    let path = dir.path().join("session.jsonl");
-    let capture = RunCostCapture::new();
-    let stored = |db: &crate::work::WorkDb| {
-        let records = db.usage_records_for_window(0, i64::MAX).unwrap();
-        let run = &records.runs[0];
-        (
-            run.first_call_context_tokens,
-            run.first_call_cache_write_tokens,
-            run.peak_context_tokens,
-            run.compactions,
-        )
-    };
-
-    // Before any transcript the run has no figures, so a pre-capture run reads
-    // as unknown rather than as zero compactions.
-    assert_eq!(stored(&db), (None, None, None, None));
-
-    std::fs::write(&path, CLAUDE_COMPACTED).unwrap();
-    capture
-        .capture_and_persist(&db, &execution.id, &path, None)
-        .await
-        .unwrap();
-    assert_eq!(stored(&db), (Some(19_806), Some(19_800), Some(173_801), Some(2)));
-
-    // A later hook that appends a larger call after the compaction raises the
-    // peak; the first call is unchanged.
-    let mut appended = std::fs::read_to_string(&path).unwrap();
-    appended.push_str(&claude_message("late", full_usage(1, 100, 200_000)));
-    std::fs::write(&path, appended).unwrap();
-    capture
-        .capture_and_persist(&db, &execution.id, &path, None)
-        .await
-        .unwrap();
-    assert_eq!(stored(&db), (Some(19_806), Some(19_800), Some(200_101), Some(2)));
-
-    // A rebuild after an engine restart replays the whole file and lands on the
-    // same figures.
-    capture.forget(&execution.id);
-    capture
-        .capture_and_persist(&db, &execution.id, &path, None)
-        .await
-        .unwrap();
-    assert_eq!(stored(&db), (Some(19_806), Some(19_800), Some(200_101), Some(2)));
 }

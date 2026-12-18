@@ -34,6 +34,72 @@ filegroup(
     visibility = ["//tools/boss/app-macos:__pkg__"],
 )
 
+# Existing usage-accounting sources compiled in place by their extracted owners
+# (//tools/boss/engine/run-cost-capture and //tools/boss/engine/coordinator-usage)
+# and excluded from :runtime's srcs glob in runtime.bzl.
+filegroup(
+    name = "run_cost_capture_srcs",
+    srcs = [
+        "src/run_cost.rs",
+        "src/run_cost/active_time.rs",
+        "src/run_cost/context_shape.rs",
+        "src/run_cost/kiro_context.rs",
+        "src/run_cost/native.rs",
+        "src/run_cost/round_attribution.rs",
+        "src/run_cost/tool_classes.rs",
+    ],
+    visibility = ["//tools/boss/engine/run-cost-capture:__pkg__"],
+)
+
+filegroup(
+    name = "run_cost_capture_test_srcs",
+    srcs = [
+        "src/run_cost/active_time_tests.rs",
+        "src/run_cost/context_shape_tests.rs",
+        "src/run_cost/kiro_context_tests.rs",
+        "src/run_cost/native_tests.rs",
+        "src/run_cost/round_attribution_tests.rs",
+        "src/run_cost/tool_classes_tests.rs",
+    ],
+    visibility = ["//tools/boss/engine/run-cost-capture:__pkg__"],
+)
+
+filegroup(
+    name = "run_cost_testdata",
+    srcs = glob(["src/run_cost/testdata/*.jsonl"]),
+    visibility = ["//tools/boss/engine/run-cost-capture:__pkg__"],
+)
+
+filegroup(
+    name = "coordinator_usage_srcs",
+    srcs = [
+        "src/coordinator_usage.rs",
+        "src/coordinator_usage/acp.rs",
+        "src/coordinator_usage/codex.rs",
+    ],
+    visibility = ["//tools/boss/engine/coordinator-usage:__pkg__"],
+)
+
+filegroup(
+    name = "coordinator_usage_test_srcs",
+    srcs = [
+        "src/coordinator_usage/acp/tests.rs",
+        "src/coordinator_usage/codex/tests.rs",
+        "src/coordinator_usage/persistence_tests.rs",
+        "src/coordinator_usage_context_tests.rs",
+    ],
+    visibility = ["//tools/boss/engine/coordinator-usage:__pkg__"],
+)
+
+filegroup(
+    name = "coordinator_usage_testdata",
+    srcs = [
+        "src/run_cost/testdata/claude_compacted.jsonl",
+        "src/run_cost/testdata/coordinator_session.jsonl",
+    ],
+    visibility = ["//tools/boss/engine/coordinator-usage:__pkg__"],
+)
+
 runtime_libraries()
 
 rust_library(
@@ -385,6 +451,42 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = [":engine_lib"],
+)
+
+rust_test(
+    name = "run_cost_persistence_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "src/run_cost/turn_timing_tests.rs",
+        "tests/run_cost_persistence.rs",
+    ],
+    aliases = {
+        ":runtime_test_support": "boss_engine_runtime",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    compile_data = [
+        ":run_cost_testdata",
+    ],
+    crate_root = "tests/run_cost_persistence.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":runtime_test_support",
+        "//tools/boss/engine/cost-pricing",
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/host-suspension",
+        "//tools/boss/engine/run-cost-capture",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//chrono",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
 )
 
 rust_test(

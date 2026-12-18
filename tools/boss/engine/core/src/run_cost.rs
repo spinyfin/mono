@@ -8,24 +8,22 @@
 //! intentional: a run that is later orphaned still retains the spend observed
 //! up to its last hook.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::transcript_tail::{TailError, TranscriptTail};
+use boss_transcript_tail::{TailError, TranscriptTail};
 use context_shape::{CallContext, ContextShape};
 use tool_classes::ToolCallAccumulator;
 
-pub(crate) use boss_engine_storage_values::RunCostSnapshot;
+pub use boss_engine_storage_values::RunCostSnapshot;
 
-/// Outcome of [`RunCostCapture::capture_and_persist`].
+/// Outcome of persisting a captured run-cost snapshot.
 ///
 /// Transient failures (I/O, SQLite busy) must be retried so a later drain can
 /// still persist usage. Permanent failures (containment refusal, a halted or
@@ -72,7 +70,9 @@ impl From<TailError> for CaptureError {
     }
 }
 
+#[path = "run_cost/context_shape.rs"]
 mod context_shape;
+#[path = "run_cost/kiro_context.rs"]
 mod kiro_context;
 fn io_error_is_permanent(error: &io::Error) -> bool {
     matches!(
@@ -86,25 +86,20 @@ fn io_error_is_permanent(error: &io::Error) -> bool {
     )
 }
 
-fn capture_error_from_custody(error: anyhow::Error) -> CaptureError {
-    if error.downcast_ref::<crate::hub::projection::CustodyRefused>().is_some() {
-        CaptureError::Permanent(error.to_string())
-    } else {
-        CaptureError::Transient(error.to_string())
-    }
-}
-
-mod active_time;
+#[path = "run_cost/active_time.rs"]
+pub mod active_time;
 pub use active_time::TurnSettlement;
 #[cfg(test)]
+#[path = "run_cost/active_time_tests.rs"]
 mod active_time_tests;
+#[path = "run_cost/native.rs"]
 mod native;
+#[path = "run_cost/round_attribution.rs"]
 mod round_attribution;
+#[path = "run_cost/tool_classes.rs"]
 mod tool_classes;
-#[cfg(test)]
-mod turn_timing_tests;
 
-pub(crate) use boss_cost_report::SYNTHETIC_MODEL;
+pub use boss_cost_report::SYNTHETIC_MODEL;
 
 /// Where a capture's parent transcript came from, which decides whether its
 /// sibling `<stem>/subagents` directory can be found.
@@ -119,22 +114,22 @@ pub enum SubagentSource {
 
 #[derive(Debug, Clone, Default, bon::Builder)]
 #[builder(on(String, into))]
-pub(crate) struct MessageUsage {
-    pub(crate) output_tokens: i64,
-    pub(crate) input_tokens: i64,
+pub struct MessageUsage {
+    pub output_tokens: i64,
+    pub input_tokens: i64,
     /// `Some(0)` when the provider explicitly reports zero cache writes
     /// (Claude); `None` when the provider does not report cache writes (Codex
     /// against OpenAI, where `TokenUsage` stamps a struct-default zero or omits
     /// the key).
-    pub(crate) cache_creation_tokens: Option<i64>,
-    pub(crate) cache_read_tokens: i64,
-    pub(crate) cache_creation_5m_tokens: i64,
-    pub(crate) cache_creation_1h_tokens: i64,
-    pub(crate) cache_creation_ttl_split_known: bool,
+    pub cache_creation_tokens: Option<i64>,
+    pub cache_read_tokens: i64,
+    pub cache_creation_5m_tokens: i64,
+    pub cache_creation_1h_tokens: i64,
+    pub cache_creation_ttl_split_known: bool,
 }
 
 /// Decode one Claude assistant `message.usage` object.
-pub(crate) fn decode_claude_message_usage(usage: &serde_json::Map<String, Value>) -> MessageUsage {
+pub fn decode_claude_message_usage(usage: &serde_json::Map<String, Value>) -> MessageUsage {
     let cache_creation_tokens = field(usage.get("cache_creation_input_tokens"));
     let ttl_split = usage.get("cache_creation").and_then(Value::as_object);
     MessageUsage {
@@ -157,7 +152,7 @@ pub(crate) fn decode_claude_message_usage(usage: &serde_json::Map<String, Value>
 
 /// The observed model of a Claude assistant message: trimmed, non-empty and
 /// never the synthetic placeholder.
-pub(crate) fn observed_claude_model(message: &serde_json::Map<String, Value>) -> Option<String> {
+pub fn observed_claude_model(message: &serde_json::Map<String, Value>) -> Option<String> {
     message
         .get("model")
         .and_then(Value::as_str)
@@ -167,7 +162,7 @@ pub(crate) fn observed_claude_model(message: &serde_json::Map<String, Value>) ->
 }
 
 /// Provider facts shared by worker and coordinator capture.
-pub(crate) enum ClaudeRecord {
+pub enum ClaudeRecord {
     Assistant {
         message_id: String,
         timestamp: Option<i64>,
@@ -181,13 +176,13 @@ pub(crate) enum ClaudeRecord {
     },
 }
 
-pub(crate) fn merge_claude_chunk(existing: &mut Option<MessageUsage>, incoming: Option<MessageUsage>) {
+pub fn merge_claude_chunk(existing: &mut Option<MessageUsage>, incoming: Option<MessageUsage>) {
     if incoming.is_some() {
         *existing = incoming;
     }
 }
 
-pub(crate) fn decode_claude_record(value: &Value) -> Option<ClaudeRecord> {
+pub fn decode_claude_record(value: &Value) -> Option<ClaudeRecord> {
     let timestamp = value
         .get("timestamp")
         .and_then(Value::as_str)
@@ -540,7 +535,7 @@ fn codex_reported_cache_write_value(value: Option<&Value>) -> Option<i64> {
 
 /// Preserve Codex's gross input convention for the shared report normalizer.
 /// OpenAI does not report cache writes: the runtime's default zero is unknown.
-pub(crate) fn decode_codex_message_usage(usage: &Value) -> MessageUsage {
+pub fn decode_codex_message_usage(usage: &Value) -> MessageUsage {
     MessageUsage {
         output_tokens: field(usage.get("output_tokens")),
         input_tokens: field(usage.get("input_tokens")),
@@ -613,7 +608,7 @@ fn codex_token_count_key(value: &Value) -> Option<String> {
 /// belongs to a subagent's own context, so neither yields one. Worker run
 /// capture and coordinator capture both read calls through this one rule, which
 /// is what keeps their peak-context figures comparable.
-pub(crate) struct ClaudeMainCall {
+pub struct ClaudeMainCall {
     /// The call's prompt, when the record carries a `usage` object; `None` for
     /// a record that omits `usage` (the call happened, its size is not given).
     usage_context: Option<CallContext>,
@@ -622,19 +617,19 @@ pub(crate) struct ClaudeMainCall {
 impl ClaudeMainCall {
     /// Size of the prompt this call sent, or `None` when this record does not
     /// expose it (no `usage` object, or one missing a token class).
-    pub(crate) fn context_tokens(&self) -> Option<i64> {
+    pub fn context_tokens(&self) -> Option<i64> {
         self.usage_context.and_then(|context| context.context_tokens)
     }
 
     /// Whether the record carried a `usage` object. A usage-less record still
     /// reserves a call, but never overwrites a known observation.
-    pub(crate) fn has_usage(&self) -> bool {
+    pub fn has_usage(&self) -> bool {
         self.usage_context.is_some()
     }
 }
 
 /// Reads a record's call, or `None` when it is not a top-level model call.
-pub(crate) fn claude_main_call(value: &Value) -> Option<ClaudeMainCall> {
+pub fn claude_main_call(value: &Value) -> Option<ClaudeMainCall> {
     let message = value.get("message")?.as_object()?;
     if value.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || message.get("model").and_then(Value::as_str).map(str::trim) == Some(SYNTHETIC_MODEL)
@@ -647,7 +642,7 @@ pub(crate) fn claude_main_call(value: &Value) -> Option<ClaudeMainCall> {
 }
 
 /// Whether a record is a top-level (non-sidechain) `compact_boundary`.
-pub(crate) fn claude_compact_boundary_uuid(value: &Value) -> Option<Option<&str>> {
+pub fn claude_compact_boundary_uuid(value: &Value) -> Option<Option<&str>> {
     (value.get("type").and_then(Value::as_str) == Some("system")
         && value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
         && value.get("isSidechain").and_then(Value::as_bool) != Some(true))
@@ -669,11 +664,11 @@ fn claude_call_context(usage: &serde_json::Map<String, Value>) -> CallContext {
     }
 }
 
-pub(crate) fn field(value: Option<&Value>) -> i64 {
+pub fn field(value: Option<&Value>) -> i64 {
     value.and_then(nonnegative_i64).unwrap_or(0)
 }
 
-pub(crate) fn nonnegative_i64(value: &Value) -> Option<i64> {
+pub fn nonnegative_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .filter(|value| *value >= 0)
@@ -961,7 +956,7 @@ impl RunCostTail {
     ///
     /// Returns an empty payload for native drivers (Grok / Antigravity / Kiro)
     /// that do not report provider active-turn durations.
-    fn turn_timing_payload(&self) -> (Vec<crate::work::RunTurnTimingRecord>, bool) {
+    fn turn_timing_payload(&self) -> (Vec<boss_engine_storage_values::turn_timing::RunTurnTimingRecord>, bool) {
         let combined = self.combined_accumulator();
         if combined.native.snapshot().is_some() || combined.native.has_kiro_credits() {
             return (Vec::new(), false);
@@ -993,7 +988,7 @@ impl RunCostTail {
 
     async fn poll_grok_usage_sidecar(&mut self, updates_path: &Path, containment_root: Option<&Path>) {
         let usage_path = updates_path.with_file_name("usage.json");
-        let bytes = match crate::transcript_tail::raw::read_tail(&usage_path, containment_root, 4 * 1024 * 1024).await {
+        let bytes = match boss_transcript_tail::raw::read_tail(&usage_path, containment_root, 4 * 1024 * 1024).await {
             Ok(bytes) => bytes,
             Err(_) => return,
         };
@@ -1107,7 +1102,7 @@ fn subagents_dir_for_transcript(transcript_path: &Path) -> Option<PathBuf> {
     Some(parent.join(stem).join("subagents"))
 }
 
-pub(crate) async fn enumerate_subagent_transcripts(transcript_path: &Path) -> Result<Vec<PathBuf>, String> {
+pub async fn enumerate_subagent_transcripts(transcript_path: &Path) -> Result<Vec<PathBuf>, String> {
     let Some(dir) = subagents_dir_for_transcript(transcript_path) else {
         return Ok(Vec::new());
     };
@@ -1138,151 +1133,70 @@ pub(crate) async fn enumerate_subagent_transcripts(transcript_path: &Path) -> Re
     Ok(paths)
 }
 
-static PROCESS_CAPTURE: OnceLock<Arc<RunCostCapture>> = OnceLock::new();
-
 /// Grok's `Stop` / `StopFailure` / `StopCancelled` hooks run before
 /// `turn_completed` is flushed to `updates.jsonl`. One follow-up poll after
 /// this delay still records that row on a parked run.
 pub const GROK_POST_HOOK_RECAPTURE_DELAY: Duration = Duration::from_millis(750);
 
-/// Process-lifetime capture used by engine sweeps that have no `ServerState`.
-/// Production `ServerState` holds the same `Arc` so live-hook capture and
-/// teardown/sweep capture serialize on the same per-execution lock. Tests
-/// that construct [`RunCostCapture::new`] get an isolated tail map.
-pub fn process_run_cost_capture() -> &'static RunCostCapture {
-    PROCESS_CAPTURE.get_or_init(|| Arc::new(RunCostCapture::new())).as_ref()
+/// Persistence and host-policy boundary implemented by the runtime adapter above
+/// transcript parsing and incremental tail capture.
+pub trait RunCostPersistence: Send + Sync {
+    /// Whether Bedrock OpenCode journal capture is enabled.
+    fn bedrock_usage_capture_enabled(&self) -> Result<bool, CaptureError>;
+
+    /// Optional custody read ceiling for a hub-projected transcript path.
+    /// `Ok(None)` preserves ordinary local filesystem semantics.
+    fn transcript_read_limit(&self, transcript_path: &Path) -> Result<Option<u64>, CaptureError>;
+
+    /// Whether raw provider usage objects should be retained on the snapshot.
+    fn should_capture_provider_usage(&self, execution_id: &str) -> bool;
+
+    /// Persist a cumulative snapshot for `execution_id`.
+    fn persist_run_cost_snapshot(&self, execution_id: &str, snapshot: RunCostSnapshot) -> Result<bool, CaptureError>;
+
+    /// Persist provider credit records for `execution_id`.
+    fn sync_provider_credits(
+        &self,
+        execution_id: &str,
+        records: &[boss_engine_storage_values::provider_credits::ProviderCreditRecord],
+        full_replacement: bool,
+    ) -> Result<bool, CaptureError>;
+
+    /// Persist per-turn timing records for `execution_id`.
+    fn sync_run_turn_timings(
+        &self,
+        execution_id: &str,
+        records: &[boss_engine_storage_values::turn_timing::RunTurnTimingRecord],
+        subagents_incomplete: bool,
+        full_replacement: bool,
+    ) -> Result<bool, CaptureError>;
 }
 
-/// Shared process-lifetime handle cloned into production `ServerState`.
-pub fn shared_run_cost_capture() -> Arc<RunCostCapture> {
-    Arc::clone(PROCESS_CAPTURE.get_or_init(|| Arc::new(RunCostCapture::new())))
-}
-
-/// Incremental tails keyed by execution id, held on this instance.
+/// Incremental tails keyed by execution id, decoupled from `WorkDb`, hub
+/// custody, and transcript path discovery.
 #[derive(Default)]
-pub struct RunCostCapture {
+pub struct RunCostCaptureCore {
     tails: StdMutex<HashMap<String, Arc<Mutex<RunCostTail>>>>,
-    delayed: StdMutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    persist_blocked: AtomicBool,
-    #[cfg(any(test, feature = "test-support"))]
-    credit_sync_blocked: AtomicBool,
 }
 
-/// Check a hub transcript against custody before opening it. Local paths have
-/// no custody row and retain their ordinary filesystem semantics.
-pub fn transcript_read_limit(db: &crate::work::WorkDb, path: &Path) -> Result<Option<u64>, CaptureError> {
-    let root = boss_engine_driver::transcript_store::transcript_store_root()
-        .map_err(|error| CaptureError::Permanent(error.to_string()))?;
-    crate::hub::projection::Custody::new(db.clone(), root)
-        .read_limit_at(path)
-        .map_err(capture_error_from_custody)
-}
-
-impl RunCostCapture {
+impl RunCostCaptureCore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Hold [`Self::capture_and_persist`] in the transient-failure path so a
-    /// later drain can replay the same transcript chunk.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_persist_blocked_for_test(&self, blocked: bool) {
-        self.persist_blocked.store(blocked, Ordering::SeqCst);
-    }
-
-    /// Hold [`Self::capture_and_persist`] in the transient-failure path *after*
-    /// polling the transcript (advancing the tail generation) and right before
-    /// `sync_provider_credits` commits, so tests can verify pending credit
-    /// replacement survives transient DB failures.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_credit_sync_blocked_for_test(&self, blocked: bool) {
-        self.credit_sync_blocked.store(blocked, Ordering::SeqCst);
-    }
-
-    pub async fn capture_and_persist(
+    pub async fn capture_and_persist_with(
         &self,
-        work_db: &crate::work::WorkDb,
-        execution_id: &str,
-        transcript_path: &Path,
-        containment_root: Option<&Path>,
-    ) -> Result<bool, CaptureError> {
-        self.capture_and_persist_from(
-            work_db,
-            execution_id,
-            transcript_path,
-            containment_root,
-            SubagentSource::Local,
-        )
-        .await
-    }
-
-    /// Like [`Self::capture_and_persist`], but states where the parent
-    /// transcript came from so a hub-custody copy is not mistaken for the
-    /// advertised path with a findable subagents directory.
-    pub async fn capture_and_persist_from(
-        &self,
-        work_db: &crate::work::WorkDb,
-        execution_id: &str,
-        transcript_path: &Path,
-        containment_root: Option<&Path>,
-        subagent_source: SubagentSource,
-    ) -> Result<bool, CaptureError> {
-        self.capture_and_persist_from_inner(
-            work_db,
-            execution_id,
-            transcript_path,
-            containment_root,
-            subagent_source,
-            true,
-        )
-        .await
-    }
-
-    /// Like [`Self::capture_and_persist`], but a no-op when this execution has
-    /// no in-memory tail (forgotten after teardown). Delayed Grok recapture
-    /// uses this so a finished run cannot resurrect a leaked tail.
-    pub async fn recapture_if_present(
-        &self,
-        work_db: &crate::work::WorkDb,
-        execution_id: &str,
-        transcript_path: &Path,
-        containment_root: Option<&Path>,
-    ) -> Result<bool, CaptureError> {
-        self.capture_and_persist_from_inner(
-            work_db,
-            execution_id,
-            transcript_path,
-            containment_root,
-            SubagentSource::Local,
-            false,
-        )
-        .await
-    }
-
-    async fn capture_and_persist_from_inner(
-        &self,
-        work_db: &crate::work::WorkDb,
+        persistence: &dyn RunCostPersistence,
         execution_id: &str,
         transcript_path: &Path,
         containment_root: Option<&Path>,
         subagent_source: SubagentSource,
         insert_missing: bool,
     ) -> Result<bool, CaptureError> {
-        #[cfg(any(test, feature = "test-support"))]
-        if self.persist_blocked.load(Ordering::SeqCst) {
-            return Err(CaptureError::Transient("run-cost persist blocked for test".to_owned()));
-        }
-        if is_opencode_journal(transcript_path)
-            && work_db
-                .get_metadata(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
-                .map_err(|error| CaptureError::Transient(error.to_string()))?
-                .as_deref()
-                == Some("false")
-        {
+        if is_opencode_journal(transcript_path) && !persistence.bedrock_usage_capture_enabled()? {
             return Ok(false);
         }
-        let custody_limit = transcript_read_limit(work_db, transcript_path)?;
+        let custody_limit = persistence.transcript_read_limit(transcript_path)?;
         // Determine hub-copy provenance centrally from custody so hook-triggered
         // captures (`persist_transcript_and_capture_cost`, cached-path hooks)
         // cannot treat a spoke custody transcript as `SubagentSource::Local`
@@ -1308,12 +1222,9 @@ impl RunCostCapture {
             }
         };
         let mut state = state.lock().await;
-        let capture_provider_usage = *state.capture_provider_usage.get_or_insert_with(|| {
-            work_db
-                .get_execution(execution_id)
-                .ok()
-                .is_some_and(|execution| execution.kind == boss_protocol::ExecutionKind::PrReviewGuide)
-        });
+        let capture_provider_usage = *state
+            .capture_provider_usage
+            .get_or_insert_with(|| persistence.should_capture_provider_usage(execution_id));
         let full_replacement = state
             .poll(
                 transcript_path,
@@ -1360,72 +1271,29 @@ impl RunCostCapture {
             }
             // Keep the per-execution lock through the DB assignment so two hooks
             // cannot persist cumulative snapshots out of order.
-            wrote |= work_db
-                .set_run_cost_snapshot(execution_id, snapshot)
-                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            wrote |= persistence.persist_run_cost_snapshot(execution_id, snapshot)?;
         }
         if sync_credits {
-            #[cfg(any(test, feature = "test-support"))]
-            if self.credit_sync_blocked.load(Ordering::SeqCst) {
-                return Err(CaptureError::Transient("credit sync blocked for test".to_owned()));
-            }
-            wrote |= work_db
-                .sync_provider_credits(execution_id, &credit_records, credit_full_replacement)
-                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            wrote |= persistence.sync_provider_credits(execution_id, &credit_records, credit_full_replacement)?;
             state.pending_credit_replacement = false;
         }
         if sync_turn_timings {
-            wrote |= work_db
-                .sync_run_turn_timings(
-                    execution_id,
-                    &turn_timing_records,
-                    subagents_incomplete,
-                    turn_timing_full_replacement,
-                )
-                .map_err(|error| CaptureError::Transient(error.to_string()))?;
+            wrote |= persistence.sync_run_turn_timings(
+                execution_id,
+                &turn_timing_records,
+                subagents_incomplete,
+                turn_timing_full_replacement,
+            )?;
             state.pending_turn_timing_replacement = false;
         }
         Ok(wrote)
     }
 
     pub fn forget(&self, execution_id: &str) {
-        if let Some(handles) = self
-            .delayed
-            .lock()
-            .expect("run cost capture mutex poisoned")
-            .remove(execution_id)
-        {
-            for handle in handles {
-                handle.abort();
-            }
-        }
         self.tails
             .lock()
             .expect("run cost capture mutex poisoned")
             .remove(execution_id);
-    }
-
-    /// Track a delayed Grok recapture so [`Self::forget`] can abort it.
-    pub fn track_delayed_recapture(&self, execution_id: &str, handle: tokio::task::JoinHandle<()>) {
-        let mut delayed = self.delayed.lock().expect("run cost capture mutex poisoned");
-        let handles = delayed.entry(execution_id.to_owned()).or_default();
-        // Long runs fire this per hook; keep only recaptures still pending.
-        handles.retain(|pending| !pending.is_finished());
-        handles.push(handle);
-    }
-
-    /// Await delayed recapture tasks for one execution (tests).
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn drain_delayed_recapture(&self, execution_id: &str) {
-        let handles = self
-            .delayed
-            .lock()
-            .expect("run cost capture mutex poisoned")
-            .remove(execution_id)
-            .unwrap_or_default();
-        for handle in handles {
-            let _ = handle.await;
-        }
     }
 
     /// Settlement state of the parent transcript's latest turn.
@@ -1452,228 +1320,8 @@ impl RunCostCapture {
     }
 }
 
-fn is_opencode_journal(path: &Path) -> bool {
+pub fn is_opencode_journal(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some("acp-journal.jsonl")
-}
-
-/// Resolve or discover the primary transcript path and containment root for an
-/// execution.
-///
-/// Prefers `work_runs.transcript_path` when already recorded. When no path was
-/// recorded yet (for example a Codex worker that emits no hooks, or a Grok /
-/// Antigravity worker that crashed or was stopped before its hook persisted),
-/// scans the execution's isolated durable transcript containment root so no
-/// completed model call is lost on teardown.
-pub fn discover_execution_transcript_path(
-    work_db: &crate::work::WorkDb,
-    execution_id: &str,
-) -> Option<(PathBuf, Option<PathBuf>)> {
-    let driver = crate::driver_transcript::driver_for_spawned_execution(work_db, execution_id)?;
-    let containment_root = driver.transcript_containment_root(execution_id).ok()?;
-    if let Some(recorded) = work_db
-        .transcript_path_for_execution(execution_id)
-        .ok()
-        .flatten()
-        .filter(|path| !path.trim().is_empty())
-    {
-        return Some((PathBuf::from(recorded), containment_root));
-    }
-    let root = containment_root.as_ref()?;
-    let (discovered, persist) = match driver.descriptor().harness {
-        boss_engine_driver::HARNESS_GROK => {
-            discover_grok_transcript_in_root(execution_id, root).map(|path| (path, true))?
-        }
-        boss_engine_driver::HARNESS_AGY => discover_agy_transcript_in_root(work_db, execution_id, root)?,
-        boss_engine_driver::HARNESS_CODEX => discover_codex_transcript_in_root(work_db, execution_id, root)?,
-        boss_engine_driver::HARNESS_OPENCODE => {
-            let journal = root.join("acp-journal.jsonl");
-            if !journal.exists() && !root.join("usage.jsonl").exists() {
-                return None;
-            }
-            (journal, true)
-        }
-        _ => return None,
-    };
-    if persist {
-        let _ = work_db.set_run_transcript_path_if_unset(execution_id, &discovered.to_string_lossy());
-    }
-    Some((discovered, containment_root))
-}
-
-fn discover_grok_transcript_in_root(execution_id: &str, root: &Path) -> Option<PathBuf> {
-    if let Some((_, updates_path)) = boss_engine_driver::grok::session_files_for_run(execution_id)
-        && (updates_path.exists() || updates_path.with_file_name("usage.json").exists())
-    {
-        return Some(updates_path);
-    }
-    let mut candidates = Vec::new();
-    collect_files_bounded(root, 4, &mut candidates);
-    for candidate in &candidates {
-        if candidate.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl") {
-            return Some(candidate.clone());
-        }
-    }
-    for candidate in &candidates {
-        if candidate.file_name().and_then(|n| n.to_str()) == Some("usage.json") {
-            return Some(candidate.with_file_name("updates.jsonl"));
-        }
-    }
-    None
-}
-
-fn discover_agy_transcript_in_root(
-    work_db: &crate::work::WorkDb,
-    execution_id: &str,
-    root: &Path,
-) -> Option<(PathBuf, bool)> {
-    if let Some(cid) = work_db
-        .get_run_progress_session_identity(execution_id)
-        .ok()
-        .flatten()
-        .filter(|id| !id.trim().is_empty())
-    {
-        let claimed = root
-            .join(cid)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript_full.jsonl");
-        if claimed.exists() {
-            return Some((claimed, true));
-        }
-    }
-    let entries = std::fs::read_dir(root).ok()?;
-    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let candidate = entry
-            .path()
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript_full.jsonl");
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && meta.is_file()
-        {
-            let started = agy_first_record_time(&candidate)
-                .unwrap_or_else(|| meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH));
-            found.push((started, candidate));
-        }
-    }
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    match found.len() {
-        0 => None,
-        1 => found.into_iter().next().map(|(_, path)| (path, true)),
-        // Several conversations: the parent is the one whose first record is
-        // earliest. Do not persist the heuristic; the parent keeps appending
-        // after subagents finish, so mtime is not identity.
-        _ => found.into_iter().next().map(|(_, path)| (path, false)),
-    }
-}
-
-fn agy_first_record_time(path: &Path) -> Option<std::time::SystemTime> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let line = text.lines().find(|line| !line.trim().is_empty())?;
-    let value: Value = serde_json::from_str(line).ok()?;
-    let stamp = value
-        .get("created_at")
-        .or_else(|| value.get("timestamp"))
-        .and_then(Value::as_str)?;
-    chrono::DateTime::parse_from_rfc3339(stamp)
-        .ok()
-        .map(|time| std::time::SystemTime::from(time.with_timezone(&chrono::Utc)))
-}
-
-fn discover_codex_transcript_in_root(
-    work_db: &crate::work::WorkDb,
-    execution_id: &str,
-    root: &Path,
-) -> Option<(PathBuf, bool)> {
-    let workspace = work_db
-        .get_execution(execution_id)
-        .ok()?
-        .workspace_path
-        .filter(|path| !path.trim().is_empty())?;
-    let ingress = crate::driver::AgentJsonlFileIngress {
-        directory: root.to_owned(),
-        filename_prefix: "rollout-".to_owned(),
-        filename_suffix: ".jsonl".to_owned(),
-        workspace_path: PathBuf::from(workspace),
-    };
-    let prepared = crate::driver::discovery::PreparedSource::with_baseline(ingress, HashSet::new()).ok()?;
-    let scan = crate::driver::discovery::scan_once(&prepared).ok()?;
-    match scan.matched.len() {
-        1 => scan.matched.into_iter().next().map(|candidate| (candidate.path, true)),
-        // Several validated rollouts: live ingress leaves this ambiguous rather
-        // than binding the newest mtime. Final capture does the same.
-        _ => None,
-    }
-}
-
-fn collect_files_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
-    if max_depth == 0 || out.len() >= 256 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        if out.len() >= 256 {
-            break;
-        }
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_file() {
-            out.push(path);
-        } else if ft.is_dir() {
-            subdirs.push(path);
-        }
-    }
-    subdirs.sort();
-    for sub in subdirs {
-        collect_files_bounded(&sub, max_depth - 1, out);
-    }
-}
-
-/// Best-effort final transcript cost capture before an execution's driver state
-/// is torn down. Ensures runs that fail, crash, time out, or are orphaned
-/// without a live completion hook still persist every model call on disk.
-pub async fn capture_final_run_cost_for_execution(
-    work_db: &crate::work::WorkDb,
-    execution_id: &str,
-    capture: &RunCostCapture,
-) {
-    let db = work_db.clone();
-    let id = execution_id.to_owned();
-    let resolved = match tokio::task::spawn_blocking(move || discover_execution_transcript_path(&db, &id)).await {
-        Ok(Some(pair)) => pair,
-        Ok(None) | Err(_) => return,
-    };
-    let (path, containment_root) = resolved;
-    let exists = tokio::fs::try_exists(&path).await.unwrap_or(false)
-        || (path.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl")
-            && tokio::fs::try_exists(path.with_file_name("usage.json"))
-                .await
-                .unwrap_or(false));
-    if !exists {
-        return;
-    }
-    if let Err(error) = capture
-        .capture_and_persist(work_db, execution_id, &path, containment_root.as_deref())
-        .await
-    {
-        tracing::warn!(
-            execution_id,
-            transcript_path = %path.display(),
-            %error,
-            "best-effort final run cost capture skipped on error",
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2255,80 +1903,6 @@ mod tests {
         assert_eq!(snapshot.usage_unavailable, None);
     }
 
-    #[tokio::test]
-    async fn unreadable_subagents_directory_marks_run_usage_incomplete() {
-        let (dir, db) = crate::test_support::open_db();
-        let product = crate::test_support::create_product(&db);
-        let task = crate::test_support::create_test_chore(&db, &product, "unreadable subagents");
-        let execution = crate::test_support::create_ready_chore_execution(&db, &task.id);
-        db.create_run(
-            boss_protocol::CreateRunInput::builder()
-                .execution_id(&execution.id)
-                .agent_id("worker")
-                .status("completed")
-                .build(),
-        )
-        .unwrap();
-
-        let parent_path = dir.path().join("sess-unreadable.jsonl");
-        std::fs::write(
-            &parent_path,
-            concat!(
-                r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":50,"output_tokens":9}}}"#,
-                "\n",
-            ),
-        )
-        .unwrap();
-        // Make `<stem>/subagents` a regular file so `read_dir` fails
-        // deterministically with ENOTDIR regardless of uid or chmod semantics,
-        // and never leaves an uncleanable directory behind on panic.
-        let session_dir = dir.path().join("sess-unreadable");
-        std::fs::create_dir_all(&session_dir).unwrap();
-        let subagents_path = session_dir.join("subagents");
-        std::fs::write(&subagents_path, b"not a directory").unwrap();
-
-        let capture = RunCostCapture::new();
-        let persisted = capture
-            .capture_and_persist(&db, &execution.id, &parent_path, None)
-            .await
-            .unwrap();
-        assert!(persisted);
-
-        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].input_tokens, Some(50));
-        assert_eq!(records[0].output_tokens, Some(9));
-        let reason = records[0]
-            .usage_unavailable
-            .as_deref()
-            .expect("unreadable subagents dir must set usage_unavailable");
-        assert!(
-            reason.contains("Subagent transcript directory unreadable"),
-            "unexpected usage_unavailable reason: {reason}"
-        );
-
-        // Replacing the blocking file with a readable subagents directory on a
-        // subsequent poll folds the subagent transcript and clears the marker.
-        std::fs::remove_file(&subagents_path).unwrap();
-        std::fs::create_dir_all(&subagents_path).unwrap();
-        std::fs::write(
-            subagents_path.join("agent-1.jsonl"),
-            concat!(
-                r#"{"type":"assistant","message":{"id":"msg-sub","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":2}}}"#,
-                "\n",
-            ),
-        )
-        .unwrap();
-        capture
-            .capture_and_persist(&db, &execution.id, &parent_path, None)
-            .await
-            .unwrap();
-        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
-        assert_eq!(records[0].input_tokens, Some(60));
-        assert_eq!(records[0].output_tokens, Some(11));
-        assert_eq!(records[0].usage_unavailable, None);
-    }
-
     #[test]
     fn permission_and_directory_io_errors_are_permanent() {
         for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::IsADirectory] {
@@ -2341,24 +1915,6 @@ mod tests {
         let transient = CaptureError::from(TailError::Io(io::Error::from(io::ErrorKind::TimedOut)));
         assert!(transient.is_transient());
     }
-
-    #[test]
-    fn halted_and_invalid_custody_refusals_are_permanent() {
-        for (state, reason) in [
-            (boss_work_db::CustodyState::Halted, "a hole"),
-            (boss_work_db::CustodyState::Invalid, "unusable"),
-        ] {
-            let error = capture_error_from_custody(anyhow::Error::from(crate::hub::projection::CustodyRefused {
-                state,
-                reason: reason.to_owned(),
-            }));
-            assert!(
-                !error.is_transient(),
-                "{state:?} custody must not hold the projector cursor"
-            );
-            assert!(error.to_string().contains(state.as_str()));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2369,6 +1925,7 @@ mod native_tests;
 #[path = "run_cost/context_shape_tests.rs"]
 mod context_shape_tests;
 #[cfg(test)]
+#[path = "run_cost/kiro_context_tests.rs"]
 mod kiro_context_tests;
 
 #[cfg(test)]
