@@ -122,6 +122,7 @@ struct State {
     /// The key, for whoever reads the directory by hand.
     #[serde(default)]
     key: String,
+    generation: String,
     requested: u64,
     satisfied: u64,
     /// Process that ran the most recent successful run.
@@ -141,7 +142,11 @@ impl Drop for Held {
 
 enum Poll {
     Satisfied(Option<u32>),
-    Lead { _leadership: Held, covers: u64 },
+    Lead {
+        _leadership: Held,
+        covers: u64,
+        generation: String,
+    },
     Busy,
 }
 
@@ -161,31 +166,55 @@ impl SingleFlight {
     /// Run `op`, or reuse a run of it by another caller that started after
     /// this call began. See the module documentation for the protocol.
     pub fn run<T, E>(&self, policy: WaitPolicy, op: impl FnOnce() -> Result<T, E>) -> Outcome<T, E> {
-        let ticket = match self.register() {
-            Ok(ticket) => ticket,
-            Err(error) => {
+        let started = Instant::now();
+        let mut ticket = None;
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let now = Instant::now();
+            if policy.deadline.is_some_and(|deadline| now >= deadline) {
+                return Outcome::DeadlineExceeded;
+            }
+            let waited = now.duration_since(started);
+            if waited >= policy.max_wait {
                 return Outcome::Alone {
-                    reason: AloneReason::Unavailable(error),
+                    reason: AloneReason::WaitCapReached { waited },
                     result: op(),
                 };
             }
-        };
-        let started = Instant::now();
-        let mut pause = FIRST_PAUSE;
-        loop {
-            match self.poll(ticket) {
+            if ticket.is_none() {
+                match self.register() {
+                    Ok(value) => ticket = Some(value),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        return Outcome::Alone {
+                            reason: AloneReason::Unavailable(error),
+                            result: op(),
+                        };
+                    }
+                }
+            }
+            let polled = match &ticket {
+                Some(ticket) => self.poll(ticket),
+                None => Ok(Poll::Busy),
+            };
+            match polled {
                 Ok(Poll::Satisfied(leader_pid)) => return Outcome::Joined { leader_pid },
-                Ok(Poll::Lead { _leadership, covers }) => {
+                Ok(Poll::Lead {
+                    _leadership,
+                    covers,
+                    generation,
+                }) => {
                     let result = op();
                     if result.is_ok() {
                         // If this write fails the waiters it covered simply
                         // run again: an unrecorded success costs work, never
                         // freshness.
-                        let _ = self.record_success(covers);
+                        let _ = self.record_success(covers, &generation);
                     }
                     return Outcome::Led(result);
                 }
                 Ok(Poll::Busy) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => {
                     return Outcome::Alone {
                         reason: AloneReason::Unavailable(error),
@@ -220,21 +249,22 @@ impl SingleFlight {
         Ok(self.read_state()?.requested)
     }
 
-    fn register(&self) -> io::Result<u64> {
+    fn register(&self) -> io::Result<(String, u64)> {
         fs::create_dir_all(&self.dir)?;
         let _meta = self.lock_meta()?;
         let mut state = self.read_state()?;
         state.requested += 1;
         state.key.clone_from(&self.key);
         self.write_state(&state)?;
-        Ok(state.requested)
+        Ok((state.generation, state.requested))
     }
 
-    fn poll(&self, ticket: u64) -> io::Result<Poll> {
+    fn poll(&self, ticket: &(String, u64)) -> io::Result<Poll> {
         {
             let _meta = self.lock_meta()?;
             let state = self.read_state()?;
-            if state.satisfied >= ticket {
+            check_generation(&state, &ticket.0)?;
+            if state.satisfied >= ticket.1 {
                 return Ok(Poll::Satisfied(state.satisfied_by));
             }
         }
@@ -247,19 +277,22 @@ impl SingleFlight {
         // check above take the state lock alone and never wait on leadership.
         let _meta = self.lock_meta()?;
         let state = self.read_state()?;
-        if state.satisfied >= ticket {
+        check_generation(&state, &ticket.0)?;
+        if state.satisfied >= ticket.1 {
             // A leader finished between the check above and taking leadership.
             return Ok(Poll::Satisfied(state.satisfied_by));
         }
         Ok(Poll::Lead {
             _leadership: leadership,
             covers: state.requested,
+            generation: state.generation,
         })
     }
 
-    fn record_success(&self, covers: u64) -> io::Result<()> {
+    fn record_success(&self, covers: u64, generation: &str) -> io::Result<()> {
         let _meta = self.lock_meta()?;
         let mut state = self.read_state()?;
+        check_generation(&state, generation)?;
         if covers > state.satisfied {
             state.satisfied = covers;
             state.satisfied_by = Some(std::process::id());
@@ -270,18 +303,19 @@ impl SingleFlight {
 
     fn lock_meta(&self) -> io::Result<Held> {
         let file = open_lock_file(&self.dir.join("state.lock"))?;
-        FileExt::lock_exclusive(&file)?;
+        if !FileExt::try_lock_exclusive(&file)? {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
         Ok(Held(file))
     }
 
     /// Read the state. Call with the state lock held. A missing file is a
-    /// fresh key. An unreadable one starts over from zero: that can only make
-    /// a later caller run again, because a request is satisfied by a run whose
-    /// coverage was read after the request was written.
+    /// fresh generation. Tickets and publications from older generations
+    /// are rejected, so recovery can only cause extra work.
     fn read_state(&self) -> io::Result<State> {
         match fs::read(self.dir.join("state.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| fresh_state())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(fresh_state()),
             Err(error) => Err(error),
         }
     }
@@ -295,6 +329,29 @@ impl SingleFlight {
     }
 }
 
+fn fresh_state() -> State {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    State {
+        generation: format!(
+            "{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
+        ..State::default()
+    }
+}
+
+fn check_generation(state: &State, generation: &str) -> io::Result<()> {
+    if state.generation != generation {
+        return Err(io::Error::other("coordination metadata generation changed"));
+    }
+    Ok(())
+}
+
 fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -306,3 +363,6 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recovery_tests;

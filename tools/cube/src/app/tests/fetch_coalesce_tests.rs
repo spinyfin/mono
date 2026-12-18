@@ -5,10 +5,8 @@
 //! Each caller fetches from its own workspace and its git subprocesses write
 //! a `GIT_TRACE` log of their own, so a test counts the fetches, upload-pack
 //! runs and connectivity checks (`git rev-list --objects ... --not --all`)
-//! that actually happened. Callers are threads: each opens the coordination
-//! files itself, and `flock` locks belong to the open file, so they exclude
-//! one another exactly as separate cube processes do (the cross-process
-//! protocol has its own multi-process test in `process_single_flight`).
+//! that actually happened. Independent helper processes execute the Cube
+//! fetch path, including the real jj and git subprocesses.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +15,7 @@ use std::time::{Duration, Instant};
 use boss_engine_test_git::jj::JjRepo;
 use tempfile::TempDir;
 
-use crate::app::errors::{CubeError, Result};
+use crate::app::errors::Result;
 use crate::app::fetch_coalesce::{coalesced_fetch_with, enabled_by, requested_fetches};
 use crate::app::jj::run_jj_network;
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
@@ -36,7 +34,7 @@ struct TracedJj {
 impl CommandRunner for TracedJj {
     fn run(&self, invocation: &CommandInvocation) -> Result<String> {
         let mut invocation = invocation.clone();
-        if invocation.program == "jj" {
+        if invocation.program == "jj" || Path::new(&invocation.program) == self.binary {
             invocation.program = self.binary.display().to_string();
             invocation
                 .env
@@ -143,7 +141,15 @@ impl Store {
     }
 
     fn fetch_invocation(&self, workspace: usize) -> CommandInvocation {
-        RealCommandRunner::invocation(&self.workspaces[workspace], "jj", &["git", "fetch"])
+        let mut invocation = RealCommandRunner::invocation(
+            &self.workspaces[workspace],
+            self.binary.to_str().unwrap(),
+            &["git", "fetch"],
+        );
+        invocation
+            .env
+            .push(("JJ_CONFIG".into(), self.config.display().to_string()));
+        invocation
     }
 
     /// `main@origin` as `workspace` sees it.
@@ -233,64 +239,32 @@ fn overlapping_fetches(coalescing: bool) -> Work {
     let old_head = store.remote_main_after_setup();
     let (fetched, gate) = (store.marker("first-fetched"), store.marker("gate"));
 
-    let failed_callers = std::thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            let runner = store.runner(Some("caller-0"));
-            let fetch = store.fetch_invocation(0);
-            coalesced_fetch_with(coalescing, None, &fetch, None, || {
-                let out = run_jj_network(&runner, None, &fetch)?;
-                assert_eq!(
-                    store.remote_main(0),
-                    old_head,
-                    "the first caller fetched before the upstream moved"
-                );
-                std::fs::write(&fetched, "").unwrap();
-                wait_for("the gate", || gate.exists());
-                Ok(out)
-            })
+    let mut first = spawn_fetch(&store, 0, coalescing, Some((&fetched, &gate)));
+    wait_for("the first fetch", || fetched.exists());
+    assert_eq!(store.remote_main(0), old_head);
+    let new_head = store.advance_upstream("second");
+    let mut later: Vec<_> = (1..CALLERS)
+        .map(|index| spawn_fetch(&store, index, coalescing, None))
+        .collect();
+    if coalescing {
+        wait_for("every process to ask", || {
+            requested_fetches(&store.fetch_invocation(0)) == CALLERS as u64
         });
-        wait_for("the first fetch", || fetched.exists());
-        let new_head = store.advance_upstream("second");
-
-        let later: Vec<_> = (1..CALLERS)
-            .map(|index| {
-                let store = &store;
-                scope.spawn(move || {
-                    let runner = store.runner(Some(&format!("caller-{index}")));
-                    let fetch = store.fetch_invocation(index);
-                    coalesced_fetch_with(coalescing, None, &fetch, None, || run_jj_network(&runner, None, &fetch))
-                        .map(|()| store.remote_main(index))
-                        .map_err(|error| format!("caller {index}: {error}"))
-                })
-            })
-            .collect();
-        if coalescing {
-            let fetch = store.fetch_invocation(0);
-            wait_for("every caller to ask", || requested_fetches(&fetch) == CALLERS as u64);
+    }
+    std::fs::write(&gate, "").unwrap();
+    assert!(first.wait().unwrap().success());
+    let mut failed_callers = 0;
+    for (index, child) in later.iter_mut().enumerate() {
+        if child.wait().unwrap().success() {
+            assert_eq!(
+                std::fs::read_to_string(store.marker(&format!("head-{}", index + 1))).unwrap(),
+                new_head
+            );
+        } else {
+            assert!(!coalescing, "coalesced caller failed");
+            failed_callers += 1;
         }
-        std::fs::write(&gate, "").unwrap();
-
-        first.join().unwrap().expect("first caller");
-        let mut failed_callers = 0;
-        for (index, caller) in later.into_iter().enumerate() {
-            match caller.join().unwrap() {
-                Ok(head) => assert_eq!(
-                    head,
-                    new_head,
-                    "caller {} asked after the upstream moved, so it must see the new head",
-                    index + 1
-                ),
-                // With coalescing off, concurrent fetches of one store can
-                // lose the race for the remote-tracking ref lock.
-                Err(error) if !coalescing => {
-                    eprintln!("uncoordinated fetch failed: {error}");
-                    failed_callers += 1;
-                }
-                Err(error) => panic!("{error}"),
-            }
-        }
-        failed_callers
-    });
+    }
     let work = Work {
         failed_callers,
         ..work_in(&traces)
@@ -341,44 +315,23 @@ fn waiters_recover_from_a_failed_fetch_and_later_calls_fetch_afresh() {
     std::fs::rename(&store.upstream, &away).unwrap();
     let (failed, gate) = (store.marker("first-failed"), store.marker("gate"));
 
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            let runner = store.runner(None);
-            let fetch = store.fetch_invocation(0);
-            coalesced_fetch_with(true, None, &fetch, None, || {
-                let result = run_jj_network(&runner, None, &fetch);
-                std::fs::write(&failed, "").unwrap();
-                wait_for("the gate", || gate.exists());
-                result
-            })
-        });
-        wait_for("the first fetch to fail", || failed.exists());
-        std::fs::rename(&away, &store.upstream).unwrap();
-        let waiters: Vec<_> = (1..4)
-            .map(|index| {
-                let store = &store;
-                scope.spawn(move || {
-                    let runner = store.runner(Some(&format!("waiter-{index}")));
-                    let fetch = store.fetch_invocation(index);
-                    coalesced_fetch_with(true, None, &fetch, None, || run_jj_network(&runner, None, &fetch))?;
-                    Ok::<_, CubeError>(store.remote_main(index))
-                })
-            })
-            .collect();
-        wait_for("every caller to ask", || {
-            requested_fetches(&store.fetch_invocation(0)) == 4
-        });
-        std::fs::write(&gate, "").unwrap();
-
-        let error = first.join().unwrap().expect_err("the upstream was missing");
-        assert!(matches!(error, CubeError::CommandFailed { .. }), "{error:?}");
-        for waiter in waiters {
-            assert_eq!(
-                waiter.join().unwrap().expect("a waiter never sees the leader's error"),
-                head
-            );
-        }
+    let mut first = spawn_fetch(&store, 0, true, Some((&failed, &gate)));
+    wait_for("first failed fetch", || failed.exists());
+    std::fs::rename(&away, &store.upstream).unwrap();
+    let mut waiters: Vec<_> = (1..4).map(|index| spawn_fetch(&store, index, true, None)).collect();
+    wait_for("all processes queued", || {
+        requested_fetches(&store.fetch_invocation(0)) == 4
     });
+    std::fs::write(&gate, "").unwrap();
+    assert!(!first.wait().unwrap().success());
+    for (index, waiter) in waiters.iter_mut().enumerate() {
+        assert!(waiter.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(store.marker(&format!("head-{}", index + 1))).unwrap(),
+            head
+        );
+    }
+    std::fs::remove_file(traces.join("caller-0")).unwrap();
     assert_eq!(work_in(&traces).fetching_callers, 1, "one waiter fetched for all three");
 
     // Nothing is cached past the run: the next call fetches, and sees a head
@@ -442,3 +395,6 @@ fn only_an_explicit_off_disables_coalescing() {
         assert!(enabled_by(on), "{on:?}");
     }
 }
+
+mod process_tests;
+use process_tests::spawn_fetch;

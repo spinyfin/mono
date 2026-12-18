@@ -19,6 +19,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use process_single_flight::{Outcome, SingleFlight, WaitPolicy};
+use sha2::{Digest, Sha256};
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::jj::network_cmd_total_bound;
@@ -36,7 +37,25 @@ const COORDINATION_DIR: &str = "cube-fetch-coalesce";
 const WAIT_SLACK: Duration = Duration::from_secs(30);
 
 pub(super) fn coalescing_enabled() -> bool {
+    if let Some(path) = std::env::var_os("CUBE_FETCH_COALESCING_FLAGS") {
+        // The engine atomically replaces this file on every runtime change.
+        // An unreadable control file conservatively restores independent fetches.
+        return enabled_from_flags(Path::new(&path));
+    }
     enabled_by(std::env::var(COALESCING_ENV).ok().as_deref())
+}
+
+pub(super) fn enabled_from_flags(path: &Path) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    toml::from_str::<toml::Table>(&text).ok().is_some_and(|flags| {
+        flags
+            .get("cube_fetch_coalescing")
+            .map_or(true, |value| value.as_bool() == Some(true))
+    })
 }
 
 /// The kill switch's reading of its variable: anything but an explicit "off"
@@ -78,7 +97,10 @@ pub(super) fn coalesced_fetch_with(
         max_wait: network_cmd_total_bound() + WAIT_SLACK,
         deadline,
     };
-    let flight = SingleFlight::new(&store.join(COORDINATION_DIR), &fetch_key(invocation));
+    let Some(key) = fetch_key(invocation, deadline) else {
+        return fetch().map(drop);
+    };
+    let flight = SingleFlight::new(&store.join(COORDINATION_DIR), &key);
     match flight.run(policy, fetch) {
         Outcome::Led(result) => result.map(drop),
         Outcome::Joined { leader_pid } => {
@@ -113,19 +135,80 @@ pub(super) fn coalesced_fetch_with(
     }
 }
 
-/// Fetches coalesce only when they would do the same thing: the same program,
-/// arguments (remote, branch filters) and extra environment. The store is
-/// already fixed by the coordination directory. Distinct remotes or refspecs
-/// never share a run.
-fn fetch_key(invocation: &CommandInvocation) -> String {
-    let mut env = invocation.env.clone();
-    env.sort();
-    serde_json::json!({
-        "program": invocation.program,
+/// Snapshot effective jj/git configuration as well as the inherited environment.
+/// If either cannot be inspected, fetching independently preserves correctness.
+fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant>) -> Option<String> {
+    let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for (key, value) in &invocation.env {
+        env.insert(key.into(), value.into());
+    }
+    let program = which::which_in(
+        &invocation.program,
+        env.get(std::ffi::OsStr::new("PATH")),
+        &invocation.cwd,
+    )
+    .ok()?;
+    let program = std::fs::canonicalize(program).ok()?;
+    let config = config_output(
+        std::process::Command::new(&program)
+            .args(["config", "list", "--include-defaults"])
+            .current_dir(&invocation.cwd)
+            .envs(&env),
+        deadline,
+    )?;
+    if !config.status.success() {
+        return None;
+    }
+    let store = crate::lock::shared_repo_dir(&invocation.cwd).ok()?;
+    let git = which::which_in("git", env.get(std::ffi::OsStr::new("PATH")), &invocation.cwd).ok()?;
+    let git = std::fs::canonicalize(git).ok()?;
+    let git_config = config_output(
+        std::process::Command::new(&git)
+            .arg("--git-dir")
+            .arg(store.join("store/git"))
+            .args(["config", "--list", "--show-origin"])
+            .current_dir(&invocation.cwd)
+            .envs(&env),
+        deadline,
+    )?;
+    if !git_config.status.success() {
+        return None;
+    }
+    let env: Vec<_> = env
+        .into_iter()
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy();
+            (key.starts_with("JJ_")
+                || key.starts_with("GIT_")
+                || key.starts_with("XDG_")
+                || matches!(key.as_ref(), "HOME" | "PATH")
+                || invocation.env.iter().any(|(name, _)| key == name.as_str()))
+                && !key.starts_with("GIT_TRACE")
+        })
+        .map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect::<Option<_>>()?;
+    let request = serde_json::json!({
+        "program": program,
+        "git_program": git,
         "args": invocation.args,
         "env": env,
+        "jj_config": config.stdout,
+        "git_config": git_config.stdout,
     })
-    .to_string()
+    .to_string();
+    // Effective configuration may contain credentials; never persist it.
+    Some(format!("{:x}", Sha256::digest(request.as_bytes())))
+}
+
+fn config_output(command: &mut std::process::Command, deadline: Option<Instant>) -> Option<std::process::Output> {
+    let bound = Duration::from_secs(5);
+    let bound = deadline.map_or(bound, |deadline| {
+        bound.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    if bound.is_zero() {
+        return None;
+    }
+    process_runner::output_blocking_timeout_in_group(command, bound, |_| {}).ok()
 }
 
 /// How many callers have asked for the fetch `invocation` describes in its
@@ -133,7 +216,10 @@ fn fetch_key(invocation: &CommandInvocation) -> String {
 #[cfg(test)]
 pub(super) fn requested_fetches(invocation: &CommandInvocation) -> u64 {
     let store = crate::lock::shared_repo_dir(&invocation.cwd).expect("a jj store");
-    SingleFlight::new(&store.join(COORDINATION_DIR), &fetch_key(invocation))
-        .requested()
-        .unwrap_or(0)
+    SingleFlight::new(
+        &store.join(COORDINATION_DIR),
+        &fetch_key(invocation, None).expect("effective fetch configuration"),
+    )
+    .requested()
+    .unwrap_or(0)
 }

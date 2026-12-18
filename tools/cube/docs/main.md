@@ -450,8 +450,9 @@ remote-tracking ref lock failed outright.
 
 Cube now runs those fetches through a cross-process single flight
 (`lib/rust/process_single_flight`), keyed by the shared store and the exact
-fetch command (arguments and environment, so `--remote` and refspec choices
-never share a run). Each caller takes a ticket. Whoever holds the key's
+fetch command, resolved executables, inherited fetch environment and effective
+jj/Git configuration. Remote, refspec and pruning choices never share a run;
+if configuration cannot be inspected, Cube fetches independently. Each caller takes a ticket. Whoever holds the key's
 leadership lock fetches on behalf of every ticket issued before its fetch
 started; a waiter returns once a run that started after it asked has
 succeeded, then reads the refs that run wrote. So:
@@ -467,7 +468,10 @@ succeeded, then reads the refs that run wrote. So:
 The coordination files live under `<store>/cube-fetch-coalesce/`. Set
 `CUBE_FETCH_COALESCING=0` (or `false`, `off`, `no`) to turn coalescing off.
 The Boss engine sets it from its `cube_fetch_coalescing` flag (default on)
-for the cube commands it runs and for worker panes it starts.
+for the cube commands it runs. Local worker panes receive the path to the
+engine's atomically updated flag file, which Cube rereads on each fetch, so
+changing the flag also affects subsequent commands in running panes. An
+unreadable or malformed flag file conservatively disables sharing.
 
 ## Workspace Lifecycle
 
