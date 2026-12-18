@@ -100,6 +100,7 @@ impl Pool {
     fn pass(&self, runner: &dyn CommandRunner, dry_run: bool) -> CleanupReport {
         run_cleanup_pass(
             runner,
+            &super::support::no_processes(),
             &self.store,
             Some(&self.database_path),
             &CleanupOptions {
@@ -1006,6 +1007,7 @@ fn an_overlapping_periodic_pass_yields_to_a_running_one() {
     let runner = CleanupRunner::new(start, 30 * GIB);
     let report = run_cleanup_pass(
         &runner,
+        &super::support::no_processes(),
         &pool.store,
         Some(&pool.database_path),
         &CleanupOptions {

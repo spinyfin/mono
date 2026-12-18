@@ -86,7 +86,11 @@ use crate::store::{CleanupResult, CleanupStatus, Store, WorkspaceCleanupState, W
 use crate::app::disk::{DiskSpace, human_bytes};
 use crate::app::errors::{CubeError, Result};
 use crate::app::jj::workspace_path_exists;
+use crate::app::orphan_bazel_bases::{
+    OrphanBazelReclaimReport, OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases,
+};
 use crate::app::util::{cleanup_lock_path, current_epoch_s, repo_lock_path};
+use workspace_procs::WorkspaceProcessTable;
 
 /// Upper bound on one cleanup command. A multi-GiB tree with read-only
 /// directories takes tens of seconds to remove; this is the bound on a wedged
@@ -198,6 +202,13 @@ pub(super) struct FailedCleanup {
     pub(super) error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct SkippedWorkspaceCleanup {
+    pub(super) repo: String,
+    pub(super) workspace_id: String,
+    pub(super) reason: &'static str,
+}
+
 #[derive(Debug, Default, serde::Serialize, bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct CleanupReport {
@@ -205,6 +216,8 @@ pub(super) struct CleanupReport {
     pub(super) dry_run: bool,
     #[builder(default)]
     pub(super) pressure: Vec<VolumePressure>,
+    #[builder(default)]
+    pub(super) orphan_bazel_bases: OrphanBazelReclaimReport,
     /// Dry run only: what a real pass would work through, in order. A real pass
     /// stops as soon as free space clears the high-water mark, which a dry run
     /// cannot know in advance.
@@ -220,19 +233,27 @@ pub(super) struct CleanupReport {
     /// Workspaces another actor (a lease, another pass) claimed first.
     #[builder(default)]
     pub(super) contended: Vec<String>,
+    /// Per-candidate reasons for every workspace this pass declined to clean.
+    #[builder(default)]
+    pub(super) skipped_workspaces: Vec<SkippedWorkspaceCleanup>,
     #[builder(default)]
     pub(super) deadline_reached: bool,
 }
 
 impl CleanupReport {
     pub(super) fn bytes_freed(&self) -> u64 {
-        self.cleaned.iter().map(|c| c.bytes_freed).sum()
+        let workspace_bytes: u64 = self.cleaned.iter().map(|c| c.bytes_freed).sum();
+        self.orphan_bazel_bases
+            .available_delta_bytes
+            .saturating_add(workspace_bytes)
     }
 
     /// Whether this pass found anything to do at all: free space was low, or an
     /// earlier cleanup was waiting on a retry.
     fn had_work(&self) -> bool {
         !(self.pressure.is_empty()
+            && self.orphan_bazel_bases.removed.is_empty()
+            && self.orphan_bazel_bases.failed.is_empty()
             && self.cleaned.is_empty()
             && self.busy.is_empty()
             && self.failed.is_empty()
@@ -240,7 +261,10 @@ impl CleanupReport {
     }
 
     pub(super) fn removed_or_failed(&self) -> bool {
-        !(self.cleaned.is_empty() && self.failed.is_empty())
+        !(self.cleaned.is_empty()
+            && self.failed.is_empty()
+            && self.orphan_bazel_bases.removed.is_empty()
+            && self.orphan_bazel_bases.failed.is_empty())
     }
 
     /// Whether this pass showed it can act, for the throttle's benefit: it
@@ -250,40 +274,64 @@ impl CleanupReport {
     /// nothing to do (the healthy-volume common case) says nothing against the
     /// next one, so it counts as progress rather than muting the signal.
     pub(super) fn made_progress(&self) -> bool {
-        !self.had_work() || !self.cleaned.is_empty() || self.deadline_reached
+        !self.had_work()
+            || !self.cleaned.is_empty()
+            || !self.orphan_bazel_bases.removed.is_empty()
+            || self.deadline_reached
+            || self.orphan_bazel_bases.deadline_reached
     }
 
     pub(super) fn summary(&self) -> String {
         if self.dry_run {
-            if self.planned.is_empty() {
+            if self.planned.is_empty() && self.orphan_bazel_bases.planned.is_empty() {
                 return if self.pressure.is_empty() {
                     "Dry run: free space is above the low-water mark; no workspace cleanup needed.".to_string()
                 } else {
                     "Dry run: free space is low but no free workspace is eligible for cleanup.".to_string()
                 };
             }
-            let mut out = format!(
-                "Dry run: would clean up to {} workspace(s), in this order (least recently used first), \
-                 stopping once free space clears the high-water mark:",
-                self.planned.len(),
-            );
-            for (i, plan) in self.planned.iter().enumerate() {
-                out.push_str(&format!(
-                    "\n  {}. {}/{} — {}, {}",
-                    i + 1,
-                    plan.repo,
-                    plan.workspace_id,
-                    plan.reason.describe(),
-                    plan.idle_description(),
+            let mut parts = Vec::new();
+            if !self.orphan_bazel_bases.planned.is_empty() {
+                parts.push(format!(
+                    "Dry run: would reclaim {} orphaned Bazel output base(s) first.",
+                    self.orphan_bazel_bases.planned.len(),
                 ));
             }
-            return out;
+            if !self.planned.is_empty() {
+                let mut out = format!(
+                    "Dry run: would clean up to {} workspace(s), in this order (least recently used first), \
+                     stopping once free space clears the high-water mark:",
+                    self.planned.len(),
+                );
+                for (i, plan) in self.planned.iter().enumerate() {
+                    out.push_str(&format!(
+                        "\n  {}. {}/{} — {}, {}",
+                        i + 1,
+                        plan.repo,
+                        plan.workspace_id,
+                        plan.reason.describe(),
+                        plan.idle_description(),
+                    ));
+                }
+                parts.push(out);
+            }
+            return parts.join(" ");
         }
         if !self.had_work() {
             return "no workspace cleanup needed".to_string();
         }
+        if self.orphan_bazel_bases.removed.is_empty() && self.orphan_bazel_bases.failed.is_empty() {
+            return format!(
+                "cleaned {} workspace(s) freeing {} ({} busy, {} failed)",
+                self.cleaned.len(),
+                human_bytes(self.bytes_freed()),
+                self.busy.len(),
+                self.failed.len(),
+            );
+        }
         format!(
-            "cleaned {} workspace(s) freeing {} ({} busy, {} failed)",
+            "reclaimed {} orphaned Bazel base(s) and cleaned {} workspace(s) freeing {} ({} busy, {} failed)",
+            self.orphan_bazel_bases.removed.len(),
             self.cleaned.len(),
             human_bytes(self.bytes_freed()),
             self.busy.len(),
@@ -301,12 +349,14 @@ struct Candidate {
     reason: CleanupReason,
 }
 
-/// The two work lists of a pass: workspaces whose earlier cleanup has to be
-/// finished whatever the disk looks like, and the pressure-driven candidates
-/// ordered least recently used first.
+/// The work lists of a pass: workspaces whose earlier cleanup has to be
+/// finished whatever the disk looks like, the pressure-driven candidates
+/// ordered least recently used first, and every ineligible workspace with the
+/// reason it was skipped.
 struct Candidates {
     retries: Vec<Candidate>,
     by_lru: Vec<Candidate>,
+    skipped: Vec<SkippedWorkspaceCleanup>,
 }
 
 fn collect_candidates(
@@ -334,18 +384,45 @@ fn collect_candidates(
     let mut candidates = Candidates {
         retries: Vec::new(),
         by_lru: Vec::new(),
+        skipped: Vec::new(),
     };
+    let push_skip = |skipped: &mut Vec<SkippedWorkspaceCleanup>, record: &WorkspaceRecord, reason: &'static str| {
+        skipped.push(SkippedWorkspaceCleanup {
+            repo: record.repo.clone(),
+            workspace_id: record.workspace_id.clone(),
+            reason,
+        });
+    };
+
     for record in records {
         // Leased is a hard stop, not a heuristic.
-        if record.state != WorkspaceState::Free || !workspace_path_exists(&record) {
+        if record.state != WorkspaceState::Free {
+            push_skip(&mut candidates.skipped, &record, "leased");
+            continue;
+        }
+        if !workspace_path_exists(&record) {
+            push_skip(&mut candidates.skipped, &record, "directory_missing");
             continue;
         }
         // Dirty, conflicted and quarantined workspaces hold work a recovery
         // lease must be able to claim; the store refuses them too.
-        if !matches!(record.health_status, None | Some(WorkspaceHealth::Clean)) {
-            continue;
+        match record.health_status {
+            None | Some(WorkspaceHealth::Clean) => {}
+            Some(WorkspaceHealth::Dirty) => {
+                push_skip(&mut candidates.skipped, &record, "unhealthy_dirty");
+                continue;
+            }
+            Some(WorkspaceHealth::Conflicted) => {
+                push_skip(&mut candidates.skipped, &record, "unhealthy_conflicted");
+                continue;
+            }
+            Some(WorkspaceHealth::Quarantined) => {
+                push_skip(&mut candidates.skipped, &record, "unhealthy_quarantined");
+                continue;
+            }
         }
         let Some(repo) = repos.get(&record.repo) else {
+            push_skip(&mut candidates.skipped, &record, "repo_unregistered");
             continue;
         };
         let state = states.get(&(record.repo.clone(), record.workspace_id.clone()));
@@ -353,6 +430,7 @@ fn collect_candidates(
         let (reason, retry) = match state.and_then(|s| s.status) {
             Some(CleanupStatus::Failed) => {
                 if started.is_some_and(|t| now_epoch_s.saturating_sub(t) < CLEANUP_RETRY_SECS) {
+                    push_skip(&mut candidates.skipped, &record, "retry_throttled");
                     continue;
                 }
                 (CleanupReason::RetryFailed, true)
@@ -360,6 +438,7 @@ fn collect_candidates(
             Some(CleanupStatus::Running) => {
                 // Someone is cleaning it — unless that someone died.
                 if !started.is_some_and(|t| t <= now_epoch_s.saturating_sub(CLEANUP_STALE_SECS)) {
+                    push_skip(&mut candidates.skipped, &record, "cleanup_in_progress");
                     continue;
                 }
                 (CleanupReason::RetryFailed, true)
@@ -368,6 +447,7 @@ fn collect_candidates(
                 let cleaned = state.and_then(|s| s.last_cleaned_at_epoch_s);
                 let activity = record.last_activity_at_epoch_s.unwrap_or(i64::MIN);
                 if cleaned.is_some_and(|at| at >= activity) {
+                    push_skip(&mut candidates.skipped, &record, "already_cleaned");
                     continue;
                 }
                 (CleanupReason::LowDisk, false)
@@ -381,12 +461,16 @@ fn collect_candidates(
         ) {
             Ok(Some(step)) => Some(step),
             Ok(None) if retry => None,
-            Ok(None) => continue,
+            Ok(None) => {
+                push_skip(&mut candidates.skipped, &record, "no_cleanup_declared");
+                continue;
+            }
             Err(e) => {
                 eprintln!(
                     "cube: cleanup: {}: cannot read the repo's cleanup step, skipping: {e}",
                     record.workspace_id,
                 );
+                push_skip(&mut candidates.skipped, &record, "cleanup_step_read_error");
                 continue;
             }
         };
@@ -410,8 +494,10 @@ fn collect_candidates(
 }
 
 /// Run one cleanup pass: finish any cleanup left marked from an earlier pass,
-/// then, if a volume is below its low-water mark, clean the least recently used
-/// eligible workspaces on it until free space clears the high-water mark.
+/// then, if a volume is below its low-water mark, reclaim orphaned Bazel output
+/// bases whose workspace no longer exists first, and only if pressure remains,
+/// clean the least recently used eligible workspaces on it until free space
+/// clears the high-water mark.
 ///
 /// Never returns an error: cleanup is maintenance and must not be able to fail
 /// the lease or command that triggered it. Anything it cannot do is reported
@@ -422,6 +508,7 @@ fn collect_candidates(
 /// start, not when they stop.
 pub(super) fn run_cleanup_pass(
     runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
     store: &Store,
     database_path: Option<&Path>,
     opts: &CleanupOptions<'_>,
@@ -469,28 +556,77 @@ pub(super) fn run_cleanup_pass(
             return report;
         }
     };
+    report.skipped_workspaces = candidates.skipped;
 
-    for candidate in &candidates.retries {
+    for (idx, candidate) in candidates.retries.iter().enumerate() {
         if deadline_reached(opts) {
             report.deadline_reached = true;
+            for rest in &candidates.retries[idx..] {
+                report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                    repo: rest.record.repo.clone(),
+                    workspace_id: rest.record.workspace_id.clone(),
+                    reason: "budget_exhausted",
+                });
+            }
+            for rest in &candidates.by_lru {
+                report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                    repo: rest.record.repo.clone(),
+                    workspace_id: rest.record.workspace_id.clone(),
+                    reason: "budget_exhausted",
+                });
+            }
+            audit_pass_under_pressure(database_path, opts, &report);
             return report;
         }
         let before = DiskSpace::probe(&candidate.record.workspace_path).ok();
         execute(runner, store, database_path, opts, candidate, before, &mut report);
     }
 
+    // Reclaim orphaned Bazel output bases (whose workspace directory no longer
+    // exists) ahead of sacrificing any live healthy workspace's warm output
+    // base. If orphan reclamation brings the volume back to or above the
+    // low-water mark, the LRU loop below sees no low-water breach and spares
+    // every live healthy workspace.
+    if !report.pressure.is_empty() && opts.workspace.is_none() {
+        report.orphan_bazel_bases = reclaim_orphaned_bazel_output_bases(
+            process_table,
+            store,
+            &OrphanReclaimOptions {
+                database_path,
+                volume_path: None,
+                dry_run: opts.dry_run,
+                deadline: opts.deadline,
+            },
+        );
+        if report.orphan_bazel_bases.deadline_reached {
+            report.deadline_reached = true;
+        }
+    }
+
     // Volumes currently being relieved, so a volume that has cleared its
     // high-water mark is not re-opened for the rest of the pass by a candidate
     // that merely happens to sit on it.
     let mut relieving: HashSet<u64> = HashSet::new();
-    for candidate in &candidates.by_lru {
+    for (idx, candidate) in candidates.by_lru.iter().enumerate() {
         if deadline_reached(opts) {
             report.deadline_reached = true;
+            for rest in &candidates.by_lru[idx..] {
+                report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                    repo: rest.record.repo.clone(),
+                    workspace_id: rest.record.workspace_id.clone(),
+                    reason: "budget_exhausted",
+                });
+            }
             break;
         }
         let path = &candidate.record.workspace_path;
         let (Some(volume), Ok(space)) = (volume_id(path), DiskSpace::probe(path)) else {
             // An unreadable volume is never the reason cube deletes anything.
+            report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                repo: candidate.record.repo.clone(),
+                workspace_id: candidate.record.workspace_id.clone(),
+                reason: "volume_unreadable",
+            });
             continue;
         };
         let low = pool.free_space_floor_bytes(space.total_bytes);
@@ -498,6 +634,11 @@ pub(super) fn run_cleanup_pass(
         if relieving.contains(&volume) {
             if !space.is_below(high) {
                 relieving.remove(&volume);
+                report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                    repo: candidate.record.repo.clone(),
+                    workspace_id: candidate.record.workspace_id.clone(),
+                    reason: "high_water_reached",
+                });
                 continue;
             }
         } else if space.is_below(low) {
@@ -515,11 +656,45 @@ pub(super) fn run_cleanup_pass(
                 );
             }
         } else {
+            report.skipped_workspaces.push(SkippedWorkspaceCleanup {
+                repo: candidate.record.repo.clone(),
+                workspace_id: candidate.record.workspace_id.clone(),
+                reason: "above_low_water",
+            });
             continue;
         }
         execute(runner, store, database_path, opts, candidate, Some(space), &mut report);
     }
+    audit_pass_under_pressure(database_path, opts, &report);
     report
+}
+
+fn audit_pass_under_pressure(database_path: Option<&Path>, opts: &CleanupOptions<'_>, report: &CleanupReport) {
+    if opts.dry_run || report.pressure.is_empty() {
+        return;
+    }
+    crate::audit!(
+        database_path,
+        "pool.cleanup_pass",
+        trigger = opts.trigger,
+        pressure = &report.pressure,
+        orphan_reclaim_enabled = report.orphan_bazel_bases.enabled,
+        bazel_roots_scanned = &report.orphan_bazel_bases.roots_scanned,
+        orphan_candidates_examined = report.orphan_bazel_bases.candidates_examined,
+        orphan_output_bases_removed = report.orphan_bazel_bases.removed.len(),
+        removed_output_bases = &report.orphan_bazel_bases.removed,
+        output_base_skips = &report.orphan_bazel_bases.skipped,
+        output_base_skip_counts = report.orphan_bazel_bases.skip_counts(),
+        output_base_failures = &report.orphan_bazel_bases.failed,
+        workspaces_cleaned = report.cleaned.len(),
+        cleaned_workspaces = &report.cleaned,
+        busy_workspaces = &report.busy,
+        failed_workspaces = &report.failed,
+        contended_workspaces = &report.contended,
+        workspace_skips = &report.skipped_workspaces,
+        bytes_freed = report.bytes_freed(),
+        deadline_reached = report.deadline_reached,
+    );
 }
 
 /// The lock that keeps cleanup passes from overlapping. A dry run changes
