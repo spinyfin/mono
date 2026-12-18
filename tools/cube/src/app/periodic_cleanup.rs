@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use crate::app::cleanup::{CleanupOptions, CleanupTrigger, run_cleanup_pass};
+use crate::app::disk::human_bytes;
 use crate::app::errors::{Result, RunResult};
 use crate::app::gc::POOL_GC_CLEANUP_PROGRESS_KEY;
 use crate::command_runner::RealCommandRunner;
@@ -36,6 +37,7 @@ pub(super) fn spawn_command(command: &mut Command, log: &Path) -> std::io::Resul
 }
 
 pub(super) fn spawn_command_with_input(command: &mut Command, log: &Path, input: Stdio) -> std::io::Result<Child> {
+    crate::log_rotation::rotate(log);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
     command.stdin(input).stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
@@ -64,8 +66,21 @@ pub(super) fn run(database: Option<&Path>) -> Result<RunResult> {
         },
     );
     store.set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, i64::from(report.made_progress()))?;
-    eprintln!("cube: auto gc: workspace cleanup: {}", report.summary());
-    RunResult::new(report.summary(), serde_json::json!({}))
+    // This process's output is the log: a pass that changed nothing says nothing.
+    if report.removed_or_failed() {
+        eprintln!("cube: auto gc: workspace cleanup: {}", report.summary());
+        for pressure in &report.pressure {
+            eprintln!(
+                "cube: auto gc: workspace cleanup: disk was low: {} free on the volume holding {} \
+                 (low-water {}, high-water {})",
+                human_bytes(pressure.available_bytes),
+                pressure.workspace,
+                human_bytes(pressure.low_water_bytes),
+                human_bytes(pressure.high_water_bytes),
+            );
+        }
+    }
+    RunResult::new("", serde_json::json!({}))
 }
 
 #[cfg(test)]

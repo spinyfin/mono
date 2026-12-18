@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 use crate::metadata::{WorkspaceHealth, WorkspaceRecord, WorkspaceState};
@@ -20,6 +20,7 @@ use crate::app::process_guard::{audit_sweep, ensure_no_live_processes_or};
 use crate::app::reclaim::{compact_free_workspaces, has_free_workspace_surplus, trim_free_workspaces_to_mark};
 use crate::app::reconcile::reconcile_free_workspace_health;
 use crate::app::reset::reset_workspace_after_fetch_within;
+use crate::app::rewrite_scratch;
 use crate::app::salvage::{
     ProbeSalvageError, ProbedAndSalvaged, attributed_holder, attributed_task, discard_salvage_record,
     gc_aged_salvage_records, probe_and_salvage,
@@ -388,6 +389,14 @@ fn run_pool_gc_background(
         eprintln!("cube: auto gc: failed to open store");
         return;
     };
+
+    // Ahead of every budgeted pass so a backlog cannot starve it: it only
+    // lists each source `.jj` unless there is something to remove.
+    for repo in store.list_repos().unwrap_or_default() {
+        if let Some(source) = &repo.source {
+            rewrite_scratch::remove_abandoned(&repo.repo, source, database_path.as_deref(), SystemTime::now());
+        }
+    }
 
     // Compaction goes first: it is the pass that actually returns the disk
     // (uncleaned build-artifact trees were 82% of the entire workspaces tree

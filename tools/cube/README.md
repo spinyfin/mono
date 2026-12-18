@@ -21,7 +21,10 @@ via `CUBE_DATA_DIR`/`XDG_DATA_HOME`) and is created and migrated lazily
 on first use. Because several workers may hit the same pool at once,
 mutating operations take a per-repo advisory file lock so leasing and
 releasing are serialized; an append-only, retention-bounded audit log
-records each significant lease/release event for forensics.
+records each significant lease/release event for forensics. It keeps 12
+weekly files, dropping the oldest early if they exceed 512 MiB together.
+The logs of the detached passes (`periodic-cleanup.log`,
+`release-bookmark-gc.log`) rotate at 5 MiB and keep four older files.
 
 The command surface is organised into a handful of nouns. `repo`
 registers and materializes repo pools: `repo ensure` resolves a bare
