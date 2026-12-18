@@ -1249,7 +1249,7 @@ mod tests {
             .head_sha(&packet.head_sha)
             .git_dir("/stores/widget/.git")
             .build();
-        const CONCISE_PROHIBITION: &str = "Say nothing about your own process, the guide's limits or what you did not check, and give no merge recommendation.";
+        const CONCISE_PROHIBITION: &str = "Use third person; no process narration, guide limits or merge advice.";
         const PREVIOUS_PROHIBITIONS: [&str; 5] = [
             "do not add sections or sentences about limits, missing evidence, unverified claims, or what the guide itself did or did not check.",
             "Do not narrate the guide's own limits, missing evidence, or what it did or did not verify, and use no first-person narration.",
