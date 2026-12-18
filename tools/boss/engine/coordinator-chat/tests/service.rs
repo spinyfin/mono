@@ -49,6 +49,8 @@ const SESSION: &str = "sess-1";
 
 #[path = "service/attribution.rs"]
 mod attribution;
+#[path = "service/steering.rs"]
+mod steering;
 #[path = "service/turn_boundary.rs"]
 mod turn_boundary;
 
@@ -1055,6 +1057,7 @@ async fn restart_with_a_queued_message(delete_snapshot: bool) {
                     client_message_id: "cm-1".into(),
                     attachments: Vec::new(),
                     active_thread_id,
+                    queue_only: false,
                 },
                 None,
                 Box::new(|| panic!("a recovered duplicate cannot change attribution")),
@@ -1264,6 +1267,7 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
     let sent = backend
         .handle(CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: "via rpc".to_owned(),
             client_message_id: "cm-rpc".to_owned(),
             attachments: Vec::new(),
@@ -1282,6 +1286,7 @@ async fn the_rpc_backend_maps_operations_to_outcomes() {
     let attached = backend
         .handle(CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: "with a picture".to_owned(),
             client_message_id: "cm-img".to_owned(),
             attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -1995,6 +2000,7 @@ async fn image_only_send_reaches_acp_and_replays_after_source_is_removed() {
     std::fs::write(&source, bytes).unwrap();
     let operation = CoordinatorChatOperation::Send {
         active_thread_id: None,
+        queue_only: false,
         text: String::new(),
         client_message_id: "image-only".into(),
         attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -2129,6 +2135,7 @@ async fn oversized_batches_leave_no_intent_or_files_and_multi_image_delivery_wor
         let outcome = service
             .handle(CoordinatorChatOperation::Send {
                 active_thread_id: None,
+                queue_only: false,
                 text: "large".into(),
                 client_message_id: format!("large-{count}"),
                 attachments: vec![attachment.clone(); count],

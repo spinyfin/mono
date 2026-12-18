@@ -62,6 +62,7 @@ impl ConversationReducer {
             return false;
         }
         let update = &params["update"];
+        self.observe_codex_turn(update);
         if update["sessionUpdate"] == "subagent_state_update"
             && matches!(update["state"].as_str(), Some("completed" | "failed"))
             && let Some(id) = update["subagentSessionId"].as_str()

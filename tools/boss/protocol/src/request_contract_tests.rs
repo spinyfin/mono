@@ -360,6 +360,7 @@ fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
     for operation in [
         CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: "hi".into(),
             client_message_id: "c1".into(),
             attachments: vec![],

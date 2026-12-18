@@ -93,6 +93,7 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     app.request(FrontendRequest::CoordinatorChat {
         operation: CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: format!("Reply briefly to {adopt_tag}"),
             client_message_id: adopt_tag,
             attachments: vec![],
@@ -121,6 +122,7 @@ async fn live_chat_backend_launch_adopt_and_s16_recovery() {
     app.request(FrontendRequest::CoordinatorChat {
         operation: CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: "Reply briefly after the crash".to_owned(),
             client_message_id: "s16-probe".to_owned(),
             attachments: vec![],

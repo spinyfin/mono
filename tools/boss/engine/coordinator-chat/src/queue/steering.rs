@@ -1,0 +1,91 @@
+//! Steering reserves queued input until the adapter confirms its insertion.
+//! The original prompt remains the only owner of the active turn.
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SteeringAttempt {
+    pub prompt: QueuedPrompt,
+    pub request_id: RequestId,
+    pub turn_id: String,
+    pub wire_seq: Option<u64>,
+}
+
+impl TurnQueue {
+    pub(crate) fn peek_steerable(&self, turn_id: &str) -> Option<&QueuedPrompt> {
+        if !self.has_active_turn()
+            || self.cancel_requested
+            || !self.dispatched_awaiting_wire.is_empty()
+            || self.has_pending_steering()
+        {
+            return None;
+        }
+        self.queued.first().filter(|prompt| {
+            prompt.origin == PromptOrigin::Operator
+                && !prompt.queue_only
+                && !prompt.text().trim_start().starts_with('/')
+                && !self.rejected_steering.contains(&(prompt.intent_id, turn_id.to_owned()))
+        })
+    }
+
+    pub(crate) fn has_pending_steering(&self) -> bool {
+        !self.steering.is_empty()
+    }
+
+    pub(crate) fn steering_client_ids(&self) -> impl Iterator<Item = &String> {
+        self.steering
+            .iter()
+            .filter_map(|attempt| attempt.prompt.client_message_id.as_ref())
+    }
+
+    pub(crate) fn reserve_steering(&mut self, intent_id: u64, request_id: RequestId, turn_id: String) {
+        let Some(prompt) = self.queued.iter().find(|prompt| prompt.intent_id == intent_id) else {
+            return;
+        };
+        // Keep the queued intent until acknowledgement. Replay reads all intents
+        // first, including a later normal dispatch after rejected steering.
+        self.steering.push(SteeringAttempt {
+            prompt: prompt.clone(),
+            request_id,
+            turn_id,
+            wire_seq: None,
+        });
+    }
+
+    pub(crate) fn observe_steering_write(&mut self, request_id: &RequestId, seq: u64) {
+        if let Some(attempt) = self
+            .steering
+            .iter_mut()
+            .find(|attempt| request_ids_equal(&attempt.request_id, request_id))
+        {
+            attempt.wire_seq = Some(seq);
+        }
+    }
+
+    pub(crate) fn steering_attempt(&self, request_id: &RequestId) -> Option<&SteeringAttempt> {
+        self.steering
+            .iter()
+            .find(|attempt| request_ids_equal(&attempt.request_id, request_id))
+    }
+
+    pub(crate) fn finish_steering(&mut self, request_id: &RequestId, inserted: bool) -> Option<SteeringAttempt> {
+        let index = self
+            .steering
+            .iter()
+            .position(|attempt| request_ids_equal(&attempt.request_id, request_id))?;
+        let attempt = self.steering.remove(index);
+        if inserted {
+            self.withdraw(attempt.prompt.intent_id);
+            self.rejected_steering.retain(|(id, _)| *id != attempt.prompt.intent_id);
+        } else {
+            self.rejected_steering
+                .insert((attempt.prompt.intent_id, attempt.turn_id.clone()));
+        }
+        Some(attempt)
+    }
+
+    /// Only the host's takeover fence proves a write never reached the adapter.
+    pub(crate) fn recover_unwritten_steering(&mut self) {
+        self.steering.retain(|attempt| attempt.wire_seq.is_some());
+    }
+}

@@ -62,6 +62,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Box<AttributionSnapshot>>,
     },
     SendOperator {
+        queue_only: bool,
         thread_filter: Option<ActiveThreadFilter>,
         on_accept: Box<dyn FnOnce() + Send>,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
@@ -165,6 +166,8 @@ struct PromptWatcher {
 /// The conversation and what is needed to extend it.
 #[derive(bon::Builder)]
 struct Conversation {
+    #[builder(default)]
+    pending_cancels: Vec<PendingCancel>,
     reducer: ConversationReducer,
     intent: IntentLog,
     /// Every client message id the intent log holds for this generation, so a
@@ -181,6 +184,11 @@ struct Conversation {
     /// Highest `usage_update.used` observed in this generation.
     #[builder(default)]
     peak_context_tokens: u64,
+}
+
+struct PendingCancel {
+    reply: oneshot::Sender<Result<CancelOutcome, ChatError>>,
+    outcome: CancelOutcome,
 }
 
 /// How the conversation reaches the app.
@@ -342,6 +350,9 @@ impl Actor {
             if self.stopped().is_some() {
                 break;
             }
+            if self.settle_pending_cancels() {
+                self.dispatch().await;
+            }
             self.flush_if_due();
         }
         // Reached with no reason on record only when every handle was dropped.
@@ -394,6 +405,7 @@ impl Actor {
                 let _ = reply.send(Box::new(self.convo.reducer.attribution_snapshot()));
             }
             Command::SendOperator {
+                queue_only,
                 thread_filter,
                 on_accept,
                 attachments,
@@ -402,8 +414,15 @@ impl Actor {
                 reply,
             } => {
                 let _ = reply.send(
-                    self.send_operator(text, client_message_id, attachments, thread_filter, on_accept)
-                        .await,
+                    self.send_operator(
+                        text,
+                        client_message_id,
+                        attachments,
+                        thread_filter,
+                        queue_only,
+                        on_accept,
+                    )
+                    .await,
                 );
             }
             Command::QueueEngine { text, reply } => {
@@ -434,7 +453,15 @@ impl Actor {
                 let _ = reply.send(self.queue_wait_reason(intent_id));
             }
             Command::Cancel { reply } => {
-                let _ = reply.send(self.cancel().await);
+                let result = self.cancel().await;
+                match result {
+                    Ok(outcome) if self.convo.reducer.queue().has_pending_steering() => {
+                        self.convo.pending_cancels.push(PendingCancel { reply, outcome });
+                    }
+                    result => {
+                        let _ = reply.send(result);
+                    }
+                }
             }
             Command::AnswerPermission {
                 request_id,
@@ -494,6 +521,7 @@ impl Actor {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         thread_filter: Option<ActiveThreadFilter>,
+        queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<(), ChatError> {
         if self.upkeep.frozen_for_upgrade {
@@ -523,7 +551,13 @@ impl Actor {
         let record = self
             .convo
             .intent
-            .append_queued_operator(text, client_message_id.clone(), images.clone(), thread_filter)
+            .append_queued_operator(
+                text,
+                client_message_id.clone(),
+                images.clone(),
+                thread_filter,
+                queue_only,
+            )
             .map_err(|error| {
                 crate::images::remove(&self.wiring.generation, &images);
                 self.storage_failed(&error)
@@ -690,7 +724,15 @@ impl Actor {
             self.convo.reducer.apply_intent_record(&record);
             if let Some(id) = &prompt.client_message_id {
                 // The composer may send the same draft again under its id.
-                self.convo.client_message_ids.remove(id);
+                if !self
+                    .convo
+                    .reducer
+                    .queue()
+                    .steering_client_ids()
+                    .any(|pending| pending == id)
+                {
+                    self.convo.client_message_ids.remove(id);
+                }
             }
             returned.push(ReturnedDraft {
                 images: crate::images::project(prompt.images(), &self.wiring.redactor),
@@ -698,13 +740,61 @@ impl Actor {
                 text: self.wiring.redactor.redact_str(prompt.text()),
             });
         }
-        if plan.send_cancel && self.write_cancel_on_wire().await.is_err() {
+        if plan.send_cancel && self.convo.pending_cancels.is_empty() && self.write_cancel_on_wire().await.is_err() {
             self.link_state.cancel_pending = true;
         }
         Ok(CancelOutcome {
             cancelled_turn: plan.send_cancel,
             returned_to_composer: returned,
         })
+    }
+
+    /// Return only input whose insertion has been ruled out. A delivered steer
+    /// stays in the conversation even if Stop raced its acknowledgement.
+    fn settle_pending_cancels(&mut self) -> bool {
+        if self.convo.pending_cancels.is_empty() {
+            return false;
+        }
+        if self.convo.reducer.has_uncertain_steering() {
+            for pending in self.convo.pending_cancels.drain(..) {
+                let _ = pending.reply.send(Err(ChatError::Rejected("Codex has not confirmed whether the pending input was received; it cannot be returned as an unsent draft.".to_owned())));
+            }
+            return false;
+        }
+        if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
+            for pending in self.convo.pending_cancels.drain(..) {
+                let _ = pending.reply.send(Err(ChatError::Rejected(reason.clone())));
+            }
+            return false;
+        }
+        if self.convo.reducer.queue().has_pending_steering() {
+            return false;
+        }
+        let delivered: HashSet<_> = self
+            .convo
+            .reducer
+            .items()
+            .iter()
+            .filter_map(|item| match &item.kind {
+                boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.as_ref(),
+                _ => None,
+            })
+            .collect();
+        for mut pending in self.convo.pending_cancels.drain(..) {
+            pending.outcome.returned_to_composer.retain(|draft| {
+                !draft
+                    .client_message_id
+                    .as_ref()
+                    .is_some_and(|id| delivered.contains(id))
+            });
+            for draft in &pending.outcome.returned_to_composer {
+                if let Some(id) = &draft.client_message_id {
+                    self.convo.client_message_ids.remove(id);
+                }
+            }
+            let _ = pending.reply.send(Ok(pending.outcome));
+        }
+        true
     }
 
     /// Writes a permission response for `id` unless this service has already
@@ -1149,10 +1239,10 @@ impl Actor {
         self.set_status(ConnectionStatus::Live);
     }
 
-    /// Sends the next queued prompt, if the agent is idle and the session is
-    /// ready for one.
+    /// Sends the next queued prompt when idle, or steers an active Codex turn
+    /// when acknowledged input is supported.
     async fn dispatch(&mut self) {
-        if self.upkeep.frozen_for_upgrade {
+        if self.upkeep.frozen_for_upgrade || !self.convo.pending_cancels.is_empty() {
             return;
         }
         let ready = matches!(self.link_state.link, Link::Up(_))
@@ -1168,7 +1258,19 @@ impl Actor {
             return;
         }
         loop {
-            let Some(next) = self.convo.reducer.queue().peek_next_dispatchable().cloned() else {
+            let steering = self
+                .wiring
+                .tuning
+                .steering_gate
+                .enabled()
+                .then(|| self.convo.reducer.steering_candidate())
+                .flatten();
+            let turn_id = steering.map(|(_, turn_id)| turn_id.to_owned());
+            let next = steering
+                .map(|(prompt, _)| prompt)
+                .or_else(|| self.convo.reducer.queue().peek_next_dispatchable())
+                .cloned();
+            let Some(next) = next else {
                 return;
             };
             let id = self
@@ -1209,7 +1311,15 @@ impl Actor {
             // Logged as sent before the line is written. A crash in between leaves
             // a prompt the log says was sent and the journal never saw, which
             // recovery sends again; the other order could send a prompt twice.
-            let record = match self.convo.intent.append_sent(next.intent_id, RequestId::Number(id)) {
+            let attempt = match &turn_id {
+                Some(turn_id) => {
+                    self.convo
+                        .intent
+                        .append_steering(next.intent_id, RequestId::Number(id), turn_id.clone())
+                }
+                None => self.convo.intent.append_sent(next.intent_id, RequestId::Number(id)),
+            };
+            let record = match attempt {
                 Ok(record) => record,
                 Err(error) => {
                     self.storage_failed(&error);
@@ -1223,9 +1333,11 @@ impl Actor {
                 }
                 _ => next.text().to_owned(),
             };
-            let _ = self
-                .write(&lines::prompt_line(id, &session_id, &wire_text, blocks))
-                .await;
+            let line = match turn_id {
+                Some(turn_id) => lines::steering_line(id, &session_id, &turn_id, &wire_text, blocks),
+                None => lines::prompt_line(id, &session_id, &wire_text, blocks),
+            };
+            let _ = self.write(&line).await;
             return;
         }
     }
@@ -1403,6 +1515,9 @@ impl Actor {
 
     /// Publishes what is waiting and writes a last snapshot.
     async fn finish(&mut self) {
+        for pending in self.convo.pending_cancels.drain(..) {
+            let _ = pending.reply.send(Err(ChatError::Disconnected));
+        }
         self.flush();
         // An earlier snapshot still being written must not land after this one.
         if let Some(task) = self.upkeep.snapshot_task.take() {

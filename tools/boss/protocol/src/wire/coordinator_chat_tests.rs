@@ -34,6 +34,7 @@ fn request_json(operation: CoordinatorChatOperation) -> serde_json::Value {
 fn send_cancel_answer_and_fetch_round_trip() {
     let send = request_json(CoordinatorChatOperation::Send {
         active_thread_id: None,
+        queue_only: false,
         text: "hi".into(),
         client_message_id: "c1".into(),
         attachments: vec![CoordinatorChatSendAttachment {
@@ -59,6 +60,7 @@ fn send_cancel_answer_and_fetch_round_trip() {
 
     let send_no_attachments = request_json(CoordinatorChatOperation::Send {
         active_thread_id: None,
+        queue_only: false,
         text: "hi".into(),
         client_message_id: "c1".into(),
         attachments: vec![],
@@ -447,6 +449,7 @@ fn coordinator_thread_wire_fields_are_additive_and_round_trip() {
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
                 active_thread_id: None,
+                queue_only: false,
                 ..
             }
         }
@@ -462,6 +465,7 @@ fn coordinator_thread_wire_fields_are_additive_and_round_trip() {
         client_message_id: "new".into(),
         attachments: Vec::new(),
         active_thread_id: Some("thr_a".into()),
+        queue_only: false,
     });
     assert_eq!(request["active_thread_id"], "thr_a");
     let request = request_json(CoordinatorChatOperation::FetchHistory {

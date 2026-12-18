@@ -1,5 +1,6 @@
 // Compiled against the same patched source as the shipped adapter.
 import assert from "node:assert/strict";
+import "./steering_test.js";
 import { dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 import { CodexSubagentEventRouter } from "./subagents/CodexSubagentEventRouter.js";
