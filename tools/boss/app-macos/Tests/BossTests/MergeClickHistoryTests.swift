@@ -371,11 +371,12 @@ final class MergeClickHistoryTests: XCTestCase {
         try AccessibilityTestHelpers.withAccessibilityTree {
             var task = makeTask(id: "popover-dismissal")
             task.mergePopoverStatus = WorkMergePopoverStatus.parse([
-                "summary": "Merge: review needed", "tone": "attention",
+                "summary": "Merge: review needed", "detail": "Review the changes before merging.", "tone": "attention",
                 "next_actor": "human", "next_step": "Waiting on you.", "action": "request_merge",
             ])
             let status = try XCTUnwrap(WorkCardSnapshot.build(task: task, context: .init(column: .review))
                 .statuses.first { $0.id == .merge })
+            XCTAssertEqual(status.mergeAction, .requestMerge)
             var sends = 0
             let host = NSHostingView(rootView: AnyView(WorkCardMergeNextStep(status: status,
                 handlers: WorkMergeActionHandlers(workItemID: task.id, requestMerge: { sends += 1 }))
@@ -387,9 +388,18 @@ final class MergeClickHistoryTests: XCTestCase {
             defer { window.close() }
             host.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.frame = NSRect(x: 0, y: 0, width: 320, height: 200)
+            host.layoutSubtreeIfNeeded()
+            if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+            }
+            var tree: [String] = []
+            AccessibilityTestHelpers.walk(host) {
+                tree.append("\(type(of: $0)): role=\(AccessibilityTestHelpers.role(of: $0) ?? "nil") label=\(AccessibilityTestHelpers.label(of: $0) ?? "nil")")
+            }
             let button = try XCTUnwrap(AccessibilityTestHelpers.findFirst(in: host) {
                 AccessibilityTestHelpers.role(of: $0) == NSAccessibility.Role.button.rawValue
-            })
+            }, tree.joined(separator: "\n"))
             XCTAssertTrue((button as? NSButton)?.accessibilityPerformPress() ?? AccessibilityTestHelpers.performPress(button))
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             XCTAssertEqual(records().filter { $0.event == "confirmation_shown" }.count, 1)

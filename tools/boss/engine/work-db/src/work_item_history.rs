@@ -639,6 +639,28 @@ impl WorkDb {
     }
 }
 
+impl WorkDb {
+    pub fn merge_click_historical_pr_bindings(&self, number: i64) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, pr_url FROM tasks WHERE pr_url IS NOT NULL
+             UNION SELECT work_item_id, pr_url FROM merge_intents
+             UNION SELECT work_item_id, json_extract(new_value, '$.pr_url')
+               FROM task_status_audit WHERE property = 'merge_intent' AND json_valid(new_value)
+                 AND json_extract(new_value, '$.pr_url') IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let mut bindings = Vec::new();
+        for row in rows {
+            let (id, url) = row?;
+            if crate::pr_state::stored_pr_number(&url) == Some(number) {
+                bindings.push((id, url));
+            }
+        }
+        Ok(bindings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use boss_protocol::CreateChoreInput;
@@ -735,27 +757,5 @@ mod tests {
 
         let unknown_snapshot = db.work_item_history_snapshot(&unknown_item.id).unwrap();
         assert_eq!(unknown_snapshot.root.external_ref_web_url, None);
-    }
-}
-
-impl WorkDb {
-    pub fn merge_click_historical_pr_bindings(&self, number: i64) -> anyhow::Result<Vec<(String, String)>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, pr_url FROM tasks WHERE pr_url IS NOT NULL
-             UNION SELECT work_item_id, pr_url FROM merge_intents
-             UNION SELECT work_item_id, json_extract(new_value, '$.pr_url')
-               FROM task_status_audit WHERE property = 'merge_intent' AND json_valid(new_value)
-                 AND json_extract(new_value, '$.pr_url') IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        let mut bindings = Vec::new();
-        for row in rows {
-            let (id, url) = row?;
-            if crate::pr_state::stored_pr_number(&url) == Some(number) {
-                bindings.push((id, url));
-            }
-        }
-        Ok(bindings)
     }
 }

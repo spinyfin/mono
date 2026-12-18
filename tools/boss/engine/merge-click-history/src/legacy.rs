@@ -2,7 +2,7 @@
 //!
 //! Before the click journal, the app wrote `merge_<event>` records into its
 //! IPC transcript (`ipc/ipc-YYYY-MM-DD.jsonl`, kept seven days). Those records
-//! carry no click id, so a press is inferred: each `merge_button_clicked`
+//! may lack a click id, so older presses are inferred: each `merge_button_clicked`
 //! opens a new click for its work item and later merge records for the same
 //! item (or the same request id) attach to it. Only `merge_*` lines are read,
 //! and only the named merge fields are copied out of them; every other IPC
@@ -92,7 +92,7 @@ pub(crate) fn load(
                 .kind("legacy_inferred")
                 .detail(
                     "Clicks marked legacy_ipc were reconstructed from the app's older merge diagnostics. Those \
-                     records have no click id, so grouping events into one press is inferred; presses on \
+                     older records have no click id, so grouping events into one press can be inferred; presses on \
                      disabled controls, keyboard or accessibility input, and presses that never reached the \
                      merge handler were not recorded; the IPC log keeps only seven days.",
                 )

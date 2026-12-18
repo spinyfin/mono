@@ -172,6 +172,7 @@ fn work_item_pr_url(work_db: &WorkDb, id: &str) -> anyhow::Result<Option<String>
 mod tests {
     use super::*;
     use boss_engine_runtime::test_support::{create_test_chore_manual, create_test_product};
+    use boss_protocol::WorkItemPatch;
     use serde_json::json;
 
     #[test]
