@@ -513,7 +513,11 @@ struct GenerationAdvancingPrChecker {
 }
 
 impl crate::work::PrStateChecker for GenerationAdvancingPrChecker {
-    fn inspect(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrStateObservation> {
+    fn check(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrOpenState> {
+        Ok(crate::work::PrOpenState::Open)
+    }
+
+    fn inspect(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrInspect> {
         // Simulate an ordinary poll-state update advancing pr_head_observation_generation
         // while the head SHA itself stays unchanged.
         self.db.set_pr_status_observation(
@@ -523,9 +527,10 @@ impl crate::work::PrStateChecker for GenerationAdvancingPrChecker {
             Some(&self.head_sha),
             "2026-12-18T00:00:01Z",
         )?;
-        Ok(crate::work::PrStateObservation {
+        Ok(crate::work::PrInspect {
             open_state: crate::work::PrOpenState::Open,
             head_sha: Some(self.head_sha.clone()),
+            head_ref_name: None,
         })
     }
 }
