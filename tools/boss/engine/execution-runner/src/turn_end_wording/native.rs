@@ -18,10 +18,15 @@ pub(super) fn render(text: &str) -> String {
     let wait = background_wait_declaration(WORKER_BOSS_INVOCATION);
     let claude_bg_wait = format!("{wait} Then end your turn. You are resumed when the background command exits");
     let bazel_gate_wait = format!("{BAZEL_GATE_FOREGROUND} {wait} ");
+    // Non-standard run-done gate exception: drop the `propose wait` clause
+    // and keep the surrounding "do not wrap in timeout" obligation.
+    let still_running_clause = format!(" — {STILL_RUNNING_INSTEAD},");
     // Replace whole fragments before shorter phrases nested within them.
     let pairs = [
         (claude_bg_wait.as_str(), CLAUDE_BG_SENTINEL),
         (bazel_gate_wait.as_str(), ""),
+        (still_running_clause.as_str(), ","),
+        (STILL_RUNNING_INSTEAD, "wait for a still-running command"),
         (
             QUEUE_HEAD_CI,
             ". Every captured failed Buildkite job must pass on that exact head. Then run the delivery command below; the engine verifies the jobs itself.",

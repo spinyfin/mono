@@ -262,6 +262,26 @@ fn bazel_prepush_gate_drops_its_waiting_sentences() {
 }
 
 #[test]
+fn native_policy_strips_still_running_instead_from_non_standard_run_done() {
+    let prompt = format!(
+        "Separately, a shell-timeout of `bazel` or `checkleft run` is not a reason to rerun the same command under the same cap — {still}, and do not wrap those commands in `timeout`.",
+        still = crate::turn_end_wording::STILL_RUNNING_INSTEAD,
+    );
+    let native = assert_native_wait("still-running instead", &prompt);
+    assert!(
+        native.contains(
+            "not a reason to rerun the same command under the same cap, and do not wrap those commands in `timeout`."
+        ),
+        "{native}"
+    );
+    let restored = restore_in_turn_polling(&prompt);
+    assert!(
+        restored.contains("keep polling a still-running command instead"),
+        "{restored}"
+    );
+}
+
+#[test]
 fn the_wait_protocol_section_is_removed() {
     let prompt = format!(
         "before{}after",

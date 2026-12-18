@@ -144,6 +144,16 @@ pub struct WorkerSpawnOpts {
     /// [`compose_worker_spawn`] after the launch driver is known, rather than
     /// using [`Self::experiment_arms`].
     pub feature_flags: Option<std::sync::Arc<crate::feature_flags::FeatureFlagsStore>>,
+    /// Remote spawns leave [`Self::feature_flags`] unset so they do not enrol
+    /// in experiments. Carry the waiting kill-switch snapshot here instead.
+    /// True restores in-turn polling wording when native waiting is also off.
+    #[builder(default)]
+    pub restore_in_turn_polling: bool,
+    /// Remote spawns leave [`Self::feature_flags`] unset so they do not enrol
+    /// in experiments. Carry the waiting kill-switch snapshot here instead.
+    /// True restores legacy waiting guidance; false (the default) is native.
+    #[builder(default)]
+    pub disable_native_command_waiting: bool,
     /// Override for GitHub history and diff fetches on solo delta re-review
     /// spawns. `None` uses the production `gh` helpers.
     pub delta_diff_source: Option<std::sync::Arc<dyn DeltaDiffSource>>,
@@ -1081,6 +1091,8 @@ pub async fn compose_worker_spawn(
         remote_workspace,
         experiment_arms,
         feature_flags,
+        restore_in_turn_polling,
+        disable_native_command_waiting,
         delta_diff_source,
     } = editorial_opts;
     let batch_member = if execution.kind == ExecutionKind::PrReview {
@@ -2114,14 +2126,18 @@ pub async fn compose_worker_spawn(
 
     // Select waiting guidance after assembly, before rewriting the Boss
     // invocation. Native wording takes precedence over both legacy policies.
-    let end_turn_off = feature_flags
-        .as_deref()
-        .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG));
-    let waiting_options = crate::driver::LaunchOptions {
-        restore_in_turn_polling: end_turn_off,
-        disable_native_command_waiting: feature_flags
+    // Explicit opts flags cover remote spawns that leave `feature_flags` unset
+    // so they do not enrol in experiments.
+    let restore_in_turn_polling = restore_in_turn_polling
+        || feature_flags
             .as_deref()
-            .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
+            .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG));
+    let waiting_options = crate::driver::LaunchOptions {
+        restore_in_turn_polling,
+        disable_native_command_waiting: disable_native_command_waiting
+            || feature_flags
+                .as_deref()
+                .is_some_and(|flags| !flags.is_enabled(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
         ..Default::default()
     };
     let prompt_text = crate::turn_end_wording::apply(&prompt_text, &waiting_options);

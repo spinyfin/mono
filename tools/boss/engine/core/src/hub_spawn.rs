@@ -166,6 +166,13 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         bail!("{reason}");
     }
     opts.remote_workspace = true;
+    // Spoke spawns leave `WorkerSpawnOpts::feature_flags` unset so they do
+    // not enrol in experiments. Copy the waiting kill switches from the hub
+    // replica store so prompt composition still rolls back when they are off.
+    opts.restore_in_turn_polling =
+        replica_feature_flags.is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG));
+    opts.disable_native_command_waiting =
+        replica_feature_flags.is_some_and(|flags| !flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG));
     let mut composed = compose_worker_spawn(
         db,
         worker_id,
@@ -450,6 +457,7 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         )
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
+    let waiting_flags = kill_switches.or(opts.feature_flags.as_deref());
     let remote_launch_options = crate::driver::LaunchOptions {
         disable_claude_noninteractive: kill_switches
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG)),
@@ -457,13 +465,9 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
             .feature_flags
             .as_deref()
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CI_POLLING_GUARD_FLAG)),
-        restore_in_turn_polling: opts
-            .feature_flags
-            .as_deref()
+        restore_in_turn_polling: waiting_flags
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
-        disable_native_command_waiting: opts
-            .feature_flags
-            .as_deref()
+        disable_native_command_waiting: waiting_flags
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
         ..crate::driver::LaunchOptions::default()
     };
@@ -568,6 +572,75 @@ mod tests {
             assert_eq!(
                 settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
                 enabled.then_some(false)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_waiting_kill_switches_roll_back_prompt_and_rules() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        let flags = boss_feature_flags::FeatureFlagsStore::new(workspace.path().join("flags.toml"));
+        for native in [true, false] {
+            flags
+                .set(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG, native)
+                .unwrap();
+            let spawn = compose_remote_spawn(
+                ComposeRemoteSpawn::builder()
+                    .db(&db)
+                    .worker_id("worker")
+                    .host_id("spoke")
+                    .execution(&execution)
+                    .item(&item)
+                    .workspace_path(workspace.path())
+                    .events_socket_path(Path::new("/spoke/events.sock"))
+                    .lease_id("lease")
+                    .workspace_id("workspace")
+                    .opts(opts(Some(true)))
+                    .replica_feature_flags(&flags)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let prompt = String::from_utf8(spawn.prompt_utf8.clone()).unwrap();
+            let rules = spawn.agent_rules.as_ref().expect("remote spawn ships agent rules");
+            for text in [&prompt, rules] {
+                assert_eq!(
+                    text.contains("propose wait --reason"),
+                    !native,
+                    "native={native}:\n{text}"
+                );
+            }
+        }
+        flags
+            .set(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG, false)
+            .unwrap();
+        flags
+            .set(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG, false)
+            .unwrap();
+        let spawn = compose_remote_spawn(
+            ComposeRemoteSpawn::builder()
+                .db(&db)
+                .worker_id("worker")
+                .host_id("spoke")
+                .execution(&execution)
+                .item(&item)
+                .workspace_path(workspace.path())
+                .events_socket_path(Path::new("/spoke/events.sock"))
+                .lease_id("lease")
+                .workspace_id("workspace")
+                .opts(opts(Some(true)))
+                .replica_feature_flags(&flags)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let prompt = String::from_utf8(spawn.prompt_utf8).unwrap();
+        let rules = spawn.agent_rules.expect("remote spawn ships agent rules");
+        for text in [&prompt, &rules] {
+            assert!(
+                text.contains("keep polling"),
+                "in-turn polling wording missing:\n{text}"
             );
         }
     }

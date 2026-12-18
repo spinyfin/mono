@@ -94,6 +94,74 @@ async fn first_prompt_sizes_by_driver_and_kind() {
 }
 
 #[tokio::test]
+async fn compose_worker_spawn_honours_explicit_waiting_flags_without_feature_flags() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("MODULE.bazel"), "").unwrap();
+    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let execution = WorkExecution::builder()
+        .id("exec_wait_flags")
+        .work_item_id("task-wait-flags")
+        .kind(ExecutionKind::ChoreImplementation)
+        .status(ExecutionStatus::Running)
+        .repo_remote_url("git@github.com:org/repo.git")
+        .workspace_path(workspace.path().to_string_lossy())
+        .created_at("2026-05-15T00:00:00Z")
+        .build();
+    let task = Task::builder()
+        .id("task-wait-flags")
+        .product_id("prod-wait-flags")
+        .kind(TaskKind::Chore)
+        .name("Widget import")
+        .description("Implement widget import.")
+        .status(TaskStatus::Todo)
+        .created_at("2026-05-15T00:00:00Z")
+        .updated_at("2026-05-15T00:00:00Z")
+        .driver("claude")
+        .build();
+    let native = compose_worker_spawn(
+        &db,
+        "worker-wait",
+        &execution,
+        &WorkItem::Chore(task.clone()),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .bazel_workspace(true)
+            .run_done_proposals_seam_enabled(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !native.prompt_text.contains("behind `propose wait`"),
+        "{}",
+        native.prompt_text
+    );
+    let rolled = compose_worker_spawn(
+        &db,
+        "worker-wait",
+        &execution,
+        &WorkItem::Chore(task),
+        workspace.path(),
+        None,
+        WorkerSpawnOpts::builder()
+            .review_signal_checks(|_| &[])
+            .bazel_workspace(true)
+            .run_done_proposals_seam_enabled(true)
+            .disable_native_command_waiting(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        rolled.prompt_text.contains("behind `propose wait`"),
+        "{}",
+        rolled.prompt_text
+    );
+}
+
+#[tokio::test]
 async fn review_guide_prompt_falls_back_when_comparison_is_missing() {
     let workspace = tempfile::tempdir().unwrap();
     let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
