@@ -179,6 +179,8 @@ fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
 #[test]
 fn supervisor_and_deep_post_merge_reviews_wait_on_weekly_quota() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "supervisor quota");
     let ReviewBatchDispatch::Created { batch, .. } = db

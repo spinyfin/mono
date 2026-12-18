@@ -175,3 +175,37 @@ fn claimed_member_keeps_its_driver() {
         "claude"
     );
 }
+
+#[test]
+fn supervisor_uses_the_same_current_pair_resolution() {
+    let db = database();
+    current_pair(&db);
+    enable(&db);
+    let batch = batch(&db);
+    let conn = db.connect().unwrap();
+    conn.execute("UPDATE work_executions SET status='completed' WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id=?1)", [&batch.id]).unwrap();
+    conn.execute(
+        "UPDATE pr_review_batch_members SET status='reported' WHERE batch_id=?1",
+        [&batch.id],
+    )
+    .unwrap();
+    drop(conn);
+    hold(&db, "claude", Some(60));
+    hold(&db, "agy", Some(60));
+    assert_eq!(
+        db.try_advance_review_batch_quorum(&batch.id).unwrap(),
+        crate::ReviewBatchQuorumOutcome::SupervisorDispatched
+    );
+    let supervisor = db
+        .review_batch_members(&batch.id)
+        .unwrap()
+        .into_iter()
+        .find(|member| member.role == ReviewBatchMemberRole::Supervisor)
+        .unwrap();
+    assert_eq!(supervisor.requested_driver, "codex");
+    assert_eq!(
+        db.claim_execution_for_dispatch(supervisor.execution_id.as_deref().unwrap())
+            .unwrap(),
+        crate::DispatchClaimOutcome::Won
+    );
+}

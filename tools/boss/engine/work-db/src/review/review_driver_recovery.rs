@@ -240,8 +240,7 @@ fn replacement(
 pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
     let current_pair = current_pair_enabled(conn)?
         && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
-            .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge)
-        && member.role.leaf_driver_slug().is_some();
+            .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge);
     // A completed move is permanent, including when the switch is disabled.
     let reassigned = has_event(conn, member, "reassigned")?;
     if !current_pair && !reassigned && !enabled(conn)? {
