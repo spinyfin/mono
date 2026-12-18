@@ -1307,6 +1307,7 @@ fn record_bg_retry_classification(
     }
     if owners.is_empty()
         && let Ok(detail) = work_db.gatekeeper_event_detail(&binding.event_id)
+        && !detail.event.work_item_id.is_empty()
     {
         owners.push((detail.event.work_item_id, detail.event.product_id));
     }
@@ -1733,20 +1734,38 @@ pub(super) async fn handle_bg_retry_ci_job(
 
     if let Ok(event_detail) = ctx.work_db.gatekeeper_event_detail(&binding.event_id) {
         let event = event_detail.event;
-        let mut touched = vec![event.work_item_id];
+        let mut touched: Vec<_> = (!event.work_item_id.is_empty())
+            .then_some(event.work_item_id)
+            .into_iter()
+            .collect();
         touched.extend(touched_owners);
         touched.sort();
         touched.dedup();
-        publish_work_invalidation(
-            &ctx.server_state,
-            &ctx.session_id,
-            &ctx.request_id,
-            vec![work_product_topic(&event.product_id)],
-            "gatekeeper_action",
-            Some(event.product_id),
-            touched,
-        )
-        .await;
+        let mut products: Vec<_> = (!event.product_id.is_empty())
+            .then_some(event.product_id.clone())
+            .into_iter()
+            .collect();
+        if products.is_empty() {
+            for id in &touched {
+                if let Ok(item) = ctx.work_db.get_work_item(id) {
+                    products.push(item.product_id().to_owned());
+                }
+            }
+            products.sort();
+            products.dedup();
+        }
+        if !products.is_empty() {
+            publish_work_invalidation(
+                &ctx.server_state,
+                &ctx.session_id,
+                &ctx.request_id,
+                products.iter().map(|id| work_product_topic(id)).collect(),
+                "gatekeeper_action",
+                (!event.product_id.is_empty()).then_some(event.product_id),
+                touched,
+            )
+            .await;
+        }
     }
 
     let receipt = if receipts.len() == 1 {

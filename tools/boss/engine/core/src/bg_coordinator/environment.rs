@@ -30,6 +30,16 @@ that guard with cosmetic brief edits, push-back, or another start action.
 The owner can re-run as is, edit the brief and re-run, or park. Forward retains
 the worker's explanation verbatim; put your reasoning in the structured outcome.
 
+A fleet_episode event is engine-observed infrastructure, CI or merge-detection state,
+with typed evidence and no worker payload or work-item subject. Read bossctl conditions
+--json, apply only a remedy already permitted by the CI allowlist, or wait. Never
+raise an owner card or message the interactive coordinator for a fleet episode.
+Resolve with boss gatekeeper resolve <episode-id> --outcome fleet-episode
+--verdict acted|waited --summary-file scratch/outcome.json. Acted requires a
+successful audited CI remedy. For a wait, record the verified condition and why
+waiting is appropriate. This records your filter decision; the engine closes the
+episode only when the condition clears. No new mutation permissions are granted.
+
 Every outcome submission must carry a structured JSON object in --summary-file
 (prefer a file under scratch/) or --summary. Required fields:
 - situation: what happened from the requester's side, in plain language.

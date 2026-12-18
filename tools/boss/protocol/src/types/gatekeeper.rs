@@ -213,6 +213,9 @@ pub struct GatekeeperSplitPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GatekeeperResolution {
+    FleetEpisode {
+        decision: FleetReviewDecision,
+    },
     DeferredScope {
         verdict: DeferredScopeVerdict,
         #[serde(default)]
@@ -603,6 +606,7 @@ pub const DEFAULT_MAX_GATEKEEPER_EVALUATION_ATTEMPTS: u32 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GatekeeperTriggerKind {
+    FleetEpisode,
     OperatorQuestion,
     UnparkableQuestion,
     DeclaredBlocked,
@@ -619,6 +623,7 @@ pub enum GatekeeperTriggerKind {
 
 impl GatekeeperTriggerKind {
     pub const ALL: &'static [Self] = &[
+        Self::FleetEpisode,
         Self::OperatorQuestion,
         Self::UnparkableQuestion,
         Self::DeclaredBlocked,
@@ -635,6 +640,7 @@ impl GatekeeperTriggerKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::FleetEpisode => "fleet_episode",
             Self::OperatorQuestion => "operator_question",
             Self::UnparkableQuestion => "unparkable_question",
             Self::DeclaredBlocked => "declared_blocked",
@@ -673,6 +679,7 @@ impl std::str::FromStr for GatekeeperTriggerKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "fleet_episode" => Ok(Self::FleetEpisode),
             "operator_question" => Ok(Self::OperatorQuestion),
             "unparkable_question" => Ok(Self::UnparkableQuestion),
             "declared_blocked" => Ok(Self::DeclaredBlocked),
@@ -688,6 +695,33 @@ impl std::str::FromStr for GatekeeperTriggerKind {
             other => Err(format!("unknown gatekeeper trigger_kind `{other}`")),
         }
     }
+}
+
+/// The reviewer's filter outcome, independent of whether the condition cleared.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetReviewDecision {
+    Acted,
+    Waited,
+}
+
+/// A persistent episode has no work item or product as its subject.
+#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct FleetEpisode {
+    pub id: String,
+    pub condition: crate::EngineCondition,
+    pub opened_at: i64,
+    pub closed_at: Option<i64>,
+    pub review_state: String,
+    pub coordinator_spawn_token: Option<String>,
+    pub review_started_at: Option<i64>,
+    #[serde(default)]
+    #[builder(default)]
+    pub evaluation_attempts: u32,
+    pub reviewed_at: Option<i64>,
+    pub review_decision: Option<FleetReviewDecision>,
+    pub decision_summary: Option<String>,
 }
 
 /// Lifecycle state of a `gatekeeper_events` row.

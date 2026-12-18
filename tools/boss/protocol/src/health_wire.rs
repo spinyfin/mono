@@ -119,6 +119,8 @@ pub enum ConditionKind {
     DriverRateLimited,
     CiInfrastructureFailure,
     CiStalled,
+    InfrastructureUnreachable,
+    MergeDetectionStalled,
     HostDiskHeadroom,
     KiroConcurrencyLimited,
     /// Sustained HTTP 429 retry storm on a driver's provider (Bedrock).
@@ -139,6 +141,8 @@ impl ConditionKind {
             Self::DriverRateLimited => "driver_rate_limited",
             Self::CiInfrastructureFailure => "ci_infrastructure_failure",
             Self::CiStalled => "ci_stalled",
+            Self::InfrastructureUnreachable => "infrastructure_unreachable",
+            Self::MergeDetectionStalled => "merge_detection_stalled",
             Self::HostDiskHeadroom => "host_disk_headroom",
             Self::KiroConcurrencyLimited => "kiro_concurrency_limited",
             Self::DriverThrottlingStorm => "driver_throttling_storm",
@@ -200,6 +204,28 @@ pub struct EngineCondition {
     pub evidence: String,
     /// Recommended handling for coordinators while this condition is active.
     pub recommended_handling: String,
+    /// Engine observations for the closed list of fleet-review conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_evidence: Option<FleetConditionEvidence>,
+}
+
+/// Structured observations; never populated from a worker's proposed explanation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FleetConditionEvidence {
+    InfrastructureUnreachable {
+        host_id: String,
+        endpoint: String,
+        waiting_items: usize,
+    },
+    CiStalled {
+        waiting_pr_urls: Vec<String>,
+        auto_retried_prs: usize,
+    },
+    MergeDetectionStalled {
+        consecutive_abandoned: u32,
+        unfinished_items: usize,
+    },
 }
 
 /// Which stage of worker execution a [`SpawnFailureStreak`] observed failing.

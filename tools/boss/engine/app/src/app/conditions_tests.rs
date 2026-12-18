@@ -3,6 +3,124 @@ use boss_engine_runtime::pre_start_streak::StreakKey;
 use boss_protocol::{CreateChoreInput, DriverQuotaEntry, DriverQuotaReading, DriverQuotaWindow, ExecutionKind};
 use boss_work_db::CiFailureClassificationInsertInput;
 
+#[tokio::test]
+async fn fleet_infrastructure_registry_requires_an_endpoint_outage_with_waiting_work() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product_with_repo(
+        &state.work_db,
+        "fleet",
+        Some("https://github.com/example/repo"),
+    );
+    let chore = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Waiting build")
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    let observation = boss_work_db::NetworkObservation::builder()
+        .work_item_id(&chore.id)
+        .execution_id("fixture_execution")
+        .host_id("local")
+        .endpoint("https://executor.example")
+        .failure_class("remote_execution")
+        .failure_excerpt("Worker text must not enter fleet evidence")
+        .evidence("Endpoint TCP connection failed; reference endpoint reachable")
+        .now(100)
+        .build();
+    state
+        .work_db
+        .hold_for_network(&observation, boss_work_db::NetworkVerdict::HostNetworkDegraded)
+        .unwrap();
+    assert!(
+        build_registry_conditions(&state)
+            .unwrap()
+            .iter()
+            .all(|c| c.kind != ConditionKind::InfrastructureUnreachable)
+    );
+    state
+        .work_db
+        .hold_for_network(&observation, boss_work_db::NetworkVerdict::EndpointOutage)
+        .unwrap();
+    let conditions = build_registry_conditions(&state).unwrap();
+    let outage = conditions
+        .iter()
+        .find(|c| c.kind == ConditionKind::InfrastructureUnreachable)
+        .unwrap();
+    assert_eq!(outage.since_epoch_s, 100);
+    assert!(
+        matches!(&outage.fleet_evidence, Some(boss_protocol::FleetConditionEvidence::InfrastructureUnreachable { waiting_items: 1, endpoint, .. }) if endpoint == "https://executor.example")
+    );
+    assert!(!serde_json::to_string(outage).unwrap().contains("Worker text"));
+    state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE progression_network_items SET active = 0 WHERE work_item_id = ?1",
+            [&chore.id],
+        )
+        .unwrap();
+    assert!(
+        build_registry_conditions(&state)
+            .unwrap()
+            .iter()
+            .all(|c| c.kind != ConditionKind::InfrastructureUnreachable)
+    );
+}
+
+#[tokio::test]
+async fn fleet_merge_stall_registry_preserves_typed_evidence_and_clears() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    state
+        .merge_detection_stall
+        .send_replace(Some(boss_engine_merge_poller::DetectionStall {
+            consecutive_abandoned: 3,
+            first_abandoned_epoch_s: 100,
+            latest_abandoned_epoch_s: 1000,
+            budget: std::time::Duration::from_secs(180),
+            timings: boss_engine_merge_poller::PassTimings {
+                interrupted: false,
+                total: std::time::Duration::from_secs(180),
+                phases: Vec::new(),
+                in_flight: None,
+                probe_work: Default::default(),
+                ci_stall: Default::default(),
+            },
+        }));
+    let conditions = build_registry_conditions(&state).unwrap();
+    let stall = conditions
+        .iter()
+        .find(|c| c.kind == ConditionKind::MergeDetectionStalled)
+        .unwrap();
+    assert_eq!(stall.since_epoch_s, 100);
+    assert!(matches!(
+        stall.fleet_evidence,
+        Some(boss_protocol::FleetConditionEvidence::MergeDetectionStalled {
+            consecutive_abandoned: 3,
+            ..
+        })
+    ));
+    state.feature_flags.set(CURRENT_CONDITIONS_FEED_FLAG, false).unwrap();
+    assert!(build_current_conditions(&state).is_empty());
+    assert!(
+        build_registry_conditions(&state)
+            .unwrap()
+            .iter()
+            .any(|c| c.kind == ConditionKind::MergeDetectionStalled)
+    );
+    state.merge_detection_stall.send_replace(None);
+    assert!(
+        build_registry_conditions(&state)
+            .unwrap()
+            .iter()
+            .all(|c| c.kind != ConditionKind::MergeDetectionStalled)
+    );
+}
+
 fn sample_window(id: &str, label: &str, used_percent: f64, resets_at_epoch_s: i64) -> DriverQuotaLimit {
     DriverQuotaLimit::builder()
         .id(id)

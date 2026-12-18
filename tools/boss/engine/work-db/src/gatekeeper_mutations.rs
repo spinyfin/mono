@@ -434,6 +434,9 @@ impl WorkDb {
         let conn = self.connect()?;
         let event = crate::gatekeeper_guard::load_event(&conn, &binding.event_id)?;
         crate::gatekeeper_guard::check_active_turn(&event, binding)?;
+        if crate::fleet_episodes::is_fleet_event(&binding.event_id) {
+            crate::fleet_episodes::check_active(&conn, binding)?;
+        }
         check_bg_ci_retry_pr_scope(&conn, &event, pr_url)?;
         check_bg_ci_retry_rate_limit(
             &conn,
@@ -492,10 +495,10 @@ impl WorkDb {
         let conn = self.connect()?;
         let action_id: String = conn
             .query_row(
-                "SELECT id FROM gatekeeper_actions
+                &format!("SELECT id FROM {}
                   WHERE gatekeeper_event_id = ?1 AND action_kind = 'retry_ci_job' AND json_extract(detail_json, '$.reservation') = ?2
-                  ORDER BY CAST(created_at AS INTEGER) DESC, rowid DESC
-                  LIMIT 1",
+                  ORDER BY CAST(created_at AS INTEGER) DESC, id DESC
+                  LIMIT 1", crate::fleet_episodes::ACTIONS),
                 params![binding.event_id, reservation],
                 |row| row.get(0),
             )
@@ -504,14 +507,32 @@ impl WorkDb {
     }
     /// Complete a reserved provider call even if its gatekeeper turn was superseded.
     pub fn complete_gatekeeper_ci_retry(&self, action_id: &str, outcome: serde_json::Value) -> Result<()> {
-        let conn = self.connect()?;
-        let changed = conn.execute(
-            "UPDATE gatekeeper_actions SET detail_json = json_patch(detail_json, ?2)
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let table = if action_id.starts_with("fla_") {
+            "fleet_episode_actions"
+        } else {
+            "gatekeeper_actions"
+        };
+        let changed = tx.execute(
+            &format!(
+                "UPDATE {table} SET detail_json = json_patch(detail_json, ?2)
              WHERE id = ?1 AND action_kind = 'retry_ci_job'
-             AND json_extract(detail_json, '$.status') = 'pending'",
+             AND json_extract(detail_json, '$.status') = 'pending'"
+            ),
             params![action_id, outcome.to_string()],
         )?;
         anyhow::ensure!(changed == 1, "pending CI retry reservation missing");
+        if action_id.starts_with("fla_")
+            && outcome.get("status").and_then(serde_json::Value::as_str) == Some("succeeded")
+        {
+            tx.execute(
+                "UPDATE fleet_episodes SET review_decision = 'acted'
+                 WHERE id = (SELECT gatekeeper_event_id FROM fleet_episode_actions WHERE id = ?1)",
+                [action_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -527,6 +548,21 @@ pub const BG_CI_RETRY_RATE_LIMIT_WINDOW_SECS: i64 = 3600;
 pub const MAX_BG_CI_RETRIES_PER_HEAD_JOB: i64 = 1;
 
 fn check_bg_ci_retry_pr_scope(conn: &Connection, event: &boss_protocol::GatekeeperEvent, pr_url: &str) -> Result<()> {
+    if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::FleetEpisode {
+        let episode = crate::fleet_episodes::load(conn, &event.id)?.context("fleet episode missing")?;
+        if let Some(boss_protocol::FleetConditionEvidence::CiStalled { waiting_pr_urls, .. }) =
+            &episode.condition.fleet_evidence
+            && waiting_pr_urls
+                .iter()
+                .any(|url| boss_github::pr_url::same_pr(url, pr_url))
+        {
+            return Ok(());
+        }
+        return Err(refuse(
+            Refusal::Scope,
+            "The PR is not in this fleet episode's engine evidence.",
+        ));
+    }
     if event.trigger_kind.is_ci_judgement() {
         return Err(refuse(
             Refusal::Scope,
@@ -587,8 +623,9 @@ fn check_bg_ci_retry_rate_limit(
     if per_head_enabled && let Some(head) = head_sha.map(str::trim).filter(|s| !s.is_empty()) {
         let normalized_head = head.to_ascii_lowercase();
         let head_retries: i64 = conn.query_row(
-            "SELECT COUNT(*)
-               FROM gatekeeper_actions
+            &format!(
+                "SELECT COUNT(*)
+               FROM {}
               WHERE action_kind = 'retry_ci_job'
                 AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?1
                 AND LOWER(COALESCE(json_extract(detail_json, '$.head_sha'), '')) = ?2
@@ -596,6 +633,8 @@ fn check_bg_ci_retry_rate_limit(
                      OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
                      OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
                          AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+                crate::fleet_episodes::ACTIONS
+            ),
             params![canonical_pr, normalized_head, normalized_job, build_scope],
             |row| row.get(0),
         )?;
@@ -612,8 +651,9 @@ fn check_bg_ci_retry_rate_limit(
         // Still honour recent reservations recorded without a head SHA.
         let headless_last_retry_at: Option<i64> = conn
             .query_row(
-                "SELECT MAX(CAST(created_at AS INTEGER))
-                   FROM gatekeeper_actions
+                &format!(
+                    "SELECT MAX(CAST(created_at AS INTEGER))
+                   FROM {}
                   WHERE action_kind = 'retry_ci_job'
                     AND CAST(created_at AS INTEGER) > ?1
                     AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?2
@@ -622,6 +662,8 @@ fn check_bg_ci_retry_rate_limit(
                          OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
                          OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
                              AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+                    crate::fleet_episodes::ACTIONS
+                ),
                 params![cutoff, canonical_pr, normalized_job, build_scope],
                 |row| row.get(0),
             )
@@ -642,8 +684,9 @@ fn check_bg_ci_retry_rate_limit(
     }
     let last_retry_at: Option<i64> = conn
         .query_row(
-            "SELECT MAX(CAST(created_at AS INTEGER))
-               FROM gatekeeper_actions
+            &format!(
+                "SELECT MAX(CAST(created_at AS INTEGER))
+               FROM {}
               WHERE action_kind = 'retry_ci_job'
                 AND CAST(created_at AS INTEGER) > ?1
                 AND LOWER(COALESCE(json_extract(detail_json, '$.pr_url'), '')) = ?2
@@ -651,6 +694,8 @@ fn check_bg_ci_retry_rate_limit(
                      OR LOWER(COALESCE(json_extract(detail_json, '$.retry_build_key'), '')) = ?3
                      OR (?4 != '' AND LOWER(COALESCE(json_extract(detail_json, '$.build_scope'), '')) = ?4
                          AND COALESCE(json_extract(detail_json, '$.status'), 'pending') != 'succeeded'))",
+                crate::fleet_episodes::ACTIONS
+            ),
             params![cutoff, canonical_pr, normalized_job, build_scope],
             |row| row.get(0),
         )

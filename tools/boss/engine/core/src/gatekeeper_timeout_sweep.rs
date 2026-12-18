@@ -205,6 +205,9 @@ impl GatekeeperTimeoutSweep {
     /// alone.
     pub fn is_feature_enabled(&self, trigger_kind: boss_protocol::GatekeeperTriggerKind) -> bool {
         match trigger_kind {
+            GatekeeperTriggerKind::FleetEpisode => self
+                .feature_flags
+                .is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG),
             GatekeeperTriggerKind::CandidateReview => {
                 self.feature_flags.is_enabled("background_coordinator")
                     && self.feature_flags.is_enabled("candidate_tasks")
@@ -583,6 +586,18 @@ impl GatekeeperTimeoutSweep {
     fn is_followup_triage_active(&self) -> bool {
         self.feature_flags
             .is_enabled(boss_feature_flags::BG_COORDINATOR_FOLLOWUP_TRIAGE_FLAG)
+    }
+
+    pub(crate) fn fleet_evaluation_overdue(&self, event: &GatekeeperEvent) -> bool {
+        !self.overdue_promotion_paused()
+            && event
+                .started_at
+                .as_deref()
+                .and_then(|time| time.parse::<i64>().ok())
+                .is_some_and(|started| {
+                    boss_engine_utils::epoch_time::now_epoch_secs().saturating_sub(started)
+                        >= self.evaluation_deadline_secs
+                })
     }
 
     fn overdue_promotion_paused(&self) -> bool {

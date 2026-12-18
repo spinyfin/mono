@@ -69,6 +69,7 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
     let handle = tokio::spawn(async move {
         let any_bg_coordinator_flag_enabled = |flags: &FeatureFlagsStore| {
             flags.is_enabled("background_coordinator")
+                || flags.is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG)
                 || flags.is_enabled(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG)
         };
         let available = Arc::new(AtomicBool::new(any_bg_coordinator_flag_enabled(
@@ -121,8 +122,23 @@ pub fn spawn_bg_coordinator_supervisor(supervisor: Supervisor) -> (watch::Sender
             let (ci_judgement, ci_judgement_generation) = supervisor
                 .feature_flags
                 .value_and_generation(boss_feature_flags::CI_BG_COORDINATOR_JUDGEMENT_FLAG);
-            let enabled = background || ci_judgement;
-            let generation = (background_generation, ci_judgement_generation);
+            let (fleet_review, fleet_generation) = supervisor
+                .feature_flags
+                .value_and_generation(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG);
+            let enabled = background || ci_judgement || fleet_review;
+            let generation = (background_generation, ci_judgement_generation, fleet_generation);
+            if flag_generation != Some(generation)
+                && let Err(error) = supervisor.host.db.set_fleet_episode_review(fleet_review)
+            {
+                tracing::error!(?error, "failed to synchronize fleet review authority");
+            }
+            if !supervisor
+                .feature_flags
+                .is_enabled(boss_feature_flags::CI_STALL_DETECTION_FLAG)
+                && let Err(error) = supervisor.host.db.close_ci_fleet_episodes()
+            {
+                tracing::error!(?error, "failed to close disabled CI episodes");
+            }
             if enabled && (!was_enabled || flag_generation != Some(generation)) {
                 // A disable/enable toggle retries immediately, so corrected
                 // configuration takes effect after a permanent error.

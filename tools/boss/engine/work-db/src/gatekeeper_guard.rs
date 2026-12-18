@@ -38,6 +38,13 @@ pub(crate) fn refuse(reason: GatekeeperRefusal, message: impl Into<String>) -> a
 }
 
 pub(crate) fn load_event(conn: &Connection, id: &str) -> Result<GatekeeperEvent> {
+    if crate::fleet_episodes::is_fleet_event(id) {
+        return crate::fleet_episodes::load(conn, id)?
+            .as_ref()
+            .map(crate::fleet_episodes::event)
+            .transpose()?
+            .ok_or_else(|| refuse(GatekeeperRefusal::EventRequired, "Fleet episode not found."));
+    }
     conn.query_row(
         &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
         [id],
@@ -157,6 +164,22 @@ impl WorkDb {
     ) -> Result<T> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::fleet_episodes::is_fleet_event(&binding.event_id) {
+            let episode = crate::fleet_episodes::check_active(&tx, binding)?;
+            let event = crate::fleet_episodes::event(&episode)?;
+            let mut pending = PendingEvents::new();
+            let (result, kind, target, detail) = apply(&tx, &mut pending, &event)?;
+            if kind != GatekeeperActionKind::RetryCiJob {
+                return Err(refuse(
+                    GatekeeperRefusal::Scope,
+                    "Fleet reviews permit only existing CI remedies and fleet resolution.",
+                ));
+            }
+            tx.execute("INSERT INTO fleet_episode_actions (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![next_id("fla"), event.id, kind.as_str(), target, detail.to_string(), now_string()])?;
+            tx.commit()?;
+            return Ok(result);
+        }
         let event = load_event(&tx, &binding.event_id)?;
         if event.disposition == Some(GatekeeperDisposition::QuestionWithdrawn) {
             return Err(refuse(

@@ -516,6 +516,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn fleet_episode(&self) -> String {
+        let condition = boss_protocol::EngineCondition::builder()
+            .kind(boss_protocol::ConditionKind::MergeDetectionStalled)
+            .scope(boss_protocol::ConditionScope::Queue("merge_detection".into()))
+            .since_epoch_s(100)
+            .last_seen_epoch_s(1000)
+            .evidence("Detection passes abandoned")
+            .recommended_handling("Inspect pass timings")
+            .fleet_evidence(boss_protocol::FleetConditionEvidence::MergeDetectionStalled {
+                consecutive_abandoned: 3,
+                unfinished_items: 2,
+            })
+            .build();
+        self.db.reconcile_fleet_episodes(&[condition], true, 1000).unwrap();
+        self.db.list_fleet_episodes(true).unwrap()[0].id.clone()
+    }
+
     fn new() -> Self {
         let (dir, db) = crate::test_support::open_db_arc();
         let paths = environment::Paths::under(dir.path());
@@ -602,6 +619,154 @@ impl Fixture {
         .await
         .unwrap()
     }
+}
+
+#[tokio::test]
+async fn fleet_dispatch_uses_engine_evidence_and_records_wait_without_a_work_item() {
+    let f = Fixture::new();
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+        .unwrap();
+    let id = f.fleet_episode();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    f.dispatcher().drain(&session).await.unwrap();
+    let (_, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(id.as_str()));
+    assert!(prompt.contains("merge_detection_stalled"));
+    assert!(prompt.contains("consecutive_abandoned"));
+    assert!(prompt.contains("--verdict acted|waited"));
+    assert!(!prompt.contains("<untrusted-worker-evidence nonce="));
+    assert!(f.db.get_gatekeeper_event(&id).unwrap().unwrap().work_item_id.is_empty());
+    f.db.resolve_gatekeeper_event(
+        &boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: id.clone(),
+            spawn_token: session.record.spawn_token.clone(),
+        },
+        "Wait for the current detection pass",
+        boss_protocol::GatekeeperResolution::FleetEpisode {
+            decision: boss_protocol::FleetReviewDecision::Waited,
+        },
+    )
+    .unwrap();
+    let episode = f.db.get_fleet_episode(&id).unwrap().unwrap();
+    assert_eq!(
+        episode.review_decision,
+        Some(boss_protocol::FleetReviewDecision::Waited)
+    );
+    assert!(episode.closed_at.is_none());
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_dispatch_suppresses_queued_events_after_disable() {
+    let f = Fixture::new();
+    let id = f.fleet_episode();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    // The DB queue predates the live flag change: dispatch must check the live flag too.
+    assert!(!f.flags.is_enabled(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG));
+    f.dispatcher().drain(&session).await.unwrap();
+    assert!(f.prompts().is_empty());
+    assert_eq!(f.db.get_fleet_episode(&id).unwrap().unwrap().review_state, "suppressed");
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_dispatch_drops_cleared_episodes() {
+    let f = Fixture::new();
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+        .unwrap();
+    let id = f.fleet_episode();
+    f.db.reconcile_fleet_episodes(&[], true, 1100).unwrap();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    f.dispatcher().drain(&session).await.unwrap();
+    assert!(f.prompts().is_empty());
+    assert_eq!(f.db.get_fleet_episode(&id).unwrap().unwrap().closed_at, Some(1100));
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_completed_turn_without_verdict_is_not_replayed_or_counted_as_waited() {
+    let f = Fixture::new();
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+        .unwrap();
+    let id = f.fleet_episode();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    dispatcher.drain(&session).await.unwrap();
+    let (request, _) = f.wait_prompt().await;
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    wait_idle(&session).await;
+    dispatcher.drain(&session).await.unwrap();
+    dispatcher.drain(&session).await.unwrap();
+    let episode = f.db.get_fleet_episode(&id).unwrap().unwrap();
+    assert_eq!(episode.review_state, "reviewed");
+    assert!(episode.review_decision.is_none());
+    assert_eq!(f.prompts().len(), 1);
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_overdue_turn_revokes_authority_and_cancels_the_prompt() {
+    let f = Fixture::new();
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+        .unwrap();
+    let id = f.fleet_episode();
+    let host = f.host();
+    let session = host.launch().await.unwrap();
+    let dispatcher = f.dispatcher();
+    dispatcher.drain(&session).await.unwrap();
+    let (request, _) = f.wait_prompt().await;
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE fleet_episodes SET review_started_at = 0 WHERE id = ?1", [&id])
+        .unwrap();
+    assert!(
+        dispatcher.drain(&session).await.unwrap(),
+        "overdue turn requests cancellation"
+    );
+    assert!(f.observer.binding.lock().unwrap().is_none());
+    let episode = f.db.get_fleet_episode(&id).unwrap().unwrap();
+    assert_eq!(episode.review_state, "reviewed");
+    assert!(episode.review_decision.is_none());
+    assert!(episode.decision_summary.unwrap().contains("timed out"));
+    f.tmux.host.lock().unwrap().as_ref().unwrap().finish_prompt(request);
+    wait_idle(&session).await;
+    host.retire(Some(session)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_flag_alone_launches_the_background_reviewer() {
+    let f = Fixture::new();
+    f.flags.set("background_coordinator", false).unwrap();
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+        .unwrap();
+    let id = f.fleet_episode();
+    let (stop, task) = spawn_bg_coordinator_supervisor(
+        Supervisor::builder()
+            .host(f.host())
+            .feature_flags(f.flags.clone())
+            .publisher(Arc::new(crate::test_support::RecordingPublisher::default()))
+            .design_docs(f.design_docs.clone())
+            .poll_interval(Duration::from_millis(50))
+            .build(),
+    );
+    let (_, prompt) = f.wait_prompt().await;
+    assert_eq!(dispatcher::prompt_event_id(&prompt), Some(id.as_str()));
+    f.flags
+        .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, false)
+        .unwrap();
+    eventually(|| f.db.get_fleet_episode(&id).unwrap().unwrap().review_state == "suppressed").await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    f.host().retire(None).await.unwrap();
 }
 
 async fn eventually(predicate: impl Fn() -> bool) {

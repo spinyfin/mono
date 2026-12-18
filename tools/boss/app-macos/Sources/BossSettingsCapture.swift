@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Uses the exact controller opened by Boss > Settings, without ordering it onscreen.
 @MainActor
@@ -56,6 +57,10 @@ enum BossSettingsCapture {
             fputs("settings capture requires an isolated socket\n", stderr)
             exit(1)
         }
+        if let fixture = CommandLine.arguments.first(where: { $0.hasPrefix("--capture-conditions-json=") }) {
+            captureConditions(fixture: String(fixture.dropFirst("--capture-conditions-json=".count)), to: path, after: delay)
+            return
+        }
         let model = ChatViewModel(paths: BossEnginePaths.production())
         seedBedrockCaptureState()
         model.startIfNeeded()
@@ -97,6 +102,41 @@ enum BossSettingsCapture {
                     exit(1)
                 }
             }
+        }
+    }
+
+    /// Render the production conditions section with an engine-shaped JSON array.
+    /// A plan can cover before/after registry snapshots without a live engine.
+    private static func captureConditions(fixture: String, to path: String, after delay: TimeInterval) {
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: fixture))
+            guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                throw BossWindowCapture.CaptureError.invalidArguments(["conditions fixture must be a JSON array"])
+            }
+            let conditions = rows.compactMap(EngineCondition.decode)
+            guard conditions.count == rows.count else {
+                throw BossWindowCapture.CaptureError.invalidArguments(["invalid condition in fixture"])
+            }
+            let size = BossCaptureArgs.shared.captureSize ?? CGSize(width: 1100, height: 550)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.title = "Boss [agent capture]"
+            window.contentView = NSHostingView(rootView: Form {
+                CurrentConditionsSection(conditions: conditions, enabled: true)
+            }.formStyle(.grouped).frame(width: size.width, height: size.height))
+            window.contentView?.layoutSubtreeIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, 0.6)) {
+                do {
+                    try BossWindowCapture.captureWindow(window, to: path)
+                    NSApp.terminate(nil)
+                } catch {
+                    fputs("conditions capture failed: \(error)\n", stderr)
+                    exit(1)
+                }
+            }
+        } catch {
+            fputs("conditions fixture failed: \(error)\n", stderr)
+            exit(1)
         }
     }
 

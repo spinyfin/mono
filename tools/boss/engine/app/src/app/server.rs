@@ -1640,6 +1640,27 @@ async fn serve_scoped(
     // Bedrock HTTP 429 telemetry: live retry text on workers and the
     // throttling-storm condition (kill switch: `bedrock_throttle_telemetry`).
     let _bedrock_throttle_handle = server_state.spawn_bedrock_throttle_sweep();
+    // Reconcile persisted episodes before a surviving reviewer can claim them.
+    if let Err(error) = super::conditions::record_fleet_episodes(&server_state) {
+        server_state.work_db.set_fleet_episode_review(false)?;
+        tracing::warn!(?error, "fleet episode startup snapshot unavailable; reviews suppressed");
+    }
+    let fleet_state = Arc::downgrade(&server_state);
+    let _fleet_episode_handle = boss_event_bus::spawn_supervised("fleet_condition_episodes", move || {
+        let fleet_state = fleet_state.clone();
+        async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                interval.tick().await;
+                let Some(state) = fleet_state.upgrade() else {
+                    break;
+                };
+                if let Err(error) = super::conditions::record_fleet_episodes(&state) {
+                    tracing::warn!(?error, "fleet episode sweep failed");
+                }
+            }
+        }
+    });
 
     // Periodic dead-PID reconciler: detects worker slots whose backing
     // OS process has died (kill-9, crash, OOM) and reaps them so the

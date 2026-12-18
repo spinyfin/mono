@@ -1627,6 +1627,7 @@ fn promote_gatekeeper_event_passthrough_in_tx(
                 pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
             }
         }
+        GatekeeperTriggerKind::FleetEpisode => anyhow::bail!("Fleet episodes cannot create owner cards"),
         GatekeeperTriggerKind::DeferredScope => {
             // No fail-open release: the durable review hold survives unavailable sessions and timeouts.
         }
@@ -1781,6 +1782,13 @@ pub(crate) fn record_gatekeeper_action_in_tx(
 impl WorkDb {
     /// Fetch a single `gatekeeper_events` row by id.
     pub fn get_gatekeeper_event(&self, event_id: &str) -> Result<Option<GatekeeperEvent>> {
+        if crate::fleet_episodes::is_fleet_event(event_id) {
+            return self
+                .get_fleet_episode(event_id)?
+                .as_ref()
+                .map(crate::fleet_episodes::event)
+                .transpose();
+        }
         let conn = self.connect()?;
         conn.query_row(
             &format!("{GATEKEEPER_EVENT_SELECT} WHERE id = ?1"),
@@ -1845,6 +1853,14 @@ impl WorkDb {
     /// List all `gatekeeper_actions` rows for `gatekeeper_event_id`, oldest
     /// first.
     pub fn list_gatekeeper_actions_for_event(&self, gatekeeper_event_id: &str) -> Result<Vec<GatekeeperAction>> {
+        if crate::fleet_episodes::is_fleet_event(gatekeeper_event_id) {
+            let conn = self.connect()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
+                FROM fleet_episode_actions WHERE gatekeeper_event_id = ?1 ORDER BY created_at, rowid",
+            )?;
+            return collect_rows(stmt.query_map([gatekeeper_event_id], map_gatekeeper_action)?);
+        }
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at
@@ -1862,6 +1878,9 @@ impl WorkDb {
         event_id: &str,
         coordinator_spawn_token: Option<&str>,
     ) -> Result<Option<GatekeeperEvent>> {
+        if crate::fleet_episodes::is_fleet_event(event_id) {
+            return self.claim_fleet_review(event_id, coordinator_spawn_token.unwrap_or(""));
+        }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(event) = tx
