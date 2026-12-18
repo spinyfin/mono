@@ -69,6 +69,8 @@ pub enum ProviderLimitRequeue {
     OrphanedForRoleRecovery,
     /// The row was already settled; the transaction did not persist.
     AlreadySettled,
+    /// The bounded Bedrock retry budget was exhausted and attention was raised.
+    RetryBudgetExhausted,
 }
 
 struct ProviderLimitResume<'a> {
@@ -83,13 +85,14 @@ impl ProviderLimitRequeue {
     pub fn successor(self) -> Option<WorkExecution> {
         match self {
             Self::Requeued(execution) => Some(*execution),
-            Self::OrphanedForRoleRecovery | Self::AlreadySettled => None,
+            Self::OrphanedForRoleRecovery | Self::AlreadySettled | Self::RetryBudgetExhausted => None,
         }
     }
 }
 
 #[path = "executions_runs/pane_parked.rs"]
 mod pane_parked;
+mod provider_retry;
 
 /// Column list `map_execution` reads, qualified with the `we` alias.
 pub(crate) const EXECUTION_COLUMNS: &str = "we.id, we.work_item_id, we.kind, we.status, we.repo_remote_url, we.cube_repo_id, we.cube_lease_id, we.cube_workspace_id, we.workspace_path, we.priority, we.preferred_workspace_id, we.created_at, we.started_at, we.finished_at, we.pre_start_failure_count, we.dispatch_not_before, we.pr_url, we.pr_head_before, we.prefer_is_soft, we.worker_branch_prefix, we.transient_failure_count, we.allow_dirty, we.branch_naming, we.dispatch_wait_reason, we.dispatch_wait_since, we.driver_runtime_state, we.driver, we.model, we.effort_level, we.pr_head_after, we.last_error, we.superseded_by_pr, we.host_id, we.dispatch_wait_blocker_id, we.created_via, we.launch_failed, we.force_launched, we.operator_forced_admission, we.progression_disposition, we.completion_source";
@@ -629,7 +632,8 @@ impl WorkDb {
             .successor())
     }
 
-    /// Requeue a provider-limited attempt without charging either retry budget.
+    /// Requeue a provider-limited attempt. Bedrock rate limits consume the
+    /// persisted transient retry budget; other provider limits preserve it.
     pub fn requeue_provider_limit(
         &self,
         execution_id: &str,
@@ -691,6 +695,7 @@ impl WorkDb {
         let mut new_count = new_count;
         let mut dispatch_not_before_epoch = dispatch_not_before_epoch;
         let mut source = "failure_backoff";
+        let mut bedrock_retry_exhausted = false;
         if let Some(provider) = provider.as_ref() {
             let driver = provider.driver;
             let signal = provider.signal;
@@ -707,6 +712,10 @@ impl WorkDb {
                 });
             }
             new_count = dead.transient_failure_count;
+            if crate::kiro_concurrency::signals_bedrock_concurrency_cap(driver, signal) {
+                bedrock_retry_exhausted = new_count >= provider_retry::MAX_BEDROCK_RETRIES;
+                new_count = new_count.saturating_add(1);
+            }
             if signal.worker_error_class(now) == boss_engine_driver::WorkerErrorClass::QuotaExhausted {
                 crate::driver_exhaustion::record_exhaustion(&tx, driver, dead_execution_id, signal, now)?;
                 source = boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_DRIVER_QUOTA;
@@ -730,19 +739,42 @@ impl WorkDb {
                     )?;
                 }
             }
+        }
+
+        // Only a run that will actually be retried says it was requeued.
+        let requeued_reason;
+        let reason = if provider.is_some() && !bedrock_retry_exhausted {
+            requeued_reason = format!("Requeued after {reason}");
+            requeued_reason.as_str()
+        } else {
+            reason
+        };
+
+        if provider.is_some() {
             tx.execute(
                 "UPDATE work_executions SET terminal_cause='provider_limit', last_error=?2 WHERE id=?1",
                 params![dead_execution_id, reason],
             )?;
-        }
-
-        if provider.is_some() {
             tx.execute("UPDATE work_runs SET error_text=?2 WHERE id=(SELECT id FROM work_runs WHERE execution_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1)",
                 params![dead_execution_id, reason])?;
         }
 
         if dead.status.is_terminal() && dead.status != ExecutionStatus::Orphaned {
             return Ok(ProviderLimitRequeue::AlreadySettled);
+        }
+
+        if bedrock_retry_exhausted {
+            provider_retry::exhaust_in(&tx, &dead, reason)?;
+            crate::finding_confirmation::raise_engine_decision_in_tx(
+                &tx,
+                dead_execution_id,
+                "engine:finding_confirmation",
+                None,
+            )?;
+            let mut pending = PendingEvents::new();
+            stage_execution_terminal(&mut pending, &tx, dead_execution_id, &dead.work_item_id)?;
+            commit_and_publish(tx, pending, self.event_bus())?;
+            return Ok(ProviderLimitRequeue::RetryBudgetExhausted);
         }
 
         let now = now_string();
@@ -960,22 +992,7 @@ impl WorkDb {
         require_registered_attention_kind(kind)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let _ = product_id_for_work_item(&tx, work_item_id)?;
-        let id = match reraise_open_work_item_attention(&tx, work_item_id, kind)? {
-            Some(id) => id,
-            None => {
-                let id = next_id("attn");
-                let now = now_string();
-                tx.execute(
-                    "INSERT INTO work_attention_items (
-                        id, execution_id, work_item_id, kind, status, title, body_markdown, created_at,
-                        resolved_at, last_raised_at
-                     ) VALUES (?1, NULL, ?2, ?3, 'open', ?4, ?5, ?6, NULL, ?6)",
-                    params![id, work_item_id, kind, title, body_markdown, now],
-                )?;
-                id
-            }
-        };
+        let id = provider_retry::upsert_attention_in(&tx, work_item_id, kind, title, body_markdown)?;
         tx.commit()?;
         Ok(id)
     }

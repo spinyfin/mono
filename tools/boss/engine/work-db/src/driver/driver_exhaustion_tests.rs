@@ -762,7 +762,7 @@ fn late_quota_report_restores_the_budget_of_an_adopted_resume() {
     }
     assert_eq!(
         db.get_execution(&execution.id).unwrap().last_error.as_deref(),
-        Some("429 quota exhausted")
+        Some("Requeued after 429 quota exhausted")
     );
 }
 
@@ -2437,7 +2437,7 @@ fn kiro_credit_rate_requeue_keeps_kiro_allocatable_under_the_cap() {
             .unwrap()
             .last_error
             .unwrap()
-            .starts_with("HTTP 429")
+            .starts_with("Requeued after HTTP 429")
     );
     assert_eq!(resumed.transient_failure_count, exec.transient_failure_count);
 }

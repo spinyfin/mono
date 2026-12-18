@@ -42,6 +42,43 @@ pub(crate) fn query_automation(conn: &Connection, id: &str) -> Result<Option<bos
         .map_err(Into::into)
 }
 
+/// [`WorkDb::finalize_automation_triage_run`] inside the caller's transaction.
+pub(crate) fn finalize_triage_run_in(
+    tx: &Connection,
+    triage_execution_id: &str,
+    outcome: &str,
+    produced_task_id: Option<&str>,
+    detail: Option<&str>,
+) -> Result<bool> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, automation_id FROM automation_runs
+              WHERE triage_execution_id = ?1
+              ORDER BY scheduled_for DESC, started_at DESC LIMIT 1",
+            [triage_execution_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((run_id, automation_id)) = row else {
+        return Ok(false);
+    };
+    let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
+    tx.execute(
+        "UPDATE automation_runs
+            SET outcome = ?2,
+                produced_task_id = ?3,
+                detail = COALESCE(?4, detail),
+                finished_at = ?5
+          WHERE id = ?1",
+        params![run_id, outcome, produced_task_id, detail, now_epoch.to_string()],
+    )?;
+    tx.execute(
+        "UPDATE automations SET last_outcome = ?2 WHERE id = ?1",
+        params![automation_id, outcome],
+    )?;
+    Ok(true)
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Create a new automation and return the inserted row.
@@ -974,34 +1011,9 @@ impl WorkDb {
     ) -> Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id, automation_id FROM automation_runs
-                  WHERE triage_execution_id = ?1
-                  ORDER BY scheduled_for DESC, started_at DESC LIMIT 1",
-                [triage_execution_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((run_id, automation_id)) = row else {
-            return Ok(false);
-        };
-        let now_epoch = boss_engine_utils::epoch_time::now_epoch_secs();
-        tx.execute(
-            "UPDATE automation_runs
-                SET outcome = ?2,
-                    produced_task_id = ?3,
-                    detail = COALESCE(?4, detail),
-                    finished_at = ?5
-              WHERE id = ?1",
-            params![run_id, outcome, produced_task_id, detail, now_epoch.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE automations SET last_outcome = ?2 WHERE id = ?1",
-            params![automation_id, outcome],
-        )?;
+        let updated = finalize_triage_run_in(&tx, triage_execution_id, outcome, produced_task_id, detail)?;
         tx.commit()?;
-        Ok(true)
+        Ok(updated)
     }
 
     /// Stamp a human-readable reason onto the `automation_runs` row for a

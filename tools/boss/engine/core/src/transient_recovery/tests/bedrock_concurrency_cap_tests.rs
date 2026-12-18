@@ -6,7 +6,7 @@ use super::*;
 const THROTTLED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: ThrottlingException: Too many requests"}]}}"#;
 
 /// Returns whether the sweep requeued the execution as a provider limit.
-async fn requeued_as_provider_limit(cap_enabled: bool) -> bool {
+async fn requeued_as_provider_limit(cap_enabled: bool, prior_attempts: i64) -> bool {
     let (dir, db) = open_db();
     let product_id = create_product(&db);
     db.update_work_item(
@@ -21,7 +21,7 @@ async fn requeued_as_provider_limit(cap_enabled: bool) -> bool {
     let work_item_id = create_active_chore(&db, &product_id, "test chore");
     let transcript = write_transcript(&dir, "t.jsonl", &[THROTTLED]);
     let db = Arc::new(db);
-    let exec_id = create_running_execution(&db, &work_item_id, &transcript, 0);
+    let exec_id = create_running_execution(&db, &work_item_id, &transcript, prior_attempts);
 
     let live = Arc::new(LiveWorkerStateRegistry::new());
     let coordinator = make_coordinator(db.clone(), 2);
@@ -30,7 +30,31 @@ async fn requeued_as_provider_limit(cap_enabled: bool) -> bool {
     register_idle_slot(&live, slot_id, &exec_id, &work_item_id);
 
     let nudger = RecordingNudger::new();
-    run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+    let (outcome, sink, _) = run_pass(&db, &live, &coordinator, &nudger, &mut HashSet::new()).await;
+    if cap_enabled && prior_attempts == 3 {
+        assert_eq!(outcome.escalated, 1);
+        assert_eq!(outcome.resumed, 0);
+        assert!(
+            db.list_attention_items_for_work_item(&work_item_id)
+                .unwrap()
+                .iter()
+                .any(|a| a.kind == ATTENTION_KIND_RECOVERY_EXHAUSTED)
+        );
+        assert!(
+            db.list_executions(Some(&work_item_id))
+                .unwrap()
+                .iter()
+                .all(|e| e.status.is_terminal())
+        );
+        assert!(
+            sink.events()
+                .await
+                .iter()
+                .any(|event| event.stage == Stage::TransientRecoveryExhausted.as_str())
+        );
+        let last_error = db.get_execution(&exec_id).unwrap().last_error.unwrap();
+        assert!(!last_error.contains("Requeued"), "{last_error}");
+    }
     db.list_executions(Some(&work_item_id))
         .unwrap()
         .iter()
@@ -44,6 +68,11 @@ async fn requeued_as_provider_limit(cap_enabled: bool) -> bool {
 
 #[tokio::test]
 async fn bedrock_429_requeues_as_a_provider_limit_only_while_the_cap_is_on() {
-    assert!(requeued_as_provider_limit(true).await);
-    assert!(!requeued_as_provider_limit(false).await);
+    assert!(requeued_as_provider_limit(true, 0).await);
+    assert!(!requeued_as_provider_limit(false, 0).await);
+}
+
+#[tokio::test]
+async fn bedrock_429_sweep_escalates_at_retry_budget() {
+    assert!(!requeued_as_provider_limit(true, 3).await);
 }

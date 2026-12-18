@@ -858,7 +858,7 @@ pub(crate) fn link_provider_resume(
         format!("Waiting for {driver} rate limit")
     };
     conn.execute(
-        "UPDATE work_executions SET transient_failure_count=?2, pre_start_failure_count=?3,
+        "UPDATE work_executions SET transient_failure_count=CASE WHEN ?7 THEN MAX(transient_failure_count, ?2) ELSE ?2 END, pre_start_failure_count=?3,
         dispatch_not_before=?4, dispatch_not_before_source=?5, dispatch_wait_reason=?6 WHERE id=?1 AND status='ready'",
         params![
             id,
@@ -866,7 +866,10 @@ pub(crate) fn link_provider_resume(
             dead.pre_start_failure_count,
             deadline.to_string(),
             source,
-            label
+            label,
+            // Quota recovery refunds a generic retry charged before classification.
+            // Bedrock rate limits instead consume that budget, including on adoption.
+            driver == boss_protocol::DRIVER_SLUG_BEDROCK && source == DISPATCH_WAIT_REASON_PROVIDER_RATE_LIMIT
         ],
     )?;
     conn.execute(
