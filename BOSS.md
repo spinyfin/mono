@@ -62,8 +62,17 @@ harness once per build. Omitting `appearance` renders both `light` and
 ```
 
 ```sh
-bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
+bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json --attach --caption-prefix "After"
 ```
+
+`--attach` renders the plan, runs `"$BOSS_BIN" attach` for every PNG and
+prints the `## Screenshots` block (captions and how they were produced) to
+paste into the PR body. Do not write the captions or run `attach` by hand, and
+do not open each PNG: open one only when you are checking a specific visual
+detail. Run it once on the old code with `--caption-prefix "Before"` and once
+on the new code with `"After"`, using different output paths. Set an entry's
+`caption` field when component and state do not describe it. `--dry-run`
+previews the captions and block without attaching.
 
 To see registered scenes, run
 `bazel run //tools/boss/app-macos:component_capture -- --list`. To add a
@@ -75,9 +84,9 @@ in `ComponentCaptureRegistry.scenes`. See the worked example
 plan options and single-shot flags.
 
 The PR body must list each screenshot's caption and say how it was
-produced. Cover every visual state touched, including single/multiple
-items, empty, and error states where applicable, with a before and an
-after for each. If a state genuinely cannot be captured, name it and
+produced (the printed block does both). Cover
+every visual state touched, including single/multiple items, empty, and error
+states where applicable, with a before and an after for each. If a state genuinely cannot be captured, name it and
 explain why in the PR body.
 
 ### Exception: full isolated-app capture
@@ -144,10 +153,11 @@ BOSS_SOCKET_PATH=/tmp/boss-shot-$(uuidgen).sock BOSS_ENGINE_AUTOSTART=0 \
 
 The instance renders itself in-process via `cacheDisplay` and exits;
 it never shows a window, never takes focus, and needs no
-screen-recording permission. Read the PNGs back and state in the PR
-what you verified and what you could not.
+screen-recording permission. Open a PNG only when checking a specific visual
+detail, and state in the PR what you verified and what you could not.
 
-Deliver screenshots with `"$BOSS_BIN" attach /tmp/shot.png --caption "<what it shows>"`,
+Deliver full-app screenshots (the component harness's `--attach` already does
+this) with `"$BOSS_BIN" attach /tmp/shot.png --caption "<what it shows>"`,
 one before and one after for each state; see the [attachment design](tools/boss/docs/designs/worker-screenshot-evidence-attachments.md).
 The repo owner reviews them from the kanban through the attachments.
 **Never commit image files to the branch** — not under `docs/screenshots`,

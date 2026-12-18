@@ -130,6 +130,22 @@ renders both `light` and `dark` automatically (inserting `-light` /
 bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json
 ```
 
+To attach the screenshots too, add `--attach`:
+
+```bash
+bazel run //tools/boss/app-macos:component_capture -- --plan /tmp/capture-plan.json --attach --caption-prefix "After"
+```
+
+It renders the whole plan, attaches each PNG with `$BOSS_BIN attach --caption`
+and prints a `## Screenshots` block to paste into the PR body: the captions and
+how they were produced, with no images or links. A caption is
+`<prefix>: <component>, <state> state[, <size>] (<appearance>)`; an entry's
+`caption` field replaces the part between the prefix and the appearance. There
+is no need to open each PNG unless you are checking a specific visual detail.
+Add `--dry-run` to render and print the captions and block without attaching.
+An identical render (an unchanged state in a before/after pair) is stored once,
+and the block says which caption it is under.
+
 Useful commands and plan fields:
 
 - `--list`: print all registered component scenes, default sizes, and
@@ -141,7 +157,8 @@ Useful commands and plan fields:
   exact `output` path), `appearances` (array of `light`/`dark`), `size`
   (`WxH`), `after` (settle seconds, default `0.15`), `fixture` (optional
   fixture file path), `arguments` (extra string arguments),
-  `expandDisclosures` (boolean), `includeWindowChrome` (boolean).
+  `expandDisclosures` (boolean), `includeWindowChrome` (boolean), `caption`
+  (description used by `--attach`).
 - Watchdog: 120s by default (`timeoutSeconds` in the plan or `--timeout`).
   A hung render exits non-zero.
 - Reference worked example:
@@ -286,8 +303,9 @@ sidebar collapse.
   and if a capture fails say so rather than substituting a bare offscreen
   render.
 
-Do not commit capture PNGs to the branch. Read the image back and state in
-the PR body what you verified and what you could not.
+Do not commit capture PNGs to the branch. Open an image only when checking a
+specific visual detail, and state in the PR body what you verified and what you
+could not.
 
 ### Capturing a screenshot for your own verification
 

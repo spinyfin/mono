@@ -19,6 +19,8 @@ struct ComponentCapturePlanEntry: Equatable, Sendable {
     var arguments: [String]
     var expandDisclosures: Bool
     var includeWindowChrome: Bool
+    /// Describes the entry in `--attach` captions.
+    var caption: String? = nil
 
     /// Expand this logical entry into one concrete render job per appearance.
     func expandedJobs() -> [ComponentCaptureJob] {
@@ -36,7 +38,8 @@ struct ComponentCapturePlanEntry: Equatable, Sendable {
                 fixtureFile: fixtureFile,
                 arguments: arguments,
                 expandDisclosures: expandDisclosures,
-                includeWindowChrome: includeWindowChrome
+                includeWindowChrome: includeWindowChrome,
+                caption: caption
             )
         }
     }
@@ -64,6 +67,7 @@ struct ComponentCaptureJob: Equatable, Sendable {
     var arguments: [String]
     var expandDisclosures: Bool
     var includeWindowChrome: Bool
+    var caption: String? = nil
 }
 
 /// A batch of component captures executed in one headless invocation.
@@ -226,6 +230,15 @@ struct ComponentCapturePlan: Equatable, Sendable {
             }
         }
 
+        var caption: String?
+        if let value = object["caption"] {
+            if let str = value as? String, !str.isEmpty {
+                caption = str
+            } else {
+                entryProblems.append("'caption' must be a non-empty string")
+            }
+        }
+
         guard entryProblems.isEmpty else {
             problems.append("\(label): \(entryProblems.joined(separator: "; "))")
             return nil
@@ -242,7 +255,8 @@ struct ComponentCapturePlan: Equatable, Sendable {
             fixtureFile: fixtureFile,
             arguments: arguments,
             expandDisclosures: expandDisclosures,
-            includeWindowChrome: includeWindowChrome
+            includeWindowChrome: includeWindowChrome,
+            caption: caption
         )
     }
 
@@ -266,8 +280,12 @@ struct ComponentCapturePlanError: Error, CustomStringConvertible, Equatable {
 enum ComponentCaptureCommand: Equatable, Sendable {
     case help
     case list
-    case runPlan(path: String, timeoutOverride: TimeInterval?)
-    case runSingle(entry: ComponentCapturePlanEntry, timeoutOverride: TimeInterval?)
+    case runPlan(path: String, timeoutOverride: TimeInterval?, attach: ComponentCaptureAttachOptions? = nil)
+    case runSingle(
+        entry: ComponentCapturePlanEntry,
+        timeoutOverride: TimeInterval?,
+        attach: ComponentCaptureAttachOptions? = nil
+    )
     case invalid(errors: [String])
 
     static func parse(_ arguments: [String]) -> ComponentCaptureCommand {
@@ -285,6 +303,9 @@ enum ComponentCaptureCommand: Equatable, Sendable {
         var extraArgs: [String] = []
         var expandDisclosures = false
         var includeWindowChrome = false
+        var attachRequested = false
+        var dryRun = false
+        var captionPrefix: String?
         var errors: [String] = []
 
         var i = 1 // skip argv[0]
@@ -307,6 +328,14 @@ enum ComponentCaptureCommand: Equatable, Sendable {
             case "-l", "--list":
                 showList = true
                 i += 1
+            case "--attach":
+                attachRequested = true
+                i += 1
+            case "--dry-run":
+                dryRun = true
+                i += 1
+            case "--caption-prefix":
+                captionPrefix = nextValue(for: arg)
             case "--plan", "--capture-plan":
                 planPath = nextValue(for: arg)
             case "--component":
@@ -336,6 +365,8 @@ enum ComponentCaptureCommand: Equatable, Sendable {
             default:
                 if let value = splitFlag(arg, prefix: "--plan=") ?? splitFlag(arg, prefix: "--capture-plan=") {
                     planPath = value
+                } else if let value = splitFlag(arg, prefix: "--caption-prefix=") {
+                    captionPrefix = value
                 } else if let value = splitFlag(arg, prefix: "--component=") {
                     component = value
                 } else if let value = splitFlag(arg, prefix: "--state=") {
@@ -373,12 +404,19 @@ enum ComponentCaptureCommand: Equatable, Sendable {
             }
         }
 
+        if !attachRequested && (dryRun || captionPrefix != nil) {
+            errors.append("--dry-run and --caption-prefix require --attach")
+        }
+        let attach = attachRequested
+            ? ComponentCaptureAttachOptions(captionPrefix: captionPrefix, dryRun: dryRun)
+            : nil
+
         if let planPath {
             if component != nil || output != nil {
                 errors.append("use either --plan or --component/--output, not both")
             }
             if !errors.isEmpty { return .invalid(errors: errors) }
-            return .runPlan(path: planPath, timeoutOverride: timeoutOverride)
+            return .runPlan(path: planPath, timeoutOverride: timeoutOverride, attach: attach)
         }
 
         guard let component, !component.isEmpty else {
@@ -439,7 +477,8 @@ enum ComponentCaptureCommand: Equatable, Sendable {
                 expandDisclosures: expandDisclosures,
                 includeWindowChrome: includeWindowChrome
             ),
-            timeoutOverride: timeoutOverride
+            timeoutOverride: timeoutOverride,
+            attach: attach
         )
     }
 
