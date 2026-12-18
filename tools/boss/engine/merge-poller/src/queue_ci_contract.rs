@@ -42,6 +42,13 @@ impl boss_work_db::queue_ci_success::QueueCiJobVerifier for ProviderFetcher {
         let build = boss_ci_log_reader::fetch_buildkite_build("bk", url).await?;
         verify_passed_step(&build, url, job_key, verified_head_sha)
     }
+
+    async fn step_key(&self, build_url: &str, job_id: &str) -> Result<Option<String>> {
+        let keys = tokio::time::timeout(std::time::Duration::from_secs(10), self.step_keys(build_url))
+            .await
+            .context("Buildkite step lookup timed out")??;
+        Ok(keys.get(job_id).cloned())
+    }
 }
 
 fn verify_passed_step(
