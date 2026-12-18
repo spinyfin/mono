@@ -55,11 +55,19 @@ impl ChatPreflightProbe for OkClaudePreflight {
 /// protocol (`2.14.1-boss.1`, `read-only` mode, `session/close`), with switches
 /// to simulate startup failure and record `session/close` + `session/prompt`.
 type OnPromptHook = Arc<dyn Fn(&str) + Send + Sync>;
+type OnInitializeHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct MockCodexState {
+    closed_sessions: Vec<String>,
+    selected_modes: Vec<String>,
+    on_prompt: Option<OnPromptHook>,
+    on_initialize: Option<OnInitializeHook>,
+}
 
 struct MockCodexHost {
     socket_path: PathBuf,
-    closed_sessions: Arc<StdMutex<Vec<String>>>,
-    on_prompt: Arc<StdMutex<Option<OnPromptHook>>>,
+    state: Arc<StdMutex<MockCodexState>>,
     fail_initialize: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -83,21 +91,18 @@ impl MockCodexHost {
         let socket_path = dir.join("host.sock");
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).unwrap();
-        let closed_sessions = Arc::new(StdMutex::new(Vec::new()));
-        let on_prompt: Arc<StdMutex<Option<OnPromptHook>>> = Arc::new(StdMutex::new(None));
+        let state = Arc::new(StdMutex::new(MockCodexState::default()));
         let fail_flag = Arc::new(AtomicBool::new(fail_initialize));
         let serving_claude = Arc::new(AtomicBool::new(false));
         let journal = Arc::new(StdMutex::new(initial_records));
         let next_seq = Arc::new(AtomicUsize::new(journal.lock().unwrap().len() + 1));
 
-        let closed_clone = closed_sessions.clone();
-        let on_prompt_clone = on_prompt.clone();
+        let state_clone = state.clone();
         let fail_clone = fail_flag.clone();
         let claude_clone = serving_claude.clone();
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let closed = closed_clone.clone();
-                let on_prompt = on_prompt_clone.clone();
+                let state = state_clone.clone();
                 let fail = fail_clone.clone();
                 let serving_claude = claude_clone.clone();
                 let journal = journal.clone();
@@ -167,6 +172,10 @@ impl MockCodexHost {
                         let is_claude_now = serving_claude.load(Ordering::SeqCst);
                         let response = match method {
                             "initialize" => {
+                                let hook = state.lock().unwrap().on_initialize.clone();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
                                 if is_claude_now {
                                     json!({
                                         "jsonrpc": "2.0",
@@ -243,14 +252,24 @@ impl MockCodexHost {
                                     })
                                 }
                             }
-                            "session/set_config_option" | "session/set_mode" => json!({
+                            "session/set_mode" => {
+                                if let Some(mode_id) = msg.pointer("/params/modeId").and_then(Value::as_str) {
+                                    state.lock().unwrap().selected_modes.push(mode_id.to_owned());
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {}
+                                })
+                            }
+                            "session/set_config_option" => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "result": {}
                             }),
                             "session/close" => {
                                 if let Some(sid) = msg.pointer("/params/sessionId").and_then(Value::as_str) {
-                                    closed.lock().unwrap().push(sid.to_owned());
+                                    state.lock().unwrap().closed_sessions.push(sid.to_owned());
                                 }
                                 if switch_to_claude_after_close {
                                     serving_claude.store(true, Ordering::SeqCst);
@@ -269,7 +288,7 @@ impl MockCodexHost {
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_owned();
-                                let hook = on_prompt.lock().unwrap().clone();
+                                let hook = state.lock().unwrap().on_prompt.clone();
                                 if let Some(hook) = hook {
                                     hook(&text);
                                 }
@@ -305,19 +324,26 @@ impl MockCodexHost {
 
         Self {
             socket_path,
-            closed_sessions,
-            on_prompt,
+            state,
             fail_initialize: fail_flag,
             handle,
         }
     }
 
     fn set_on_prompt(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
-        *self.on_prompt.lock().unwrap() = Some(Arc::new(hook));
+        self.state.lock().unwrap().on_prompt = Some(Arc::new(hook));
+    }
+
+    fn set_on_initialize(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.state.lock().unwrap().on_initialize = Some(Arc::new(hook));
+    }
+
+    fn selected_modes(&self) -> Vec<String> {
+        self.state.lock().unwrap().selected_modes.clone()
     }
 
     fn closed_sessions(&self) -> Vec<String> {
-        self.closed_sessions.lock().unwrap().clone()
+        self.state.lock().unwrap().closed_sessions.clone()
     }
 
     fn set_fail_initialize(&self, fail: bool) {
@@ -1258,27 +1284,136 @@ async fn failed_target_startup_retains_recovery_and_supports_retry_and_return_to
 
 #[tokio::test]
 async fn routine_access_switch_is_sampled_without_replacing_live_session() {
-    let (state, _sink, _session_dir, _gen, _src_claude, _src_codex, _target_codex, _target_claude, _store, _temp) =
-        setup_switch_fixture(CoordinatorDriver::Codex, true, false, true, Duration::from_secs(5)).await;
-    let lifecycle = state.coordinator.tmux_lock.lock().await;
-    let original = state.work_db.coordinator_tmux_record().unwrap().unwrap();
-    let enabled = state.coordinator_chat_launch_context(&lifecycle);
-    assert!(enabled.codex_routine_access);
+    let (state, sink, _session_dir, _gen, _src_claude, _src_codex, target_codex, _target_claude, store_root, _temp) =
+        setup_switch_fixture(CoordinatorDriver::Claude, true, false, true, Duration::from_secs(5)).await;
     state
-        .feature_flags
-        .set(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG, false)
+        .settings
+        .set_string(COORDINATOR_DRIVER_SETTING, COORDINATOR_DRIVER_CODEX)
         .unwrap();
-    let disabled = state.coordinator_chat_launch_context(&lifecycle);
-    assert!(!disabled.codex_routine_access);
+
+    // Flip the kill switch off mid-launch (during Codex ACP `initialize`, after
+    // `prepare_chat_launch` sampled the enabled policy and materialized config.toml,
+    // before `complete_chat_launch` selects the ACP mode).
+    let state_for_hook = state.clone();
+    let flipped = Arc::new(AtomicBool::new(false));
+    let flipped_for_hook = flipped.clone();
+    target_codex.set_on_initialize(move || {
+        if !flipped_for_hook.swap(true, Ordering::SeqCst) {
+            state_for_hook
+                .feature_flags
+                .set(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG, false)
+                .unwrap();
+        }
+    });
+
+    sessions::handle_recreate_coordinator(
+        dispatch(&state, &sink, "req-codex-enabled"),
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: TOKEN.to_owned(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+    let _ = wait_for_recreate_and_attach(&state, &sink, "codex").await;
+    assert!(flipped.load(Ordering::SeqCst), "hook must have flipped flag mid-launch");
+
+    // In-progress generation must complete with the enabled policy sampled at launch start.
+    assert_eq!(
+        target_codex.selected_modes(),
+        vec!["permission-profile:boss-coordinator".to_owned()]
+    );
+    let first_rec = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let first_gen_id = first_rec.chat_generation_id.as_deref().expect("first generation id");
+    let first_config = std::fs::read_to_string(store_root.join(first_gen_id).join("codex-home/config.toml")).unwrap();
+    assert!(
+        first_config.contains("default_permissions = \"boss-coordinator\""),
+        "first generation must materialize routine-access permissions:\n{first_config}"
+    );
+    assert!(
+        !first_config.contains("sandbox_mode = \"read-only\""),
+        "first generation must not fall back to read-only:\n{first_config}"
+    );
+
+    // Flipping the flag did not replace the live session.
     assert_eq!(
         state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
-        original.spawn_token
+        first_rec.spawn_token
     );
+
+    // Wait for the first recreate task to drop its reset_in_flight guard before
+    // starting a subsequent launch while the flag is off.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.coordinator.reset_in_flight.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first recreate must clear reset_in_flight");
+
+    // A subsequent launch while the flag is off samples read-only.
+    sessions::handle_recreate_coordinator(
+        dispatch(&state, &sink, "req-codex-disabled"),
+        FrontendRequest::RecreateCoordinator {
+            expected_spawn_token: first_rec.spawn_token.clone(),
+            reason: CoordinatorRecreateReason::OperatorReset,
+            force_without_handoff: true,
+        },
+    )
+    .await;
+    // Same-driver replacements do not broadcast EnginePoolConfig; wait for
+    // CoordinatorRecreated and AttachCoordinatorPane.
+    let mut saw_recreated = false;
+    let mut attached = false;
+    while !saw_recreated || !attached {
+        match next_event(&sink).await.1 {
+            FrontendEvent::CoordinatorRecreated => saw_recreated = true,
+            FrontendEvent::EngineRequest {
+                request_id,
+                request: EngineToAppRequest::AttachCoordinatorPane(_),
+            } => {
+                attached = true;
+                state
+                    .deliver_app_response(
+                        "session-app",
+                        &request_id,
+                        EngineToAppResponse::AttachCoordinatorPane {
+                            result: Ok(boss_protocol::AttachCoordinatorPaneResult {}),
+                        },
+                    )
+                    .await;
+            }
+            FrontendEvent::TopicEvent { .. } => {}
+            other => panic!("unexpected event during same-driver recreate: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        target_codex.selected_modes(),
+        vec!["permission-profile:boss-coordinator".to_owned(), "read-only".to_owned(),]
+    );
+    let second_rec = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    assert_ne!(second_rec.spawn_token, first_rec.spawn_token);
+    let second_gen_id = second_rec.chat_generation_id.as_deref().expect("second generation id");
+    let second_config = std::fs::read_to_string(store_root.join(second_gen_id).join("codex-home/config.toml")).unwrap();
+    assert!(
+        second_config.contains("sandbox_mode = \"read-only\""),
+        "subsequent generation must materialize read-only sandbox:\n{second_config}"
+    );
+    assert!(
+        !second_config.contains("default_permissions = \"boss-coordinator\""),
+        "subsequent generation must not enable routine-access permissions:\n{second_config}"
+    );
+
+    // Re-enabling the flag does not replace the live read-only session.
     state
         .feature_flags
         .set(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG, true)
         .unwrap();
-    assert!(state.coordinator_chat_launch_context(&lifecycle).codex_routine_access);
+    assert_eq!(
+        state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        second_rec.spawn_token
+    );
 }
 
 #[tokio::test]

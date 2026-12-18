@@ -126,6 +126,8 @@ import sys
 
 # COMMAND_TOKENIZER_FRAGMENT
 
+# NESTED_SHELL_BODIES_FRAGMENT
+
 # EXTERNAL_WRITE_GUARD
 
 DENY_REASON = (
@@ -787,6 +789,7 @@ mod tests {
             &["gh", "api", "-X", "DELETE", "repos/example/repo"][..],
             &["gh", "api", "--field", "title=changed", "repos/example/repo/issues"][..],
             &["curl", "-d", "payload", "https://example.com"][..],
+            &["curl", "--data-urlencode", "payload=1", "https://example.com"][..],
             &["wget", "--post-file", "payload", "https://example.com"][..],
         ] {
             let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, argv);
@@ -879,10 +882,24 @@ mod tests {
             "gh --repo example/repo pr merge 12",
             "gh api repos/example/repo -X DELETE",
             "gh api --method=POST repos/example/repo",
+            "gh api -iX POST repos/example/repo",
             "curl https://example.com -d payload",
+            "curl -sd payload https://example.com",
+            "curl -sX POST https://example.com",
+            "curl https://example.com --data-urlencode payload=1",
+            "curl --data-urlencode=payload=1 https://example.com",
             "wget --post-data=payload https://example.com",
             "git -C /tmp/repo push origin main",
             "jj --repository /tmp/repo git push",
+            "jj --at-op @ git push",
+            "jj --at-operation @ git push",
+            "env gh pr merge 12",
+            "FOO=1 git push origin main",
+            "command jj git push",
+            "</dev/null curl -d payload https://example.com",
+            "bash -c \"gh pr merge 12\"",
+            "sh -c \"git push origin main\"",
+            "/bin/zsh -lc \"curl -d payload https://example.com\"",
         ] {
             assert!(
                 matches!(
@@ -900,6 +917,10 @@ mod tests {
             "gh api repos/example/repo",
             "gh pr view 12",
             "curl https://example.com",
+            "curl -sSL https://example.com",
+            "curl --compressed https://example.com",
+            "curl --data-urlencode payload=1 https://example.com",
+            "bash -c \"gh pr view 12\"",
             "gh pr merge 12",
             "gh api -X DELETE repos/example/repo",
         ] {

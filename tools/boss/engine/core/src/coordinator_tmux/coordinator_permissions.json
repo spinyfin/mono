@@ -216,6 +216,10 @@
       "justification": "Requests that can change external state require explicit approval."
     },
     {
+      "tokens": ["curl", "--data-urlencode"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
       "tokens": ["curl", "--json"],
       "justification": "Requests that can change external state require explicit approval."
     },
