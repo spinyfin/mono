@@ -914,7 +914,11 @@ pub(crate) fn file_admission_deferred_attention_in_tx(
 /// that run stamps its own head at its Stop, and the older run before it is
 /// not the push under review. The column's other readers gate a live run on
 /// it and never read a finished one.
-fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, target_sha: &str) -> Result<()> {
+pub(crate) fn record_awaited_review_head_in_tx(
+    tx: &Transaction<'_>,
+    revision_id: &str,
+    target_sha: &str,
+) -> Result<()> {
     let changed = tx.execute(
         "UPDATE work_executions
          SET revision_stop_contributed_head = ?2

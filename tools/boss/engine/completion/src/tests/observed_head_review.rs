@@ -6,6 +6,65 @@ use crate::work::ReviewVerdictInput;
 const PR: &str = "https://github.com/spinyfin/mono/pull/4381";
 
 #[tokio::test]
+async fn observed_head_replaces_parked_batch_unless_kill_switch_is_off() {
+    for enabled in [true, false] {
+        let (_dir, db, root, _) = setup(None, 1);
+        db.set_metadata("review_batch_head_freshness", &enabled.to_string())
+            .unwrap();
+        let mut input = crate::review_batch_input_from_metadata(
+            &db,
+            &root,
+            PR,
+            serde_json::json!({
+                "baseRefOid": "base", "headRefOid": "parked-head",
+                "files": [{"path": "src/lib.rs"}], "additions": 10, "deletions": 1,
+            }),
+        )
+        .unwrap();
+        input.single_reviewer_light = true;
+        let crate::work::ReviewBatchDispatch::Created { batch, executions } = db
+            .create_pre_merge_review_batch(input, "https://github.com/spinyfin/mono")
+            .unwrap()
+        else {
+            panic!("old head must have a batch")
+        };
+        db.connect().unwrap().execute(
+            "UPDATE pr_review_batches SET quota_parked_reason = 'quota exhausted', quota_parked_until = 9999999999 WHERE id = ?1",
+            [&batch.id],
+        ).unwrap();
+        let handler = integration_handler(db.clone(), PR)
+            .with_enable_revision_triggered_reviews(true)
+            .with_max_review_cycles(3)
+            .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
+        handler.reconcile_observed_head_review(&root, PR, "new").await;
+        let current = db
+            .review_batch_for_target(&root, boss_protocol::ReviewBatchPhase::PreMerge, "new")
+            .unwrap();
+        if enabled {
+            assert_eq!(
+                db.review_batch(&batch.id).unwrap().unwrap().status,
+                boss_protocol::ReviewBatchStatus::Failed
+            );
+            assert_eq!(
+                db.get_execution(&executions[0].id).unwrap().status,
+                ExecutionStatus::Abandoned
+            );
+            assert_eq!(current.unwrap().status, boss_protocol::ReviewBatchStatus::Collecting);
+        } else {
+            assert!(current.is_none());
+            assert!(
+                db.review_batch(&batch.id)
+                    .unwrap()
+                    .unwrap()
+                    .quota_parked_reason
+                    .is_some()
+            );
+            assert!(!db.get_execution(&executions[0].id).unwrap().status.is_terminal());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_equivalent_patch_skips_review_before_the_cycle_limit() {
     let (_dir, db, root, _) = setup(None, 3);
     db.connect()
