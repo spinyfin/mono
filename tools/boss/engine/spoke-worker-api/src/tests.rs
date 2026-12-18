@@ -476,7 +476,6 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
             glob: "registry.list".into(),
             format_command: Some(vec!["sort".into(), "{file}".into()]),
         }],
-        ..Default::default()
     };
     let reply = command(
         &identity(&execution),
