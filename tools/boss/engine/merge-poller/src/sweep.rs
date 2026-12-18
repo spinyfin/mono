@@ -1756,10 +1756,14 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
         // Stranded-blocked rows (`status = 'blocked'`, `blocked_reason IS NULL`)
         // appear on no other candidate list, so retire merged/closed PRs here
         // rather than leaving them in `always_full` forever.
+        let empty = HashMap::new();
         sweep_one_inner(
             work_db,
             probe_results,
-            &HashMap::new(),
+            ProbeObservationContext {
+                source_observation_sequences: &empty,
+                head_observation_generations: &empty,
+            },
             (publisher, "stranded_blocked_terminal"),
             SweepHandlers {
                 cube_client: None,
