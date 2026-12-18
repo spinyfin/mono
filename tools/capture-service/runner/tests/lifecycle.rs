@@ -12,6 +12,8 @@ use capture_runner::{Host, cleanup, execute, run, watchdog};
 use workspace_procs::{Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 use workspace_procs_testing::{StaticProcessTable, fake_process};
 
+// Successful-effect fixtures use a safety bound, not a scheduling deadline.
+// Deadline tests below explicitly expire a record after observing readiness.
 fn record(j: &Journal) -> Record {
     Record {
         version: 1,
@@ -30,8 +32,8 @@ fn record(j: &Journal) -> Record {
         supervisor: Identity::from(&SystemWorkspaceProcessTable.snapshot(std::process::id() as i32).unwrap()),
         launchd_labels: vec![],
         bundles: vec![],
-        deadline_ms: now_ms() + 60_000,
-        phase_deadline_ms: now_ms() + 60_000,
+        deadline_ms: now_ms() + 240_000,
+        phase_deadline_ms: now_ms() + 240_000,
         heartbeat_ms: now_ms(),
         cleanup_deadline_ms: None,
         cleanup_retries: 0,
@@ -49,7 +51,7 @@ fn record(j: &Journal) -> Record {
 fn plan() -> CapturePlan {
     CapturePlan::decode(br#"{
       "version":1,"build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"app_bundle","path":"App.app"}}},
-      "states":[{"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},"capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":5000}]
+      "states":[{"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/App.app/Contents/MacOS/app"},"cwd":"."},"capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":120000}]
     }"#).unwrap()
 }
 
@@ -75,6 +77,8 @@ struct Machine {
     crash: Option<&'static str>,
     setup_failure: bool,
     unregister_failure: bool,
+    hanging_cleanup: bool,
+    hanging_capture: bool,
     events: Vec<&'static str>,
 }
 
@@ -91,6 +95,15 @@ impl Machine {
 impl Host for Machine {
     fn leases(&mut self, j: &Journal, r: &mut Record) -> Result<Vec<Lease>> {
         self.point(j, r, "list");
+        if self.hanging_cleanup {
+            let running = commands().start(j, r, Spec::new("/bin/sh", &j.root, &["-c", HANG]))?;
+            wait_until(|| !hung_pids(&j.root).is_empty());
+            let deadline = now_ms();
+            r.cleanup_deadline_ms = Some(deadline);
+            j.save(r)?;
+            running.output(j, r, deadline)?;
+            bail!("hanging command unexpectedly exited");
+        }
         Ok(self.leases.clone())
     }
     fn acquire(&mut self, j: &Journal, r: &mut Record) -> Result<Lease> {
@@ -124,6 +137,19 @@ impl Host for Machine {
     }
     fn capture(&mut self, j: &Journal, r: &mut Record, _: &CapturePlan) -> Result<()> {
         self.point(j, r, "before-launch");
+        if self.hanging_capture {
+            let running = commands().start(j, r, Spec::new("/bin/sh", &j.root, &["-c", HANG]))?;
+            wait_until(|| !hung_pids(&j.root).is_empty());
+            let now = now_ms();
+            r.phase_deadline_ms = now;
+            r.heartbeat_ms = now;
+            j.save(r)?;
+            let mut watchdog_host = Machine::default();
+            assert!(!watchdog::tick_at(&mut watchdog_host, j, 30_000, now)?);
+            assert!(watchdog_host.events.is_empty(), "watchdog took over a live supervisor");
+            running.output(j, r, now)?;
+            bail!("hanging capture unexpectedly exited");
+        }
         self.running = true;
         self.registered = true;
         self.point(j, r, "after-launch");
@@ -388,27 +414,40 @@ fn real_gated_command_runs_only_after_identity_is_durable_and_hang_is_reaped() {
     let j = Journal::open(tmp.path()).unwrap();
     let mut r = record(&j);
     j.save(&r).unwrap();
-    let commands = Commands {
-        helper: fs::canonicalize(PathBuf::from(env!("RUNNER_BIN"))).unwrap(),
-    };
+    let commands = commands();
     let output = commands
         .run(
             &j,
             &mut r,
             Spec::new("/bin/sh", tmp.path(), &["-c", "printf ready"]),
-            now_ms() + 5000,
+            now_ms() + 120_000,
         )
         .unwrap();
     assert_eq!(output, "ready");
     assert!(j.load().unwrap().processes.is_empty(), "exited identities are dropped");
-    let result = commands.run(
-        &j,
-        &mut r,
-        Spec::new("/bin/sh", tmp.path(), &["-c", HANG]),
-        now_ms() + 1000,
+    // The child itself checks the journal before publishing readiness, so a
+    // permit written before ownership is durable cannot pass unnoticed.
+    let body = format!(r#"grep -q '"pid": '$$, ownership.json || exit 42; {HANG}"#);
+    let running = commands
+        .start(&j, &mut r, Spec::new("/bin/sh", tmp.path(), &["-c", &body]))
+        .unwrap();
+    wait_until(|| !hung_pids(tmp.path()).is_empty());
+    let durable = j.load().unwrap();
+    assert!(
+        durable
+            .processes
+            .iter()
+            .any(|identity| identity.pid == running.id() as i32)
     );
+    let result = running.output(&j, &mut r, now_ms());
     assert!(result.unwrap_err().to_string().contains("deadline"));
     assert_hung_processes_gone(tmp.path());
+}
+
+fn commands() -> Commands {
+    Commands {
+        helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+    }
 }
 
 /// Ignores TERM, and records its own PID in its working directory.
@@ -454,20 +493,19 @@ fn hanging_cleanup_job(root: &Path, cleanup_ms: u64) -> (Journal, Record, PathBu
 #[test]
 fn hanging_cleanup_command_is_terminated_before_quarantine() {
     let tmp = tempfile::tempdir().unwrap();
-    let (j, mut r, cube) = hanging_cleanup_job(tmp.path(), 2000);
-    let mut host = capture_runner::NativeHost {
-        commands: Commands {
-            helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
-        },
-        cube,
-        bazel: "/bin/false".into(),
-        jj: "/bin/false".into(),
-        lsregister: "/bin/false".into(),
-        bundle_tools: Default::default(),
-        window: None,
+    let j = Journal::open(tmp.path()).unwrap();
+    let mut r = record(&j);
+    r.lease_requested = true;
+    j.save(&r).unwrap();
+    let mut host = Machine {
+        hanging_cleanup: true,
+        ..Default::default()
     };
-    assert!(cleanup::cleanup(&mut host, &j, &mut r).is_err());
-    assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
+    let error = cleanup::cleanup(&mut host, &j, &mut r).unwrap_err();
+    assert!(error.to_string().contains("absolute deadline"), "{error:#}");
+    let quarantined = j.load().unwrap();
+    assert_eq!(quarantined.phase, Phase::Quarantined);
+    assert!(quarantined.cleanup_failure.unwrap().contains("absolute deadline"));
     assert_hung_processes_gone(&j.root);
 }
 
@@ -475,7 +513,7 @@ fn hanging_cleanup_command_is_terminated_before_quarantine() {
 fn expired_cleanup_of_a_killed_supervisor_reaps_its_hanging_command() {
     use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
-    let (j, mut r, _) = hanging_cleanup_job(tmp.path(), 5000);
+    let (j, mut r, _) = hanging_cleanup_job(tmp.path(), 240_000);
     r.supervisor = dead_supervisor();
     r.cleanup_retries = watchdog::MAX_CLEANUP_RETRIES;
     j.save(&r).unwrap();
@@ -491,8 +529,11 @@ fn expired_cleanup_of_a_killed_supervisor_reaps_its_hanging_command() {
     wait_until(|| !hung_pids(&j.root).is_empty());
     first.kill().unwrap();
     first.wait().unwrap();
-    let deadline = r.cleanup_deadline_ms.unwrap();
-    wait_until(|| now_ms() >= deadline);
+    // The started command and its durable identity now belong to the dead
+    // watchdog. Expire that persisted attempt without racing subprocess startup.
+    let mut abandoned = j.load().unwrap();
+    abandoned.cleanup_deadline_ms = Some(now_ms() - 1);
+    j.save(&abandoned).unwrap();
     assert!(SystemWorkspaceProcessTable.snapshot(hung_pids(&j.root)[0]).is_ok());
     assert!(watch().wait().unwrap().success());
     assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
@@ -500,7 +541,7 @@ fn expired_cleanup_of_a_killed_supervisor_reaps_its_hanging_command() {
 }
 
 fn wait_until(mut done: impl FnMut() -> bool) {
-    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    let bound = std::time::Instant::now() + Duration::from_secs(120);
     while !done() {
         assert!(std::time::Instant::now() < bound, "condition never held");
         std::thread::sleep(Duration::from_millis(20));
@@ -591,7 +632,15 @@ fn independent_watchdog_kills_wedged_supervisor_and_reconciles_after_restart() {
             .unwrap(),
         )
         .unwrap();
-        let mut supervisor = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).spawn().unwrap();
+        // Keep this shell as the supervisor: exec would replace the image
+        // after the ready file exists, and a snapshot taken in that window
+        // would not match the process the watchdog later inspects.
+        let mut supervisor = Command::new("/bin/sh")
+            .args(["-c", "echo ready > supervisor.ready; sleep 300"])
+            .current_dir(&j.root)
+            .spawn()
+            .unwrap();
+        wait_until(|| j.root.join("supervisor.ready").exists());
         r.supervisor = Identity::from(&SystemWorkspaceProcessTable.snapshot(supervisor.id() as i32).unwrap());
         r.deadline_ms = now_ms() - DEADLINE_GRACE_MS + 100;
         fs::create_dir_all(&r.runtime).unwrap();
@@ -606,7 +655,7 @@ fn independent_watchdog_kills_wedged_supervisor_and_reconciles_after_restart() {
             .arg(&j.root)
             .spawn()
             .unwrap();
-        let bound = std::time::Instant::now() + Duration::from_secs(15);
+        let bound = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(status) = watcher.try_wait().unwrap() {
                 assert!(status.success(), "watchdog failed: {status}");
@@ -640,14 +689,49 @@ fn missing_launch_permit_cannot_execute_even_with_a_valid_command_spec() {
     fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
     let mut child = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
         .arg("exec-owned")
-        .arg(path)
+        .arg(&path)
+        .arg(std::process::id().to_string())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    wait_until(|| path.with_extension("waiting").exists());
     assert!(child.try_wait().unwrap().is_none());
     assert!(!marker.exists());
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+#[test]
+fn gated_command_exits_without_effects_when_its_supervisor_dies_before_permitting() {
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("effect");
+    let spec_path = tmp.path().join("command.json");
+    let spec = Spec::new("/usr/bin/touch", tmp.path(), &[marker.to_str().unwrap()]);
+    fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let parent = tmp.path().join("supervisor");
+    script(
+        &parent,
+        &format!(
+            "'{}' exec-owned '{}' \"$$\" &\nwait",
+            commands().helper.display(),
+            spec_path.display()
+        ),
+    );
+    let mut supervisor = Command::new(&parent)
+        .current_dir(tmp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(|| spec_path.with_extension("waiting").exists());
+    assert!(!marker.exists());
+    supervisor.kill().unwrap();
+    // The child inherits these pipes. EOF proves it exited after reparenting,
+    // rather than waiting forever for the now-impossible durable permit.
+    let output = supervisor.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("supervisor exited before launch permit"), "{stderr}");
+    assert!(!marker.exists());
 }
 
 fn script(path: &Path, body: &str) {
@@ -783,47 +867,26 @@ fn native_adapter_uses_owned_cube_json_cached_build_and_isolated_capture() {
     assert!(output_base.exists(), "Bazel output base must be retained");
 }
 
-/// The real supervisor and its own watchdog act on the same state deadline.
+/// The supervisor reports an expired state and cleans up during the watchdog's
+/// grace margin. Observe child readiness, then evaluate the exact expiry instant
+/// so host scheduling cannot consume that margin before the watchdog checks it.
 #[test]
 fn state_timeout_is_reported_by_a_supervisor_its_watchdog_leaves_alive() {
-    use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(tmp.path()).unwrap();
-    let service = root.join("job");
-    let workspace = service.join("cube/workspaces/one");
-    fs::create_dir_all(&workspace).unwrap();
-    let tools = fake_tools(&root, HANG);
-    let plan = root.join("plan.json");
-    fs::write(
-        &plan,
-        r#"{"version":1,"build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"executable","path":"capture"}}},
-          "states":[{"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/capture"},"cwd":"."},"capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":2000}]}"#,
-    )
-    .unwrap();
-    let output = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
-        .args(["run-once", "--job", "test-job", "--repo", "mono"])
-        .args(["--revision", &"a".repeat(40)])
-        .arg("--service-root")
-        .arg(&service)
-        .arg("--plan")
-        .arg(&plan)
-        .arg("--cube")
-        .arg(&tools.cube)
-        .arg("--bazel")
-        .arg(&tools.bazel)
-        .arg("--jj")
-        .arg(&tools.jj)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{}: {stderr}", output.status);
-    assert!(stderr.contains("exceeded absolute deadline"), "{stderr}");
-    let journal = Journal::existing(service.join("jobs/test-job")).unwrap();
+    let journal = Journal::open(tmp.path()).unwrap();
+    let mut record = record(&journal);
+    journal.save(&record).unwrap();
+    let mut host = Machine {
+        hanging_capture: true,
+        ..Default::default()
+    };
+    let error = run(&mut host, &journal, &mut record, &plan()).unwrap_err();
+    assert!(error.to_string().contains("exceeded absolute deadline"), "{error:#}");
     let record = journal.load().unwrap();
     assert_eq!(record.phase, Phase::Complete);
     assert!(record.failure.unwrap().contains("exceeded absolute deadline"));
     assert!(!journal.root.join("quarantine.json").exists());
-    assert_hung_processes_gone(&workspace);
+    assert_hung_processes_gone(&journal.root);
 }
 
 fn dead_supervisor() -> Identity {
@@ -932,7 +995,11 @@ fn unregister_with(on_unregister: &str) -> (Result<()>, String, PathBuf) {
         window: None,
     };
     j.save(&r).unwrap();
-    let result = Host::unregister(&mut host, &j, &mut r, &bundle);
+    let result = Host::unregister(&mut host, &j, &mut r, &bundle).map_err(|error| {
+        let stderr =
+            fs::read_to_string(j.root.join(format!("control/{}.stderr", r.command_sequence))).unwrap_or_default();
+        anyhow::anyhow!("{error:#}; unregister command stderr: {stderr}")
+    });
     let calls = fs::read_to_string(tmp.path().join("calls")).unwrap_or_default();
     (result, calls, bundle)
 }

@@ -12,10 +12,10 @@ use crate::ownership::{DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Re
 pub const MAX_CLEANUP_RETRIES: u32 = 2;
 
 /// Whether a supervisor that is still alive has overrun its bounds.
-fn overdue(record: &Record, heartbeat_grace_ms: u64) -> bool {
+fn overdue(record: &Record, heartbeat_grace_ms: u64, now: u64) -> bool {
     record.cleanup_deadline_ms.map_or_else(
-        || record.expired(now_ms(), heartbeat_grace_ms, DEADLINE_GRACE_MS),
-        |deadline| now_ms() >= deadline.saturating_add(DEADLINE_GRACE_MS),
+        || record.expired(now, heartbeat_grace_ms, DEADLINE_GRACE_MS),
+        |deadline| now >= deadline.saturating_add(DEADLINE_GRACE_MS),
     )
 }
 
@@ -44,10 +44,16 @@ pub fn stop_identity(table: &dyn WorkspaceProcessTable, identity: &Identity) -> 
 /// diagnostic. Cleanup left behind by a dead supervisor gets a bounded number of
 /// fresh attempts; a live supervisor that overruns cleanup is quarantined.
 pub fn tick(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) -> Result<bool> {
+    tick_at(host, journal, heartbeat_grace_ms, now_ms())
+}
+
+/// Evaluate admission using one observation time, including the record reloaded
+/// under the lock. Cleanup retains its own real, absolute deadline.
+pub fn tick_at(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64, now: u64) -> Result<bool> {
     if journal.root.join("quarantine.json").try_exists()? {
         return Ok(true);
     }
-    let result = tick_inner(host, journal, heartbeat_grace_ms);
+    let result = tick_inner(host, journal, heartbeat_grace_ms, now);
     if let Err(error) = &result {
         // Do not overwrite a live supervisor's journal without its lock. An
         // independent quarantine marker closes admission even when inspection
@@ -60,7 +66,7 @@ pub fn tick(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) ->
     result
 }
 
-fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) -> Result<bool> {
+fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64, now: u64) -> Result<bool> {
     let mut record = journal.load()?;
     if matches!(record.phase, Phase::Complete | Phase::Quarantined) {
         return Ok(true);
@@ -68,14 +74,14 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
     let table = SystemWorkspaceProcessTable;
     let supervisor = liveness(&table, &record.supervisor)?;
     let supervisor_alive = matches!(supervisor, Liveness::Alive(_));
-    if supervisor_alive && !overdue(&record, heartbeat_grace_ms) {
+    if supervisor_alive && !overdue(&record, heartbeat_grace_ms, now) {
         return Ok(false);
     }
     if supervisor_alive {
         let current = journal.load()?;
         if current.supervisor != record.supervisor
             || matches!(current.phase, Phase::Complete | Phase::Quarantined)
-            || !overdue(&current, heartbeat_grace_ms)
+            || !overdue(&current, heartbeat_grace_ms, now)
         {
             return Ok(false);
         }

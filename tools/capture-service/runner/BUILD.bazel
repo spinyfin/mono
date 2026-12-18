@@ -41,6 +41,8 @@ rust_binary(
 rust_test(
     name = "lifecycle_test",
     size = "medium",
+    # Hang reaping and overlay-on-real-jj need headroom when many copies run.
+    timeout = "long",
     srcs = ["tests/lifecycle.rs"],
     data = [
         ":capture-runner",
@@ -49,9 +51,12 @@ rust_test(
     ],
     edition = "2024",
     # Stand-ins for supervisor secrets that child commands must never receive.
+    # One thread: tests spawn a watch-host and hanging children; overlapping
+    # those in one process inflates wall time until the remote test timeout.
     env = {
         "BOSS_SOCKET_PATH": "/nonexistent/production.sock",
         "CAPTURE_TEST_SENTINEL_SECRET": "sentinel",
+        "RUST_TEST_THREADS": "1",
     },
     rustc_env = {
         "RUNNER_BIN": "$(rootpath :capture-runner)",

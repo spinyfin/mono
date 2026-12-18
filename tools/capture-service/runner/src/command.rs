@@ -44,11 +44,28 @@ impl Spec {
 /// Only this helper performs exec. Before the permit exists it cannot run
 /// source code, change directory, or create descendants. Its cwd identifies it
 /// even if the supervisor dies immediately after spawn.
-pub fn exec_owned(spec_path: &Path) -> Result<()> {
+pub fn exec_owned(spec_path: &Path, supervisor: i32) -> Result<()> {
     let permit = spec_path.with_extension("permit");
-    let expires = now_ms() + 30_000;
+    // Durable ownership writes can be delayed by host load. The supervisor's
+    // command/job deadline bounds this wait; a second, earlier startup timer
+    // could reject a valid permit before those writes finish.
+    // The expected PID comes from before spawn, so a helper first scheduled
+    // after reparenting cannot mistake an adopting process for its supervisor.
+    // SAFETY: getppid has no preconditions.
+    ensure!(
+        supervisor > 1 && unsafe { libc::getppid() } == supervisor,
+        "supervisor exited before launch permit"
+    );
+    // Visible before the permit loop so callers can wait for this helper
+    // without guessing how long spawn will take under host load.
+    fs::write(spec_path.with_extension("waiting"), [])?;
     while !permit.exists() {
-        ensure!(now_ms() < expires, "launch permit was never committed");
+        // SAFETY: getppid has no preconditions. Reparenting proves the original
+        // supervisor exited, even if its PID is subsequently reused.
+        ensure!(
+            unsafe { libc::getppid() } == supervisor,
+            "supervisor exited before launch permit"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let expected: Identity = serde_json::from_slice(&fs::read(permit)?)?;
@@ -84,24 +101,7 @@ impl Commands {
     }
 
     pub fn output(&self, journal: &Journal, record: &mut Record, spec: Spec, deadline: u64) -> Result<Output> {
-        let mut running = self.start(journal, record, spec)?;
-        // Any error drops `running`, which terminates the child.
-        loop {
-            if let Some(status) = running.poll(journal, record)? {
-                return Ok(Output {
-                    status,
-                    stdout: fs::read(running.log("stdout"))?,
-                    stderr: fs::read(running.log("stderr"))?,
-                });
-            }
-            ensure!(
-                now_ms() < deadline,
-                "{} exceeded absolute deadline",
-                running.program.display()
-            );
-            ensure_admitted(journal, record)?;
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        self.start(journal, record, spec)?.output(journal, record, deadline)
     }
 
     /// Start a gated command without waiting for it. Its identity is durable
@@ -125,6 +125,7 @@ impl Commands {
         command
             .arg("exec-owned")
             .arg(&spec_path)
+            .arg(std::process::id().to_string())
             .current_dir(&control)
             .stdin(Stdio::null())
             .stdout(File::create(stem.with_extension("stdout"))?)
@@ -155,6 +156,29 @@ pub struct Running {
 }
 
 impl Running {
+    /// Wait for a started command with the same absolute deadline and cleanup
+    /// guarantees as [`Commands::output`]. Consuming the handle ensures errors
+    /// terminate the child before returning to the caller.
+    pub fn output(mut self, journal: &Journal, record: &mut Record, deadline: u64) -> Result<Output> {
+        // Any error drops this handle, which terminates the child.
+        loop {
+            if let Some(status) = self.poll(journal, record)? {
+                return Ok(Output {
+                    status,
+                    stdout: fs::read(self.log("stdout"))?,
+                    stderr: fs::read(self.log("stderr"))?,
+                });
+            }
+            ensure!(
+                now_ms() < deadline,
+                "{} exceeded absolute deadline",
+                self.program.display()
+            );
+            ensure_admitted(journal, record)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// The command's PID. It cannot be reused while this value is alive,
     /// because an exited child stays unreaped until it is waited on here.
     pub fn id(&self) -> u32 {
