@@ -16,6 +16,9 @@ fn initialize_result() -> Value {
 fn codex_admission_is_local_and_claude_still_requires_background_subagents() {
     let result = initialize_result();
     validate_initialize(&result).unwrap();
+    let mut launch_modes = result.clone();
+    launch_modes["agentInfo"]["version"] = json!("2.14.1-boss.2");
+    validate_initialize(&launch_modes).unwrap();
     assert!(
         chat::validate_initialize_result(&result)
             .unwrap_err()
