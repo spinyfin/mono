@@ -5,6 +5,8 @@
 //! `{"ok":false,"reason":...}` rather than an error, so minting a revision
 //! never blocks on this path.
 
+use std::ops::Range;
+
 use boss_github::RequiredCheckFailure;
 use serde::{Deserialize, Serialize};
 
@@ -351,7 +353,7 @@ async fn collect_target_history(
                 continue;
             };
             inspected += 1;
-            for target in parse_targets(&super::transient::clean_buildkite_log(&log)) {
+            for target in parse_targets(&super::transient::clean_buildkite_log(&log)).0 {
                 if labels.contains(target.label.as_str())
                     && !found
                         .iter()
@@ -392,9 +394,9 @@ pub fn parse_job(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
 
 fn parse_job_cleaned(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     let (agent, os) = parse_agent_os(log);
-    let targets = parse_targets(log);
+    let (targets, reported_output) = parse_targets(log);
     let log_tail = if targets.is_empty() || targets.iter().any(|target| target.error.is_none()) {
-        first_error_excerpt(log).or_else(|| capped_tail(log))
+        job_tail(log, &targets, &reported_output)
     } else {
         None
     };
@@ -416,6 +418,26 @@ fn parse_job_cleaned(failure: &RequiredCheckFailure, log: &str) -> JobDetail {
     }
 }
 
+/// Excerpt shown for the job's targets that have no error of their own.
+/// `reported_output` holds the test.log blocks already quoted by other targets;
+/// they are left out so they cannot displace, say, a compile error.
+fn job_tail(log: &str, targets: &[TargetDetail], reported_output: &[Range<usize>]) -> Option<String> {
+    if targets.iter().all(|target| target.error.is_none()) {
+        let lines: Vec<&str> = log.lines().collect();
+        return failing_tests(&lines)
+            .or_else(|| first_error_excerpt(log))
+            .or_else(|| capped_tail(log));
+    }
+    let rest = log
+        .lines()
+        .enumerate()
+        .filter(|(n, _)| !reported_output.iter().any(|block| block.contains(n)))
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    first_error_excerpt(&rest).or_else(|| capped_tail(&rest))
+}
+
 fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Option<String> {
     let evidence = super::transient::JobEvidence {
         state: outcome.map_or("failed", |o| o.state.as_str()).to_owned(),
@@ -431,6 +453,19 @@ fn infrastructure(log: Option<&str>, outcome: Option<&super::JobOutcome>) -> Opt
         } => Some(format!("{}: {summary} ({evidence})", signal.as_str())),
         _ => None,
     }
+}
+
+/// Diagnostics of the targets in `log` that failed to build, joined. Bounded by
+/// the per-target excerpt size, so it is safe to append to a brief.
+pub(crate) fn build_error_excerpt(log: &str) -> Option<String> {
+    let errors: Vec<String> = parse_targets(log)
+        .0
+        .into_iter()
+        .filter(|target| target.status == "BUILD_ERROR")
+        .filter_map(|target| target.error.map(|error| format!("{}:\n{error}", target.label)))
+        .take(3)
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
 fn first_error_excerpt(log: &str) -> Option<String> {
@@ -495,7 +530,9 @@ fn trim_token(value: &str) -> String {
         .to_owned()
 }
 
-fn parse_targets(log: &str) -> Vec<TargetDetail> {
+/// Failed targets named in the log, plus the line ranges of the test.log
+/// blocks belonging to targets that got an error.
+fn parse_targets(log: &str) -> (Vec<TargetDetail>, Vec<Range<usize>>) {
     let lines: Vec<&str> = log.lines().collect();
     let mut found: Vec<(usize, String, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -528,32 +565,63 @@ fn parse_targets(log: &str) -> Vec<TargetDetail> {
         })
         .collect();
     let single_target = found.len() == 1;
-    found
+    let mut reported_output = Vec::new();
+    let targets = found
         .into_iter()
         .map(|(_, label, status)| {
-            let error = blocks
+            // (header line, end of its output, whether it is a test.log block)
+            let owned: Vec<(usize, usize, bool)> = blocks
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, owner))| owner == &label)
-                .find_map(|(block, (start, _))| {
+                .map(|(block, (start, _))| {
                     let end = blocks.get(block + 1).map_or(lines.len(), |(n, _)| *n);
-                    if lines[*start].contains("Test output for ") {
-                        let end = (*start + 1..end)
-                            .find(|&n| lines[n].starts_with("===================="))
-                            .unwrap_or(end);
-                        test_log_excerpt(&lines, *start, end)
-                    } else {
-                        diagnostic_excerpt(&lines, *start, end)
+                    if !lines[*start].contains("Test output for ") {
+                        return (*start, end, false);
                     }
+                    let end = (*start + 1..end)
+                        .find(|&n| lines[n].starts_with("===================="))
+                        .unwrap_or(end);
+                    (*start, end, true)
+                })
+                .collect();
+            // Failing test cases from every shard or attempt of this target.
+            let test_output: Vec<&str> = owned
+                .iter()
+                .filter(|(_, _, is_test)| *is_test)
+                .flat_map(|&(start, end, _)| lines[start..end].iter().copied())
+                .collect();
+            let error = failing_tests(&test_output)
+                .or_else(|| {
+                    owned.iter().find_map(|&(start, end, is_test)| {
+                        if is_test {
+                            test_log_excerpt(&lines, start, end)
+                        } else {
+                            diagnostic_excerpt(&lines, start, end)
+                        }
+                    })
                 })
                 .or_else(|| {
                     (single_target && blocks.is_empty())
-                        .then(|| diagnostic_excerpt(&lines, 0, lines.len()))
+                        .then(|| failing_tests(&lines).or_else(|| diagnostic_excerpt(&lines, 0, lines.len())))
                         .flatten()
                 });
+            if error.is_some() {
+                reported_output.extend(
+                    owned
+                        .iter()
+                        .filter(|(_, _, is_test)| *is_test)
+                        .map(|&(start, end, _)| start..end),
+                );
+            }
             TargetDetail { label, status, error }
         })
-        .collect()
+        .collect();
+    (targets, reported_output)
+}
+
+fn failing_tests(lines: &[&str]) -> Option<String> {
+    super::test_failures::select_failing_tests(lines, MAX_ERROR_LINES, MAX_ERROR_CHARS)
 }
 
 fn test_log_excerpt(lines: &[&str], start: usize, end: usize) -> Option<String> {
@@ -680,7 +748,7 @@ fn decisive(line: &str) -> bool {
     line.contains("panicked at") || line.contains("assertion") || line.contains("error[") || line.starts_with("error:")
 }
 
-fn clip(text: &str, bytes: usize) -> String {
+pub(crate) fn clip(text: &str, bytes: usize) -> String {
     if text.len() <= bytes {
         return text.to_owned();
     }
@@ -1095,7 +1163,7 @@ TIMEOUT: //pkg:slow_test (Timeout)
 //pkg:cached_test (cached) FAILED in 1.2s
 //pkg:flaky_test  FLAKY, failed in 1 out of 3 in 2.1s
 ";
-        let targets = parse_targets(log);
+        let (targets, _) = parse_targets(log);
         let found: Vec<(&str, &str)> = targets.iter().map(|t| (t.label.as_str(), t.status.as_str())).collect();
         assert_eq!(
             found,
@@ -1219,7 +1287,7 @@ esac
     #[test]
     fn summaries_use_named_output_blocks_instead_of_summary_order() {
         let log = "Test output for //foo:b:\nthread 'b' panicked at b.rs:1\nassertion b failed\nTest output for //foo:a:\nthread 'a' panicked at a.rs:1\nassertion a failed\n//foo:a FAILED\n//foo:b FAILED";
-        let targets = parse_targets(log);
+        let (targets, _) = parse_targets(log);
         assert_eq!(targets.len(), 2);
         assert!(targets[0].error.as_deref().unwrap().contains("a.rs:1"));
         assert!(!targets[0].error.as_deref().unwrap().contains("b.rs:1"));
@@ -1233,13 +1301,13 @@ esac
             "preamble\n".repeat(40)
         );
         assert!(
-            parse_targets(&log)[0]
+            parse_targets(&log).0[0]
                 .error
                 .as_deref()
                 .unwrap()
                 .contains("error[E0308]")
         );
-        let ambiguous = parse_targets("thread 'b' panicked at b.rs:1\n//foo:a FAILED\n//foo:b FAILED");
+        let ambiguous = parse_targets("thread 'b' panicked at b.rs:1\n//foo:a FAILED\n//foo:b FAILED").0;
         assert!(ambiguous.iter().all(|target| target.error.is_none()));
     }
 

@@ -124,10 +124,14 @@ pub async fn grant_ci_fix_attempt(
         disarmed: false,
     };
     if same_head && let Some(latest_row) = latest {
-        if let Some(excerpt) = latest_row.log_excerpt.as_deref().filter(|s| !s.is_empty())
-            && let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, excerpt)
-        {
-            tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy log excerpt");
+        if let Some(excerpt) = latest_row.log_excerpt.as_deref().filter(|s| !s.is_empty()) {
+            match work_db.set_ci_remediation_log_excerpt(&attempt.id, excerpt) {
+                // Keep the in-memory row in step so the excerpt is not fetched again.
+                Ok(_) => attempt.log_excerpt = Some(excerpt.to_owned()),
+                Err(err) => {
+                    tracing::debug!(attempt_id = %attempt.id, ?err, "grant_ci_fix_attempt: could not copy log excerpt")
+                }
+            }
         }
         if let Some(detail) = latest_row.failure_detail.as_deref().filter(|s| !s.is_empty())
             && let Err(err) = work_db.set_ci_remediation_failure_detail(&attempt.id, detail)
@@ -136,9 +140,16 @@ pub async fn grant_ci_fix_attempt(
         }
     }
     if attempt.log_excerpt.as_deref().is_none_or(|s| s.is_empty()) {
+        let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
         let _ = tokio::time::timeout(
             GRANT_GATHER_TIMEOUT,
-            fetch_and_store_log_excerpt(work_db, &attempt, &failures, resolve_ci_log_reader_factory()),
+            fetch_and_store_log_excerpt(
+                work_db,
+                &attempt,
+                &failures,
+                resolve_ci_log_reader_factory(),
+                failing_test_lines,
+            ),
         )
         .await;
         if let Ok(Some(updated)) = work_db.get_ci_remediation(&attempt.id) {

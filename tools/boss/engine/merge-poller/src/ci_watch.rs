@@ -1054,11 +1054,32 @@ pub(crate) async fn maybe_spawn_ci_revision(
         // chain root's mode.
         ReasoningMode::Standard
     };
-    // Gather before the revision exists, so no scheduler can launch it with
-    // an unfinished snapshot. Control families keep their existing fetch path.
+    // The revision is created by this guard after the evidence is gathered, or
+    // on drop if the future is cancelled mid-gather (poller hard timeouts,
+    // shutdown). That keeps the inserted attempt row from stranding as
+    // `pending` with no revision; the evidence is simply whatever was stored.
+    let mut revision_guard = CreateRevisionOnDrop {
+        work_db,
+        pr_checker,
+        attempt_id: attempt.id.clone(),
+        input: Some(
+            CreateRevisionInput::builder()
+                .parent_task_id(candidate.work_item_id.clone())
+                .description(description)
+                .created_via(created_via)
+                .reasoning(reasoning)
+                .ci_fix(true)
+                .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
+                .ci_fix_target_attempt_id(attempt.id.clone())
+                .build(),
+        ),
+    };
+    // Gather CI evidence before the revision exists, so no scheduler tick can
+    // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
     let detailed = publisher.experiment_treated("ci_fix_detailed_brief", &root);
-    let mut stored_log_excerpt = false;
+    let failing_test_lines = publisher.feature_flag_enabled(boss_feature_flags::CI_FIX_FAILING_TEST_LINES_FLAG);
+    let mut stored_log_excerpt = attempt.log_excerpt.as_deref().is_some_and(|s| !s.is_empty());
     if detailed {
         let detail = if attempt.attempt_kind == "fix" {
             let first_log = std::sync::Mutex::new(None);
@@ -1091,8 +1112,12 @@ pub(crate) async fn maybe_spawn_ci_revision(
                     }
                 }
             };
-            if let Some(full_log) = first_log.into_inner().ok().flatten() {
-                let excerpt = crate::ci_log_reader::control_excerpt(&full_log);
+            if !stored_log_excerpt && let Some(full_log) = first_log.into_inner().ok().flatten() {
+                let excerpt = if failing_test_lines {
+                    crate::ci_log_reader::brief_log_excerpt(&[(first_job_name(failures), full_log)])
+                } else {
+                    crate::ci_log_reader::control_excerpt(&full_log)
+                };
                 if !excerpt.is_empty() {
                     if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &excerpt) {
                         tracing::debug!(
@@ -1114,18 +1139,23 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 "ci_watch: optional failure detail could not be stored; keeping control brief");
         }
     }
-    let revision = match work_db.create_revision(
-        CreateRevisionInput::builder()
-            .parent_task_id(candidate.work_item_id.clone())
-            .description(description)
-            .created_via(created_via)
-            .reasoning(reasoning)
-            .ci_fix(true)
-            .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
-            .ci_fix_target_attempt_id(attempt.id.clone())
-            .build(),
-        pr_checker,
-    ) {
+    // Pre-spawn log fetch: store the excerpt before `create_revision` commits a
+    // ready execution, so no scheduler tick can dispatch the worker while
+    // `log_excerpt` is still NULL. Best-effort — a failure here is logged at
+    // debug and does not prevent the revision from running. Treated `fix`
+    // attempts and pre-populated grant attempts already have an excerpt stored.
+    if !stored_log_excerpt {
+        fetch_and_store_log_excerpt(
+            work_db,
+            attempt,
+            failures,
+            resolve_ci_log_reader_factory(),
+            failing_test_lines,
+        )
+        .await;
+    }
+
+    let revision = match revision_guard.create() {
         Ok(rev) => rev,
         Err(err) => {
             tracing::warn!(
@@ -1135,40 +1165,11 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 error = %format!("{err:#}"),
                 "ci_watch: create_revision failed (parent likely no longer revisable); abandoning attempt",
             );
-            if let Err(abandon_err) = work_db.mark_ci_remediation_abandoned(&attempt.id, "revision_create_failed") {
-                tracing::warn!(
-                    attempt_id = %attempt.id,
-                    ?abandon_err,
-                    "ci_watch: failed to abandon attempt after create_revision failure",
-                );
-            }
             // Spawn refused (parent no longer revisable). Parent stays
             // `blocked: ci_failure` — the human-attention terminal.
             return Err(err);
         }
     };
-
-    // Stamp the reverse link. This is the idempotency latch (repeat probes at
-    // the same head sha find it set and skip) and the marker that tells the
-    // dormant rescue path to leave this row alone.
-    match work_db.set_ci_remediation_revision_task_id(&attempt.id, &revision.id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            tracing::warn!(
-                attempt_id = %attempt.id,
-                revision_task_id = %revision.id,
-                "ci_watch: attempt row vanished before revision_task_id could be stamped",
-            );
-        }
-        Err(err) => {
-            tracing::warn!(
-                attempt_id = %attempt.id,
-                revision_task_id = %revision.id,
-                ?err,
-                "ci_watch: failed to stamp revision_task_id; revision will still run",
-            );
-        }
-    }
 
     tracing::info!(
         work_item_id = %candidate.work_item_id,
@@ -1178,29 +1179,24 @@ pub(crate) async fn maybe_spawn_ci_revision(
         "ci_watch: spawned engine-triggered revision for CI failure",
     );
 
-    // Post-spawn, pre-dispatch log fetch: capture the tail of the first
-    // known-failing job and store it before `kick_scheduler()` below
-    // dispatches the revision, so the revision directive can show a
-    // concrete excerpt to the worker. Best-effort — a failure here is
-    // logged at debug and does not prevent the revision from running.
-    // Treated `fix` attempts already derive and store this tail from
-    // their single detailed gather above.
-    if !stored_log_excerpt {
-        fetch_and_store_log_excerpt(work_db, attempt, failures, resolve_ci_log_reader_factory()).await;
-    }
-
     // Nudge the scheduler so the reconcile loop dispatches the revision's
     // `revision_implementation` execution promptly.
     publisher.kick_scheduler();
     Ok(revision)
 }
 
+#[path = "ci_watch_revision_guard.rs"]
+mod revision_guard;
+use revision_guard::CreateRevisionOnDrop;
 #[path = "ci_watch_grant.rs"]
 mod grant;
+#[path = "ci_watch_log_excerpt.rs"]
+mod log_excerpt;
 #[cfg(test)]
 pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
+use log_excerpt::{fetch_and_store_log_excerpt, first_job_name};
 
 pub(crate) use crate::{
     ExhaustedBudgetStep, coordinator_focus_description, evaluate_exhausted_budget_with_coordinator,
@@ -1255,58 +1251,6 @@ pub(crate) mod ci_log_reader_hooks {
 
     pub(super) fn resolve() -> CiLogReaderFactory {
         OVERRIDE.with(|c| c.get()).unwrap_or(noop_reader_for)
-    }
-}
-
-/// Best-effort: fetch the tail of the first failing job's log and store it
-/// on the `ci_remediations` row so the worker revision directive can embed
-/// a concrete excerpt. Skips silently when no job id is available or the
-/// log fetch fails — the worker can always fetch the full log manually.
-///
-/// `make_reader` is the injectable factory (production:
-/// [`crate::ci_log_reader::reader_for`]; tests: no-op or a recording fake).
-/// Callers must not hardcode CLI binary paths here — the factory owns
-/// provider dispatch and any test doubles.
-async fn fetch_and_store_log_excerpt(
-    work_db: &WorkDb,
-    attempt: &CiRemediation,
-    failures: &[RequiredCheckFailure],
-    make_reader: crate::ci_log_reader::CiLogReaderFactory,
-) {
-    let Some((first_with_job, job_id)) = failures
-        .iter()
-        .find_map(|f| f.provider_job_id.as_deref().map(|id| (f, id)))
-    else {
-        return;
-    };
-    // `BuildkiteLogReader` needs pipeline + build number to avoid `bk`
-    // resolving its pipeline from cwd (which fails outside a repo
-    // checkout — the engine never runs with cwd inside one). The factory
-    // (`reader_for` in production) parses both out of `target_url`
-    // internally and falls back to a reader that errors cleanly if either
-    // is unparseable.
-    let reader = match try_task_ci_log_reader_factory() {
-        Some(f) => f(first_with_job.provider, &first_with_job.target_url),
-        None => make_reader(first_with_job.provider, &first_with_job.target_url),
-    };
-    match reader.read_log_tail(job_id, 100).await {
-        Ok(log) if !log.is_empty() => {
-            if let Err(err) = work_db.set_ci_remediation_log_excerpt(&attempt.id, &log) {
-                tracing::debug!(
-                    attempt_id = %attempt.id,
-                    ?err,
-                    "ci_watch: failed to store pre-spawn log excerpt",
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::debug!(
-                attempt_id = %attempt.id,
-                ?err,
-                "ci_watch: pre-spawn log fetch failed; excerpt will be absent",
-            );
-        }
     }
 }
 

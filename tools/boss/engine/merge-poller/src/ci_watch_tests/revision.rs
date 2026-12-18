@@ -734,6 +734,23 @@ async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
     );
 }
 
+#[tokio::test]
+async fn grant_ci_fix_attempt_on_same_head_keeps_the_copied_excerpt() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/4343";
+    let (product, chore) = make_in_review(&db, "C-grant-same-head", pr);
+    seed_exhausted_ci(&db, &product, &chore, pr);
+    crate::ci_watch::ci_log_reader_hooks::set_factory(Some(head_b_log_reader));
+    let pub_ = Arc::new(RecordingPublisher::default());
+
+    let granted = grant_ci_fix_attempt(&db, pub_.as_ref(), &fix_checker(), &chore).await;
+    crate::ci_watch::ci_log_reader_hooks::reset();
+    let granted = granted.expect("grant on the recorded head");
+
+    assert_eq!(granted.attempt.log_excerpt.as_deref(), Some(GRANTED_LOG_EXCERPT));
+}
+
 struct HangTailLogReader;
 
 #[async_trait::async_trait]
