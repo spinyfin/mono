@@ -2,6 +2,9 @@
 use super::*;
 use std::fs;
 
+#[path = "store_gc_private.rs"]
+mod private_store;
+
 use crate::app::rewrite_scratch::{PREFIX as SCRATCH_PREFIX, PRODUCED_HEADS as PRODUCED_FILE};
 
 /// Refresh a primary left stale by a legacy in-place collection.
@@ -51,15 +54,11 @@ pub(super) fn prepare_with_recovery(
     PreparedRewrite::prepare(runner, source, cut, converge, MAINTENANCE_CMD_TIMEOUT)
 }
 
-/// Only operation heads are private. jj writes content-addressed operation
-/// files into the shared store, but cannot publish them to live readers.
-/// The GC lock prevents a collector from deleting those files meanwhile.
-///
-/// A rewrite that is never published therefore leaves one operation file per
-/// kept operation in the shared store. [`PreparedRewrite::discard`] deletes
-/// them; a pass that failed or was killed before it could leaves its scratch
-/// directory behind, and [`sweep_unpublished`] deletes them from that on the
-/// next pass.
+/// Operation heads and the operation store are private during preparation.
+/// Existing immutable objects are hard-linked into the scratch; jj's new
+/// objects stay there even if the child fails before producing a head.
+/// Publication imports completed output only after persisting its heads.
+/// A failed import retains the scratch for [`sweep_unpublished`].
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct PreparedRewrite {
@@ -117,7 +116,7 @@ impl PreparedRewrite {
                     .keep(),
             )
             .cut(cut)
-            .leave_for_sweep(converge)
+            .leave_for_sweep(true)
             .build();
         let scratch = prepared.scratch.clone();
         let repo = scratch.join(".jj/repo");
@@ -125,7 +124,9 @@ impl PreparedRewrite {
         fs::copy(source.join(".jj/repo/op_heads/type"), repo.join("op_heads/type")).map_err(CubeError::Io)?;
         for entry in fs::read_dir(source.join(".jj/repo")).map_err(CubeError::Io)? {
             let entry = entry.map_err(CubeError::Io)?;
-            if entry.file_name() != "op_heads" {
+            if entry.file_name() == "op_store" {
+                private_store::link_missing(&entry.path(), &repo.join("op_store"))?;
+            } else if entry.file_name() != "op_heads" {
                 std::os::unix::fs::symlink(entry.path(), repo.join(entry.file_name())).map_err(CubeError::Io)?;
             }
         }
@@ -135,8 +136,8 @@ impl PreparedRewrite {
         if !converge {
             // Build the rewritten head's commit index before excluding readers.
             runner.run_with_timeout(
-                &gated_jj_invocation(
-                    source,
+                &private_store::invocation(
+                    &scratch,
                     &[
                         "--ignore-working-copy",
                         "--at-operation",
@@ -168,13 +169,10 @@ impl PreparedRewrite {
         fs::write(heads.join(&original), b"").map_err(CubeError::Io)?;
         // jj may allocate a new config id for this copied repo. Keep its
         // configuration inside the disposable directory too.
-        let mut abandon = gated_jj_invocation(
+        let abandon = private_store::invocation(
             scratch,
             &["--ignore-working-copy", "op", "abandon", &format!("..{}", self.cut)],
         );
-        for name in ["HOME", "XDG_CONFIG_HOME"] {
-            abandon.env.push((name.into(), scratch.display().to_string()));
-        }
         let started = Instant::now();
         runner.run_with_timeout(&abandon, timeout)?;
         self.rewrite_took = started.elapsed();
@@ -186,7 +184,7 @@ impl PreparedRewrite {
         };
         if *rewritten != original && !self.produced.contains(rewritten) {
             self.produced.push(rewritten.clone());
-            fs::write(scratch.join(PRODUCED_FILE), self.produced.join("\n")).map_err(CubeError::Io)?;
+            private_store::persist_heads(scratch, &self.produced)?;
         }
         self.original = original;
         self.rewritten = rewritten.clone();
@@ -201,6 +199,10 @@ impl PreparedRewrite {
             return Ok(false);
         };
         if original != self.original {
+            private_store::link_missing(
+                &source.join(".jj/repo/op_store"),
+                &self.scratch.join(".jj/repo/op_store"),
+            )?;
             self.rewrite_from(runner, original, timeout)?;
         }
         Ok(true)
@@ -264,6 +266,10 @@ impl PreparedRewrite {
                 "operation heads advanced after rewrite preparation; nothing published".into(),
             ));
         }
+        // Persist ownership before importing any completed output. Recovery
+        // can list the complete graph privately even after a partial import.
+        private_store::persist_heads(&self.scratch, &self.produced)?;
+        private_store::import(&self.scratch, source)?;
         let heads = source.join(".jj/repo/op_heads/heads");
         if self.original != self.rewritten {
             let adopted = if adopt_index {
@@ -300,7 +306,7 @@ impl PreparedRewrite {
     /// heads was published. Returns how many files were removed.
     /// The caller holds the maintenance gate, shared or exclusive.
     pub(super) fn discard(mut self, runner: &dyn CommandRunner, source: &Path) -> Result<usize> {
-        let removed = remove_unpublished(runner, source, &self.produced)?;
+        let removed = remove_unpublished(runner, source, &self.scratch, &self.produced)?;
         self.leave_for_sweep = false;
         Ok(removed)
     }
@@ -309,7 +315,7 @@ impl PreparedRewrite {
 /// Every operation id reachable from `head`, read without loading the repo.
 fn operation_ids(runner: &dyn CommandRunner, source: &Path, head: &str) -> Result<Vec<String>> {
     let listing = runner.run_with_timeout(
-        &gated_jj_invocation(
+        &private_store::invocation(
             source,
             &[
                 "--ignore-working-copy",
@@ -340,7 +346,7 @@ fn operation_ids(runner: &dyn CommandRunner, source: &Path, head: &str) -> Resul
 /// the caller holds the per-repo upkeep lock, so an id that is unreachable
 /// here cannot become reachable later. The files hold no views or commits:
 /// a rewrite reuses the views of the operations it copies.
-fn remove_unpublished(runner: &dyn CommandRunner, source: &Path, produced: &[String]) -> Result<usize> {
+fn remove_unpublished(runner: &dyn CommandRunner, source: &Path, scratch: &Path, produced: &[String]) -> Result<usize> {
     if produced.is_empty() {
         return Ok(0);
     }
@@ -357,7 +363,12 @@ fn remove_unpublished(runner: &dyn CommandRunner, source: &Path, produced: &[Str
     // everything.
     for head in produced.iter().rev() {
         if !written.contains(head) {
-            written.extend(operation_ids(runner, source, head)?);
+            let listing_source = if scratch.join(".jj/repo/op_store").is_dir() {
+                scratch
+            } else {
+                source
+            };
+            written.extend(operation_ids(runner, listing_source, head)?);
         }
     }
     let operations = source.join(".jj/repo/op_store/operations");
@@ -395,27 +406,37 @@ fn leftover_scratches(source: &Path) -> Result<Vec<PathBuf>> {
 /// per-repo upkeep lock, so no scratch directory here is in use, and the
 /// maintenance gate, shared or exclusive.
 ///
-/// A rewrite whose operations can no longer be listed (a collection already
-/// deleted some of them) is given up on: the directory goes, and whatever is
-/// left of its operation files goes with the next collection, which deletes
-/// every operation file no head reaches.
+/// Failed cleanup retains the complete private graph and its record so that
+/// another pass can retry without needing a successful collection.
 pub(super) fn sweep_unpublished(runner: &dyn CommandRunner, source: &Path) -> Result<usize> {
     let mut removed = 0;
     for scratch in leftover_scratches(source)? {
-        let produced: Vec<String> = fs::read_to_string(scratch.join(PRODUCED_FILE))
-            .unwrap_or_default()
+        let record = match fs::read_to_string(scratch.join(PRODUCED_FILE)) {
+            Ok(record) => record,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                eprintln!(
+                    "cube: store gc: retaining {}: cannot read ownership: {error}",
+                    scratch.display()
+                );
+                continue;
+            }
+        };
+        let produced: Vec<String> = record
             .lines()
             .map(str::trim)
             .filter(|head| !head.is_empty())
             .map(str::to_owned)
             .collect();
-        match remove_unpublished(runner, source, &produced) {
+        match remove_unpublished(runner, source, &scratch, &produced) {
             Ok(count) => removed += count,
-            Err(error) => eprintln!(
-                "cube: store gc: could not list the unpublished rewrite left in {}; leaving its operation files \
-                 to the next collection: {error}",
-                scratch.display()
-            ),
+            Err(error) => {
+                eprintln!(
+                    "cube: store gc: retaining {} for cleanup retry: {error}",
+                    scratch.display()
+                );
+                continue;
+            }
         }
         fs::remove_dir_all(&scratch).map_err(CubeError::Io)?;
     }
@@ -613,7 +634,7 @@ mod tests {
     /// A rewrite as preparation leaves it, without running jj.
     fn unprepared(store: &Path, original: &str, rewritten: &str) -> PreparedRewrite {
         let scratch = store.join(".jj").join(format!("{SCRATCH_PREFIX}test"));
-        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(scratch.join(".jj/repo/op_store")).unwrap();
         PreparedRewrite::builder()
             .scratch(scratch)
             .original(original)

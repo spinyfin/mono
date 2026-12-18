@@ -418,7 +418,17 @@ pub(super) fn maybe_trigger_pool_gc_with_spawner(
         } else {
             AUTO_GC_INTERVAL_SECS
         };
-        if (now_epoch_s - last_completed) < interval {
+        let store_upkeep_due = crate::app::store_gc_quiet::converge_enabled()
+            && store.list_repos()?.iter().any(|repo| {
+                repo.source.is_some()
+                    && store
+                        .get_pool_metadata_i(&crate::app::store_gc::store_gc_last_at_key(&repo.repo))
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    && store_gc_due(store, &repo.repo, now_epoch_s)
+            });
+        if (now_epoch_s - last_completed) < interval && !store_upkeep_due {
             return Ok(());
         }
     }

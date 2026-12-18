@@ -138,6 +138,52 @@ fn a_gate_held_past_the_wait_is_recorded_as_busy_and_retried_within_the_hour() {
         "{:?}",
         audit_events(&tempdir)
     );
+
+    // Advance the persisted timestamps by an hour, including a recent pool
+    // completion. There are no workspace rows or unrelated backlog. Exercise
+    // the real lease dispatch, rather than just the store's due predicate.
+    let key = crate::app::store_gc::store_gc_last_at_key("mono");
+    let stamp = store.get_pool_metadata_i(&key).unwrap().unwrap();
+    store
+        .set_pool_metadata_i(&key, stamp - CONCURRENT_RETRY_SECS - 1)
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY, now - CONCURRENT_RETRY_SECS)
+        .unwrap();
+    let workspace = tempdir.path().join("workspaces/mono-agent-001");
+    std::fs::create_dir_all(workspace.join(".jj")).unwrap();
+    let lease_runner = lease_runner_for(&workspace, "abc1234");
+    let leased = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "retry"]),
+        Some(&database_path),
+        &lease_runner,
+    )
+    .expect("the lease triggers hourly upkeep despite the recent pool completion");
+    lease_runner.assert_exhausted();
+    assert_eq!(leased.payload["workspace"]["workspace_id"], "mono-agent-001");
+    assert_eq!(
+        lease_runner
+            .detached_spawns()
+            .iter()
+            .map(|spawn| spawn.args.clone())
+            .collect::<Vec<_>>(),
+        [vec!["repo", "gc", "mono"]]
+    );
+
+    let again = FakeRunner::failing_every_command();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &again,
+        &no_processes(),
+        &mut Store::open_at(&database_path).unwrap(),
+        Some(&database_path),
+        now,
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        again.detached_spawns().is_empty(),
+        "the spawn stamp still deduplicates upkeep"
+    );
 }
 
 #[test]

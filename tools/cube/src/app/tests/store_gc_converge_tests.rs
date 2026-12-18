@@ -165,7 +165,10 @@ fn a_head_that_never_holds_still_costs_the_pass_and_leaves_nothing_behind() {
     assert_eq!(crate::app::store_gc::count_op_heads(&f.root).unwrap(), 1);
     // Every rewrite the pass wrote and did not publish is gone again: the
     // store holds what it held before, plus the operations the worker wrote.
-    assert!(report.unpublished_removed > 0);
+    assert_eq!(
+        report.unpublished_removed, 0,
+        "unpublished output never entered the shared store"
+    );
     assert_eq!(scratch_dirs(&f), Vec::<PathBuf>::new());
     assert_eq!(stray_operation_files(&f, &orphans), Vec::<PathBuf>::new());
     assert!(orphans.iter().all(|orphan| orphan.exists()), "nothing was collected");
@@ -263,8 +266,12 @@ fn the_next_pass_clears_what_a_failed_pass_left_in_the_store() {
     let error = converge_collect(&f, &database, &failing, QUIET_WAIT, converge).unwrap_err();
     assert!(error.to_string().contains("catch-up interrupted"), "{error}");
     let left_behind = stray_operation_files(&f, &orphans);
-    assert!(!left_behind.is_empty(), "the unpublished rewrite is still in the store");
-    assert_eq!(scratch_dirs(&f).len(), 1, "and the record of it");
+    assert!(left_behind.is_empty(), "unpublished rewrites stay private");
+    assert_eq!(
+        scratch_dirs(&f).len(),
+        1,
+        "the completed private rewrite is recoverable"
+    );
     assert_eq!(staged_markers(&database), (false, false));
 
     let report = converge_collect(&f, &database, &Hooked::new(&f), QUIET_WAIT, converge).unwrap();
@@ -275,6 +282,60 @@ fn the_next_pass_clears_what_a_failed_pass_left_in_the_store() {
     assert_eq!(report.collection, Collection::Immediate);
     assert_eq!(crate::app::store_gc::count_op_heads(&f.root).unwrap(), 1);
     assert!(worker_log(&f).contains("worker progress"));
+}
+
+#[test]
+fn failures_after_real_rewrite_writes_never_leak_output_to_the_shared_store() {
+    for (fail_on, journal_failure) in [(0, false), (1, false), (0, true), (1, true)] {
+        let (f, database) = staged_fixture();
+        let orphans = seed_orphan_operations(&f);
+        let wrote_output = Cell::new(false);
+        let mut failing = Hooked::new(&f);
+        failing.on_scratch_abandon = Box::new(|f, n| {
+            f.jj(&f.ws, &["describe", "-m", &format!("worker progress {n}")]);
+            None
+        });
+        failing.after_scratch_abandon = Box::new(|f, n| {
+            if n != fail_on {
+                return None;
+            }
+            let scratch = scratch_dirs(f).pop().unwrap();
+            let operations = scratch.join(".jj/repo/op_store/operations");
+            assert!(
+                std::fs::read_dir(&operations).unwrap().any(|entry| {
+                    !f.root
+                        .join(".jj/repo/op_store/operations")
+                        .join(entry.unwrap().file_name())
+                        .exists()
+                }),
+                "the real child wrote private output before the fault"
+            );
+            wrote_output.set(true);
+            if journal_failure {
+                let record = scratch.join("cube-produced-heads");
+                if record.is_file() {
+                    std::fs::remove_file(&record).unwrap();
+                }
+                // Fail persistence after child success, before importing.
+                std::fs::create_dir(&record).unwrap();
+                None
+            } else {
+                // Model interruption after real writes but before reporting
+                // success or recording the resulting head.
+                Some(CubeError::InvalidArgument("interrupted after real writes".into()))
+            }
+        });
+        let processes = no_processes();
+        let error = converge_collect(&f, &database, &failing, QUIET_WAIT, Converge::new(&processes, false, 0))
+            .expect_err("the injected post-write fault must fail preparation");
+        assert!(wrote_output.get(), "{error}");
+        assert!(stray_operation_files(&f, &orphans).is_empty());
+        assert!(
+            orphans.iter().all(|path| path.exists()),
+            "no successful util gc cleaned up the fault"
+        );
+        assert!(worker_log(&f).contains(&format!("worker progress {fail_on}")));
+    }
 }
 
 #[test]
@@ -344,7 +405,10 @@ fn only_jj_on_this_store_makes_a_pass_wait() {
     .unwrap();
     assert_eq!(report.collection, Collection::Skipped);
     assert_eq!(report.abandoned_through, None);
-    assert!(report.unpublished_removed > 0);
+    assert_eq!(
+        report.unpublished_removed, 0,
+        "unpublished output never entered the shared store"
+    );
     assert_eq!(scratch_dirs(&f), Vec::<PathBuf>::new());
     assert_eq!(stray_operation_files(&f, &orphans), Vec::<PathBuf>::new());
 

@@ -617,9 +617,11 @@ type Hook<'a> = Box<dyn Fn(&Fixture, usize) -> Option<CubeError> + 'a>;
 /// Real jj, with a hook on the scratch abandon of a staged rewrite and on the
 /// working-copy refresh, and the operation ages replaced so that everything
 /// but the head is old enough to abandon.
+#[derive(bon::Builder)]
 struct Hooked<'a> {
     f: &'a Fixture,
     on_scratch_abandon: Hook<'a>,
+    after_scratch_abandon: Hook<'a>,
     on_refresh: Hook<'a>,
     scratch_abandons: Cell<usize>,
     refreshes: Cell<usize>,
@@ -630,6 +632,7 @@ impl<'a> Hooked<'a> {
         Self {
             f,
             on_scratch_abandon: Box::new(|_, _| None),
+            after_scratch_abandon: Box::new(|_, _| None),
             on_refresh: Box::new(|_, _| None),
             scratch_abandons: Cell::new(0),
             refreshes: Cell::new(0),
@@ -665,6 +668,11 @@ impl CommandRunner for Hooked<'_> {
             }
         }
         let output = self.f.runner.run(invocation)?;
+        if has("abandon") && invocation.cwd.to_string_lossy().contains("cube-rewrite-") {
+            if let Some(error) = (self.after_scratch_abandon)(self.f, self.scratch_abandons.get() - 1) {
+                return Err(error);
+            }
+        }
         if has(crate::app::store_gc::OP_LOG_TEMPLATE) {
             return Ok(output
                 .lines()

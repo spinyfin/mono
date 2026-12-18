@@ -191,13 +191,20 @@ pub(crate) fn jj_processes_on_store<'a>(
 ) -> Vec<&'a LiveProcess> {
     processes
         .iter()
-        .filter(|process| is_jj(process))
-        .filter(|process| match &process.cwd {
-            // Unknown directory: it may be this store's.
-            None => true,
-            Some(cwd) => target_dirs(process, cwd)
-                .iter()
-                .any(|dir| dir_is_on_store(dir, source, store_repo)),
+        // A live process whose identity could not be inspected may be jj.
+        .filter(|process| is_jj(process) || process.command.starts_with("uninspectable:"))
+        .filter(|process| {
+            if process.command.starts_with("uninspectable:") || process.argv.is_empty() {
+                // Even a cwd in another store cannot rule out an unreadable -R.
+                return true;
+            }
+            match &process.cwd {
+                // Unknown directory: it may be this store's.
+                None => true,
+                Some(cwd) => target_dirs(process, cwd)
+                    .iter()
+                    .any(|dir| dir_is_on_store(dir, source, store_repo)),
+            }
         })
         .collect()
 }
@@ -477,6 +484,17 @@ mod tests {
     fn a_jj_whose_directory_is_unknown_counts_as_busy() {
         let stores = stores();
         assert_eq!(busy(&stores, vec![fake_process(10, 1, "jj", None)]), Some(1));
+    }
+
+    #[test]
+    fn unreadable_identity_or_arguments_cannot_establish_quiescence() {
+        let stores = stores();
+        let unknown = fake_process(10, 1, "uninspectable: permission denied", None);
+        assert_eq!(busy(&stores, vec![unknown]), Some(1));
+
+        let mut unreadable_args = jj_in(11, &stores.other, &["status"]);
+        unreadable_args.argv.clear();
+        assert_eq!(busy(&stores, vec![unreadable_args]), Some(1));
     }
 
     #[test]
