@@ -64,7 +64,7 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
         .unwrap();
     assert_eq!(
         basis,
-        "insert_revision_in_tx rpc:create_revision peer=socket_client pid=unknown session=session-test request=req-1"
+        "insert_revision_in_tx rpc:create_revision peer=mac_app pid=unknown session=session-test request=req-1"
     );
     assert_eq!(actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
     let flags: Vec<(String, Option<String>)> = conn
