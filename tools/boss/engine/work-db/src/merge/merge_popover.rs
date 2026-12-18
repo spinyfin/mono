@@ -1322,7 +1322,11 @@ pub(crate) fn resolve_ended_intent(
     }
     match intent.reason.as_deref() {
         Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION) => {
-            if let Some(bounce) = intent.head_bounce.as_ref() {
+            if let Some(bounce) = intent
+                .head_bounce
+                .as_ref()
+                .filter(|bounce| Some(bounce.current_head.as_str()) == intent.decided_head_sha.as_deref())
+            {
                 return status(
                     "Merge: review needed",
                     intent.detail.clone().unwrap_or_else(|| {

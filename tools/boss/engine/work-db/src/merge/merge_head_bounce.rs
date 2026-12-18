@@ -54,12 +54,18 @@ impl WorkDb {
         {
             return Ok(false);
         }
+        if intent.head_bounce.as_ref() == Some(bounce) {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(bounce)?;
         let changed = tx.execute(
-            "UPDATE merge_intents SET head_bounce = ?2 WHERE id = ?1 AND EXISTS (
+            "UPDATE merge_intents SET head_bounce = ?2 WHERE id = ?1
+                AND (head_bounce IS NULL OR head_bounce != ?2)
+                AND EXISTS (
                 SELECT 1 FROM tasks t WHERE t.id = merge_intents.work_item_id
                   AND t.pr_url = merge_intents.pr_url AND t.pr_head_sha = ?3
                   AND t.deleted_at IS NULL AND t.parked_at IS NULL)",
-            params![intent_id, serde_json::to_string(bounce)?, bounce.current_head],
+            params![intent_id, encoded, bounce.current_head],
         )?;
         let mut pending = PendingEvents::new();
         if changed > 0 {
@@ -67,6 +73,54 @@ impl WorkDb {
         }
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(changed > 0)
+    }
+
+    /// GitHub ancestry comparison is due now: not in backoff and not exhausted.
+    pub fn merge_bounce_classify_due(&self, intent_id: &str, head: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM merge_intent_review_attempts
+             WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'head_bounce_classify'
+               AND (attempts >= 4 OR last_attempt > unixepoch() - 60 * min(attempts, 15)))",
+            params![intent_id, head],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Four failed pinned-ancestry comparisons on this head.
+    pub fn merge_bounce_classify_exhausted(&self, intent_id: &str, head: &str) -> Result<bool> {
+        Ok(self.connect()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM merge_intent_review_attempts
+             WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'head_bounce_classify'
+               AND attempts >= 4)",
+            params![intent_id, head],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Count a failed GitHub ancestry comparison and start backoff.
+    pub fn record_merge_bounce_classify_failure(&self, intent_id: &str, head: &str, detail: &str) -> Result<i64> {
+        Ok(self.connect()?.query_row(
+            "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt, error_class, detail)
+             VALUES (?1, ?2, 1, unixepoch(), 'head_bounce_classify', ?3)
+             ON CONFLICT(intent_id, head_sha) DO UPDATE
+             SET attempts = CASE WHEN error_class = 'head_bounce_classify' THEN attempts + 1 ELSE 1 END,
+                 last_attempt = unixepoch(),
+                 error_class = 'head_bounce_classify',
+                 detail = ?3
+             RETURNING attempts",
+            params![intent_id, head, detail],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Drop a classify-failure row so later semantic review starts a fresh allowance.
+    pub fn clear_merge_bounce_classify(&self, intent_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM merge_intent_review_attempts
+             WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'head_bounce_classify'",
+            params![intent_id, head],
+        )?;
+        Ok(())
     }
 }
 

@@ -704,12 +704,8 @@ async fn settle_with_delta_options(
     };
     // The bounce switch owns retries of reviews it admitted, independently of
     // the older semantic-delta switch. Turning it off stops new bounce batches.
-    let delta_ai_review = if intent.head_bounce.is_some() {
-        options.auto_review_bounce
-    } else {
-        options.delta_ai_review
-    };
-    let delta_review = delta_review.filter(|_| intent.head_bounce.is_none() || options.auto_review_bounce);
+    // A stale bounce after approval or a later head move must not redirect.
+    let requested_delta_review = delta_review;
     // The waiting continuation owns this request until it submits or pauses it.
     if intent.reason.as_deref() == Some("waiting_for_checks") {
         return Ok(None);
@@ -843,9 +839,19 @@ async fn settle_with_delta_options(
         intent = refreshed;
     }
 
+    let bounce_for_head = intent
+        .head_bounce
+        .as_ref()
+        .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
+    let delta_ai_review = if bounce_for_head.is_some() {
+        options.auto_review_bounce
+    } else {
+        options.delta_ai_review
+    };
+    let delta_review = requested_delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
     if !options.auto_review_bounce
         && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-        && let Some(bounce) = intent.head_bounce.as_ref()
+        && let Some(bounce) = bounce_for_head
     {
         let end = MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
@@ -861,7 +867,8 @@ async fn settle_with_delta_options(
     if options.auto_review_bounce
         && !task.has_in_progress_revision
         && let (Some(head), Some(dispatcher)) = (current_head.as_deref(), delta_review)
-        && let Some(result) = bounce::reconcile(db, &intent, head, review, dispatcher, options, allows_settle).await?
+        && let Some(result) =
+            bounce::reconcile(db, &intent, &task, head, review, dispatcher, options, allows_settle).await?
     {
         if matches!(result, Settled::Ended(_))
             && let Some(parked) = parked_trunk.as_ref()
