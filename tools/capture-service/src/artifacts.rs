@@ -52,6 +52,7 @@ fn image(output: &Path, name: &str, limit: u64) -> Result<(Vec<u8>, u32, u32)> {
     File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "image exceeds the byte limit");
     let (width, height) = png_dimensions(&bytes).context("not a PNG")?;
+    ensure!(width != 0 && height != 0, "PNG dimensions must be nonzero");
     Ok((bytes, width, height))
 }
 
@@ -120,4 +121,19 @@ pub fn open(
     let mut file = File::open(job_root.join("artifacts").join(index.to_string()))?;
     file.seek(SeekFrom::Start(offset))?;
     Ok(Some((artifacts[index].clone(), file)))
+}
+
+#[cfg(test)]
+mod dimension_tests {
+    #[test]
+    fn empty_png_dimensions_are_not_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        for (width, height) in [(0u32, 1u32), (1, 0), (0, 0)] {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+            bytes.extend(width.to_be_bytes());
+            bytes.extend(height.to_be_bytes());
+            std::fs::write(dir.path().join("empty.png"), bytes).unwrap();
+            assert!(super::image(dir.path(), "empty.png", 1024).is_err());
+        }
+    }
 }

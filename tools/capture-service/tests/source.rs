@@ -30,6 +30,7 @@ fn store() -> Store {
         spool_bytes: 1 << 20,
         service_root: root.path().into(),
         budget: SpoolBudget::new(),
+        publication: Default::default(),
     };
     Store { root, store }
 }
@@ -291,4 +292,39 @@ fn concurrent_uploads_reserve_spool_space_before_writing() {
     drop(third);
     drop(second);
     assert_eq!(s.store.budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn concurrent_identical_publications_and_expiry_are_serialized() {
+    let mut s = store();
+    s.store.retention_ms = 0;
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let barrier = &barrier;
+        let store = &s.store;
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        let upload = store
+                            .begin(CLIENT, "retry", manifest(vec![file("a", "", false)]))
+                            .unwrap();
+                        barrier.wait();
+                        upload.finish().unwrap();
+                        barrier.wait();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..32 {
+            barrier.wait();
+            store.expire().unwrap();
+            barrier.wait();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    s.store.expire().unwrap();
+    assert_eq!(s.kept(), 0);
 }

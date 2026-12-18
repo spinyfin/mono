@@ -12,7 +12,7 @@ use crate::ownership::{DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Re
 pub const MAX_CLEANUP_RETRIES: u32 = 2;
 
 /// Whether a supervisor that is still alive has overrun its bounds.
-fn overdue(record: &Record, heartbeat_grace_ms: u64, now: u64) -> bool {
+pub fn overdue(record: &Record, heartbeat_grace_ms: u64, now: u64) -> bool {
     record.cleanup_deadline_ms.map_or_else(
         || record.expired(now, heartbeat_grace_ms, DEADLINE_GRACE_MS),
         |deadline| now >= deadline.saturating_add(DEADLINE_GRACE_MS),

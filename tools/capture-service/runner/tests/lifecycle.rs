@@ -1547,3 +1547,53 @@ esac
         assert_eq!(r.phase, Phase::Quarantined);
     }
 }
+
+#[test]
+fn ignored_overlay_parents_are_pruned_before_real_jj_restore() {
+    use capture_protocol::v1::source_entry::Change;
+    use capture_protocol::v1::{RegularFile, SourceEntry};
+    use capture_runner::overlay::{apply, discard_paths, read_manifest, reconcile};
+    let jj = fs::canonicalize(env!("JJ_BIN")).unwrap();
+    for interrupted in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let revision = init_real_jj_workspace(&jj, &workspace);
+        let source = tmp.path().join("source");
+        write_overlay_source(
+            &source,
+            &revision,
+            vec![
+                (
+                    SourceEntry {
+                        path: "tracked.txt".into(),
+                        change: Some(Change::Deleted(true)),
+                    },
+                    None,
+                ),
+                (
+                    SourceEntry {
+                        path: "tracked.txt/sub/secret.ignored".into(),
+                        change: Some(Change::File(RegularFile {
+                            size: 1,
+                            sha256: capture_protocol::sha256_hex(b"x"),
+                            executable: false,
+                        })),
+                    },
+                    Some(b"x"),
+                ),
+            ],
+        );
+        let manifest = read_manifest(&source).unwrap();
+        let applied = apply(&source, &workspace, &manifest).unwrap();
+        if interrupted {
+            fs::remove_file(workspace.join("tracked.txt/sub/secret.ignored")).unwrap();
+        } else {
+            let differing = run_jj(&jj, &workspace, &["diff", "--name-only"]);
+            assert!(reconcile(&applied, &differing, &workspace).is_err());
+            assert!(!workspace.join("tracked.txt").exists());
+        }
+        discard_paths(&workspace, &manifest).unwrap();
+        run_jj(&jj, &workspace, &["restore", "--from", &revision]);
+        assert_eq!(fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "base\n");
+    }
+}

@@ -130,6 +130,8 @@ pub struct UploadStore {
     pub spool_bytes: u64,
     pub service_root: PathBuf,
     pub budget: SpoolBudget,
+    /// Serializes handle publication, renewal and expiry across store clones.
+    pub publication: Arc<Mutex<()>>,
 }
 
 impl UploadStore {
@@ -220,6 +222,7 @@ impl UploadStore {
 
     /// Drop expired handles.
     pub fn expire(&self) -> anyhow::Result<()> {
+        let _guard = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         for entry in fs::read_dir(&self.directory)? {
             let path = entry?.path();
             if owner(&path).is_some_and(|o| o.expires_unix_ms <= now_ms()) {
@@ -317,6 +320,7 @@ impl Upload {
         }
         let digest = self.manifest.content_digest.clone();
         let handle = sha256_hex(format!("{}\0{digest}", self.client).as_bytes());
+        let _guard = self.store.publication.lock().unwrap_or_else(|p| p.into_inner());
         let expires_unix_ms = now_ms().saturating_add(self.store.retention_ms);
         let owner = serde_json::to_vec(&Owner {
             client: self.client.clone(),

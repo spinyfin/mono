@@ -288,10 +288,12 @@ pub fn reconcile(applied: &Applied, differing: &str, workspace: &Path) -> Result
         .filter(|path| !differing.contains(path.as_str()))
         .collect();
     for path in &hidden {
-        match fs::remove_file(workspace.join(path)) {
+        let target = workspace.join(path);
+        match fs::remove_file(&target) {
             Err(error) if !absent(&error) => return Err(error.into()),
             _ => {}
         }
+        prune_empty_parents(workspace, &target);
     }
     ensure!(
         hidden.is_empty(),
@@ -326,18 +328,23 @@ pub fn discard_paths(workspace: &Path, manifest: &SourceManifest) -> Result<()> 
             Err(error) if unnameable(&error) => continue,
             found => found?,
         };
-        let Some(found) = found else {
-            continue;
-        };
-        if found.is_dir() {
-            continue;
-        }
-        fs::remove_file(&target)?;
-        for directory in target.ancestors().skip(1).take_while(|d| *d != root) {
-            if fs::remove_dir(directory).is_err() {
-                break;
+        if let Some(found) = found {
+            if found.is_dir() {
+                continue;
             }
+            fs::remove_file(&target)?;
         }
+        prune_empty_parents(&root, &target);
     }
     Ok(())
+}
+
+fn prune_empty_parents(root: &Path, target: &Path) {
+    for directory in target.ancestors().skip(1).take_while(|d| *d != root) {
+        match fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => break,
+        }
+    }
 }

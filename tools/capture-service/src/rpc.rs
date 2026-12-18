@@ -1,9 +1,9 @@
 //! gRPC handlers: authorize, move blocking work off the runtime and stream
 //! results. Lifecycle decisions live in [`crate::jobs`].
 use std::fs::File;
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 use capture_protocol::v1::capture_service_server::CaptureService;
 use capture_protocol::v1::source_chunk::Body;
@@ -237,13 +237,14 @@ impl CaptureService for Service {
 async fn send_artifact(
     tx: mpsc::Sender<Result<ArtifactChunk, Status>>,
     artifact: Artifact,
-    mut file: File,
+    file: File,
     mut offset: u64,
     chunk: u64,
 ) {
+    let mut file = tokio::fs::File::from_std(file);
     loop {
         let mut data = Vec::new();
-        if let Err(error) = (&mut file).take(chunk).read_to_end(&mut data) {
+        if let Err(error) = (&mut file).take(chunk).read_to_end(&mut data).await {
             let _ = tx.send(Err(internal(error).into())).await;
             return;
         }
