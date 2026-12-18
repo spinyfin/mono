@@ -2,9 +2,8 @@
 use super::{record_tool_guard_application, resolve_tool_guard_experiments, worker_launch_options_in};
 use crate::driver::LaunchOptions;
 use crate::feature_flags::{
-    BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-    EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm, ExperimentArmSet, RANGED_READS_EXPERIMENT,
-    TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
+    BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, EXPLORATION_SUBAGENT_EXPERIMENT, ExperimentArm,
+    ExperimentArmSet, RANGED_READS_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
 };
 use crate::runner::worker_spawn::application;
 use crate::work::TreatmentApplication;

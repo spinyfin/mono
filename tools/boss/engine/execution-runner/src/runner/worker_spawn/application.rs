@@ -148,8 +148,8 @@ pub fn remote_launch_options(applications: &mut TreatmentApplications) {
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-        EXPLORATION_SUBAGENT_EXPERIMENT, RANGED_READS_EXPERIMENT,
+        BLOCKING_WAITS_EXPERIMENT, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, EXPLORATION_SUBAGENT_EXPERIMENT,
+        RANGED_READS_EXPERIMENT,
     };
 
     #[test]
