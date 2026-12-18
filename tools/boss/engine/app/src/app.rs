@@ -60,6 +60,8 @@ use boss_protocol::{
     TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
     work_product_topic,
 };
+use boss_rpc_reporting::{attention_report, cost, history};
+use boss_rpc_work_catalog::{dependencies, design_docs, ideas, products, projects};
 use boss_work_db::{
     ANSWER_AGENT_RUN_STATUS_FAILED, ActionedAttentionGroup, DuplicateTaskError, ExecutionKind, ExecutionStatus,
     GhPrStateChecker, INTENT_QUESTION, ProducerConflictInsertInput, ReviseDocOutcome, SetRunTranscriptPathOutcome,
@@ -83,7 +85,6 @@ mod agent_launch_guard;
 mod app_session;
 mod approval_prompt;
 pub(crate) mod attachments;
-use boss_rpc_reporting::attention_report;
 mod attentions;
 mod automations;
 mod background_confinement;
@@ -113,13 +114,13 @@ mod coordinator_history;
 mod coordinator_state;
 mod coordinator_thread_reconciliation;
 mod coordinator_threads;
-use boss_rpc_reporting::cost;
+mod cost_runtime;
 mod critical_requests;
 mod decision_notifications;
 mod decisions;
-use boss_rpc_work_catalog::dependencies;
-use boss_rpc_work_catalog::design_docs;
-mod cost_runtime;
+#[cfg(test)]
+#[path = "app/design_docs/tests/socket_tests.rs"]
+mod design_doc_socket_tests;
 mod dispatch;
 mod dispatch_focus;
 mod doing_sections;
@@ -138,12 +139,9 @@ mod gatekeeper_pr_files;
 mod github_auth;
 pub(crate) mod handler_helpers;
 mod handoff;
-mod rpc_handlers;
-use boss_rpc_reporting::history;
 mod hook_derived_events;
 mod hosts;
 mod hung_wait_probe;
-use boss_rpc_work_catalog::ideas;
 /// Public so `tests/isolation_guard.rs` can drive `IsolationPaths::derive*`
 /// directly.
 pub mod isolation;
@@ -175,9 +173,7 @@ mod probe_interrupt;
 mod probe_reply_text;
 pub(crate) mod probes;
 mod process_signals;
-use boss_rpc_work_catalog::products;
 mod project_postmortem_ops;
-use boss_rpc_work_catalog::projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
 mod quota_calibration;
@@ -193,6 +189,7 @@ mod review_ci_rebase;
 mod review_conflict_merge;
 mod review_guide;
 mod review_start;
+mod rpc_handlers;
 mod run_writes;
 mod selected_product;
 mod server;
@@ -2750,7 +2747,3 @@ use decision_notifications::DecisionNotifications;
 #[cfg(test)]
 use frontend_connection::handle_frontend_connection;
 use session_queue::*;
-
-#[cfg(test)]
-#[path = "app/design_docs/tests/socket_tests.rs"]
-mod design_doc_socket_tests;
