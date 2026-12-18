@@ -234,7 +234,7 @@ fn replacement(
     // Include the configured pair so creation preserves diversity too.
     if members.len() == 1
         && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
-            .is_some_and(|batch| !batch.single_reviewer)
+            .is_some_and(|batch| !current_pair || !batch.single_reviewer)
     {
         used.extend(pair.drivers.iter().map(String::as_str));
     }
