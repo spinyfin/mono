@@ -90,7 +90,7 @@ pub(crate) fn compose_review_guide_prompt_in(
     };
     // The attempt was admitted under the current version; record the wording
     // this run actually receives.
-    work_db.record_pr_review_guide_attempt_prompt_version(&execution.id, format.prompt_version())?;
+    work_db.record_pr_review_guide_attempt_prompt_version(&execution.id, format)?;
     // Every guide opens with an orientation built from the originating task,
     // its revisions and its project. A guide without those inputs cannot
     // orient anyone, so a missing one aborts the run with the reason instead

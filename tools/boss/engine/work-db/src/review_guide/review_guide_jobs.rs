@@ -495,13 +495,20 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Record the prompt wording the run bound to `execution_id` receives, when
-    /// it differs from the version the attempt was admitted under. Incremental
-    /// updates keep theirs: that version is what marks them as updates.
-    pub fn record_pr_review_guide_attempt_prompt_version(&self, execution_id: &str, version: &str) -> Result<()> {
+    /// Record the prompt wording the run bound to `execution_id` receives in
+    /// `format`. An incremental update, identified by its
+    /// `pr_review_guide_updates` row, records the update contract's version.
+    pub fn record_pr_review_guide_attempt_prompt_version(
+        &self,
+        execution_id: &str,
+        format: boss_review_guide::GuideFormat,
+    ) -> Result<()> {
         self.connect()?.execute(
-            "UPDATE pr_review_guide_attempts SET prompt_version = ?2 WHERE execution_id = ?1 AND prompt_version != ?3",
-            params![execution_id, version, boss_review_guide::UPDATE_PROMPT_VERSION],
+            "UPDATE pr_review_guide_attempts SET prompt_version =
+                 CASE WHEN EXISTS(SELECT 1 FROM pr_review_guide_updates u WHERE u.attempt_id = pr_review_guide_attempts.id)
+                 THEN ?3 ELSE ?2 END
+             WHERE execution_id = ?1",
+            params![execution_id, format.prompt_version(), format.update_prompt_version()],
         )?;
         Ok(())
     }
@@ -2077,8 +2084,14 @@ pub mod guide_updates {
                 )
                 .optional()?;
             let requires_update: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts WHERE execution_id = ?1 AND prompt_version = ?2)",
-                params![execution, boss_review_guide::UPDATE_PROMPT_VERSION],
+                "SELECT EXISTS(SELECT 1 FROM pr_review_guide_attempts a WHERE a.execution_id = ?1
+                 AND (a.prompt_version IN (?2, ?3)
+                     OR EXISTS(SELECT 1 FROM pr_review_guide_updates u WHERE u.attempt_id = a.id)))",
+                params![
+                    execution,
+                    boss_review_guide::UPDATE_PROMPT_VERSION,
+                    boss_review_guide::PREVIOUS_UPDATE_PROMPT_VERSION
+                ],
                 |row| row.get(0),
             )?;
             anyhow::ensure!(
@@ -2231,6 +2244,28 @@ pub mod guide_updates {
                 .create_automatic_pr_review_guide_attempt(&series, &new.comparison_id)
                 .unwrap();
             assert_eq!(update.prompt_version, boss_review_guide::UPDATE_PROMPT_VERSION);
+            // With the concise format switched off, a launched update records
+            // the previous update wording; a full run records the previous one.
+            let bind = |attempt_id: &str, execution: Option<&str>| {
+                db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE pr_review_guide_attempts SET execution_id = ?2 WHERE id = ?1",
+                        params![attempt_id, execution],
+                    )
+                    .unwrap();
+            };
+            for (attempt, expected) in [
+                (&update, boss_review_guide::PREVIOUS_UPDATE_PROMPT_VERSION),
+                (&first, boss_review_guide::PREVIOUS_PROMPT_VERSION),
+            ] {
+                bind(&attempt.id, Some(&attempt.id));
+                db.record_pr_review_guide_attempt_prompt_version(&attempt.id, boss_review_guide::GuideFormat::Previous)
+                    .unwrap();
+                let recorded = db.get_pr_review_guide_attempt(&attempt.id).unwrap().unwrap();
+                assert_eq!(recorded.prompt_version, expected);
+                bind(&attempt.id, None);
+            }
             let conn = db.connect().unwrap();
             conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&root])
                 .unwrap();

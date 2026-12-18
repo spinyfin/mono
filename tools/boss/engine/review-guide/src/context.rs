@@ -332,7 +332,7 @@ fn render_post_merge_followup(out: &mut String, followup: &PostMergeReviewFollow
     out.push_str("#### Post-merge review follow-up origin\n\n");
     out.push_str(
         "This PR is a follow-up to findings from a post-merge review of an already-merged PR. \
-         Open `## Orientation` with the explicit post-merge follow-up block before the general orientation narrative.\n\n",
+         Open `## Orientation` with the post-merge follow-up content your instructions describe, before any general orientation narrative.\n\n",
     );
 
     match &followup.origin_pr {
