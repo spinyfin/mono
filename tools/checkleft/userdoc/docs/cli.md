@@ -53,11 +53,12 @@ the exit code. Detection follows checkleft's existing color handling:
 - **On** by default only when both stdout and stderr are interactive terminals,
   color is enabled, and the run is not in CI. Honors `NO_COLOR` / `CLICOLOR`.
 - **Off** by default for pipes, redirects, CI, `--format=json`, and `NO_COLOR`.
-- `CHECKLEFT_SHOW_PROGRESS=false` (or `0`) does the same from the environment,
-  and `true` (or `1`) forces the UI on. An explicit `--show-progress` wins.
 - `--show-progress=false` forces it off; the resulting output is byte-identical
   to the non-interactive path. `--show-progress` (or `--show-progress=true`)
   forces it on.
+- `CHECKLEFT_SHOW_PROGRESS=false` (or `0`) forces the UI off from the
+  environment, and `true` (or `1`) forces it on. An explicit `--show-progress`
+  wins.
 
 ### Timing breakdown (`--timings`)
 
