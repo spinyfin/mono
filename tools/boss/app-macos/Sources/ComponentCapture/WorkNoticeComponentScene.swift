@@ -7,9 +7,25 @@ enum WorkNoticeComponentScene {
         name: "work-notice",
         summary: "Request refusal after a queued move confirmation or board snapshot",
         defaultSize: CGSize(width: 720, height: 130),
-        states: ["confirmation", "tree", "dismissed"],
+        states: ["confirmation", "tree", "dismissed", "merge-recording-failure"],
         makeView: { context in
             let model = ComponentCaptureContext.makeDisconnectedModel()
+            if context.state == "merge-recording-failure" {
+                let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try Data().write(to: path)
+                defer { try? FileManager.default.removeItem(at: path) }
+                MergeClickLedger.shared.reset(journal: MergeClickJournal(directory: path.path))
+                defer { MergeClickLedger.shared.reset(journal: MergeClickJournal(directory: nil)) }
+                MergeClickLedger.shared.recordBlockedPress(workItemID: "notice-card", surface: "navigator_header", reason: "Disconnected")
+                return AnyView(VStack(alignment: .leading, spacing: 12) {
+                    if let message = model.workErrorMessage {
+                        WorkNoticeBanner(message: message, onDismiss: model.dismissWorkErrorMessage)
+                    }
+                    Text("Merge click recording").font(.callout).padding(.horizontal, 14)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            }
             let product = WorkProduct(
                 id: "notice-product", name: "Example", slug: "example", description: "",
                 repoRemoteURL: nil, status: "active",

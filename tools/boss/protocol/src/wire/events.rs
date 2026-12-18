@@ -1160,6 +1160,9 @@ pub enum FrontendEvent {
         work_item_id: String,
         workspace_path: String,
     },
+    /// Response to [`FrontendRequest::GetMergeClickHistory`].
+    #[worker(passthrough)]
+    MergeClickHistory { report: crate::MergeClickHistoryReport },
     /// No merge was initiated. Resend with these revisions only after
     /// explicit confirmation that merging should proceed while fixes are
     /// outstanding.

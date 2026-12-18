@@ -44,7 +44,10 @@ extension ChatViewModel {
     /// `origin` is the window whose merge control was used, so the
     /// open-revision confirmation can present on that window.
     func mergeWhenReady(for task: WorkTask, origin: MergeRevisionConfirmationOrigin = .board) {
-        MergeRequestDiagnostics.record("request_started", body: ["work_item_id": task.id, "origin": String(describing: origin)])
+        MergeRequestDiagnostics.record("request_started", body: [
+            "work_item_id": task.id, "origin": String(describing: origin),
+            "pr_url": task.prURL ?? "", "head_sha": task.lastReviewedSha ?? "",
+        ])
         guard let prURL = task.prURL, !prURL.isEmpty else {
             MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "no_pr"])
             recordMergeClick(for: task.id, outcome: "no pull request")
@@ -63,6 +66,7 @@ extension ChatViewModel {
         // Consent outlives the RPC guard. Repeated attempts must not discard it.
         if pendingMergeRevisionConfirmation?.workItemID == task.id
             || queuedMergeRevisionConfirmations.contains(where: { $0.workItemID == task.id }) {
+            MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": task.id, "reason": "awaiting_revision_decision"])
             recordMergeClick(for: task.id, outcome: "awaiting revision decision")
             // The open-revisions modal is already showing, will re-present
             // after the false→true transition below, or is queued to present
@@ -154,7 +158,7 @@ extension ChatViewModel {
     /// the decision no longer matches the pending confirmation. A stale
     /// window callback must not approve a newer decision, even for the same PR.
     func confirmMergeRevision(workItemID: String, confirmationID: UUID) {
-        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID && pendingMergeRevisionConfirmation?.id == confirmationID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID,
               confirmation.id == confirmationID else { return }
@@ -182,7 +186,7 @@ extension ChatViewModel {
     /// guard so a fresh attempt can be made later. Ignored when
     /// `workItemID` is not the currently pending confirmation.
     func cancelMergeRevisionConfirmation(workItemID: String, confirmationID: UUID) {
-        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID])
+        MergeRequestDiagnostics.record("confirmation_answer", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID && pendingMergeRevisionConfirmation?.id == confirmationID])
         guard let confirmation = pendingMergeRevisionConfirmation,
               confirmation.workItemID == workItemID,
               confirmation.id == confirmationID else { return }

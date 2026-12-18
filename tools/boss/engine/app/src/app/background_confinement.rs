@@ -259,6 +259,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::ListTaskFieldAudit { .. }
             | R::ListTasks { .. }
             | R::GetFindingDispositionReport { .. }
+            | R::GetMergeClickHistory { .. }
             | R::GetAutomation { .. }
             | R::GetAutomationOpenTaskCount { .. }
             | R::GetAutomationState

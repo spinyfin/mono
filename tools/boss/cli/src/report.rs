@@ -33,6 +33,32 @@ pub(crate) enum ReportCommand {
     /// overturned a rejection (a high rate means workers are dodging work; a
     /// reviewer source with many upheld rejections is producing bad findings).
     Findings(FindingsArgs),
+    /// Every recorded press of a Merge control in the macOS app (including
+    /// presses on disabled controls), each with its confirmation, local drop,
+    /// send, reply and linked request ids, next to the merge requests the
+    /// engine received. Clicks and engine requests are counted separately.
+    #[command(name = "merge-clicks")]
+    MergeClicks(MergeClicksArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct MergeClicksArgs {
+    /// Only clicks for this work item (id or short id); widens to its PR.
+    #[arg(long)]
+    pub(crate) item: Option<String>,
+    /// Only clicks for this pull request: URL, `owner/repo#n`, or number.
+    #[arg(long)]
+    pub(crate) pr: Option<String>,
+    /// Window start: relative (`24h`, `7d`), `YYYY-MM-DD`, RFC3339, or Unix
+    /// epoch. Omitted: everything recorded.
+    #[arg(long)]
+    pub(crate) since: Option<String>,
+    /// Window end (exclusive), same formats as `--since`. Omitted: now.
+    #[arg(long)]
+    pub(crate) until: Option<String>,
+    /// Most clicks to list (newest kept; default 200, at most 2000).
+    #[arg(long)]
+    pub(crate) limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -63,6 +89,7 @@ pub(crate) async fn run(command: ReportCommand, ctx: &RunContext) -> Result<(), 
         ReportCommand::Attention { since } => return run_attention(since, ctx).await,
         ReportCommand::Stuck { since, min_age } => (since, min_age),
         ReportCommand::Findings(args) => return run_findings(args, ctx).await,
+        ReportCommand::MergeClicks(args) => return run_merge_clicks(args, ctx).await,
     };
     if let Some(raw) = since.as_deref() {
         boss_client::stuck_report::entered_since(raw).map_err(|error| CliError::usage(error.to_string()))?;
@@ -121,9 +148,58 @@ async fn run_findings(args: FindingsArgs, ctx: &RunContext) -> Result<(), CliErr
     })
 }
 
+async fn run_merge_clicks(args: MergeClicksArgs, ctx: &RunContext) -> Result<(), CliError> {
+    let filter = boss_client::merge_click_history::filter(
+        boss_client::merge_click_history::HistoryArgs {
+            item: args.item.as_deref(),
+            pr: args.pr.as_deref(),
+            since: args.since.as_deref(),
+            until: args.until.as_deref(),
+            limit: args.limit,
+        },
+        boss_engine_utils::epoch_time::now_epoch_secs(),
+    )
+    .map_err(|error| CliError::usage(error.to_string()))?;
+    let mut client = connect_for_work(ctx).await?;
+    let report = boss_client::merge_click_history::fetch(&mut client, filter)
+        .await
+        .map_err(CliError::internal)?;
+    print_entity(ctx, &report, || {
+        print!("{}", boss_client::merge_click_history::render(&report))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_clicks_accepts_item_pr_window_and_limit() {
+        let cli = Cli::try_parse_from([
+            "boss",
+            "report",
+            "merge-clicks",
+            "--pr",
+            "spinyfin/mono#5153",
+            "--since",
+            "2026-12-17",
+            "--limit",
+            "50",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.global.json);
+        let Commands::Report {
+            command: ReportCommand::MergeClicks(args),
+        } = cli.command
+        else {
+            panic!("expected merge-clicks");
+        };
+        assert_eq!(args.pr.as_deref(), Some("spinyfin/mono#5153"));
+        assert_eq!(args.since.as_deref(), Some("2026-12-17"));
+        assert_eq!(args.limit, Some(50));
+        assert!(args.item.is_none());
+    }
 
     #[test]
     fn attention_accepts_default_window_since_and_global_json() {

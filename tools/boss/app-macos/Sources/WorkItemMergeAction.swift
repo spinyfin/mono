@@ -77,11 +77,21 @@ struct WorkItemMergeAction: View {
                         onConfirm: {
                             guard !isReadOnly, let live = model.task(withID: task.id),
                                   Value(task: live, connected: model.isConnected,
-                                        requesting: model.mergingWhenReadyIDs.contains(task.id)).disabledReason == nil else { return }
+                                        requesting: model.mergingWhenReadyIDs.contains(task.id)).disabledReason == nil else {
+                                MergeWhenReadyConsent.record("click_dropped", workItemID: task.id, surface: surface, ["reason": "surface_guard"])
+                                return
+                            }
                             model.mergeWhenReady(for: live, origin: origin)
                         }
                     )
                     .disabled(reason != nil)
+                    .overlay {
+                        if let reason {
+                            BlockedMergePressRecorder {
+                                MergeClickLedger.shared.recordBlockedPress(workItemID: task.id, surface: surface, reason: reason)
+                            }
+                        }
+                    }
                     .help(reason ?? "Queue this PR for merging once all required checks pass")
                     if let caption = value.caption(isReadOnly: isReadOnly) {
                         Text(caption).font(.caption).foregroundStyle(.secondary)
@@ -96,5 +106,20 @@ struct WorkItemMergeAction: View {
                 }
             }
         }
+    }
+}
+
+/// Invisible layer over a disabled Merge control. A disabled button swallows
+/// presses without running its action, so without this a press on it leaves
+/// no trace. It only records the attempt; nothing is activated, nothing is
+/// drawn, and accessibility sees the disabled button underneath unchanged.
+struct BlockedMergePressRecorder: View {
+    let onPress: () -> Void
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onPress)
+            .accessibilityHidden(true)
     }
 }

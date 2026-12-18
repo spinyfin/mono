@@ -26,6 +26,7 @@ fn progression_allowed_fixtures() -> Vec<FrontendRequest> {
         req(json!({"type": "get_done_history", "query": {"product_id": "p"}})),
         req(json!({"type": "get_engine_version"})),
         req(json!({"type": "get_execution", "id": "e"})),
+        req(json!({"type": "get_merge_click_history", "filter": {"work_item_id": "t"}})),
         req(json!({"type": "get_pr_body", "run_id": "e"})),
         req(json!({"type": "get_pr_checks", "run_id": "e"})),
         req(json!({"type": "get_pr_status", "run_id": "e"})),
