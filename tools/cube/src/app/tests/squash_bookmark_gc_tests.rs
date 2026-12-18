@@ -289,7 +289,7 @@ fn config_and_environment_off_switches_skip_github_and_keep_bookmarks() {
         let output = command.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(marker.exists(), override_value == Some("1"));
-        assert_eq!(l.f.bookmark_commits("boss/exec_disabled"), [sha.clone()]);
+        assert_eq!(l.f.bookmark_commits("boss/exec_disabled"), std::slice::from_ref(&sha));
     }
 }
 
