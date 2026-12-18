@@ -353,8 +353,14 @@ fn expired_or_disabled_prelaunch_credits_do_not_stamp_credit_refusals() {
             if disabled {
                 set_credit_aware(&db, driver, false);
             }
-            db.record_quota_snapshot(&credit_snapshot(driver, observed), now)
-                .unwrap();
+            let sample = credit_snapshot(driver, observed);
+            let conn = db.connect().unwrap();
+            if crate::agy_credits::is_agy(driver) {
+                crate::agy_credits::record(&conn, &sample.entries[0], now).unwrap();
+            } else {
+                super::record(&conn, &sample.entries[0], now).unwrap();
+            }
+            drop(conn);
             // Exercise the exact stored launch context without requiring plan
             // capacity from the deliberately exhausted subscription fixture.
             super::super::credit_refusals::remember_execution(&db.connect().unwrap(), "subscription-run", driver, now)
@@ -378,9 +384,9 @@ fn mid_run_credit_evidence_survives_failed_probe_before_refusal() {
             let (_dir, db) = crate::test_support::open_db();
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             db.check_provider_before_launch("subscription-run", driver).unwrap();
-            db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+            db.record_quota_snapshot(&weekly_snapshot(driver, now - 3, true), now)
                 .unwrap();
-            let mut failed = weekly_snapshot(driver, now, false);
+            let mut failed = weekly_snapshot(driver, now - 2, false);
             failed.entries[0].outcome = DriverQuotaOutcome::Unavailable {
                 kind: DriverQuotaFailureKind::Timeout,
                 reason: "probe timed out".into(),
@@ -402,7 +408,7 @@ fn mid_run_credit_evidence_survives_failed_probe_before_refusal() {
                 db.record_driver_exhaustion(driver, "subscription-run", &weekly_refusal(now), now)
                     .unwrap();
             }
-            db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+            db.record_quota_snapshot(&weekly_snapshot(driver, now - 1, true), now)
                 .unwrap();
             assert_held(&db, driver, true);
         }
@@ -418,8 +424,16 @@ fn credit_covered_probe_reservations_preserve_expired_raw_refusal() {
         refusal.reset_epoch_s = None;
         db.record_driver_exhaustion(driver, "subscription-run", &refusal, now - 86400)
             .unwrap();
-        db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
-            .unwrap();
+        let mut credit_only = weekly_snapshot(driver, now, true);
+        let DriverQuotaOutcome::Reading(reading) = &mut credit_only.entries[0].outcome else {
+            unreachable!()
+        };
+        reading.windows.clear();
+        db.record_quota_snapshot(&credit_only, now).unwrap();
+        assert_eq!(
+            db.list_driver_exhaustion().unwrap()[driver].refusal_reset_reported,
+            Some(false)
+        );
         let before = serde_json::to_value(db.list_driver_exhaustion().unwrap()).unwrap();
         let conn = db.connect().unwrap();
         assert!(!super::super::reserve_probe(&conn, "credit-run", driver).unwrap());
