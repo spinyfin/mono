@@ -176,3 +176,25 @@ fn an_empty_heading_still_ends_a_section() {
     let (out, _) = edit(body, "Evidence", "new");
     assert_eq!(out, "## Evidence\n\nnew\n\n##\n\nkeep\n");
 }
+
+#[test]
+fn list_item_fences_preserve_following_sections_and_allow_editing_them() {
+    for item in [
+        "- ```text\n  sample\n  ```",
+        "1. ```text\n   sample\n   ```",
+        "- outer\n  - ~~~text\n    ## Evidence\n    ~~~",
+        "- item\n\n  ```text\n  sample\n  ```",
+        "- ```text\n  sample", // Leaving a container ends its unclosed fence.
+        "> ```text\n> sample\n> ```",
+    ] {
+        let prefix = format!("## Summary\n\n{item}\n\n");
+        let evidence = "## Evidence\n\nkeep\n";
+        let original = format!("{prefix}{evidence}");
+        let (summary, action) = edit(&original, "Summary", "new");
+        assert_eq!(action, SectionAction::Replaced);
+        assert_eq!(summary, format!("## Summary\n\nnew\n\n{evidence}"), "{item}");
+        let (updated, action) = edit(&original, "Evidence", "new");
+        assert_eq!(action, SectionAction::Replaced);
+        assert_eq!(updated, format!("{prefix}## Evidence\n\nnew\n"), "{item}");
+    }
+}
