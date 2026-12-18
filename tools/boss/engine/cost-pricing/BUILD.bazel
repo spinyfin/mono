@@ -11,6 +11,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
     ],
     deps = ["//tools/boss/engine/usage-report"],
 )

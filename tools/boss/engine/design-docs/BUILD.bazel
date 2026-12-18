@@ -20,6 +20,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
     ],
     deps = _DEPS + all_crate_deps(
         cargo_only = True,

@@ -1,98 +1,21 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 
-use async_trait::async_trait;
-use boss_engine_design_docs::{DesignDocsService, GitHubTreeSource};
-use boss_github::trees::{BlobFetch, RepoTree, TreeApiError, TreeApiErrorKind, TreeBlob};
+use boss_engine_design_docs::DesignDocsService;
+use boss_github::trees::{TreeApiError, TreeApiErrorKind};
 use boss_http_retry::RetryPolicy;
-use boss_protocol::DesignDocContent;
-use tokio::sync::oneshot;
+use boss_protocol::{DesignDocContent, FrontendEventEnvelope};
 
 use super::*;
 
-const FLUNGE: &str = "git@github.com:brianduff/flunge.git";
-const PATH: &str = "docs/a.md";
-const GIT_REF: &str = "main";
-
-#[derive(Default, bon::Builder)]
-#[builder(on(String, into))]
-struct FakeSource {
-    blob: StdMutex<String>,
-    blob_etag: StdMutex<Option<String>>,
-    blob_calls: AtomicUsize,
-    blob_error: StdMutex<Option<TreeApiError>>,
-    blob_not_modified: StdMutex<bool>,
-    blob_error_script: StdMutex<Vec<TreeApiError>>,
-}
-
+#[path = "test_source.rs"]
+mod test_source;
+use test_source::*;
 impl FakeSource {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            blob: StdMutex::new("# doc".to_owned()),
-            ..Default::default()
-        })
-    }
-
     fn blob_calls(&self) -> usize {
         self.blob_calls.load(Ordering::SeqCst)
     }
 }
-
-#[async_trait]
-impl GitHubTreeSource for FakeSource {
-    async fn default_branch(&self, _owner: &str, _repo: &str) -> Result<String, TreeApiError> {
-        Ok("main".to_owned())
-    }
-
-    async fn head_sha(&self, _owner: &str, _repo: &str, _git_ref: &str) -> Result<String, TreeApiError> {
-        Ok("sha1".to_owned())
-    }
-
-    async fn markdown_tree(&self, _owner: &str, _repo: &str, sha: &str) -> Result<RepoTree, TreeApiError> {
-        Ok(RepoTree {
-            sha: sha.to_owned(),
-            blobs: vec![TreeBlob {
-                path: PATH.to_owned(),
-                size: Some(10),
-            }],
-            truncated: false,
-        })
-    }
-
-    async fn fetch_blob(
-        &self,
-        _owner: &str,
-        _repo: &str,
-        _path: &str,
-        _git_ref: &str,
-        etag: Option<&str>,
-    ) -> Result<BlobFetch, TreeApiError> {
-        // Yield so overlapping handlers interleave instead of
-        // running a whole retry budget in one poll.
-        tokio::task::yield_now().await;
-        self.blob_calls.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut script = self.blob_error_script.lock().unwrap();
-            if !script.is_empty() {
-                return Err(script.remove(0));
-            }
-        }
-        if let Some(err) = self.blob_error.lock().unwrap().clone() {
-            return Err(err);
-        }
-        if etag.is_some() && *self.blob_not_modified.lock().unwrap() {
-            return Ok(BlobFetch::NotModified {
-                rate_limit_remaining: Some(4999),
-            });
-        }
-        Ok(BlobFetch::Content {
-            text: self.blob.lock().unwrap().clone(),
-            etag: self.blob_etag.lock().unwrap().clone(),
-            rate_limit_remaining: Some(4998),
-        })
-    }
-}
-
 fn unreachable_err() -> TreeApiError {
     TreeApiError {
         kind: TreeApiErrorKind::Unreachable,
@@ -104,15 +27,11 @@ fn zero_policy() -> RetryPolicy {
     RetryPolicy::new(3, Duration::ZERO, Duration::ZERO)
 }
 
-fn make_sink() -> Arc<SessionSink> {
-    let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-    Arc::new(SessionSink::new(
-        shutdown_tx,
-        crate::app::frontend_metrics::test_registry(),
-    ))
+fn make_sink() -> Arc<crate::test_support::RecordingSink> {
+    crate::test_support::make_session_sink()
 }
 
-async fn drain(sink: &SessionSink) -> Vec<FrontendEventEnvelope> {
+async fn drain(sink: &crate::test_support::RecordingSink) -> Vec<FrontendEventEnvelope> {
     sink.close();
     let mut out = Vec::new();
     while let Some(env) = sink.next().await {
@@ -251,50 +170,6 @@ async fn overlapping_gets_start_only_one_retry_ladder() {
     assert_eq!(source.blob_calls(), 1 + 3 + 3 * 3);
 }
 
-/// Delegates to [`FakeSource`] but parks every blob fetch until released,
-/// modelling a slow document source.
-struct GatedSource {
-    inner: Arc<FakeSource>,
-    gate: Arc<tokio::sync::Semaphore>,
-    started: AtomicUsize,
-}
-
-#[async_trait]
-impl GitHubTreeSource for GatedSource {
-    async fn default_branch(&self, owner: &str, repo: &str) -> Result<String, TreeApiError> {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        self.gate.acquire().await.unwrap().forget();
-        self.inner.default_branch(owner, repo).await
-    }
-
-    async fn head_sha(&self, owner: &str, repo: &str, git_ref: &str) -> Result<String, TreeApiError> {
-        if git_ref == "HEAD" {
-            self.started.fetch_add(1, Ordering::SeqCst);
-            self.gate.acquire().await.unwrap().forget();
-        }
-        self.inner.head_sha(owner, repo, git_ref).await
-    }
-
-    async fn markdown_tree(&self, owner: &str, repo: &str, sha: &str) -> Result<RepoTree, TreeApiError> {
-        self.inner.markdown_tree(owner, repo, sha).await
-    }
-
-    async fn fetch_blob(
-        &self,
-        owner: &str,
-        repo: &str,
-        path: &str,
-        git_ref: &str,
-        etag: Option<&str>,
-    ) -> Result<BlobFetch, TreeApiError> {
-        if path != boss_protocol::COORDINATOR_GUIDANCE_PATH {
-            self.started.fetch_add(1, Ordering::SeqCst);
-            self.gate.acquire().await.unwrap().forget();
-        }
-        self.inner.fetch_blob(owner, repo, path, git_ref, etag).await
-    }
-}
-
 /// The handler owns the admission permits, so the correlated response must
 /// be produced before the serve step completes: a slow source keeps the
 /// request in flight (and its permit held), and completion implies the
@@ -310,14 +185,17 @@ async fn serve_holds_the_request_open_until_the_response_is_sent() {
     let sink = make_sink();
     let serve = tokio::spawn({
         let (svc, sink) = (svc.clone(), sink.clone());
-        async move { serve_product_design_doc(&svc, &sink, "req-1", FLUNGE, PATH, GIT_REF).await }
+        async move {
+            let sink: Arc<SessionSink> = sink;
+            serve_product_design_doc(&svc, &sink, "req-1", FLUNGE, PATH, GIT_REF).await
+        }
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         !serve.is_finished(),
         "request must stay in flight while the source is blocked"
     );
-    assert_eq!(sink.queue_stats().depth, 0, "no response before the source answers");
+    assert!(sink.try_next().is_none(), "no response before the source answers");
 
     gate.add_permits(1);
     let needs_revalidation = serve.await.unwrap();
@@ -334,8 +212,13 @@ fn key(path: &str) -> DocKey {
     (FLUNGE.to_owned(), path.to_owned(), GIT_REF.to_owned())
 }
 
-fn owner(registry: &Arc<RevalidationRegistry>, path: &str, sink: &Arc<SessionSink>) -> RevalidationGuard {
-    match registry.try_begin(key(path), sink) {
+fn owner(
+    registry: &Arc<RevalidationRegistry>,
+    path: &str,
+    sink: &Arc<crate::test_support::RecordingSink>,
+) -> RevalidationGuard {
+    let sink: Arc<SessionSink> = sink.clone();
+    match registry.try_begin(key(path), &sink) {
         Begin::Owner(guard) => guard,
         _ => panic!("expected ownership of {path}"),
     }
@@ -445,4 +328,25 @@ async fn fifth_distinct_document_gets_an_explicit_stale_outcome_then_runs_after_
     );
 }
 
-mod socket_tests;
+#[test]
+fn revalidation_capacity_is_global_and_released_on_drop() {
+    let sink = make_sink();
+    let responses: Arc<SessionSink> = sink.clone();
+    let registry = Arc::new(RevalidationRegistry::default());
+    let mut guards = Vec::new();
+    for index in 0..4 {
+        guards.push(owner(&registry, &format!("{index}.md"), &sink));
+    }
+    assert!(matches!(
+        registry.try_begin(key("extra.md"), &responses),
+        Begin::AtCapacity
+    ));
+    assert!(matches!(registry.try_begin(key("0.md"), &responses), Begin::Coalesced));
+    guards.pop();
+    assert!(matches!(
+        registry.try_begin(key("extra.md"), &responses),
+        Begin::Owner(_)
+    ));
+    drop(guards);
+    assert!(registry.in_flight.lock().unwrap().is_empty());
+}

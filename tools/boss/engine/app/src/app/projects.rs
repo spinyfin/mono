@@ -6,12 +6,11 @@
 //! context every handler receives.
 
 use super::*;
-use crate::app::handler_helpers::{BoardRefusal, send_refusal};
 use boss_protocol::BoardRefusalCode;
 
-pub(super) async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -26,7 +25,7 @@ pub(super) async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
                 send_response_with_revision(
                     &sink,
                     &request_id,
-                    server_state.current_work_revision(),
+                    services.current_work_revision(),
                     FrontendEvent::ProjectsList { product_id, projects },
                 );
             }
@@ -37,9 +36,9 @@ pub(super) async fn handle_list_projects(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -50,14 +49,17 @@ pub(super) async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::CreateProject { input } = req else {
         unreachable!()
     };
-    let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:create_project").await;
-    let actor = resolve_status_actor(&server_state, peer_pid);
+    let provenance = services
+        .clone()
+        .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:create_project")
+        .await;
+    let actor = services.resolve_status_actor(peer_pid);
     match work_db.create_project_as_actor_with_provenance(input, actor, Some(&provenance)) {
         Ok(project) => {
             let item = WorkItem::Project(project);
             let product_id = item.product_id().to_string();
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],
@@ -74,9 +76,9 @@ pub(super) async fn handle_create_project(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_reorder_project_tasks(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_reorder_project_tasks(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -96,7 +98,7 @@ pub(super) async fn handle_reorder_project_tasks(ctx: Dispatch, req: FrontendReq
             Ok(()) => {
                 let product_id = project_item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&product_id)],
@@ -134,14 +136,21 @@ fn send_reorder_error(sink: &SessionSink, request_id: &str, moved_task_id: Optio
     } else {
         format!("Couldn't move that task: {err:#}")
     };
-    let mut refusal = BoardRefusal::new(BoardRefusalCode::ReorderRejected, message);
-    refusal.raw = Some(format!("{err:#}"));
-    send_refusal(sink, request_id, true, moved_task_id, refusal);
+    send_response(
+        sink,
+        request_id,
+        FrontendEvent::WorkItemRefused {
+            id: moved_task_id.to_owned(),
+            code: BoardRefusalCode::ReorderRejected,
+            message,
+            suggested_action: None,
+        },
+    );
 }
 
-pub(super) async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -157,7 +166,7 @@ pub(super) async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRe
                 let item = WorkItem::Project(project);
                 let product_id = item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&product_id)],
@@ -173,7 +182,7 @@ pub(super) async fn handle_set_project_design_doc(ctx: Dispatch, req: FrontendRe
     }
 }
 
-pub(super) async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,

@@ -7,9 +7,9 @@
 
 use super::*;
 
-pub(super) async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -23,7 +23,7 @@ pub(super) async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
         Ok(product) => {
             let item = WorkItem::Product(product);
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![TOPIC_WORK_PRODUCTS.to_owned(), work_product_topic(&work_item_id(&item))],
@@ -40,9 +40,9 @@ pub(super) async fn handle_create_product(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -56,7 +56,7 @@ pub(super) async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
             send_response_with_revision(
                 &sink,
                 &request_id,
-                server_state.current_work_revision(),
+                services.current_work_revision(),
                 FrontendEvent::ProductsList { products },
             );
         }
@@ -66,9 +66,9 @@ pub(super) async fn handle_list_products(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_set_product_default_model(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_default_model(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -84,7 +84,7 @@ pub(super) async fn handle_set_product_default_model(ctx: Dispatch, req: Fronten
                 let item = WorkItem::Product(product);
                 let pid = item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&pid)],
@@ -100,9 +100,9 @@ pub(super) async fn handle_set_product_default_model(ctx: Dispatch, req: Fronten
     }
 }
 
-pub(super) async fn handle_set_product_default_driver(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_default_driver(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -118,7 +118,7 @@ pub(super) async fn handle_set_product_default_driver(ctx: Dispatch, req: Fronte
                 let item = WorkItem::Product(product);
                 let pid = item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&pid)],
@@ -134,9 +134,9 @@ pub(super) async fn handle_set_product_default_driver(ctx: Dispatch, req: Fronte
     }
 }
 
-pub(super) async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -152,7 +152,7 @@ pub(super) async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: Front
                 let item = WorkItem::Product(product);
                 let pid = item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&pid)],
@@ -168,9 +168,9 @@ pub(super) async fn handle_set_product_merge_mechanism(ctx: Dispatch, req: Front
     }
 }
 
-pub(super) async fn handle_set_product_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_set_product_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -186,7 +186,7 @@ pub(super) async fn handle_set_product_editorial_rules(ctx: Dispatch, req: Front
                 let item = WorkItem::Product(product);
                 let pid = item.product_id().to_string();
                 let revision = publish_work_invalidation(
-                    &server_state,
+                    &services,
                     &session_id,
                     &request_id,
                     vec![work_product_topic(&pid)],
@@ -202,7 +202,7 @@ pub(super) async fn handle_set_product_editorial_rules(ctx: Dispatch, req: Front
     }
 }
 
-pub(super) async fn handle_evaluate_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_evaluate_editorial_rules(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,

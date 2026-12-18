@@ -1,11 +1,11 @@
 //! End-to-end comparison measurements include DB reads, aggregation and reply encoding.
-use super::super::tests::{make_session_sink, test_server_state};
+use super::super::tests::{make_session_sink, test_services};
 use super::*;
 use std::time::Instant;
 
 #[tokio::test]
 async fn experiment_comparison_rpc_at_scale() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = test_services();
     let steps = {
         let conn = state.work_db.connect().unwrap();
         conn.execute_batch(include_str!(env!("BOSS_USAGE_SEED_SQL"))).unwrap();
@@ -16,13 +16,11 @@ async fn experiment_comparison_rpc_at_scale() {
     for (label, since) in [("7d", Some(1796700000 - 7 * 86400)), ("all-time", None)] {
         let sink = make_session_sink();
         let dispatch = Dispatch::builder()
-            .server_state(state.clone())
+            .services(state.clone())
             .work_db(state.work_db.clone())
             .sink(sink.clone())
             .session_id("comparison-scale")
             .request_id(label)
-            .recv_instant(Instant::now())
-            .decode_ms(0.0)
             .build();
         let start = Instant::now();
         handle_get_experiment_outcomes(
