@@ -1413,6 +1413,11 @@ pub async fn compose_worker_spawn(
                 embedded_output_path = None;
                 compose_execution_prompt(
                     ExecutionPromptParams::builder()
+                        .append_fix_commits(
+                            feature_flags
+                                .as_ref()
+                                .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
+                        )
                         .review_signal_checks(review_signal_checks)
                         .execution(execution)
                         .work_item(prompt_work_item)
@@ -1451,6 +1456,11 @@ pub async fn compose_worker_spawn(
             embedded_output_path = None;
             compose_execution_prompt(
                 ExecutionPromptParams::builder()
+                    .append_fix_commits(
+                        feature_flags
+                            .as_ref()
+                            .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
+                    )
                     .review_signal_checks(review_signal_checks)
                     .execution(execution)
                     .work_item(prompt_work_item)
@@ -1868,6 +1878,11 @@ pub async fn compose_worker_spawn(
         };
         super::prompt::compose_execution_prompt_with_evidence(
             ExecutionPromptParams::builder()
+                .append_fix_commits(
+                    feature_flags
+                        .as_ref()
+                        .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
+                )
                 .revision_parent_is_design(revision_parent_is_design)
                 .project_plan_value_review(work_db.project_plan_value_review_enabled().unwrap_or(true))
                 .project_plan_scope_review(work_db.project_plan_scope_review_enabled().unwrap_or(true))

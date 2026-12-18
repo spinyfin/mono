@@ -15,6 +15,7 @@ mod display;
 mod errors;
 mod excludes;
 mod fetch_coalesce;
+mod fix_history;
 mod fs_util;
 mod gc;
 mod gh_pr;

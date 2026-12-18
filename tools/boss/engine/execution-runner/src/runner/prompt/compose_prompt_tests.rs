@@ -7,6 +7,8 @@ use boss_protocol::{ExecutionStatus, TaskStatus};
 use super::*;
 use crate::work::Task;
 
+#[path = "compose_prompt_tests/append_fix.rs"]
+mod append_fix;
 #[path = "compose_prompt_tests/batched_search.rs"]
 mod batched_search;
 #[path = "compose_prompt_tests/blocked_recovery.rs"]

@@ -727,6 +727,10 @@ pub struct PrCreateArgs {
 
 #[derive(Debug, Args)]
 pub struct PrUpdateArgs {
+    /// Explain an unavoidable history rewrite. For protected fix runs the
+    /// exact reason must already appear in the PR body; ordinary fixes append.
+    #[arg(long)]
+    pub rewrite_reason: Option<String>,
     /// Branch name whose open PR to push commits to.
     /// Defaults to the first bookmark on the current jj commit.
     #[arg(long)]
@@ -1624,6 +1628,7 @@ mod tests {
                         body_file,
                         body_section,
                         section_file,
+                        ..
                     }),
             } => {
                 assert_eq!(branch.as_deref(), Some("boss/exec_abc123_01"));

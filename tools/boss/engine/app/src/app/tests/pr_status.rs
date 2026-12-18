@@ -739,6 +739,19 @@ async fn status_and_body_resolve_pr_via_chain_root_for_revision_execution() {
     );
     assert_eq!(status.mergeable.as_deref(), Some("mergeable"));
     assert_eq!(status.head_sha.as_deref(), Some("root-sha"));
+    assert!(
+        status.append_only,
+        "revision publication preserves prior commits by default"
+    );
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::APPEND_FIX_COMMITS_FLAG, false)
+        .unwrap();
+    let status = status_view(call_status(&server_state, Some(self_pid()), &execution.id, false).await);
+    assert!(
+        !status.append_only,
+        "runtime kill switch restores the previous publication policy"
+    );
 
     db.set_execution_pr_body_before(&execution.id, "## Summary\nFixed it.")
         .unwrap();

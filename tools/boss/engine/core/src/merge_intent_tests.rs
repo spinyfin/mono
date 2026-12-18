@@ -1,3 +1,6 @@
+#[path = "merge_intent_tests/append_fixes.rs"]
+mod append_fixes;
+
 struct EquivalentReview;
 #[async_trait::async_trait]
 impl boss_engine_merge_intent_review::RepairReview for EquivalentReview {

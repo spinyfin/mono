@@ -23,6 +23,9 @@ mod store_gc_predecessor;
 #[path = "pr_fetch_errors_tests.rs"]
 mod pr_fetch_errors;
 
+#[path = "fix_history_tests.rs"]
+mod fix_history;
+
 #[path = "squash_bookmark_gc_tests.rs"]
 mod squash_bookmark_gc;
 

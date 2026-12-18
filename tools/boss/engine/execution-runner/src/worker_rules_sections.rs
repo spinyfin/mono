@@ -136,8 +136,8 @@ pub(crate) fn vcs_section(cube: &str, config_dir: &str) -> String {
          Use `jj` for all VCS. Do not invoke `git` directly except via `gh`.\n\
          \n\
          - `jj git fetch` to sync; `jj new main@origin` for a fresh task;\n\
-           `jj edit <bookmark>` to resume.\n\
-         - `jj describe -m '...'` to set commit messages;\n\
+           inspect the positioned workspace to resume. Follow the revision history policy before editing published work.\n\
+         - `jj describe -m '...'` to describe new unpublished commits;\n\
            `jj bookmark set <name> -r @` to create or advance a bookmark.\n\
          - **NEVER push branches or open PRs with bare VCS commands** (`jj git push`,\n\
            `git push`, `gh pr create`). A PreToolUse hook blocks these. Use:\n\
@@ -162,8 +162,8 @@ pub(crate) fn vcs_section(cube: &str, config_dir: &str) -> String {
          ### Commit messages must be inline\n\
          \n\
          Always pass `-m \"…\"` to `git commit`, `git rebase`, `jj commit`,\n\
-         `jj describe`, and amend/squash flows (`git commit --amend`,\n\
-         `jj squash`). The worker environment has no usable\n\
+         `jj describe`, and `jj new` for new unpublished commits.\n\
+         The worker environment has no usable\n\
          `$EDITOR` — commands that fall through to one fail. Fix by\n\
          re-running with `-m`. For splitting on jj 0.26 through 0.46, use\n\
          `jj split --config 'ui.editor=\"true\"' <paths>`, then\n\
