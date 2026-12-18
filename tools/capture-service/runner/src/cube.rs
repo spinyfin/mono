@@ -1,11 +1,12 @@
 //! Cube's public JSON contract, always in the explicitly owned pool.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::NativeHost;
 use crate::command::Spec;
+use crate::overlay;
 use crate::ownership::{Journal, Lease, Record};
 
 impl NativeHost {
@@ -139,6 +140,7 @@ impl NativeHost {
             ),
         )?;
         ensure!(diff.trim().is_empty(), "workspace tree differs from pinned source");
+        self.apply_overlay(journal, record, &lease.workspace)?;
         // Only a live supervisor calls heartbeat. Its finite TTL outlasts this
         // job's absolute deadline; watchdog recovery never extends a lease.
         let ttl = ((record.deadline_ms.saturating_sub(crate::ownership::now_ms()) / 1000) + 120).to_string();
@@ -150,7 +152,80 @@ impl NativeHost {
         Ok(())
     }
 
+    fn apply_overlay(&self, journal: &Journal, record: &mut Record, workspace: &Path) -> Result<()> {
+        let source = journal.root.join(crate::job::SOURCE_DIR);
+        if !source.try_exists()? {
+            return Ok(());
+        }
+        let manifest = overlay::read_manifest(&source)?;
+        ensure!(
+            manifest
+                .base
+                .as_ref()
+                .is_some_and(|base| base.commit_sha == record.revision),
+            "overlay was built against another revision"
+        );
+        record.overlay_applied = true;
+        journal.before(record, "apply uploaded source")?;
+        let applied = overlay::apply(&source, workspace, &manifest)?;
+        let revision = record.revision.clone();
+        // Uploaded files may exceed jj's default size for tracking new files.
+        let differing = self.command(
+            journal,
+            record,
+            Spec::new(
+                &self.jj,
+                workspace,
+                &[
+                    "--config",
+                    "snapshot.max-new-file-size=1073741824",
+                    "diff",
+                    "--from",
+                    &revision,
+                    "--to",
+                    "@",
+                    "--name-only",
+                ],
+            ),
+        )?;
+        overlay::reconcile(&applied, &differing, workspace)
+    }
+
+    fn discard_overlay(&self, journal: &Journal, record: &mut Record, workspace: &Path) -> Result<()> {
+        if !record.overlay_applied {
+            return Ok(());
+        }
+        let source = journal.root.join(crate::job::SOURCE_DIR);
+        ensure!(source.try_exists()?, "uploaded source missing during cleanup");
+        let manifest = overlay::read_manifest(&source)?;
+        journal.before(record, "discard uploaded source")?;
+        // Remove applied paths first so ignored files (invisible to jj) and
+        // files that replaced directories are gone before restoring.
+        overlay::discard_paths(workspace, &manifest)?;
+        let revision = record.revision.clone();
+        self.command(
+            journal,
+            record,
+            Spec::new(&self.jj, workspace, &["restore", "--from", &revision]),
+        )?;
+        let diff = self.command(
+            journal,
+            record,
+            Spec::new(
+                &self.jj,
+                workspace,
+                &["diff", "--from", &revision, "--to", "@", "--summary"],
+            ),
+        )?;
+        ensure!(
+            diff.trim().is_empty(),
+            "workspace still differs from pinned source after discarding overlay: {diff}"
+        );
+        Ok(())
+    }
+
     pub(crate) fn release_lease(&self, journal: &Journal, record: &mut Record, lease: &Lease) -> Result<()> {
+        self.discard_overlay(journal, record, &lease.workspace)?;
         let response = self.cube_json(
             journal,
             record,
@@ -159,6 +234,7 @@ impl NativeHost {
                 "release",
                 "--lease",
                 &lease.id,
+                "--force-reset",
                 "--reason",
                 "capture-cleanup",
             ],
@@ -178,6 +254,14 @@ impl NativeHost {
         ensure!(
             response["workspace"]["lease_id"].is_null(),
             "Cube release retained lease"
+        );
+        ensure!(
+            response["preserved_unpushed_work"].as_bool() == Some(false),
+            "Cube release preserved unpushed work: {response}"
+        );
+        ensure!(
+            response["reset_failed"].as_bool() == Some(false),
+            "Cube release failed to reset workspace: {response}"
         );
         Ok(())
     }

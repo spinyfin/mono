@@ -5,9 +5,7 @@ use anyhow::{Result, ensure};
 use workspace_procs::{OwnedProcess, Ownership, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 use crate::Host;
-use crate::ownership::{
-    CLEANUP_BUDGET_MS, DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Record, liveness, now_ms,
-};
+use crate::ownership::{DEADLINE_GRACE_MS, Identity, Journal, Liveness, Phase, Record, Step, liveness, now_ms};
 
 /// How many times interrupted cleanup is restarted with a fresh budget before
 /// the job is left for an operator.
@@ -110,7 +108,8 @@ fn tick_inner(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) 
         .get_or_insert("supervisor stopped or deadline expired".into());
     // Saved with the takeover, so another watchdog does not see an expired
     // record owned by this live process.
-    record.cleanup_deadline_ms.get_or_insert(now_ms() + CLEANUP_BUDGET_MS);
+    record.mark(Step::Recovering);
+    record.start_cleanup_clock();
     journal.save(&record)?;
     crate::cleanup::cleanup(host, journal, &mut record)?;
     Ok(true)

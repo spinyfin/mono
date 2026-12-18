@@ -23,6 +23,7 @@ fn record(j: &Journal) -> Record {
         output: j.root.join("output"),
         lease_requested: false,
         lease: None,
+        overlay_applied: false,
         output_roots: vec![],
         processes: vec![],
         reused_pids: vec![],
@@ -40,6 +41,8 @@ fn record(j: &Journal) -> Record {
         failure: None,
         cleanup_failure: None,
         command_sequence: 0,
+        bounds: Default::default(),
+        timeline: Vec::new(),
     }
 }
 
@@ -686,9 +689,9 @@ list)
 goto) test "$3" = --workspace; test "$5" = --revision; printf '{}' ;;
 heartbeat) test "$3" = --lease; test "$4" = exact-lease; printf '{}' ;;
 release)
-  test "$3" = --lease; test "$4" = exact-lease
+  test "$3" = --lease; test "$4" = exact-lease; test "$5" = --force-reset
   rm "$CUBE_DATA_DIR/leased"
-  printf '{"workspace":{"lease_id":null},"processes":{"error":null,"survivors":[],"unknown_cwd":[]}}' ;;
+  printf '{"workspace":{"lease_id":null},"reset_failed":false,"preserved_unpushed_work":false,"processes":{"error":null,"survivors":[],"unknown_cwd":[]}}' ;;
 *) exit 40 ;;
 esac
 "#,
@@ -1031,4 +1034,382 @@ fn zipped_app_bundle_is_staged_and_verified() {
         fs::read_to_string(&calls).unwrap(),
         format!("--verify --deep --strict {} ", staged.display())
     );
+}
+
+fn run_jj(jj: &Path, workspace: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new(jj)
+        .args(args)
+        .current_dir(workspace)
+        .env("JJ_USER", "Test")
+        .env("JJ_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "jj {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn init_real_jj_workspace(jj: &Path, workspace: &Path) -> String {
+    fs::create_dir_all(workspace).unwrap();
+    run_jj(jj, workspace, &["git", "init"]);
+    fs::write(workspace.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::write(workspace.join("tracked.txt"), "base\n").unwrap();
+    fs::write(workspace.join("remove.txt"), "keep-me\n").unwrap();
+    run_jj(jj, workspace, &["commit", "-m", "base"]);
+    run_jj(jj, workspace, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"])
+        .trim()
+        .to_owned()
+}
+
+fn write_overlay_source(
+    source_dir: &Path,
+    revision: &str,
+    entries: Vec<(capture_protocol::v1::SourceEntry, Option<&[u8]>)>,
+) {
+    use prost::Message;
+    fs::create_dir_all(source_dir).unwrap();
+    let mut proto_entries = Vec::new();
+    for (index, (entry, bytes)) in entries.into_iter().enumerate() {
+        if let Some(bytes) = bytes {
+            fs::write(source_dir.join(capture_runner::overlay::blob_name(index)), bytes).unwrap();
+        }
+        proto_entries.push(entry);
+    }
+    let base = capture_protocol::v1::PinnedSource {
+        repository: "mono".into(),
+        commit_sha: revision.into(),
+        ..Default::default()
+    };
+    let manifest = capture_protocol::v1::SourceManifest {
+        content_digest: capture_protocol::source::content_digest(&base, &proto_entries),
+        base: Some(base),
+        entries: proto_entries,
+    };
+    fs::write(
+        source_dir.join(capture_runner::overlay::MANIFEST_FILE),
+        manifest.encode_to_vec(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn overlay_cleanup_discards_applied_tree_and_interrupted_ignored_files_in_real_jj() {
+    use capture_protocol::v1::source_entry::Change;
+    use capture_protocol::v1::{RegularFile, SourceEntry};
+
+    let jj = fs::canonicalize(env!("JJ_BIN")).unwrap();
+    let file_entry = |path: &str, content: &'static [u8]| {
+        (
+            SourceEntry {
+                path: path.into(),
+                change: Some(Change::File(RegularFile {
+                    size: content.len() as u64,
+                    sha256: capture_protocol::sha256_hex(content),
+                    executable: false,
+                })),
+            },
+            Some(content),
+        )
+    };
+    let delete_entry = |path: &str| {
+        (
+            SourceEntry {
+                path: path.into(),
+                change: Some(Change::Deleted(true)),
+            },
+            None,
+        )
+    };
+
+    // 1. Successful overlay job: overlay is applied, built, captured, and discarded before release.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path().join("job")).unwrap();
+        let mut r = record(&j);
+        let workspace = r.pool.join("workspaces/one");
+        let revision = init_real_jj_workspace(&jj, &workspace);
+        r.revision = revision.clone();
+        write_overlay_source(
+            &j.root.join(capture_runner::job::SOURCE_DIR),
+            &revision,
+            vec![
+                file_entry("tracked.txt", b"overlay\n"),
+                file_entry("added.txt", b"new-file\n"),
+                delete_entry("remove.txt"),
+            ],
+        );
+
+        let output_base = tmp.path().join("bazel-output");
+        fs::create_dir(&output_base).unwrap();
+        let cube = tmp.path().join("cube");
+        script(
+            &cube,
+            &format!(
+                r#"
+case "$2" in
+lease)
+  printf '{{"workspace":{{"lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}}}}' "$CUBE_DATA_DIR"
+  touch "$CUBE_DATA_DIR/leased" ;;
+list)
+  if test -f "$CUBE_DATA_DIR/leased"; then
+    printf '{{"workspaces":[{{"task":"capture/test-job","lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}}]}}' "$CUBE_DATA_DIR"
+  else printf '{{"workspaces":[]}}'; fi ;;
+goto) printf '{{}}' ;;
+heartbeat) printf '{{}}' ;;
+release)
+  test "$5" = --force-reset
+  # The overlay must already be discarded before release is invoked.
+  diff="$('{}' -R "$CUBE_DATA_DIR/workspaces/one" diff --from '{}' --to @ --summary)"
+  test -z "$diff"
+  rm "$CUBE_DATA_DIR/leased"
+  printf '{{"workspace":{{"lease_id":null}},"reset_failed":false,"preserved_unpushed_work":false,"processes":{{"error":null,"survivors":[],"unknown_cwd":[]}}}}' ;;
+*) exit 40 ;;
+esac
+"#,
+                jj.display(),
+                revision
+            ),
+        );
+        let app = tmp.path().join("capture");
+        script(
+            &app,
+            r#"
+test "$(cat tracked.txt)" = overlay
+test "$(cat added.txt)" = new-file
+test ! -e remove.txt
+printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\000\001\000\000\000\001' > "$1"
+"#,
+        );
+        let bazel = tmp.path().join("bazel");
+        script(
+            &bazel,
+            &format!(
+                r#"
+case "$1" in
+info) printf '%s' '{}' ;;
+build) ;;
+cquery) printf '%s' '{}' ;;
+*) exit 44 ;;
+esac
+"#,
+                output_base.display(),
+                app.display()
+            ),
+        );
+        let mut plan = plan();
+        plan.build.artifacts.get_mut("app").unwrap().kind = capture_protocol::plan::ArtifactKind::Executable;
+        plan.build.artifacts.get_mut("app").unwrap().path = "capture".into();
+        plan.states[0].app.executable = capture_protocol::plan::Argument::Path {
+            root: capture_protocol::plan::Root::Artifacts,
+            path: "app/capture".into(),
+        };
+        plan.states[0].app.argv.push(capture_protocol::plan::Argument::Path {
+            root: capture_protocol::plan::Root::Output,
+            path: "default.png".into(),
+        });
+        let mut host = capture_runner::NativeHost {
+            commands: Commands {
+                helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+            },
+            cube,
+            bazel,
+            jj: jj.clone(),
+            lsregister: "/bin/false".into(),
+            bundle_tools: Default::default(),
+            window: None,
+        };
+        j.save(&r).unwrap();
+        run(&mut host, &j, &mut r, &plan).unwrap();
+        assert_eq!(r.phase, Phase::Complete);
+        assert_eq!(fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "base\n");
+        assert_eq!(fs::read_to_string(workspace.join("remove.txt")).unwrap(), "keep-me\n");
+        assert!(!workspace.join("added.txt").exists());
+        assert!(
+            run_jj(
+                &jj,
+                &workspace,
+                &["diff", "--from", &revision, "--to", "@", "--summary"]
+            )
+            .trim()
+            .is_empty()
+        );
+    }
+
+    // Rejected and interrupted applies must restore the tree and release the slot.
+    for scenario in [
+        "ignored",
+        "file-parent",
+        "symlink-parent",
+        "nested-repo",
+        "before-deletion",
+        "long-path",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path().join("job")).unwrap();
+        let mut r = record(&j);
+        let workspace = r.pool.join("workspaces/one");
+        init_real_jj_workspace(&jj, &workspace);
+        std::os::unix::fs::symlink("tracked.txt", workspace.join("parent-link")).unwrap();
+        run_jj(&jj, &workspace, &["commit", "-m", "tracked symlink"]);
+        let revision = run_jj(&jj, &workspace, &["log", "--no-graph", "-r", "@-", "-T", "commit_id"]);
+        fs::create_dir_all(workspace.join("repo.ignored/.git")).unwrap();
+        fs::write(workspace.join("repo.ignored/keep"), "nested content").unwrap();
+        r.revision = revision.clone();
+        r.lease_requested = true;
+        r.lease = Some(Lease {
+            id: "exact-lease".into(),
+            workspace: fs::canonicalize(&workspace).unwrap(),
+        });
+        r.overlay_applied = true;
+        let source_dir = j.root.join(capture_runner::job::SOURCE_DIR);
+        let mut entries = match scenario {
+            "before-deletion" => vec![
+                delete_entry("tracked.txt"),
+                file_entry("tracked.txt/child", b"replacement\n"),
+            ],
+            _ => vec![file_entry("remove.txt", b"partial\n")],
+        };
+        // Every name is legal, but the joined path exceeds any host's PATH_MAX.
+        let long_path = vec!["n".repeat(255); 16].join("/");
+        let rejected_path = match scenario {
+            "file-parent" => Some("tracked.txt/child"),
+            "symlink-parent" => Some("parent-link/child"),
+            "nested-repo" => Some("repo.ignored/child"),
+            "long-path" => Some(long_path.as_str()),
+            _ => None,
+        };
+        if let Some(path) = rejected_path {
+            entries.push(file_entry(path, b"rejected\n"));
+        }
+        entries.push(file_entry("nested/secret.ignored", b"ignored-data\n"));
+        write_overlay_source(&source_dir, &revision, entries);
+        let manifest = capture_runner::overlay::read_manifest(&source_dir).unwrap();
+        if scenario != "before-deletion" {
+            let result = capture_runner::overlay::apply(&source_dir, &workspace, &manifest);
+            if let Some(path) = rejected_path {
+                assert!(format!("{:#}", result.unwrap_err()).contains(path));
+            } else {
+                result.unwrap();
+            }
+        }
+        // Model an ignored file left by an interrupted apply. It comes after
+        // the unowned entry, so cleanup must continue past that entry.
+        fs::create_dir_all(workspace.join("nested")).unwrap();
+        fs::write(workspace.join("nested/secret.ignored"), "ignored-data\n").unwrap();
+        fs::write(r.pool.join("leased"), b"").unwrap();
+
+        let cube = tmp.path().join("cube");
+        script(
+            &cube,
+            r#"
+case "$2" in
+list)
+  if test -f "$CUBE_DATA_DIR/leased"; then
+    printf '{"workspaces":[{"task":"capture/test-job","lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}]}' "$CUBE_DATA_DIR"
+  else printf '{"workspaces":[]}'; fi ;;
+release)
+  test "$5" = --force-reset
+  rm "$CUBE_DATA_DIR/leased"
+  printf '{"workspace":{"lease_id":null},"reset_failed":false,"preserved_unpushed_work":false,"processes":{"error":null,"survivors":[],"unknown_cwd":[]}}' ;;
+*) exit 40 ;;
+esac
+"#,
+        );
+        let mut host = capture_runner::NativeHost {
+            commands: Commands {
+                helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+            },
+            cube,
+            bazel: "/bin/false".into(),
+            jj: jj.clone(),
+            lsregister: "/bin/false".into(),
+            bundle_tools: Default::default(),
+            window: None,
+        };
+        j.save(&r).unwrap();
+        cleanup::cleanup(&mut host, &j, &mut r).unwrap();
+        assert_eq!(r.phase, Phase::Complete, "{scenario}");
+        assert_eq!(j.load().unwrap().phase, Phase::Complete);
+        assert!(!r.pool.join("leased").exists(), "{scenario}");
+        assert_eq!(
+            fs::read_to_string(workspace.join("repo.ignored/keep")).unwrap(),
+            "nested content"
+        );
+        assert_eq!(
+            fs::read_link(workspace.join("parent-link")).unwrap(),
+            Path::new("tracked.txt")
+        );
+        assert!(!workspace.join("nested/secret.ignored").exists());
+        assert!(!workspace.join("nested").exists());
+        assert_eq!(fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "base\n");
+        assert!(
+            run_jj(
+                &jj,
+                &workspace,
+                &["diff", "--from", &revision, "--to", "@", "--summary"]
+            )
+            .trim()
+            .is_empty()
+        );
+    }
+
+    // 3. Cube reporting preserved_unpushed_work=true or reset_failed=true fails verification and quarantines.
+    for (flag, expected) in [
+        (
+            r#""reset_failed":false,"preserved_unpushed_work":true"#,
+            "preserved unpushed work",
+        ),
+        (
+            r#""reset_failed":true,"preserved_unpushed_work":false"#,
+            "failed to reset workspace",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::open(tmp.path().join("job")).unwrap();
+        let mut r = record(&j);
+        let workspace = r.pool.join("workspaces/one");
+        fs::create_dir_all(&workspace).unwrap();
+        r.lease_requested = true;
+        r.lease = Some(Lease {
+            id: "exact-lease".into(),
+            workspace: fs::canonicalize(&workspace).unwrap(),
+        });
+        fs::write(r.pool.join("leased"), b"").unwrap();
+        let cube = tmp.path().join("cube");
+        script(
+            &cube,
+            &format!(
+                r#"
+case "$2" in
+list)
+  if test -f "$CUBE_DATA_DIR/leased"; then
+    printf '{{"workspaces":[{{"task":"capture/test-job","lease_id":"exact-lease","workspace_path":"%s/workspaces/one"}}]}}' "$CUBE_DATA_DIR"
+  else printf '{{"workspaces":[]}}'; fi ;;
+release)
+  rm "$CUBE_DATA_DIR/leased"
+  printf '{{"workspace":{{"lease_id":null}},{flag},"processes":{{"error":null,"survivors":[],"unknown_cwd":[]}}}}' ;;
+*) exit 40 ;;
+esac
+"#
+            ),
+        );
+        let mut host = capture_runner::NativeHost {
+            commands: Commands {
+                helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+            },
+            cube,
+            bazel: "/bin/false".into(),
+            jj: jj.clone(),
+            lsregister: "/bin/false".into(),
+            bundle_tools: Default::default(),
+            window: None,
+        };
+        j.save(&r).unwrap();
+        let err = cleanup::cleanup(&mut host, &j, &mut r).unwrap_err();
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert_eq!(r.phase, Phase::Quarantined);
+    }
 }

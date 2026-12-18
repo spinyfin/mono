@@ -4,7 +4,8 @@
 The service consumer must keep its host slot unavailable until the journal is
 `Complete`. A failed capture may be complete for cleanup purposes; inspect
 `failure` separately. `Quarantined`, unreadable journals, and incomplete jobs
-block admission. The authenticated service wiring is a separate consumer.
+block admission. The [capture service](../README.md) is the authenticated
+consumer: it starts a supervisor and a watchdog process for each job.
 
 Configure a dedicated Cube repository under `<service-root>/cube`, using
 `CUBE_DATA_DIR` for Cube's normal repository setup commands. Do not point this

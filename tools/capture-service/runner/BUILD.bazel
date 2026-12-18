@@ -12,6 +12,7 @@ rust_library(
     crate_name = "capture_runner",
     crate_root = "src/lib.rs",
     edition = "2024",
+    visibility = ["//tools/capture-service:__pkg__"],
     deps = [
         "//lib/rust/process_runner",
         "//lib/rust/workspace_procs",
@@ -26,6 +27,7 @@ rust_binary(
     name = "capture-runner",
     srcs = ["src/main.rs"],
     edition = "2024",
+    visibility = ["//tools/capture-service:__pkg__"],
     deps = [
         ":runner",
         "//lib/rust/workspace_procs",
@@ -43,6 +45,7 @@ rust_test(
     data = [
         ":capture-runner",
         "//tools/capture-service:profiles/boss.json",
+        "@jj_test_tools//:jj",
     ],
     edition = "2024",
     # Stand-ins for supervisor secrets that child commands must never receive.
@@ -53,6 +56,7 @@ rust_test(
     rustc_env = {
         "RUNNER_BIN": "$(rootpath :capture-runner)",
         "BOSS_PROFILE": "$(rootpath //tools/capture-service:profiles/boss.json)",
+        "JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
     },
     deps = [
         ":runner",

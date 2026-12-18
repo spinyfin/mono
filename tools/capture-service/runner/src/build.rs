@@ -160,6 +160,9 @@ impl NativeHost {
         fs::create_dir_all(&record.output)?;
         fs::create_dir_all(record.runtime.join("scratch"))?;
         fs::create_dir_all(record.runtime.join("home"))?;
+        // The bound covers the whole phase; each state also has its own. Read it
+        // before helper verification narrows the deadline for itself.
+        let capture_deadline = record.phase_deadline_ms;
         if plan
             .states
             .iter()
@@ -170,7 +173,7 @@ impl NativeHost {
         // An app kept running because the next state reuses it.
         let mut running = None;
         for (index, state) in plan.states.iter().enumerate() {
-            record.phase_deadline_ms = record.deadline_ms.min(now_ms().saturating_add(state.timeout_ms));
+            record.phase_deadline_ms = capture_deadline.min(now_ms().saturating_add(state.timeout_ms));
             journal.before(record, &format!("capture {}", state.name))?;
             let app = launch_spec(record, &workspace, &state.app)?;
             let output = confined(&record.output, &state.output_png)?;
@@ -248,19 +251,22 @@ fn launch_spec(record: &Record, workspace: &Path, command: &Command) -> Result<S
     })
 }
 
+/// Width and height from a PNG's signature and leading header chunk.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let field = |at: usize| bytes[at..at + 4].try_into().ok().map(u32::from_be_bytes);
+    Some((field(16)?, field(20)?))
+}
+
 /// The PNG's nonzero pixel width and height, from its header.
 pub(crate) fn validate_png(path: &Path) -> Result<(u32, u32)> {
     let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR",
-        "capture did not produce a PNG"
-    );
-    let width = u32::from_be_bytes(bytes[16..20].try_into()?);
-    let height = u32::from_be_bytes(bytes[20..24].try_into()?);
+    let (width, height) = png_dimensions(&bytes).context("capture did not produce a PNG")?;
     ensure!(width != 0 && height != 0, "empty PNG dimensions");
     Ok((width, height))
 }
-
 impl Host for NativeHost {
     fn leases(&mut self, j: &Journal, r: &mut Record) -> Result<Vec<crate::ownership::Lease>> {
         self.owner_leases(j, r)

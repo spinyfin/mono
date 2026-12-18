@@ -7,6 +7,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 use capture_runner::driver::WindowFailure;
+use capture_runner::ownership::now_ms;
 use serde_json::{Value, json};
 use support::script;
 use workspace_procs::{SystemWorkspaceProcessTable, WorkspaceProcessTable};
@@ -249,6 +250,16 @@ fn driver_must_finish_before_the_state_deadline() {
         assert_eq!(job.failure(state).0, "driver_timeout");
         assert!(job.lines("helper-args").is_empty());
     }
+}
+
+#[test]
+fn the_capture_phase_bound_survives_helper_verification() {
+    let mut job = Job::new();
+    job.driver(&format!("/bin/sleep 8\n{SIGNAL}"));
+    // Tighter than both the state's own timeout and the helper verification bound.
+    job.record.phase_deadline_ms = now_ms() + 3_000;
+    assert_eq!(job.failure(state("one", by_title())).0, "driver_timeout");
+    assert!(job.lines("helper-args").is_empty());
 }
 
 #[test]

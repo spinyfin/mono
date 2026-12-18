@@ -1,15 +1,14 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 use capture_protocol::plan::{Capture, CapturePlan};
-use capture_runner::NativeHost;
-use capture_runner::command::Commands;
+use capture_runner::admission::{self, NewJob, Slot, job_roots};
 use capture_runner::driver::WindowHelper;
-use capture_runner::ownership::{Identity, Journal, Phase, Record, durable_write, now_ms};
+use capture_runner::job::{CAPTURE_MODES, TOOLS_FILE, Tools, native_host as host, run_published};
+use capture_runner::ownership::{Bounds, Identity, Journal, Phase, durable_write, now_ms};
 use clap::{Args, Parser, Subcommand};
-use serde::{Deserialize, Serialize};
 use workspace_procs::{SystemWorkspaceProcessTable, WorkspaceProcessTable};
 
 #[derive(Parser)]
@@ -24,6 +23,14 @@ enum Action {
     /// Internal gated exec; no command may run before its identity is durable.
     #[command(hide = true)]
     ExecOwned { spec: PathBuf },
+    /// Internal: supervise one job a controller publishes to this process.
+    #[command(hide = true)]
+    RunJob {
+        #[arg(long)]
+        job: PathBuf,
+    },
+    /// Print the capture modes this runner implements, as JSON.
+    Capabilities,
     /// Observe one job, or reconcile every job after a watchdog restart.
     Watch {
         #[arg(long)]
@@ -71,47 +78,6 @@ struct RunOnce {
     /// Apple team id that must have signed the helper.
     #[arg(long, requires = "capture_helper")]
     capture_team_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Tools {
-    cube: PathBuf,
-    bazel: PathBuf,
-    jj: PathBuf,
-    #[serde(default)]
-    window: Option<WindowHelper>,
-}
-
-fn host(journal: &Journal) -> Result<NativeHost> {
-    let tools: Tools = serde_json::from_slice(&fs::read(journal.root.join("tools.json"))?)?;
-    Ok(NativeHost {
-        commands: Commands {
-            helper: std::env::current_exe()?,
-        },
-        cube: tools.cube,
-        bazel: tools.bazel,
-        jj: tools.jj,
-        bundle_tools: Default::default(),
-        lsregister:
-            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-                .into(),
-        window: tools.window,
-    })
-}
-
-fn job_roots(root: &Path) -> Result<Vec<PathBuf>> {
-    let dir = root.join("jobs");
-    if !dir.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let mut roots = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            roots.push(entry.path());
-        }
-    }
-    Ok(roots)
 }
 
 fn watch_job(root: &Path) -> Result<()> {
@@ -175,69 +141,35 @@ fn run_once(args: RunOnce) -> Result<()> {
     let window = window_helper(capture_helper.zip(capture_team_id), &plan)?;
     fs::create_dir_all(&service_root)?;
     let service_root = fs::canonicalize(service_root)?;
-    let admission = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(service_root.join("admission.lock"))?;
-    admission.try_lock().context("host busy")?;
-    for root in job_roots(&service_root)? {
-        let journal = Journal::existing(root)?;
-        journal.ensure_not_quarantined().context("host unavailable")?;
-        ensure!(
-            journal.load()?.phase == Phase::Complete,
-            "host unavailable: incomplete or quarantined job {}",
-            journal.root.display()
-        );
+    let _admission = admission::try_claim(&service_root)?.context("host busy")?;
+    match admission::slot(&service_root)? {
+        Slot::Free => {}
+        Slot::Busy(root) => anyhow::bail!("host unavailable: incomplete job {}", root.display()),
+        Slot::Quarantined(root) => anyhow::bail!("host unavailable: quarantined job {}", root.display()),
     }
-    let pool = fs::canonicalize(service_root.join("cube")).context("configure the service-owned Cube pool first")?;
-    ensure!(pool == service_root.join("cube"), "service pool must not be a symlink");
-    if let Some(existing) = std::env::var_os("CUBE_DATA_DIR") {
-        ensure!(
-            fs::canonicalize(existing).ok().as_ref() != Some(&pool),
-            "refusing inherited worker Cube pool"
-        );
-    }
+    let pool = admission::service_pool(&service_root)?;
     // Resolve everything fallible before the job becomes visible.
     let tools = Tools {
-        cube: fs::canonicalize(cube).context("resolve --cube")?,
-        bazel: fs::canonicalize(bazel).context("resolve --bazel")?,
-        jj: fs::canonicalize(jj).context("resolve --jj")?,
+        cube,
+        bazel,
+        jj,
         window,
-    };
+    }
+    .resolve()?;
     let table = SystemWorkspaceProcessTable;
     let supervisor = Identity::from(&table.snapshot(table.own_pid())?);
     let (journal, lock, mut record) = Journal::publish(&service_root, &job, |staging, root| {
-        durable_write(&staging.join("tools.json"), &serde_json::to_vec(&tools)?)?;
-        let deadline = now_ms() + deadline_seconds * 1000;
-        Ok(Record {
-            version: 1,
-            owner: format!("capture/{job}"),
+        durable_write(&staging.join(TOOLS_FILE), &serde_json::to_vec(&tools)?)?;
+        let new = NewJob {
+            job: job.clone(),
             repo,
             revision,
             pool,
-            runtime: root.join("runtime"),
-            output: root.join("output"),
-            lease_requested: false,
-            lease: None,
-            output_roots: Vec::new(),
-            processes: Vec::new(),
-            reused_pids: Vec::new(),
             supervisor,
-            launchd_labels: Vec::new(),
-            bundles: Vec::new(),
-            deadline_ms: deadline,
-            phase_deadline_ms: deadline,
-            heartbeat_ms: now_ms(),
-            cleanup_deadline_ms: None,
-            cleanup_retries: 0,
-            phase: Phase::Preparing,
-            pending: "start watchdog".into(),
-            cleanup_progress: Vec::new(),
-            failure: None,
-            cleanup_failure: None,
-            command_sequence: 0,
-        })
+            deadline_ms: now_ms() + deadline_seconds * 1000,
+            bounds: Bounds::default(),
+        };
+        Ok(admission::fresh_record(new, root))
     })?;
     let mut watcher = Command::new(std::env::current_exe()?)
         .arg("watch")
@@ -258,6 +190,15 @@ fn run_once(args: RunOnce) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Action::ExecOwned { spec } => capture_runner::command::exec_owned(&spec),
+        Action::RunJob { job } => {
+            let table = SystemWorkspaceProcessTable;
+            let me = Identity::from(&table.snapshot(table.own_pid())?);
+            run_published(host, &job, &me, std::time::Duration::from_secs(30))
+        }
+        Action::Capabilities => {
+            println!("{}", serde_json::to_string(CAPTURE_MODES)?);
+            Ok(())
+        }
         Action::Watch { job } => {
             let journal = Journal::existing(job)?;
             capture_runner::watchdog::watch(&mut host(&journal)?, &journal)

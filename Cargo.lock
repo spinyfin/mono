@@ -2926,6 +2926,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
 ]
 
@@ -2938,8 +2939,10 @@ dependencies = [
  "clap",
  "libc",
  "process-runner",
+ "prost",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "workspace-procs",
 ]
@@ -2950,16 +2953,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "capture-protocol",
+ "capture-runner",
  "clap",
+ "prost",
  "rcgen",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
  "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
  "x509-parser",
 ]
 

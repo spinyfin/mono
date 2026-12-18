@@ -1,10 +1,13 @@
 //! Owned host lifecycle. Callers must hold the job lock throughout execution
 //! or cleanup, and keep the host slot closed while any journal is incomplete.
+pub mod admission;
 pub mod build;
 pub mod cleanup;
 pub mod command;
 pub mod cube;
 pub mod driver;
+pub mod job;
+pub mod overlay;
 pub mod ownership;
 pub mod watchdog;
 
@@ -64,7 +67,8 @@ pub fn execute(host: &mut impl Host, journal: &Journal, record: &mut Record, pla
         record.phase == Phase::Preparing && !record.lease_requested,
         "job must be fresh"
     );
-    journal.ensure_not_quarantined()?;
+    journal.ensure_forward()?;
+    record.enter(Phase::Preparing);
     record.lease_requested = true;
     journal.before(record, "acquire lease")?;
     let existing = host.leases(journal, record)?;
@@ -73,17 +77,19 @@ pub fn execute(host: &mut impl Host, journal: &Journal, record: &mut Record, pla
         Some(lease) => Some(lease),
         None => Some(host.acquire(journal, record)?),
     };
-    journal.ensure_not_quarantined()?;
+    journal.ensure_forward()?;
     journal.before(record, "position pinned source")?;
     host.position(journal, record)?;
-    journal.ensure_not_quarantined()?;
-    record.phase = Phase::Building;
+    journal.ensure_forward()?;
+    record.enter(Phase::Building);
     journal.before(record, "build launch artifacts")?;
     host.build(journal, record, plan)?;
-    journal.ensure_not_quarantined()?;
-    record.phase = Phase::Capturing;
+    journal.ensure_forward()?;
+    record.enter(Phase::Capturing);
     journal.before(record, "capture states")?;
-    host.capture(journal, record, plan)
+    host.capture(journal, record, plan)?;
+    // A cancellation that lands after the last state still cancels the job.
+    journal.ensure_forward()
 }
 
 /// Persist the original failure separately from any cleanup failure.

@@ -228,7 +228,7 @@ impl NativeHost {
             &journal.root,
             &["--verify", "--strict", "-R", &requirement, path],
         );
-        record.phase_deadline_ms = record.deadline_ms.min(now_ms().saturating_add(MAX_HELPER_MS));
+        record.phase_deadline_ms = record.phase_deadline_ms.min(now_ms().saturating_add(MAX_HELPER_MS));
         let deadline = Self::deadline(record);
         let output = self.commands.output(journal, record, spec, deadline)?;
         if !output.status.success() {

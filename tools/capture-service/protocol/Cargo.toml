@@ -5,9 +5,8 @@ edition.workspace = true
 workspace = "../../.."
 
 [dependencies]
+prost.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-prost.workspace = true
