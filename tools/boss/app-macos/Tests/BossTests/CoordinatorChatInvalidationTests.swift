@@ -90,6 +90,12 @@ final class CoordinatorChatInvalidationTests: XCTestCase {
         for _ in 0..<100 {
             try CoordinatorChatPerformanceFixture.scroll(scroll, delta: delta)
             settle(host, delay: 0.01)
+            // Stop traversing once the currently measured edge is visible.
+            // The caller still waits for idle and stable lazy-row geometry,
+            // then checks the edge again after any deferred measurements.
+            let atEdge = delta > 0 ? scroll.documentVisibleRect.minY < 20
+                : scroll.documentVisibleRect.maxY >= (scroll.documentView?.frame.height ?? 0) - 20
+            if atEdge { return }
         }
     }
 
