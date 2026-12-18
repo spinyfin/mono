@@ -1,0 +1,177 @@
+use super::*;
+
+const FLAG: &str = "review_current_pair_fallback";
+
+fn current_pair(db: &WorkDb) {
+    db.set_review_drivers(ReviewDrivers {
+        drivers: ["claude".into(), "codex".into()],
+    })
+    .unwrap();
+}
+
+fn enable(db: &WorkDb) {
+    db.set_metadata(FLAG, "true").unwrap();
+}
+
+#[test]
+fn parked_solo_moves_to_current_pair_before_stale_deadline() {
+    for quota_hold in [false, true] {
+        let db = database();
+        db.set_review_quota_hold(quota_hold).unwrap();
+        hold(&db, "claude", Some(86400));
+        hold(&db, "agy", Some(86400));
+        let batch = batch_with_single(&db, true);
+        let original = db.review_batch_members(&batch.id).unwrap().remove(0);
+        assert_eq!(original.requested_driver, "agy");
+        assert!(batch.quota_parked_until.unwrap() > boss_engine_utils::epoch_time::now_epoch_secs());
+        current_pair(&db);
+        // An explicit reviewer pair is eligible even without mainline traffic.
+        db.set_driver_traffic_split(DriverTrafficSplit::new(0, 100, 0, 0))
+            .unwrap();
+        enable(&db);
+        let outcome = db.reconcile_review_batches_for_quota().unwrap();
+        assert_eq!(outcome.readmitted, 1);
+        let recovered = db.review_batch(&batch.id).unwrap().unwrap();
+        assert_eq!(recovered.quota_parked_until, None);
+        assert_eq!(recovered.quota_parked_reason, None);
+        let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+        assert_eq!(member.requested_driver, "codex");
+        assert_eq!(member.id, original.id);
+        assert_eq!(member.execution_id, original.execution_id);
+        assert_eq!(member.attempt, original.attempt);
+        assert_eq!(member.provider_effort, original.provider_effort);
+        let registry = boss_engine_driver::DriverRegistry::default();
+        let tier = boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::Solo)
+            .model_tier
+            .unwrap();
+        assert_eq!(
+            member.resolved_model,
+            (registry
+                .get("codex")
+                .unwrap()
+                .descriptor()
+                .model_menu
+                .review_model_for_tier)(tier)
+        );
+        assert_eq!(member.role, original.role);
+        assert_eq!(recovered.target_sha, batch.target_sha);
+        let id = member.execution_id.as_deref().unwrap();
+        assert_eq!(
+            db.get_execution_driver_decision(id).unwrap().unwrap().driver.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            db.claim_execution_for_dispatch(id).unwrap(),
+            crate::DispatchClaimOutcome::Won
+        );
+    }
+}
+
+#[test]
+fn initial_dispatch_uses_current_pair_for_short_refusal() {
+    for single in [false, true] {
+        let db = database();
+        current_pair(&db);
+        hold(&db, "claude", Some(60));
+        hold(&db, "agy", Some(60));
+        enable(&db);
+        let batch = batch_with_single(&db, single);
+        assert!(batch.quota_parked_reason.is_none());
+        for member in db.review_batch_members(&batch.id).unwrap() {
+            assert_eq!(member.requested_driver, "codex");
+            assert_eq!(
+                db.claim_execution_for_dispatch(member.execution_id.as_deref().unwrap())
+                    .unwrap(),
+                crate::DispatchClaimOutcome::Won
+            );
+        }
+    }
+}
+
+#[test]
+fn all_pair_and_fallback_drivers_exhausted_still_park() {
+    let db = database();
+    current_pair(&db);
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        hold(&db, &driver, Some(86400));
+    }
+    enable(&db);
+    let batch = batch_with_single(&db, true);
+    assert!(batch.quota_parked_reason.is_some());
+    assert_eq!(db.reconcile_review_batches_for_quota().unwrap().readmitted, 0);
+    let parked = db.review_batch(&batch.id).unwrap().unwrap();
+    assert_eq!(parked.status, ReviewBatchStatus::Collecting);
+    assert!(parked.quota_parked_until.unwrap() > boss_engine_utils::epoch_time::now_epoch_secs());
+    // The same resolver also admits a healthy funded driver outside the pair.
+    // Clearing a refusal itself triggers reconciliation.
+    db.clear_driver_refusal("agy").unwrap();
+    assert_eq!(db.review_batch(&batch.id).unwrap().unwrap().quota_parked_reason, None);
+    assert_eq!(db.review_batch_members(&batch.id).unwrap()[0].requested_driver, "agy");
+}
+
+#[test]
+fn disabled_flag_retains_legacy_solo_park_until_enabled() {
+    let db = database();
+    hold(&db, "claude", Some(86400));
+    hold(&db, "agy", Some(86400));
+    let batch = batch_with_single(&db, true);
+    current_pair(&db);
+    assert_eq!(db.reconcile_review_batches_for_quota().unwrap().readmitted, 0);
+    assert_eq!(db.review_batch_members(&batch.id).unwrap()[0].requested_driver, "agy");
+    assert!(
+        db.review_batch(&batch.id)
+            .unwrap()
+            .unwrap()
+            .quota_parked_reason
+            .is_some()
+    );
+    enable(&db);
+    assert_eq!(db.reconcile_review_batches_for_quota().unwrap().readmitted, 1);
+    db.set_metadata(FLAG, "false").unwrap();
+    db.reconcile_review_batches_for_quota().unwrap();
+    assert_eq!(db.review_batch_members(&batch.id).unwrap()[0].requested_driver, "codex");
+}
+
+#[test]
+fn current_pair_precedes_other_funded_fallbacks() {
+    let db = database();
+    db.set_review_drivers(ReviewDrivers {
+        drivers: ["claude".into(), "agy".into()],
+    })
+    .unwrap();
+    hold(&db, "claude", Some(60));
+    enable(&db);
+    let batch = batch_with_single(&db, true);
+    let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+    assert_eq!(member.requested_driver, "agy");
+    assert_eq!(member.role, ReviewBatchMemberRole::ClaudeReviewer);
+    assert_eq!(
+        db.claim_execution_for_dispatch(member.execution_id.as_deref().unwrap())
+            .unwrap(),
+        crate::DispatchClaimOutcome::Won
+    );
+}
+
+#[test]
+fn claimed_member_keeps_its_driver() {
+    let db = database();
+    current_pair(&db);
+    enable(&db);
+    let batch = batch_with_single(&db, true);
+    let member = db.review_batch_members(&batch.id).unwrap().remove(0);
+    let id = member.execution_id.as_deref().unwrap();
+    assert_eq!(
+        db.claim_execution_for_dispatch(id).unwrap(),
+        crate::DispatchClaimOutcome::Won
+    );
+    hold(&db, "claude", Some(86400));
+    assert!(
+        resolve(&db.connect().unwrap(), &member, id)
+            .unwrap_err()
+            .is::<crate::DriverAllocationWait>()
+    );
+    assert_eq!(
+        db.review_batch_members(&batch.id).unwrap()[0].requested_driver,
+        "claude"
+    );
+}

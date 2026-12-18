@@ -227,6 +227,8 @@ fn credits_promptly_release_parked_items_without_waiting_for_weekly_reset() {
 fn credits_readmit_review_member_parked_by_old_429_but_not_new_credit_refusal() {
     use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     let product = create_test_product(&db);
     let task = create_test_chore_manual(&db, &product.id, "review credit recovery");

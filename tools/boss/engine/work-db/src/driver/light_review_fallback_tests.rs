@@ -2,6 +2,8 @@ use super::*;
 use boss_protocol::{ReviewBatch, ReviewBatchMember, ReviewBatchStatus};
 
 fn solo(db: &WorkDb) -> (String, ReviewBatch, ReviewBatchMember) {
+    // This suite covers the legacy policy exposed by the kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     // Runs with review_driver_recovery at its default (on): the solo fallback
     // must keep working alongside long-hold reassignment.
     let product = create_test_product(db);

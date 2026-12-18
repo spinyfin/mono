@@ -804,6 +804,8 @@ fn past_reset_expires_without_a_minimum_probe_window() {
 #[test]
 fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review quota members");
     record_exhaustion(
@@ -853,6 +855,8 @@ fn a_codex_batch_member_stays_claimable_when_claude_is_exhausted() {
 #[test]
 fn a_codex_batch_member_waits_on_codex_when_codex_is_exhausted() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "codex reviewer wait");
     let reset = now() + 7200;
@@ -1637,6 +1641,8 @@ fn already_live_batches_stalled_on_quota_notice_unblock_on_next_sweep() {
 #[test]
 fn hard_driver_refusal_parks_batch_releases_reservation_and_readmits_on_recovery() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     // Preserve coverage of assigned-driver parking with recovery disabled.
     db.set_review_driver_recovery(false).unwrap();
     // Exercise refusal-only behavior with the runtime quota hold disabled.

@@ -5,6 +5,8 @@ use boss_protocol::*;
 
 fn database() -> WorkDb {
     let db = WorkDb::open_in_memory().unwrap().with_review_pool_size(8);
+    // Exercise the legacy long-hold policy with the broader resolver disabled.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 34, 33, 33))
         .unwrap();
     db.set_review_drivers(ReviewDrivers {
@@ -32,10 +34,15 @@ fn hold(db: &WorkDb, driver: &str, seconds: Option<i64>) {
 }
 
 fn batch(db: &WorkDb) -> ReviewBatch {
+    batch_with_single(db, false)
+}
+
+fn batch_with_single(db: &WorkDb, single: bool) -> ReviewBatch {
     let product = create_test_product(db);
     let root = create_test_chore_manual(db, &product.id, "review routing");
     db.connect().unwrap().execute("UPDATE tasks SET status='in_review',pr_url='https://github.com/spinyfin/mono/pull/5019',pr_head_sha='head' WHERE id=?1", [&root.id]).unwrap();
     let input = crate::ReviewBatchCreateInput::builder()
+        .single_reviewer_light(single)
         .cycle_root_id(root.id)
         .base_sha("base")
         .target_sha("head")
@@ -527,3 +534,6 @@ fn tooltip_hides_parked_reason_when_recovery_is_off() {
     let tooltip = badge(&db, &batch, "review_queued").tooltip;
     assert!(!tooltip.contains("errorreport.go"), "{tooltip}");
 }
+
+#[path = "review_current_pair_tests.rs"]
+mod current_pair_tests;

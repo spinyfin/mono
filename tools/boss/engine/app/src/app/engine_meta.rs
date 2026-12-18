@@ -614,6 +614,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             }
             if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
+                || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {
@@ -953,6 +954,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
+                || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {

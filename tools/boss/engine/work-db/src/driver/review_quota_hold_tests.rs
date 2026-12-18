@@ -61,6 +61,8 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
         for quota_before_creation in [false, true] {
             let (_dir, db) = open_db();
+            // Exercise assigned-driver holds through the legacy-policy kill switch.
+            db.set_metadata("review_current_pair_fallback", "false").unwrap();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, &product.id, "review quota tiers");
             mark_card_in_review(&db, &root.id);
@@ -128,6 +130,8 @@ fn every_review_tier_holds_claude_and_keeps_codex_claimable() {
 #[test]
 fn solo_rereview_parks_with_reset_and_runtime_kill_switch_releases_it() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "solo review quota");
@@ -284,6 +288,8 @@ fn legacy_pool_review_and_synthetic_guide_cannot_fall_through_quota_holds() {
 #[test]
 fn quota_reset_readmits_reviews_without_renewing_the_hold() {
     let (_dir, db) = open_db();
+    // Exercise assigned-driver holds through the legacy-policy kill switch.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_light_review_agy_fallback(false).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, &product.id, "review after reset");

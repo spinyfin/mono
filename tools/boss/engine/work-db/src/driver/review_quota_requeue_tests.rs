@@ -1,6 +1,8 @@
 use super::*;
 
 fn solo(db: &WorkDb, product: &str, number: i64) -> (ReviewBatch, WorkExecution) {
+    // Keep this fixture on assigned-driver parking to exercise readmission.
+    db.set_metadata("review_current_pair_fallback", "false").unwrap();
     db.set_light_review_agy_fallback(false).unwrap();
     let root = create_test_chore_manual(db, product, format!("review recovery {number}"));
     let mut input = review_batch_input(&root.id);
@@ -145,6 +147,8 @@ fn reviewer_and_supervisor_reenter_ready_queue_on_flag_change_or_quota_recovery(
     for supervisor in [false, true] {
         for recover_quota in [false, true] {
             let (_dir, db) = open_db();
+            // Exercise assigned-driver holds through the legacy-policy kill switch.
+            db.set_metadata("review_current_pair_fallback", "false").unwrap();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, &product.id, "review toggle");
             let ReviewBatchDispatch::Created { batch, .. } = db
