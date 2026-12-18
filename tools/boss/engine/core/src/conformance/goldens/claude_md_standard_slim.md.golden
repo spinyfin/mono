@@ -60,9 +60,11 @@ unscheduled task, missing capability, or other human action), state that it
 ships inert, the specific action that makes it live, and who can take it.
 Treat this as disclosure, not an approval step or merge gate.
 - A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.
-- Confirm the published PR contains your commit with `gh pr view` and
-its head SHA; pass `-R owner/repo` in a jj workspace (resolve the slug
-from the PR URL or `jj git remote`).
+- Confirm the published PR contains your commit: `"$CUBE_BIN" pr update` prints
+the GitHub-confirmed head SHA and mergeable state itself (`unknown` means
+GitHub had not settled; it is never a guess). After `"$CUBE_BIN" pr create`,
+use `gh pr view` and its head SHA; pass `-R owner/repo` in a jj workspace
+(resolve the slug from the PR URL or `jj git remote`).
 
 ## Empty diff and no-changes-needed
 
@@ -232,6 +234,16 @@ you have new commits to push onto an already-open PR (it errors if
 none exists). `"$CUBE_BIN" pr create` handles the push and `--allow-new`
 automatically.
 
+`"$CUBE_BIN" pr update` is the whole publish step for an existing PR: the
+push gate already runs `checkleft run`, so do not run it separately
+first, and it waits for GitHub to reflect the push, then prints the
+GitHub-confirmed head and `mergeable` / `merge_state` (`unknown` when
+GitHub had not settled; add `--json` for structured output), so there is
+no `gh pr view` re-check. To change the description in the same call,
+pass `--body-file <path>` (replace the body) or `--body-section
+"<heading>" --section-file <path>` (replace or insert just that `##`
+section, leaving the others untouched); use these options for body edits.
+
 ### `origin` is the real GitHub upstream (shared object store)
 
 Every cube workspace is a **secondary jj workspace** that SHARES one
@@ -241,9 +253,9 @@ store has a single `origin` remote pointing at the real GitHub upstream.
 - Because the store is shared, a `jj git fetch` in ANY workspace
 advances the remote-tracking bookmarks (e.g. `main@origin`) seen by
 ALL of them. Don't be alarmed if refs move without you fetching.
-- A solid belt-and-suspenders check that a push actually landed is to
-compare your local commit against GitHub's head sha (do not infer
-success from the push command's own output alone):
+- After `pr create`, or when `pr update` confirmation is disabled,
+compare your local commit against GitHub's head SHA. A confirmed
+`pr update` already does this; do not repeat these reads:
 
 ```sh
 # local commit you intended to ship
@@ -355,7 +367,7 @@ human reviewer — short, specific answers.
 
 ## Worker completion protocol
 
-Finish the work and required validation. Publish your commits with `"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`, then complete any required post-push validation. Verify with `gh pr view <PR URL> --json headRefOid -R owner/repo` that the published PR head matches the commit you intended to ship.
+Finish the work and required validation. Publish your commits with `"$CUBE_BIN" pr create` or `"$CUBE_BIN" pr update`, then complete any required post-push validation. Verify that the published PR head matches the commit you intended to ship: `"$CUBE_BIN" pr update` prints the GitHub-confirmed head itself, and after `"$CUBE_BIN" pr create` you check it with `gh pr view <PR URL> --json headRefOid -R owner/repo`.
 
 Only after publishing and verifying that head, submit:
 

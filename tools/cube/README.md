@@ -56,6 +56,34 @@ verb, is a deprecated alias kept for one transitional release.) The
 `change`, `stack`, and `pr sync`/`pr merge` verbs are scaffolding for
 stacked-change management and are only partially implemented today.
 
+### `pr update`: one call to publish, confirm and edit the description
+
+`pr update` is the whole publish step for an existing PR. After the push
+it waits a bounded time for GitHub to reflect it, then reports the
+GitHub-confirmed head (`github_head`, `head_confirmed`) and the PR's
+`mergeable` (`mergeable`, `conflicting` or `unknown`) and `merge_state`
+(GitHub's `mergeable_state`), as extra fields in `--json` output and as a
+third line of the plain message. If GitHub has not settled by the bound
+the state is reported as `unknown` with `confirmation: "timed_out"`
+(`"error"` when the read itself failed); it is never guessed, and a stale
+head's mergeability is never attributed to the new head. The push has
+already landed in those cases, so the command still succeeds.
+
+- `--body-file <path>` sets the PR body in the same call.
+- `--body-section <heading> --section-file <path>` replaces (or, when
+  absent, appends) one `## <heading>` section without touching the
+  others. A section runs to the next heading of level 2 or higher;
+  headings inside code fences are ignored; a heading present more than
+  once is refused rather than guessed at. Edits are made through the REST
+  API, and the push gate sees the new body.
+- The push gate already runs `checkleft`, so callers need no separate
+  pre-push `checkleft run`.
+- Kill switch: `CUBE_PR_CONFIRM=0` (also `false`/`off`/`no`) skips the
+  wait and the extra GitHub read and restores the previous output
+  (`confirmation: "disabled"`). `CUBE_PR_CONFIRM_TIMEOUT_SECS` overrides
+  the 60-second wait bound, which includes GitHub request time as well as
+  polling delays. Real-push calibration is recorded in PR #5224.
+
 ### `pr create` / `pr update` push to GitHub, not a local mirror
 
 A cube workspace carries **two** git remotes: a local on-disk mirror

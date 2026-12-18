@@ -59,7 +59,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
          \n\
          What stays the same:\n\
          - You may still build or test individual targets locally while you develop (one crate's tests while iterating, a quick `bazel build` of the target you are editing). What goes away is the full verify-everything pass before the push.\n\
-         - The pre-push lint gate is unchanged: run `bin/checkleft run` with no flags before you push, and fix what it reports at the root cause.\n\
+         - The pre-push lint gate is unchanged: cube runs `checkleft run` in its push gate; do not run a separate pass first. Fix any findings at the root cause.\n\
          - The rules for what counts as done are unchanged. You are finished only when CI is green, or when a red target is shown with evidence to be pre-existing or environmental. Do not bypass, exclude or weaken a failing check to get to green.\n\
          \n\
          What to do instead:\n\

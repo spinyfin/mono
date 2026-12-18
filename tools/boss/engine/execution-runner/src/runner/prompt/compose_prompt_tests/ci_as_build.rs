@@ -108,7 +108,7 @@ fn treated_implementation_runs_push_then_wait_for_ci_instead_of_a_full_local_gat
             "You are finished only when CI is green",
             "pre-existing or environmental",
             "individual targets locally",
-            "`bin/checkleft run`",
+            "cube runs `checkleft run` in its push gate; do not run a separate pass first",
         ] {
             assert!(prompt.contains(wanted), "{kind:?}: missing {wanted}");
         }

@@ -38,9 +38,11 @@ pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
 
 /// Bullets clarifying completion and confirming the published head.
 pub(crate) const PR_URL_AND_CONFIRM_BULLETS: &str = "- A final response alone does not declare completion. When a done declaration is required, complete all PR verification first, then make the done declaration your last tool call.\n\
-         - Confirm the published PR contains your commit with `gh pr view` and\n\
-           its head SHA; pass `-R owner/repo` in a jj workspace (resolve the slug\n\
-           from the PR URL or `jj git remote`).\n";
+         - Confirm the published PR contains your commit: `\"$CUBE_BIN\" pr update` prints\n\
+           the GitHub-confirmed head SHA and mergeable state itself (`unknown` means\n\
+           GitHub had not settled; it is never a guess). After `\"$CUBE_BIN\" pr create`,\n\
+           use `gh pr view` and its head SHA; pass `-R owner/repo` in a jj workspace\n\
+           (resolve the slug from the PR URL or `jj git remote`).\n";
 
 /// The "Checking your own PR's state" section, through the failed-command paragraph.
 pub(crate) fn pr_state_section(boss: &str, cube: &str) -> String {
@@ -174,9 +176,9 @@ const ORIGIN_HEAD: &str = "### `origin` is the real GitHub upstream (shared obje
 const ORIGIN_TAIL: &str = "- Because the store is shared, a `jj git fetch` in ANY workspace\n\
            advances the remote-tracking bookmarks (e.g. `main@origin`) seen by\n\
            ALL of them. Don't be alarmed if refs move without you fetching.\n\
-         - A solid belt-and-suspenders check that a push actually landed is to\n\
-           compare your local commit against GitHub's head sha (do not infer\n\
-           success from the push command's own output alone):\n\
+         - After `pr create`, or when `pr update` confirmation is disabled,\n\
+           compare your local commit against GitHub's head SHA. A confirmed\n\
+           `pr update` already does this; do not repeat these reads:\n\
          \n\
          ```sh\n\
          # local commit you intended to ship\n\

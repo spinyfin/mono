@@ -986,18 +986,26 @@ fn pr_update_pushes_when_stacked_pr_exists() {
             &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
             "abc123\n",
         ),
+        // Confirm step: GitHub already reports the pushed head and a settled state.
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls/7"],
+            r#"{"head":{"sha":"abc123"},"mergeable":true,"mergeable_state":"clean"}"#,
+        ),
     ]);
 
     let cli = Cli::parse_from(["cube", "pr", "update", "--branch", "my-feature"]);
     let result = run_with_dependencies(cli, None, &runner).expect("pr update");
     runner.assert_exhausted();
 
-    assert_eq!(
-        result.message,
-        format!(
-            "https://github.com/spinyfin/mono/pull/7\nhead {}",
+    assert!(
+        result.message.starts_with(&format!(
+            "https://github.com/spinyfin/mono/pull/7\nhead {}\n",
             result.payload["head"].as_str().unwrap()
-        )
+        )),
+        "{}",
+        result.message
     );
     assert_eq!(result.payload["action"], "updated");
     assert_eq!(result.payload["number"], 7);
@@ -1172,6 +1180,13 @@ fn pr_update_proceeds_when_working_copy_is_empty_child_of_branch_head() {
             &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
             "abc123\n",
         ),
+        // Confirm step: GitHub already reports the pushed head and a settled state.
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls/7"],
+            r#"{"head":{"sha":"abc123"},"mergeable":true,"mergeable_state":"clean"}"#,
+        ),
     ]);
 
     let cli = Cli::parse_from(["cube", "pr", "update", "--branch", "my-feature"]);
@@ -1179,12 +1194,13 @@ fn pr_update_proceeds_when_working_copy_is_empty_child_of_branch_head() {
         .expect("pr update must proceed when @ is an empty child of the branch head");
     runner.assert_exhausted();
 
-    assert_eq!(
-        result.message,
-        format!(
-            "https://github.com/spinyfin/mono/pull/7\nhead {}",
+    assert!(
+        result.message.starts_with(&format!(
+            "https://github.com/spinyfin/mono/pull/7\nhead {}\n",
             result.payload["head"].as_str().unwrap()
-        )
+        )),
+        "{}",
+        result.message
     );
     assert_eq!(result.payload["action"], "updated");
 }
@@ -1233,6 +1249,13 @@ fn pr_update_allow_detached_push_skips_working_copy_check() {
             "gh",
             &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
             "abc123\n",
+        ),
+        // Confirm step: GitHub already reports the pushed head and a settled state.
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls/7"],
+            r#"{"head":{"sha":"abc123"},"mergeable":true,"mergeable_state":"clean"}"#,
         ),
     ]);
 
@@ -1352,6 +1375,12 @@ fn pr_update_tracks_an_untracked_remote_bookmark_before_pushing() {
             "gh",
             &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
             "abc123\n",
+        ),
+        ExpectedCommand::ok(
+            cwd.clone(),
+            "gh",
+            &["api", "repos/spinyfin/mono/pulls/7"],
+            r#"{"head":{"sha":"abc123"},"mergeable":true,"mergeable_state":"clean"}"#,
         ),
     ]);
 

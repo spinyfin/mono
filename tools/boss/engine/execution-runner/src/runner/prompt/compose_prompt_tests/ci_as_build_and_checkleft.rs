@@ -16,10 +16,11 @@ const BUILD_HEADING: &str = "## CI is your build (Bazel workspace with Buildkite
 const CHECKLEFT_HEADING: &str = "## CI is your checkleft gate";
 const CONTROL_BAZEL_GATE: &str = "## Pre-push build gate (Bazel workspace)";
 const CONTROL_CONFLICT_GATE: &str = "merge correctness";
-const CONTROL_FOOTPRINT_RECHECK: &str = "Revisions re-run `checkleft run` before every push.";
+const CONTROL_FOOTPRINT_RECHECK: &str =
+    "The cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass.";
 const TREATED_FOOTPRINT_RECHECK: &str =
     "before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base";
-const UNCHANGED_LINT_GATE: &str = "The pre-push lint gate is unchanged: run `bin/checkleft run`";
+const UNCHANGED_LINT_GATE: &str = "The pre-push lint gate is unchanged: cube runs `checkleft run`";
 const UNCHANGED_BUILD_GATE: &str = "The pre-push build and test gate is unchanged";
 
 fn workspace() -> tempfile::TempDir {
