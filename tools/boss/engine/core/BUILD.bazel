@@ -1324,3 +1324,25 @@ rust_test(
     crate = ":test_cube_isolation",
     deps = ["@mono_crates_rs//tempfile"],
 )
+
+# Real qualified Codex, CLI transport and isolated engine dispatcher. Only this
+# twin declares Codex's passwd login shell; ordinary app shards skip the probe.
+twin_test(
+    name = "codex_handoff_transport_test",
+    size = "small",
+    timeout = "moderate",
+    args = [
+        "app::tests::codex_handoff_transport::qualified_codex_persists_handoff_and_rejects_invalid_credential",
+        "--exact",
+        "--nocapture",
+    ],
+    binary = "//tools/boss/engine/app:app_test",
+    data = [
+        "//tools/boss/codex-agent-acp:codex_cli",
+        "@codex_probe_runtime//codex:login-shell",
+    ],
+    env = {
+        "BOSS_HANDOFF_QUALIFIED_CODEX": "$(rootpath //tools/boss/codex-agent-acp:codex_cli)",
+    },
+    target_compatible_with = ["@platforms//os:macos"],
+)

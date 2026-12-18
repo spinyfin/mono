@@ -9,7 +9,7 @@ use crate::app::coordinator_handoff;
 use boss_engine_runtime::coordinator_handoff::MAX_HANDOFF_BYTES;
 use boss_work_db::HANDOFF_METADATA_KEY;
 
-fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
+pub(super) fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let cfg = Arc::new(RuntimeConfig::from_parts(
         boss_engine_runtime::config::WorkConfig::builder()
