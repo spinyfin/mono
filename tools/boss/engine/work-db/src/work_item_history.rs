@@ -702,6 +702,9 @@ impl WorkDb {
         for row in rows {
             let (id, url) = row?;
             if crate::pr_state::stored_pr_number(&url) == Some(number) {
+                for revision in crate::chain_helpers::collect_chain_revision_ids_including_deleted(&conn, &id)? {
+                    bindings.push((revision, url.clone()));
+                }
                 bindings.push((id, url));
             }
         }
