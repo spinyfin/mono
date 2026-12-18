@@ -578,6 +578,9 @@ async fn serve(args: Args, homes_root: PathBuf) -> Result<()> {
         command: args.cube_bin,
         args: Vec::new(),
         cwd: args.state_dir.clone(),
+        // Spokes have no feature-flag store; cube's own defaults apply, and
+        // the spoke's environment still reaches cube.
+        env: Vec::new(),
     };
     let executor = boss_host_execution::workspace::Executor {
         cube: cube.clone(),

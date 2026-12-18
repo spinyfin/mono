@@ -1589,6 +1589,20 @@ impl ExecutionRunner for PaneSpawnRunner {
             &launch_options,
         );
         spawn_plan.env.push(checkleft_gate_env);
+        // Cube commands the worker runs follow the fetch-coalescing kill
+        // switch as it stood when the pane started.
+        spawn_plan.env.push(crate::driver::EnvDirective::Set(
+            crate::feature_flags::CUBE_FETCH_COALESCING_ENV.into(),
+            if self
+                .feature_flags
+                .is_enabled(crate::feature_flags::CUBE_FETCH_COALESCING_FLAG)
+            {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        ));
         // Merge permission-policy env (e.g. Codex CODEX_HOME) without
         // duplicating keys the spawn plan already set.
         for (key, value) in &permission_artifacts.env {

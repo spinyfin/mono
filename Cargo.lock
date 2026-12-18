@@ -3613,6 +3613,7 @@ dependencies = [
  "git-utils",
  "md-5",
  "process-runner",
+ "process-single-flight",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5944,6 +5945,17 @@ name = "process-runner"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "process-single-flight"
+version = "0.1.0"
+dependencies = [
+ "fs4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

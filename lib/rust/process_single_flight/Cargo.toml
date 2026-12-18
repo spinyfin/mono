@@ -1,0 +1,13 @@
+[package]
+name = "process-single-flight"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fs4 = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

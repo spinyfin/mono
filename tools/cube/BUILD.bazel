@@ -18,6 +18,7 @@ rust_library(
         "//lib/rust/bazel_support",
         "//lib/rust/git_utils",
         "//lib/rust/process_runner",
+        "//lib/rust/process_single_flight",
         "//lib/rust/workspace_procs",
     ] + all_crate_deps(
         cargo_only = True,
