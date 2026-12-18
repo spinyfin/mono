@@ -12,6 +12,9 @@ use crate::{CiRemediation, WorkDb, queue_ci_evidence};
 #[async_trait::async_trait]
 pub trait QueueCiJobVerifier: Send + Sync {
     async fn verify_job(&self, url: &str, job_key: &str, verified_head_sha: &str) -> Result<()>;
+    /// Step key of `job_id` in the captured build, for captures whose
+    /// identity lookup failed when the failure was recorded.
+    async fn step_key(&self, build_url: &str, job_id: &str) -> Result<Option<String>>;
 }
 
 pub struct VerifiedQueueCi {
@@ -39,6 +42,7 @@ impl WorkDb {
         payload_json: &str,
         github: &dyn GhRunner,
         jobs: &dyn QueueCiJobVerifier,
+        resolve_unkeyed_jobs: bool,
     ) -> Result<Option<VerifiedQueueCi>> {
         let payload: RunDoneProposalPayload = serde_json::from_str(payload_json)?;
         if payload.outcome != RunDoneOutcome::Delivered {
@@ -60,7 +64,7 @@ impl WorkDb {
             .context(queue_ci_evidence::REQUIRED)?;
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            verify(github, jobs, &attempt, evidence),
+            verify(github, jobs, &attempt, evidence, resolve_unkeyed_jobs),
         )
         .await
         .context("timed out checking current head CI; retry after provider access recovers")?
@@ -81,6 +85,7 @@ async fn verify(
     jobs: &dyn QueueCiJobVerifier,
     attempt: &CiRemediation,
     evidence: &QueueCiEvidence,
+    resolve_unkeyed_jobs: bool,
 ) -> Result<VerifiedQueueCi> {
     let (owner, repo, _) = boss_github::pr_url::parse_pr_url_parts(&attempt.pr_url).context("invalid PR URL")?;
     let prefix = format!("repos/{owner}/{repo}");
@@ -111,13 +116,9 @@ async fn verify(
         "Resolve the failing queue jobs before using head CI evidence"
     );
     for check in captured {
-        for url in passing_job_urls(&check, &statuses, &checks)? {
-            jobs.verify_job(
-                url,
-                check["job_key"].as_str().context("missing job key")?,
-                &evidence.verified_head_sha,
-            )
-            .await?;
+        let key = captured_job_key(jobs, &check, resolve_unkeyed_jobs).await?;
+        for url in passing_job_urls(&check, &key, &statuses, &checks)? {
+            jobs.verify_job(url, &key, &evidence.verified_head_sha).await?;
         }
     }
     // A push or main advancement during the lookup invalidates the observation.
@@ -160,12 +161,54 @@ fn verify_refs(pr: &Value, main: &Value, evidence: &QueueCiEvidence) -> Result<(
     Ok(())
 }
 
-fn passing_job_urls<'a>(captured: &Value, statuses: &'a [Value], checks: &'a [Value]) -> Result<Vec<&'a str>> {
+/// The captured job's stable `pipeline/step` key. Capture leaves it unset
+/// when the build's identity lookup failed; resolve it again from the
+/// captured build, else from the engine-captured status context, which
+/// Buildkite publishes as `buildkite/<pipeline>/<step>`. Either way
+/// `verify_job` still requires that step to pass in full on the head build.
+async fn captured_job_key(jobs: &dyn QueueCiJobVerifier, captured: &Value, resolve_unkeyed: bool) -> Result<String> {
+    if let Some(key) = captured["job_key"].as_str().filter(|key| !key.is_empty()) {
+        return Ok(key.to_owned());
+    }
+    ensure!(resolve_unkeyed, "CI proof requires a captured stable Buildkite job key");
+    let url = captured["target_url"].as_str().unwrap_or_default();
+    let pipeline = boss_github::buildkite_url::pipeline(url)
+        .and_then(|source| source.rsplit('/').next())
+        .context("missing captured Buildkite pipeline")?;
+    let job_id = captured["provider_job_id"]
+        .as_str()
+        .or_else(|| url.split_once('#').map(|(_, id)| id))
+        .filter(|id| !id.is_empty());
+    if let Some(id) = job_id {
+        let build_url = url.split('#').next().unwrap_or(url);
+        match jobs.step_key(build_url, id).await {
+            Ok(Some(step)) => return Ok(format!("{pipeline}/{step}")),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                ?error,
+                "captured Buildkite job identity unresolved; using its status context"
+            ),
+        }
+    }
+    let key = captured["name"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("buildkite/"))
+        .filter(|key| {
+            key.split_once('/')
+                .is_some_and(|(p, step)| p == pipeline && !step.is_empty() && !step.contains('/'))
+        })
+        .context("CI proof requires a stable Buildkite job key for the captured job")?;
+    Ok(key.to_owned())
+}
+
+fn passing_job_urls<'a>(
+    captured: &Value,
+    key: &str,
+    statuses: &'a [Value],
+    checks: &'a [Value],
+) -> Result<Vec<&'a str>> {
     // Map queue steps to the status context published by their head equivalent. A
     // display label or a worker-supplied URL alone cannot identify the job.
-    let key = captured["job_key"]
-        .as_str()
-        .context("CI proof requires a captured stable Buildkite job key")?;
     let source = captured["target_url"]
         .as_str()
         .and_then(boss_github::buildkite_url::pipeline)

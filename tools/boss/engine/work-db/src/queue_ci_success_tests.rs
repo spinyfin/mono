@@ -15,6 +15,9 @@ struct Github {
     unavailable: bool,
     job_passed: bool,
     build_commit: String,
+    /// Step key the captured build reports for its failed job; `None`
+    /// models a Buildkite lookup that fails, as it did at capture time.
+    step_lookup: Option<String>,
 }
 
 impl Default for Github {
@@ -29,6 +32,7 @@ impl Default for Github {
             unavailable: false,
             job_passed: true,
             build_commit: "b".repeat(40),
+            step_lookup: None,
         }
     }
 }
@@ -44,6 +48,13 @@ impl QueueCiJobVerifier for Github {
         assert_eq!(job_key, "mono/bazel-build-test");
         ensure!(self.job_passed, "captured step did not pass");
         Ok(())
+    }
+
+    async fn step_key(&self, build_url: &str, job_id: &str) -> Result<Option<String>> {
+        assert_eq!(build_url, "https://buildkite.com/acme/mono/builds/1");
+        assert_eq!(job_id, "failed");
+        let step = self.step_lookup.clone().context("Buildkite unavailable")?;
+        Ok(Some(step))
     }
 }
 
@@ -84,6 +95,19 @@ impl GhRunner for Github {
 }
 
 fn fixture(db: &WorkDb) -> (String, String, RunDoneProposalPayload) {
+    fixture_with(
+        db,
+        json!([{"name":"buildkite/mono/bazel-build-test",
+        "target_url":"https://buildkite.com/acme/mono/builds/1#failed",
+        "job_key":"mono/bazel-build-test", "provider":"buildkite",
+        "verification":[
+            {"kind":"build", "tool":"bazel", "command":"bazel build //..."},
+            {"kind":"test", "tool":"bazel", "command":"bazel test //..."}
+        ]}]),
+    )
+}
+
+fn fixture_with(db: &WorkDb, failed_checks: Value) -> (String, String, RunDoneProposalPayload) {
     let product = crate::test_support::create_test_product(db);
     let revision = crate::test_support::create_test_chore(db, product.id.clone(), "Fix queue CI");
     let execution = crate::test_support::create_ready_chore_execution(db, revision.id.clone());
@@ -98,14 +122,7 @@ fn fixture(db: &WorkDb) -> (String, String, RunDoneProposalPayload) {
                 head_sha_at_trigger: "e".repeat(40),
                 attempt_kind: "fix".into(),
                 consumes_budget: 1,
-                failed_checks: json!([{"name":"buildkite/mono/bazel-build-test",
-                "target_url":"https://buildkite.com/acme/mono/builds/1#failed",
-                "job_key":"mono/bazel-build-test", "provider":"buildkite",
-                "verification":[
-                    {"kind":"build", "tool":"bazel", "command":"bazel build //..."},
-                    {"kind":"test", "tool":"bazel", "command":"bazel test //..."}
-                ]}])
-                .to_string(),
+                failed_checks: failed_checks.to_string(),
                 failure_kind: "merge_queue_rebounce".into(),
                 before_commit_sha: Some("c".repeat(40)),
             },
@@ -179,7 +196,7 @@ async fn rebased_head_job_success_satisfies_sweep_contract_with_targeted_or_no_l
         }
         let json = serde_json::to_string(&payload).unwrap();
         let proof = db
-            .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
+            .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default(), true)
             .await
             .unwrap()
             .unwrap();
@@ -231,7 +248,7 @@ async fn missing_stale_wrong_job_or_nonpassing_provider_results_cannot_mint_proo
             _ => unreachable!(),
         }
         assert!(
-            db.prepare_queue_ci_success(&execution, &encoded, &github, &github)
+            db.prepare_queue_ci_success(&execution, &encoded, &github, &github, true)
                 .await
                 .is_err(),
             "{scenario}"
@@ -261,6 +278,7 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
             &serde_json::to_string(&payload).unwrap(),
             &Github::default(),
             &Github::default(),
+            true,
         )
         .await
         .unwrap()
@@ -281,7 +299,7 @@ async fn proof_cannot_cover_changed_evidence_or_hide_failed_local_runs() {
     payload.queue_ci_evidence.as_mut().unwrap().runs[0].exit_code = 1;
     let json = serde_json::to_string(&payload).unwrap();
     let proof = db
-        .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default())
+        .prepare_queue_ci_success(&execution, &json, &Github::default(), &Github::default(), true)
         .await
         .unwrap()
         .unwrap();
@@ -302,19 +320,19 @@ async fn check_runs_require_success_from_buildkite_and_every_captured_job() {
     let (execution, _, payload) = fixture(&db);
     let json = serde_json::to_string(&payload).unwrap();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github, true)
             .await
             .unwrap()
             .is_some()
     );
     github.checks[0]["app"]["slug"] = "another-app".into();
     assert!(
-        db.prepare_queue_ci_success(&execution, &json, &github, &github)
+        db.prepare_queue_ci_success(&execution, &json, &github, &github, true)
             .await
             .is_err()
     );
     let other = json!({"job_key":"mono/mac-app", "target_url":"https://buildkite.com/acme/mono/builds/1"});
-    assert!(passing_job_urls(&other, &Github::default().statuses, &[]).is_err());
+    assert!(passing_job_urls(&other, "mono/mac-app", &Github::default().statuses, &[]).is_err());
 }
 
 #[test]
@@ -324,10 +342,77 @@ fn native_and_branch_mac_jobs_use_the_published_native_context() {
     for key in ["mono/mac-app-build", "mono/mac-app-build-branch"] {
         let captured = json!({"job_key":key, "target_url":"https://buildkite.com/acme/mono/builds/1"});
         assert_eq!(
-            passing_job_urls(&captured, &statuses, &[]).unwrap(),
+            passing_job_urls(&captured, key, &statuses, &[]).unwrap(),
             vec!["https://buildkite.com/acme/mono/builds/2"]
         );
     }
+}
+
+/// A capture whose Buildkite identity lookup failed stores `job_key: null`.
+/// Head CI proof re-resolves the key from the captured build, and otherwise
+/// from the captured status context, instead of refusing a green head.
+#[tokio::test]
+async fn capture_without_job_key_resolves_identity_for_head_ci_proof() {
+    let unkeyed = |name: &str| {
+        json!([{"name":name, "target_url":"https://buildkite.com/acme/mono/builds/1#failed",
+            "job_key":null, "provider":"buildkite", "provider_job_id":"failed"}])
+    };
+    for (name, step_lookup) in [
+        // Lookup still unavailable: the status context names the step.
+        ("buildkite/mono/bazel-build-test", None),
+        // Lookup recovered: the provider's step key wins over the label.
+        (":bazel: Build and test", Some("bazel-build-test")),
+    ] {
+        let (_dir, db) = crate::test_support::open_db();
+        let (execution, revision, mut payload) = fixture_with(&db, unkeyed(name));
+        payload.queue_ci_evidence.as_mut().unwrap().runs.clear();
+        let json = serde_json::to_string(&payload).unwrap();
+        let github = Github {
+            step_lookup: step_lookup.map(str::to_owned),
+            ..Default::default()
+        };
+        let proof = db
+            .prepare_queue_ci_success(&execution, &json, &github, &github, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            submit(&db, &execution, &revision, &json, Some(&proof), "verified"),
+            ProposalState::Applied,
+            "{name}"
+        );
+        assert!(db.has_verified_queue_delivery(&execution, &"b".repeat(40)).unwrap());
+    }
+    // Without a resolvable identity there is still no proof, and a context from
+    // another pipeline cannot stand in for the captured job.
+    for name in [":bazel: Build and test", "buildkite/other/bazel-build-test"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let (execution, _, payload) = fixture_with(&db, unkeyed(name));
+        let json = serde_json::to_string(&payload).unwrap();
+        let github = Github::default();
+        let error = match db
+            .prepare_queue_ci_success(&execution, &json, &github, &github, true)
+            .await
+        {
+            Err(error) => format!("{error:#}"),
+            Ok(_) => panic!("{name} must not mint proof"),
+        };
+        assert!(error.contains("stable Buildkite job key"), "{error}");
+    }
+    // The kill switch restores the previous refusal for unkeyed captures.
+    let (_dir, db) = crate::test_support::open_db();
+    let (execution, _, mut payload) = fixture_with(&db, unkeyed("buildkite/mono/bazel-build-test"));
+    payload.queue_ci_evidence.as_mut().unwrap().runs.clear();
+    let json = serde_json::to_string(&payload).unwrap();
+    let github = Github::default();
+    let error = match db
+        .prepare_queue_ci_success(&execution, &json, &github, &github, false)
+        .await
+    {
+        Err(error) => format!("{error:#}"),
+        Ok(_) => panic!("disabled resolution must refuse unkeyed captures"),
+    };
+    assert!(error.contains("captured stable Buildkite job key"), "{error}");
 }
 
 #[tokio::test]
@@ -340,7 +425,7 @@ async fn failed_ci_probe_preserves_local_diagnostic_and_records_rejection() {
         ..Default::default()
     };
     let error = match db
-        .prepare_queue_ci_success(&execution, &encoded, &github, &github)
+        .prepare_queue_ci_success(&execution, &encoded, &github, &github, true)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -393,7 +478,7 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     let mut pending = Github::default();
     pending.statuses[0]["state"] = "pending".into();
     let probe_err = match db
-        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending)
+        .prepare_queue_ci_success(&execution, &encoded, &pending, &pending, true)
         .await
     {
         Err(error) => format!("{error:#}"),
@@ -424,7 +509,7 @@ async fn retry_with_same_key_after_failed_ci_probe_applies_once_ci_passes() {
     );
 
     let proof = db
-        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default())
+        .prepare_queue_ci_success(&execution, &encoded, &Github::default(), &Github::default(), true)
         .await
         .unwrap()
         .unwrap();
