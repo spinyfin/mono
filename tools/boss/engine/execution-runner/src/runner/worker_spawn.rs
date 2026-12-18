@@ -1157,6 +1157,12 @@ pub async fn compose_worker_spawn(
     } else {
         None
     };
+    let main_red_resume = execution.kind == ExecutionKind::RevisionImplementation
+        && work_db
+            .resolved_main_red_wait_for_resume_execution(&execution.id)
+            .ok()
+            .flatten()
+            .is_some_and(|wait| wait.resolved_main_sha.is_some());
     // Fetch the product before composing the prompt so we can pass
     // editorial_rules, dispatch_preamble, and design_guidance into
     // compose_execution_prompt. Derived via `WorkItem::product_id()` — which
@@ -1883,6 +1889,7 @@ pub async fn compose_worker_spawn(
                         .as_ref()
                         .is_none_or(|flags| flags.is_enabled(crate::feature_flags::APPEND_FIX_COMMITS_FLAG)),
                 )
+                .main_red_resume(main_red_resume)
                 .revision_parent_is_design(revision_parent_is_design)
                 .project_plan_value_review(work_db.project_plan_value_review_enabled().unwrap_or(true))
                 .project_plan_scope_review(work_db.project_plan_scope_review_enabled().unwrap_or(true))

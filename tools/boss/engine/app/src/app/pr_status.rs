@@ -257,6 +257,11 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         && server_state
             .feature_flags
             .is_enabled(boss_feature_flags::APPEND_FIX_COMMITS_FLAG);
+    let rebase_requirement = (execution.kind == ExecutionKind::RevisionImplementation)
+        .then(|| work_db.revision_rebase_requirement(Some(task.created_via.as_str()), &execution.id))
+        .flatten();
+    let rebase_required = rebase_requirement.is_some();
+    let rebase_required_reason = rebase_requirement.map(|req| req.rewrite_reason());
 
     let snapshot = match work_db.get_pr_status_snapshot(&effective.status_task_id) {
         Ok(Some(snapshot)) => snapshot,
@@ -296,6 +301,8 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
             FrontendEvent::PrStatusResult {
                 status: PrStatusView::builder()
                     .append_only(append_only)
+                    .rebase_required(rebase_required)
+                    .maybe_rebase_required_reason(rebase_required_reason)
                     .maybe_pr_url(pr_url_for_display)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -322,6 +329,8 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
             FrontendEvent::PrStatusResult {
                 status: PrStatusView::builder()
                     .append_only(append_only)
+                    .rebase_required(rebase_required)
+                    .maybe_rebase_required_reason(rebase_required_reason)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -348,6 +357,8 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
                 FrontendEvent::PrStatusResult {
                     status: PrStatusView::builder()
                         .append_only(append_only)
+                        .rebase_required(rebase_required)
+                        .maybe_rebase_required_reason(rebase_required_reason)
                         .pr_url(pr_url)
                         .maybe_mergeable(snapshot.mergeable)
                         .maybe_merge_state_status(snapshot.merge_state_status)
@@ -378,6 +389,8 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
             FrontendEvent::PrStatusResult {
                 status: PrStatusView::builder()
                     .append_only(append_only)
+                    .rebase_required(rebase_required)
+                    .maybe_rebase_required_reason(rebase_required_reason)
                     .pr_url(pr_url)
                     .maybe_mergeable(snapshot.mergeable)
                     .maybe_merge_state_status(snapshot.merge_state_status)
@@ -443,6 +456,8 @@ pub(super) async fn handle_get_pr_status(ctx: Dispatch, req: FrontendRequest) {
         FrontendEvent::PrStatusResult {
             status: PrStatusView::builder()
                 .append_only(append_only)
+                .rebase_required(rebase_required)
+                .maybe_rebase_required_reason(rebase_required_reason)
                 .pr_url(pr_url)
                 .mergeable(mergeable)
                 .maybe_merge_state_status(merge_state_status)

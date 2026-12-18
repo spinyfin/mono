@@ -4,13 +4,34 @@ use std::path::Path;
 use super::errors::{CubeError, Result};
 use crate::command_runner::{CommandRunner, RealCommandRunner};
 
-/// Returns true after an append push. A documented rewrite returns false so
-/// the caller can use the existing jj lease-protected replacement path.
+/// Live revision history policy returned by `boss pr status --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct RevisionHistoryPolicy {
+    pub(super) append_only: bool,
+    pub(super) rebase_required: bool,
+    pub(super) rebase_required_reason: Option<String>,
+}
+
+/// Outcome of [`publish_protected`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProtectedPublish {
+    /// Pushed fast-forward via `git push --no-force`.
+    Appended,
+    /// Non-fast-forward rewrite was justified by `--rewrite-reason` in the
+    /// effective PR description; caller should publish any pending body update
+    /// first, then run the lease-protected replacement push.
+    RewriteAuthorized,
+}
+
+/// Enforce append-only publication for ordinary fix commits, or validate
+/// `--rewrite-reason` against the effective PR description for unavoidable
+/// rewrites.
 pub(super) fn publish_protected(
     runner: &dyn CommandRunner,
     ctx: &super::pr::PrContext,
+    effective_body: Option<&str>,
     rewrite_reason: Option<&str>,
-) -> Result<bool> {
+) -> Result<ProtectedPublish> {
     let before = super::pr::fetch_github_sha(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)?;
     let before = before.trim();
     if before.len() != 40 || !before.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -22,46 +43,88 @@ pub(super) fn publish_protected(
     let ancestor = super::pr::jj_commit_id(runner, &ctx.cwd, &format!("present({before}) & ancestors({head})"))?;
     if !ancestor.trim().is_empty() {
         push_append(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &head)?;
-        return Ok(true);
+        return Ok(ProtectedPublish::Appended);
     }
-    let prs = super::gh_pr::list_open_prs_for_branch(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)?;
-    let number = prs
-        .first()
-        .and_then(|pr| pr["number"].as_u64())
-        .filter(|_| prs.len() == 1)
-        .ok_or_else(|| CubeError::InvalidArgument("rewrite needs exactly one open PR".into()))?;
-    let pr = super::gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
-    validate_rewrite_reason(rewrite_reason, pr["body"].as_str().unwrap_or_default())?;
+    let fetched_body;
+    let body = match effective_body {
+        Some(body) => body,
+        None => {
+            let prs = super::gh_pr::list_open_prs_for_branch(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)?;
+            let number = prs
+                .first()
+                .and_then(|pr| pr["number"].as_u64())
+                .filter(|_| prs.len() == 1)
+                .ok_or_else(|| CubeError::InvalidArgument("rewrite needs exactly one open PR".into()))?;
+            let pr = super::gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
+            fetched_body = pr["body"].as_str().unwrap_or_default().to_owned();
+            fetched_body.as_str()
+        }
+    };
+    validate_rewrite_reason(rewrite_reason, body)?;
     eprintln!(
         "cube: unavoidable PR history rewrite {before} -> {head}: {}",
         rewrite_reason.unwrap_or_default()
     );
-    Ok(false)
+    Ok(ProtectedPublish::RewriteAuthorized)
 }
 
-pub(super) fn append_only(runner: &dyn CommandRunner, cwd: &Path) -> Result<bool> {
+pub(super) fn history_policy(runner: &dyn CommandRunner, cwd: &Path) -> Result<RevisionHistoryPolicy> {
     let Some(boss) = super::workspace_local_rebase::worker_session_conflict_resolver(|key| std::env::var(key).ok())
     else {
-        return Ok(false);
+        return Ok(RevisionHistoryPolicy::default());
     };
     read_policy(runner, cwd, &boss)
 }
 
-pub(super) fn read_policy(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<bool> {
+pub(super) fn append_only(runner: &dyn CommandRunner, cwd: &Path) -> Result<bool> {
+    Ok(history_policy(runner, cwd)?.append_only)
+}
+
+pub(super) fn read_policy(runner: &dyn CommandRunner, cwd: &Path, boss: &str) -> Result<RevisionHistoryPolicy> {
     let output = runner.run(&RealCommandRunner::invocation(cwd, boss, &["pr", "status", "--json"]))?;
     let status: serde_json::Value = serde_json::from_str(&output)?;
-    match status.get("append_only") {
-        Some(serde_json::Value::Bool(value)) => Ok(*value),
+    let append_only = match status.get("append_only") {
+        Some(serde_json::Value::Bool(value)) => *value,
         // Compatibility with engines predating the policy.
-        None => Ok(false),
-        _ => Err(CubeError::InvalidArgument(
-            "invalid append_only publication policy".into(),
-        )),
-    }
+        None => false,
+        _ => {
+            return Err(CubeError::InvalidArgument(
+                "invalid append_only publication policy".into(),
+            ));
+        }
+    };
+    let rebase_required = match status.get("rebase_required") {
+        Some(serde_json::Value::Bool(value)) => *value,
+        None => false,
+        _ => {
+            return Err(CubeError::InvalidArgument(
+                "invalid rebase_required publication policy".into(),
+            ));
+        }
+    };
+    let rebase_required_reason = match status.get("rebase_required_reason") {
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(serde_json::Value::Null) | None => None,
+        Some(serde_json::Value::String(_)) => None,
+        _ => {
+            return Err(CubeError::InvalidArgument(
+                "invalid rebase_required_reason publication policy".into(),
+            ));
+        }
+    };
+    Ok(RevisionHistoryPolicy {
+        append_only,
+        rebase_required,
+        rebase_required_reason,
+    })
 }
 
 /// Git itself enforces fast-forward at the server, including a concurrent push
 /// after the caller's ancestry check. jj's bookmark replacement can force-push.
+///
+/// Routed through [`super::stage::run_stage`] and [`super::jj::run_jj_push`] so
+/// append pushes retain the configured push timeout, heartbeat-capable
+/// `run_with_timeout`, bounded transient-network retry, and progress reporting.
 pub(super) fn push_append(
     runner: &dyn CommandRunner,
     cwd: &Path,
@@ -70,18 +133,19 @@ pub(super) fn push_append(
     head: &str,
 ) -> Result<()> {
     let git_dir = super::pr_head::store_git_dir(cwd)?;
-    runner.run(&RealCommandRunner::invocation(
-        cwd,
-        "git",
-        &[
-            "--git-dir",
-            &git_dir.display().to_string(),
-            "push",
-            "--no-force",
-            remote,
-            &format!("{head}:refs/heads/{branch}"),
-        ],
-    ))?;
+    let git_dir_str = git_dir.display().to_string();
+    let refspec = format!("{head}:refs/heads/{branch}");
+    super::stage::run_stage(&format!("pushing branch `{branch}`"), || {
+        super::jj::run_jj_push(
+            runner,
+            &RealCommandRunner::invocation(
+                cwd,
+                "git",
+                &["--git-dir", &git_dir_str, "push", "--no-force", remote, &refspec],
+            ),
+        )
+        .map_err(|e| CubeError::InvalidArgument(format!("failed to push branch `{branch}`: {e}")))
+    })?;
     Ok(())
 }
 

@@ -934,6 +934,7 @@ mod revise_doc;
 mod revision_ai_review;
 mod revision_comment_release;
 mod revision_helpers;
+pub mod revision_rebase_policy;
 pub mod revision_sequencing;
 mod route_decisions;
 mod run_rows;

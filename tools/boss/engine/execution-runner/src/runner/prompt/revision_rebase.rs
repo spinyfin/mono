@@ -9,7 +9,7 @@ If merge conflicts make rebasing unavoidable, resolve every conflicted commit fr
 
 "#;
 
-pub(super) const RECORD_REWRITE: &str = "Record the old/new PR heads and why conflict resolution required rebasing in the PR body. Publish with `cube pr update --rewrite-reason \"<exact explanation already in PR body>\"`; this records the exception. Preserve all commits and descriptions.\n";
+pub(super) const RECORD_REWRITE: &str = "Record the old/new PR heads and why rebasing was required in the PR body. Publish with `cube pr update --rewrite-reason \"<exact explanation already in PR body>\"`; this records the exception. Preserve all commits and descriptions.\n";
 
 pub(crate) fn revision_conflict_notice(
     db: &crate::work::WorkDb,

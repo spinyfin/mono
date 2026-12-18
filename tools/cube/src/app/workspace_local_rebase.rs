@@ -24,8 +24,8 @@ pub(super) fn local_rebase(
 ) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
     let resolver = worker_session_conflict_resolver(|name| std::env::var(name).ok());
-    let append_only = super::fix_history::append_only(runner, &cwd)?;
-    rebase_with_policy(runner, database_path, &cwd, pr, base, resolver.as_deref(), append_only)
+    let policy = super::fix_history::history_policy(runner, &cwd)?;
+    rebase_with_policy(runner, database_path, &cwd, pr, base, resolver.as_deref(), &policy)
 }
 
 /// The `boss` binary of the Boss worker session cube is running in, if any.
@@ -85,7 +85,15 @@ pub(super) fn rebase_at(
     base: Option<&str>,
     conflict_resolver: Option<&str>,
 ) -> Result<RunResult> {
-    rebase_with_policy(runner, database_path, cwd, pr, base, conflict_resolver, false)
+    rebase_with_policy(
+        runner,
+        database_path,
+        cwd,
+        pr,
+        base,
+        conflict_resolver,
+        &super::fix_history::RevisionHistoryPolicy::default(),
+    )
 }
 
 pub(super) fn rebase_with_policy(
@@ -95,18 +103,23 @@ pub(super) fn rebase_with_policy(
     pr: Option<u64>,
     base: Option<&str>,
     conflict_resolver: Option<&str>,
-    append_only: bool,
+    policy: &super::fix_history::RevisionHistoryPolicy,
 ) -> Result<RunResult> {
     if pr.is_some() == base.is_some() {
         return Err(CubeError::InvalidArgument(
             "specify exactly one of --pr or --base".into(),
         ));
     }
+    if policy.append_only && pr.is_none() {
+        return Err(CubeError::InvalidArgument(
+            "append-only fix policy requires --pr <number> so PR mergeability and base branch can be verified; `--base` cannot bypass history protection".into(),
+        ));
+    }
     let (remote, owner_repo) = super::reset::resolve_github_remote_for_workspace(runner, database_path, cwd)?;
     let mut preserve_head = false;
     let base = if let Some(pr) = pr {
         let pr = super::gh_pr::fetch_pr_json(runner, cwd, &owner_repo, pr)?;
-        if append_only {
+        if policy.append_only && !policy.rebase_required {
             preserve_head = pr["mergeable"].as_bool().ok_or_else(|| CubeError::InvalidArgument(
                 "GitHub mergeability is unknown; retry local-rebase once it settles before deciding whether a rewrite is necessary".into(),
             ))?;
@@ -181,10 +194,22 @@ pub(super) fn rebase_with_policy(
         }
         conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
     }
+    let rewrite_reason = if policy.append_only {
+        Some(if policy.rebase_required {
+            policy
+                .rebase_required_reason
+                .as_deref()
+                .unwrap_or("Rebased onto the default branch as required by this revision")
+        } else {
+            "Rebased onto the default branch to resolve merge conflicts"
+        })
+    } else {
+        None
+    };
     RunResult::new(
         format!("Local rebase onto {base}@{remote}; no push or commit collapse.\n{conflicts}{resolution_note}"),
         json!({"base_branch": base, "remote": remote, "destination": destination, "rebased": true,
-               "rewrite_reason": append_only.then_some("Rebased onto the default branch to resolve merge conflicts"),
+               "rewrite_reason": rewrite_reason,
                "rebase_output": rebase_output, "commits": conflicts,
                "mechanical_resolution": resolution}),
     )

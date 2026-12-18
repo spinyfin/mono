@@ -73,6 +73,8 @@ pub(super) struct ExecutionPromptParams<'a> {
     project_plan_keep_approved_entries: bool,
     #[builder(default)]
     append_fix_commits: bool,
+    #[builder(default)]
+    main_red_resume: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
@@ -257,6 +259,7 @@ fn compose_execution_prompt_body(
     let ExecutionPromptParams {
         review_signal_checks,
         append_fix_commits,
+        main_red_resume,
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
@@ -464,6 +467,7 @@ fn compose_execution_prompt_body(
                 merge_order_preservation,
                 RevisionDirectiveOpts::builder()
                     .append_fix_commits(append_fix_commits)
+                    .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_value_review(project_plan_value_review)
                     .project_plan_scope_review(project_plan_scope_review)
@@ -1336,6 +1340,8 @@ struct RevisionDirectiveOpts {
     #[builder(default)]
     append_fix_commits: bool,
     #[builder(default)]
+    main_red_resume: bool,
+    #[builder(default)]
     revision_parent_is_design: bool,
     project_plan_value_review: bool,
     project_plan_scope_review: bool,
@@ -1363,6 +1369,7 @@ fn compose_revision_directive(
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
         append_fix_commits,
+        main_red_resume,
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
@@ -1388,7 +1395,13 @@ fn compose_revision_directive(
     // must also run the repo's documented test commands. Other revisions
     // keep the full build-and-test-before-push gate.
     let is_conflict_resolution = conflict_attempt.is_some();
-    let append_fix = append_fix_commits && !is_conflict_resolution;
+    let rebase_required = crate::work::revision_rebase_policy::derive_revision_rebase_requirement(
+        is_conflict_resolution,
+        ci_attempt,
+        main_red_resume,
+    )
+    .is_some();
+    let append_fix = append_fix_commits && !rebase_required;
     let mut out = String::new();
     if ci_as_checkleft {
         out.push_str("For revisions under CI checkleft, this supersedes the worker rules instruction to re-run checkleft before every push: before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base with the approved bound. Follow the file-count protocol if it is over.\n\n");

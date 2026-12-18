@@ -144,14 +144,30 @@ fn push_branch_to_github(
     pr_description: Option<&str>,
     rewrite_reason: Option<&str>,
 ) -> Result<String> {
+    push_branch_to_github_with(ctx, runner, pr_description, pr_description, rewrite_reason, || Ok(()))
+}
+
+fn push_branch_to_github_with(
+    ctx: &PrContext,
+    runner: &dyn CommandRunner,
+    pr_description: Option<&str>,
+    effective_body: Option<&str>,
+    rewrite_reason: Option<&str>,
+    before_rewrite_push: impl FnOnce() -> Result<()>,
+) -> Result<String> {
     // Run checkleft against the outgoing changes before pushing. Refuses
     // (with the findings) if checkleft reports errors — no PR push reaches
     // GitHub with a known convention violation.
     run_checkleft_gate(&ctx.cwd, pr_description)?;
-    if super::fix_history::append_only(runner, &ctx.cwd)?
-        && super::fix_history::publish_protected(runner, ctx, rewrite_reason)?
-    {
-        return verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch);
+    if super::fix_history::append_only(runner, &ctx.cwd)? {
+        match super::fix_history::publish_protected(runner, ctx, effective_body, rewrite_reason)? {
+            super::fix_history::ProtectedPublish::Appended => {
+                return verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch);
+            }
+            super::fix_history::ProtectedPublish::RewriteAuthorized => {
+                before_rewrite_push()?;
+            }
+        }
     }
 
     // --allow-new is idempotent: fine when the remote bookmark already exists.
@@ -505,16 +521,23 @@ pub(super) fn pr_update_with(
     let current_body = pr.get("body").and_then(|v| v.as_str()).unwrap_or_default();
     let new_body = body_edit.as_ref().map(|edit| edit.apply(current_body)).transpose()?;
     let pending_body = new_body.as_ref().filter(|(body, _)| body != current_body);
-
-    let head = push_branch_to_github(
-        &ctx,
-        runner,
-        new_body.as_ref().map(|(body, _)| body.as_str()),
-        args.rewrite_reason.as_deref(),
-    )?;
+    let effective_body = new_body
+        .as_ref()
+        .map(|(body, _)| body.as_str())
+        .or_else(|| pr.get("body").and_then(|v| v.as_str()));
     let number = pr_number_from_url(&url);
 
-    if let (Some((body, _)), Some(number)) = (pending_body, number) {
+    let mut body_patched = false;
+    let mut apply_pending_body = |after_push_head: Option<&str>| -> Result<()> {
+        if body_patched {
+            return Ok(());
+        }
+        let Some((body, _)) = pending_body else {
+            return Ok(());
+        };
+        let Some(number) = number else {
+            return Ok(());
+        };
         let update_body = || -> Result<()> {
             if matches!(body_edit, Some(BodyEdit::Section { .. })) {
                 let latest = gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
@@ -536,14 +559,31 @@ pub(super) fn pr_update_with(
             }
             patch_pr_body(runner, &ctx, number, body)
         };
-        update_body().map_err(|e| {
-            CubeError::InvalidArgument(format!(
+        update_body().map_err(|e| match after_push_head {
+            Some(head) => CubeError::InvalidArgument(format!(
                 "the push of `{}` landed at {head}, but the PR body was not updated: {e}. Re-run the same \
                  `cube pr update` command to retry the body edit.",
                 ctx.branch
-            ))
+            )),
+            None => CubeError::InvalidArgument(format!(
+                "refusing to push rewrite of `{}` because the PR body could not be updated first: {e}",
+                ctx.branch
+            )),
         })?;
-    }
+        body_patched = true;
+        Ok(())
+    };
+
+    let head = push_branch_to_github_with(
+        &ctx,
+        runner,
+        new_body.as_ref().map(|(body, _)| body.as_str()),
+        effective_body,
+        args.rewrite_reason.as_deref(),
+        || apply_pending_body(None),
+    )?;
+
+    apply_pending_body(Some(&head))?;
 
     let confirmation = match number {
         Some(number) => confirm_pr_state(runner, &ctx.cwd, &ctx.owner_repo, number, &head, confirm),
