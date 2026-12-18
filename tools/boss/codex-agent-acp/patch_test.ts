@@ -58,7 +58,7 @@ for (const outcome of ["completed", "cancelled", "failed", "disconnected"] as co
         agentThreadId: "child",
         agentPath: "root/child",
         model: null,
-        kind: "spawned",
+        kind: "started",
       },
     },
   } as never);
@@ -146,7 +146,7 @@ for (const outcome of ["completed", "cancelled", "failed", "disconnected"] as co
           agentThreadId: "pending",
           agentPath: "root/pending",
           model: null,
-          kind: "spawned",
+          kind: "started",
         },
       },
     } as never);
@@ -224,7 +224,7 @@ for (const command of ["/status", "/compact", "crash", "idle-crash"]) {
         agentThreadId: "child",
         agentPath: "root/child",
         model: null,
-        kind: "spawned",
+        kind: "started",
       },
     },
   } as never);
@@ -325,3 +325,139 @@ assert.equal(resolveCodexExecutable(), sibling);
 console.log(
   "PASS: background child cleanup, late updates, terminal states; CODEX_PATH override and sibling lookup",
 );
+
+// Supported native starts are asynchronous; waits are ordinary tool activity,
+// not a new launch mode. Missing/unsupported activity facts stay unknown.
+for (const source of ["started", "pending-spawn", "unsupported", "missing"] as const) {
+  const updates: any[] = [];
+  const connection = {
+    notify: async (_method: unknown, params: unknown) => {
+      updates.push(params);
+    },
+  };
+  const router = new CodexSubagentEventRouter(
+    "root",
+    true,
+    new ACPSessionConnection(connection as never, "root"),
+    () => {},
+    () => null,
+  );
+  const collab = (tool: string, states: Record<string, unknown> = {}) => ({
+    method: "item/completed",
+    params: {
+      threadId: "root",
+      turnId: "turn",
+      item: {
+        type: "collabAgentToolCall",
+        id: tool,
+        tool,
+        status: "completed",
+        senderThreadId: "root",
+        receiverThreadIds: ["child"],
+        agentsStates: states,
+      },
+    },
+  });
+  if (source === "pending-spawn") await router.handle(collab("spawnAgent") as never);
+  await router.handle({
+    method: "item/started",
+    params: {
+      threadId: "root",
+      turnId: "turn",
+      item: {
+        type: "subAgentActivity",
+        id: "activity",
+        agentThreadId: "child",
+        agentPath: "root/child",
+        model: null,
+        ...(source === "missing" ? {} : { kind: source === "started" ? "started" : "future" }),
+      },
+    },
+  } as never);
+  const spawn = updates.find((event) => event.update.sessionUpdate === "subagent_spawned");
+  assert.equal(
+    spawn.update.launchMode,
+    source === "started" || source === "pending-spawn" ? "background" : undefined,
+  );
+  const beforeWait = updates.length;
+  assert.equal(
+    await router.handle(collab("wait") as never),
+    false,
+    "explicit waits keep their tool row",
+  );
+  assert.equal(updates.length, beforeWait, "waiting does not relabel a child launch");
+  await router.handle({
+    method: "turn/completed",
+    params: {
+      threadId: "child",
+      turn: { id: "child-turn", status: "completed" },
+    },
+  } as never);
+  await router.handle(collab("resumeAgent", { child: { status: "running" } }) as never);
+  const resumed = updates
+    .filter((event) => event.update.sessionUpdate === "subagent_spawned")
+    .at(-1);
+  assert.equal(resumed.update.subagentSessionId, "child:generation:2");
+  assert.equal(resumed.update.launchMode, "background");
+}
+
+// A spawn that ended before materialization can still resume as an independent turn.
+{
+  const updates: any[] = [];
+  const router = new CodexSubagentEventRouter(
+    "root",
+    true,
+    new ACPSessionConnection(
+      {
+        notify: async (_method: unknown, params: unknown) => {
+          updates.push(params);
+        },
+      } as never,
+      "root",
+    ),
+    () => {},
+    () => null,
+  );
+  await router.handle({
+    method: "item/completed",
+    params: {
+      threadId: "root",
+      turnId: "turn",
+      item: {
+        type: "collabAgentToolCall",
+        id: "spawn",
+        tool: "spawnAgent",
+        status: "completed",
+        senderThreadId: "root",
+        receiverThreadIds: ["pending"],
+        agentsStates: {},
+      },
+    },
+  } as never);
+  await router.handle({
+    method: "turn/completed",
+    params: {
+      threadId: "pending",
+      turn: { id: "first", status: "completed" },
+    },
+  } as never);
+  await router.handle({
+    method: "turn/started",
+    params: { threadId: "pending", turn: { id: "second" } },
+  } as never);
+  assert.equal(updates[0].update.launchMode, "background");
+  assert.equal(updates[0].update.subagentSessionId, "pending:generation:2");
+}
+console.log("PASS: native launch modes, explicit waits, missing metadata and resumed generations");
+
+// The actual AIR initialize response enables the reducer's capability gate.
+{
+  const server: any = new CodexAcpServer(
+    { notify: async () => {} } as never,
+    { appServerClient: {} } as never,
+  );
+  server.capabilities.airClient = true;
+  const capabilities = server.initializeExtensionsMeta(1).jetbrains.air.capabilities;
+  assert.ok(capabilities.includes("nativeSubagentLaunchMode"));
+  assert.ok(capabilities.includes("backgroundSubagents"));
+}

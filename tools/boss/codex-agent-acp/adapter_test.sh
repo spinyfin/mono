@@ -6,7 +6,7 @@ cli="$2"
 host="$3"
 probe="$4"
 
-[[ "$("${adapter}" --version)" == *"2.14.1-boss.1"* ]]
+[[ "$("${adapter}" --version)" == *"2.14.1-boss.2"* ]]
 
 runtime="${TEST_TMPDIR:?}/runtime"
 session="${TEST_TMPDIR}/session"
@@ -17,7 +17,7 @@ cp "${cli}" "${runtime}/codex-cli"
 cp "${host}" "${runtime}/codex-code-mode-host"
 chmod 755 "${runtime}/codex-agent-acp" "${runtime}/codex-cli" "${runtime}/codex-code-mode-host"
 
-[[ "$("${runtime}/codex-agent-acp" --version)" == *"2.14.1-boss.1"* ]]
+[[ "$("${runtime}/codex-agent-acp" --version)" == *"2.14.1-boss.2"* ]]
 [[ "$("${runtime}/codex-cli" --version)" == *"0.177.3"* ]]
 
 # Verify that the re-signed host starts under the hardened runtime. No code-mode
@@ -91,7 +91,7 @@ if ! grep -q '"event":"ready"' "${events}"; then
   dump_probe
   exit 1
 fi
-if ! grep -q '2.14.1-boss.1' "${events}"; then
+if ! grep -q '2.14.1-boss.2' "${events}"; then
   echo "FAIL: ready event did not report patched adapter version" >&2
   dump_probe
   exit 1

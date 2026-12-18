@@ -231,3 +231,67 @@ fn codex_replay_preserves_images_tools_and_nested_agent_attribution() {
     assert!(projection.contains("Image reviewed"));
     assert!(!projection.contains("private child prose"));
 }
+
+#[test]
+fn native_background_modes_survive_turn_end_completion_and_resumed_generation() {
+    for capability in [false, true] {
+        let mut r = reducer("codex-acp");
+        r.state.supports_native_subagent_launch_mode = capability;
+        for (id, mode) in [
+            ("child", Some("background")),
+            ("missing", None),
+            ("future", Some("future")),
+        ] {
+            update(
+                &mut r,
+                "root",
+                json!({"sessionUpdate":"subagent_spawned",
+                "subagentSessionId":id,"name":"Inspect","launchMode":mode}),
+            );
+        }
+        update(
+            &mut r,
+            "root",
+            json!({"sessionUpdate":"subagent_state_update",
+            "subagentSessionId":"child","state":"completed"}),
+        );
+        update(
+            &mut r,
+            "root",
+            json!({"sessionUpdate":"subagent_spawned",
+            "subagentSessionId":"child:generation:2","name":"Inspect","launchMode":"background"}),
+        );
+        update(
+            &mut r,
+            "root",
+            json!({"sessionUpdate":"tool_call","toolCallId":"wait",
+            "title":"Wait for agents","status":"in_progress"}),
+        );
+        let restored = ConversationReducer::from_snapshot(r.snapshot(), CredentialRedactor::none()).unwrap();
+        for id in ["child", "child:generation:2", "missing", "future"] {
+            let CoordinatorChatItemKind::Agent(agent) = &restored.items()[restored.agent_index(id).unwrap()].kind
+            else {
+                panic!()
+            };
+            let known = capability && id.starts_with("child");
+            assert_eq!(
+                agent.launch_mode,
+                if known {
+                    boss_protocol::CoordinatorChatAgentLaunchMode::Background
+                } else {
+                    boss_protocol::CoordinatorChatAgentLaunchMode::Unknown
+                }
+            );
+            assert_eq!(
+                agent.status,
+                if id == "child" {
+                    CoordinatorChatAgentStatus::Completed
+                } else {
+                    CoordinatorChatAgentStatus::Running
+                }
+            );
+        }
+        assert!(restored.items().iter().any(|item| matches!(&item.kind,
+            CoordinatorChatItemKind::ToolCall(tool) if tool.tool_call_id == "wait")));
+    }
+}
