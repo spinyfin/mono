@@ -195,7 +195,7 @@ pub struct HeadingToken {
     pub start: usize,
 }
 
-/// Extract every ATX heading (`#` through `######`) from markdown, skipping
+/// Extract every top-level ATX heading (`#` through `######`) from markdown, skipping
 /// content inside fenced code blocks (``` or ~~~).
 ///
 /// Follows CommonMark's ATX heading rule: the line may be indented by at
@@ -206,54 +206,30 @@ pub struct HeadingToken {
 /// indent is treated as part of an indented code block rather than a
 /// heading candidate.
 pub fn parse_all_headings(text: &str) -> Vec<HeadingToken> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
     let mut headings = Vec::new();
-    let mut in_fence = false;
-    let mut fence_char = '`';
-    let mut fence_min_len = 3usize;
-    let mut offset = 0usize;
-
-    for line in text.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\n', '\r']);
-        let start = offset;
-        offset += line.len();
-
-        let leading_spaces = content.chars().take_while(|&c| c == ' ').count();
-        let unindented = &content[leading_spaces.min(content.len())..];
-
-        if in_fence {
-            // Closing fence: same character, at least as many as the opener,
-            // with nothing else on the line (trailing spaces are fine).
-            let n = unindented.chars().take_while(|&c| c == fence_char).count();
-            if leading_spaces <= 3 && n >= fence_min_len && unindented[n..].trim_matches([' ', '\t']).is_empty() {
-                in_fence = false;
+    let mut depth = 0usize;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                // Container headings belong to their list item or quotation,
+                // not to the surrounding document's editable sections.
+                if depth == 0 && matches!(tag, Tag::Heading { .. }) {
+                    let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    let line = text[range.start..].lines().next().unwrap_or_default();
+                    // Keep the existing raw ATX titles (including closing hashes)
+                    // and line offsets. Setext headings are not section markers.
+                    if let Some((level, title)) = parse_atx_heading(line.trim_start_matches(' ')) {
+                        headings.push(HeadingToken { level, title, start });
+                    }
+                }
+                depth += 1;
             }
-            continue;
-        }
-
-        // Up to three leading spaces is still an ATX candidate per
-        // CommonMark; four or more is an indented code block, so neither a
-        // fence opener nor a heading can start there.
-        if leading_spaces > 3 {
-            continue;
-        }
-
-        // Opening fence: at least three ``` or ~~~ characters.
-        if unindented.starts_with("```") || unindented.starts_with("~~~") {
-            fence_char = unindented.chars().next().unwrap();
-            fence_min_len = unindented.chars().take_while(|&c| c == fence_char).count().max(3);
-            // Backtick info strings cannot contain a backtick.
-            if fence_char == '`' && unindented[fence_min_len..].contains('`') {
-                continue;
-            }
-            in_fence = true;
-            continue;
-        }
-
-        if let Some((level, title)) = parse_atx_heading(unindented) {
-            headings.push(HeadingToken { level, title, start });
+            Event::End(_) => depth -= 1,
+            _ => {}
         }
     }
-
     headings
 }
 
@@ -310,6 +286,23 @@ mod tests {
     fn parse_h2_headings() {
         let text = "## Summary\n\nSome text.\n\n## Test plan\n";
         assert_eq!(parse_required_headings(text), vec!["Summary", "Test plan"]);
+    }
+
+    #[test]
+    fn container_fences_do_not_hide_document_headings() {
+        for container in [
+            "- ```text\n  ## Literal\n  ```",
+            "1. ~~~text\n   ## Literal\n   ~~~",
+            "- outer\n  - ```\n    ## Literal\n    ```",
+            "- item\n\n  ```\n  ## Literal\n  ```",
+            "- ```\n  ## Literal",
+            "> ```\n> ## Literal\n> ```",
+        ] {
+            let text = format!("## Summary\n\n{container}\n\n## Evidence\n\nkeep\n");
+            assert_eq!(parse_required_headings(&text), vec!["Summary", "Evidence"]);
+            let headings = parse_all_headings(&text);
+            assert_eq!(&text[headings[1].start..], "## Evidence\n\nkeep\n");
+        }
     }
 
     #[test]
