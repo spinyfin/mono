@@ -64,14 +64,31 @@ py_test(
     deps = [":capture_fixtures"],
 )
 
+py_library(
+    name = "capture_lib",
+    srcs = [
+        "capture_browser.py",
+        "capture_plan.py",
+    ],
+    imports = ["."],
+    deps = [":capture_fixtures"],
+)
+
+py_test(
+    name = "capture_lib_test",
+    size = "small",
+    srcs = ["capture_lib_test.py"],
+    deps = [
+        ":capture_fixtures",
+        ":capture_lib",
+    ],
+)
+
 # Screenshots dashboards against synthetic data; see README.md. Manual so that
 # wildcard builds do not download Grafana and Chrome.
 py_binary(
     name = "capture",
-    srcs = [
-        "capture.py",
-        "capture_browser.py",
-    ],
+    srcs = ["capture.py"],
     data = [
         "@chrome_headless_shell_mac_arm64//:chrome-headless-shell",
         "@chrome_headless_shell_mac_arm64//:dist",
@@ -91,5 +108,8 @@ py_binary(
         "@platforms//cpu:arm64",
         "@platforms//os:macos",
     ],
-    deps = [":capture_fixtures"],
+    deps = [
+        ":capture_fixtures",
+        ":capture_lib",
+    ],
 )

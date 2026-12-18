@@ -13,6 +13,15 @@ import signal
 import time
 
 LOADING_BARS = "document.querySelectorAll('[aria-label=\"Panel loading bar\"]').length"
+# Bottom edge of the lowest panel, wherever the page scrolls it.
+CONTENT_BOTTOM = "Math.ceil(Math.max(0, ...[...document.querySelectorAll('.react-grid-item')].map(e => e.getBoundingClientRect().bottom + window.scrollY)))"
+BOTTOM_MARGIN = 40
+MAX_HEIGHT = 16000
+
+
+def fitted_height(height, bottom):
+    """The viewport height that shows content ending at `bottom`; never shrinks."""
+    return max(height, min(MAX_HEIGHT, bottom + BOTTOM_MARGIN))
 
 
 class Browser:
@@ -103,8 +112,12 @@ class Browser:
         result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, self.session)
         return result.get("result", {}).get("value")
 
-    def capture(self, url, width, height, path, scale=1, timeout=90):
+    def capture(self, url, width, height, path, scale=1, timeout=90, fit=False):
         """Screenshot `url` once it settles; return its data source responses.
+
+        With `fit`, the viewport grows until it holds every panel: repeated
+        panels make a dashboard taller than its JSON says, and Grafana does not
+        query a panel until it is in view.
 
         Each response is (panel id or None, decoded `/api/ds/query` body).
         """
@@ -143,7 +156,11 @@ class Browser:
                 raise TimeoutError(f"page did not settle within {timeout}s: {url}")
             if now - quiet_since > 2 and now - started > 4 and not pending:
                 if self.evaluate(LOADING_BARS) == 0:
-                    break
+                    taller = fitted_height(height, self.evaluate(CONTENT_BOTTOM) or 0) if fit else height
+                    if taller == height:
+                        break
+                    height = taller
+                    self.call("Emulation.setDeviceMetricsOverride", {**metrics, "height": height}, self.session)
                 quiet_since = now
         image = self.call("Page.captureScreenshot", {"format": "png"}, self.session)["data"]
         with open(path, "wb") as out:

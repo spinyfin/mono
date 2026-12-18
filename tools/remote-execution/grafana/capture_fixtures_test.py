@@ -103,6 +103,21 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(list(series), [("queue_depth", (("tier", "gold"),))])
         self.assertEqual({v for _, v in series["queue_depth", (("tier", "gold"),)]}, {7.0})
 
+    def test_overrides_reach_machine_labels(self):
+        board = dashboard(("sum by (instance, platform, execution_worker_id) (busy)", ""))
+        rows = labels_of(samples(board, {"labels": {"platform": ["linux"]}}), "busy")
+        self.assertEqual({row["platform"] for row in rows}, {"linux"})
+        self.assertGreater(len({row["instance"] for row in rows}), 1)
+
+        rows = labels_of(samples(board, {"labels": {"instance": ["box"], "execution_worker_id": ["w1", "w2"]}}), "busy")
+        self.assertEqual({row["instance"] for row in rows}, {"box"})
+        self.assertEqual({row["execution_worker_id"] for row in rows}, {"w1", "w2"})
+
+    def test_per_metric_machine_override_beats_the_global_one(self):
+        board = dashboard(("sum by (host, os) (busy)", ""))
+        overrides = {"labels": {"host": ["a"]}, "metrics": {"busy": {"labels": {"host": ["b"], "os": ["linux"]}}}}
+        self.assertEqual(labels_of(samples(board, overrides), "busy"), [{"host": "b", "os": "linux"}])
+
 
 if __name__ == "__main__":
     unittest.main()

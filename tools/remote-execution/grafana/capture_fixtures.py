@@ -280,6 +280,27 @@ def merged(first, second):
     return list(dict.fromkeys(list(first) + list(second)))
 
 
+def override_rows(rows, explicit):
+    """Apply overridden values to labels whose values are correlated by row.
+
+    Each overridden label cycles through its values. `os` and `platform` follow
+    each other when only one is overridden.
+    """
+    explicit = dict(explicit)
+    for label, other in (("os", "platform"), ("platform", "os")):
+        if other in explicit:
+            explicit.setdefault(label, explicit[other])
+    replaced = {label: values for label, values in explicit.items() if rows and label in rows[0]}
+    if not rows or not all(replaced.values()):
+        return [] if replaced else rows
+    result = {}
+    for index in range(max([len(rows), *map(len, replaced.values())])):
+        row = dict(rows[index % len(rows)])
+        row.update({label: values[index % len(values)] for label, values in replaced.items()})
+        result[tuple(sorted(row.items()))] = row
+    return list(result.values())
+
+
 def label_sets(metric, overrides):
     """One label dictionary per series of a metric, without `le`."""
     spec = overrides.get("metrics", {}).get(metric.name, {})
@@ -287,23 +308,23 @@ def label_sets(metric, overrides):
     for pattern, values in METRIC_LABEL_VALUES:
         if re.search(pattern, metric.name):
             defaults.update(values)
-    defaults.update(overrides.get("labels", {}))
+    # Explicit overrides replace a label's values; per-metric beats global.
+    shared, own = overrides.get("labels", {}), spec.get("labels", {})
+    explicit = {**shared, **own}
 
     def values_for(label):
-        if label in spec.get("labels", {}):
-            return spec["labels"][label]
+        if label in explicit:
+            return explicit[label]
         fallback = defaults.get(label, [])
         found = merged(metric.values.get(label, []), fallback)
         return found or [f"{label}-a", f"{label}-b"]
 
-    labels = metric.labels | set(spec.get("labels", {})) | set(IMPLICIT_LABELS.get(metric.name, ()))
+    labels = metric.labels | set(own) | set(IMPLICIT_LABELS.get(metric.name, ()))
     dimensions = []
     machine = [label for label in MACHINE_LABELS if label in labels]
     if machine:
-        overridden = spec.get("labels", {})
-        hosts = overridden.get("host") or overridden.get("instance") or defaults.get("host")
-        if not hosts:
-            hosts = merged(metric.values.get("host", []) + metric.values.get("instance", []), HOSTS)
+        chosen = [source[label] for source in (own, shared) for label in ("host", "instance") if label in source]
+        hosts = chosen[0] if chosen else merged(metric.values.get("host", []) + metric.values.get("instance", []), HOSTS)
         rows = []
         for host in hosts:
             row = {label: host for label in machine}
@@ -313,10 +334,11 @@ def label_sets(metric, overrides):
                 if label in labels:
                     row[label] = "linux" if host in LINUX_HOSTS else "macos"
             rows.append(row)
-        dimensions.append(rows)
         labels -= set(machine) | {"os", "platform"}
+        dimensions.append(override_rows(rows, explicit))
     elif {"os", "platform"} <= labels:
-        dimensions.append([{"os": v, "platform": v} for v in values_for("platform")])
+        rows = [{"os": v, "platform": v} for v in values_for("platform")]
+        dimensions.append(override_rows(rows, explicit))
         labels -= {"os", "platform"}
     for label in sorted(labels):
         dimensions.append([{label: value} for value in values_for(label)])

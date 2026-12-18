@@ -23,10 +23,10 @@ The numbers in a capture are invented. Use it to check layout, legends, units, t
 | `--panel WHICH`         | A panel id, title, unique part of a title, or a row title (every panel in the row). Repeatable. Without it the whole dashboard is captured. An unmatched name lists the panels. A repeated panel renders one host. |
 | `--out-dir DIR`         | Where the PNGs go. The default is a new temporary directory.                                                                                                                                                       |
 | `--var NAME=VALUE`      | Set a dashboard variable. Repeatable.                                                                                                                                                                              |
-| `--range 6h`            | Show this time range instead of the dashboard's.                                                                                                                                                                   |
+| `--range 6h`            | Show this time range instead of the dashboard's. At most `72h`, the extent of the synthetic data.                                                                                                                  |
 | `--width`, `--theme`    | Width in pixels (default 1600) and `dark` or `light`.                                                                                                                                                              |
 | `--fixtures FILE`       | Override the synthetic data, see below.                                                                                                                                                                            |
-| `--attach`, `--caption` | Attach each PNG with `boss attach`, using `$BOSS_BIN`. The caption is the dashboard title, or `--caption`, followed by the panel title.                                                                            |
+| `--attach`, `--caption` | Attach each PNG with `boss attach`, using `$BOSS_BIN`. The caption is the dashboard title, or `--caption`, followed by the panel title. `--caption` without `--attach` is an error.                                |
 
 The command warns about panels whose queries return nothing and exits non-zero if a query fails. To force a state, such as a red stat or a label value a query matches on, pass `--fixtures`:
 
@@ -40,7 +40,7 @@ The command warns about panels whose queries return nothing and exits non-zero i
 }
 ```
 
-`labels` replaces the values a label takes on every metric. Under `metrics`, `labels` does the same for one metric, `value` holds a gauge constant and `rate` sets how fast a counter rises per second.
+`labels` replaces the values a label takes on every metric. Per-machine labels (`host`, `instance`, `execution_worker_id`, `os`, `platform`) stay one series per machine, and overridden values are handed out across those series. Under `metrics`, `labels` does the same for one metric, `value` holds a gauge constant and `rate` sets how fast a counter rises per second.
 
 ## Publishing
 
