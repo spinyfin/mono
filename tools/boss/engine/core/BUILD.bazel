@@ -1001,6 +1001,7 @@ network_enabled_rust_test(
         "//tools/boss/protocol",
         "//tools/boss/tmux",
     ] + all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
