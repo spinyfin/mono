@@ -698,7 +698,7 @@ fn claude_unattended_settings_cover_local_remote_and_kill_switch() {
         }
     }
     let other: serde_json::Value =
-        serde_json::from_str(&render_settings_json(&input, &crate::driver::CodexDriver)).unwrap();
+        serde_json::from_str(&render_settings_json(&input, &crate::driver::CodexDriver::default())).unwrap();
     assert!(other["enabledPlugins"].is_null());
     assert!(other["permissions"]["denyInsteadOfPrompting"].is_null());
 }
