@@ -324,8 +324,8 @@ async fn until_the_engine_can_spawn_one_a_progression_run_is_held_ready_and_touc
 
 #[tokio::test]
 async fn a_progression_run_is_never_the_breaker_recovery_canary() {
-    use crate::dispatch_events::RecordingDispatchEventSink;
-    use crate::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
+    use boss_engine_runtime::dispatch_events::RecordingDispatchEventSink;
+    use boss_engine_runtime::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
 
     let f = fixture();
     let (coordinator, _cube, runner) = f.coordinator(1, true);

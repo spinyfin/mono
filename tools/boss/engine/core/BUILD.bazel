@@ -9,7 +9,14 @@ load(
     "bundled_binaries_default_stamp_query",
 )
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
-load(":runtime.bzl", "CORE_TEST_ALIASES", "CORE_TEST_DEPS", "runtime_libraries")
+load(
+    ":runtime.bzl",
+    "COORDINATOR_ADMISSION_TEST_SRCS",
+    "CORE_TEST_ALIASES",
+    "CORE_TEST_DEPS",
+    "engine_fixture_aliases",
+    "runtime_libraries",
+)
 load(":tests/attention_sources.bzl", "attention_sources")
 
 filegroup(
@@ -255,6 +262,49 @@ twin_test(
     data = ["@jj_upgrade_test_tools//:jj"],
     env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
     shard_count = 12,
+)
+
+# Independent coordinator admission suite: compiles against the shared
+# compiled fixture rlibs (`runtime_test_support` + `engine-test-support`) with
+# no runtime production sources in its crate root.
+_COORDINATOR_ADMISSION_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/review-guide",
+    "//tools/boss/engine/utils",
+    "//tools/boss/protocol",
+]
+
+rust_test(
+    name = "coordinator_admission_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = ["tests/coordinator_admission.rs"] + COORDINATOR_ADMISSION_TEST_SRCS,
+    aliases = engine_fixture_aliases(_COORDINATOR_ADMISSION_DEPS),
+    crate_root = "tests/coordinator_admission.rs",
+    data = ["@jj_test_tools//:jj"],
+    edition = "2024",
+    env = {
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "HOME": "/tmp",
+    },
+    visibility = ["//visibility:private"],
+    deps = _COORDINATOR_ADMISSION_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The jj 0.46 twin reruns the coordinator_admission_test binary (no second rustc action).
+twin_test(
+    name = "coordinator_admission_jj_046_test",
+    size = "small",
+    timeout = "moderate",
+    binary = ":coordinator_admission_test",
+    data = ["@jj_upgrade_test_tools//:jj"],
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
 )
 
 # Opt-in live CLI flag-acceptance and lean-environment check against the host
@@ -1329,19 +1379,21 @@ sh_test(
 # walks the declared graph accordingly.
 genquery(
     name = "credential_compile_boundary_graph",
-    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
+    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/engine-test-support:engine-test-support //tools/boss/engine/core:coordinator_admission_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
     opts = ["--output=xml"],
     scope = [
+        ":coordinator_admission_test",
         ":engine_lib",
-        "//tools/boss/trunk_auth",
-        "//tools/boss/trunk_auth:trunk_auth_test",
         ":engine_lib_test",
         ":runtime",
         ":runtime_test_support",
         "//tools/boss/engine/app",
         "//tools/boss/engine/app:app_test",
+        "//tools/boss/engine/engine-test-support",
         "//tools/boss/github_tracker",
         "//tools/boss/github_tracker:github_tracker_test",
+        "//tools/boss/trunk_auth",
+        "//tools/boss/trunk_auth:trunk_auth_test",
     ],
 )
 

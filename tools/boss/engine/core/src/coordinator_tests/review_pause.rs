@@ -360,7 +360,7 @@ async fn pr_review_goto_failure_records_positioning_failed() {
         !db.list_attention_items(&execution.id)
             .unwrap()
             .iter()
-            .any(|i| i.kind == crate::workspace_lease_release::LEASE_UNRELEASED_ATTENTION_KIND),
+            .any(|i| i.kind == boss_engine_runtime::workspace_lease_release::LEASE_UNRELEASED_ATTENTION_KIND),
     );
 
     // A cube_workspace_positioning_failed attention item must exist.
@@ -638,7 +638,7 @@ async fn resume_kick_drains_held_row_exactly_once() {
 /// independent `automation_paused` flag.
 #[tokio::test]
 async fn automation_pause_holds_automation_pool_row_until_resume() {
-    use crate::work::CreateAutomationInput;
+    use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -749,12 +749,12 @@ async fn automation_pause_does_not_hold_main_pool_row() {
 /// pass — is still held by that same pause.
 #[tokio::test]
 async fn automation_pause_does_not_hold_pr_review_guide_but_holds_automation_row() {
-    use crate::work::CreateAutomationInput;
+    use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
-    crate::test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
+    boss_engine_test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
     let product = create_product(&db);
 
     // A `pr_review_guide` execution, wired through the real source-capture
@@ -863,7 +863,7 @@ async fn automation_pause_does_not_hold_pr_review_guide_but_holds_automation_row
 async fn review_guide_refuses_an_explicit_remote_host_before_leasing() {
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
-    crate::test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
+    boss_engine_test_support::insert_host_capability(&db, "local", "driver=codex", "auto");
     let product = create_product(&db);
     let root = create_test_chore_manual(&db, product, "Guide root").id;
     let (_, comparison) = seed_review_guide_series(&db, &root);
@@ -871,7 +871,7 @@ async fn review_guide_refuses_an_explicit_remote_host_before_leasing() {
         .create_pr_review_guide_execution(&comparison, "https://github.com/test/repo")
         .unwrap();
     let cube = Arc::new(FakeCubeClient::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let mut coord = ExecutionCoordinator::new(
         db.clone(),
         WorkerPool::new(1),
