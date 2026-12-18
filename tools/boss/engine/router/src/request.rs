@@ -298,7 +298,6 @@ pub struct DriverState {
     /// Active per-driver concurrency cap, when the driver is capped.
     /// `None` means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
     pub concurrency: Option<ConcurrencyCap>,
     #[serde(default)]
     #[builder(default)]
