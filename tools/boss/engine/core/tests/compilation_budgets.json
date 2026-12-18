@@ -25,7 +25,7 @@
     {
       "target": "//tools/boss/engine/completion:completion_test",
       "root": "tools/boss/engine/completion/src/lib.rs",
-      "lines": 74315,
+      "lines": 74309,
       "inherits": ["tools/boss/engine/completion/src/lib.rs"]
     },
     {
@@ -47,7 +47,7 @@
     {
       "target": "//tools/boss/engine/core:engine_lib_test",
       "root": "tools/boss/engine/core/src/lib.rs",
-      "lines": 284224,
+      "lines": 284223,
       "inherits": ["tools/boss/engine/core/src/lib.rs"]
     },
     {
@@ -133,24 +133,24 @@
     {
       "target": "//tools/boss/engine/work-db:work-db",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 232342
+      "lines": 232343
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_scale_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 400446,
+      "lines": 400540,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 400446,
+      "lines": 400540,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     },
     {
       "target": "//tools/boss/engine/work-db:work_db_test_support",
       "root": "tools/boss/engine/work-db/src/lib.rs",
-      "lines": 233320,
+      "lines": 233321,
       "inherits": ["tools/boss/engine/work-db/src/lib.rs"]
     }
   ],
