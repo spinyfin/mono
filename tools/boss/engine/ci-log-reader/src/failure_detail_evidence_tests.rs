@@ -415,6 +415,11 @@ error[E0308]: mismatched types
 //pkg:unit_test FAILED in 0.2s
 //pkg:broken FAILED TO BUILD
 ";
+    let log = format!("{log}{}", "ordinary output\n".repeat(60));
+    let log = log.as_str();
+    let excerpt = crate::brief_log_excerpt(&[("mixed job".to_owned(), log.to_owned())]);
+    assert!(excerpt.contains("error[E0308]: mismatched types"), "{excerpt}");
+    assert!(excerpt.contains("tests::saves_record"), "{excerpt}");
     let job = parse_job(&check("job"), log);
     assert_eq!(job.targets.len(), 2);
     assert_eq!(job.targets[0].label, "//pkg:unit_test");
