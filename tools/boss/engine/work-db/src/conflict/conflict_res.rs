@@ -810,7 +810,19 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let updated = mark_conflict_resolution_succeeded_at_rung_in_tx(&tx, attempt_id, head_sha_after, rung)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        if let Some(ref attempt) = updated
+            && crate::merge_intent::query_active(&tx, &attempt.work_item_id, &attempt.pr_url)?.is_some()
+        {
+            pending.push(boss_event_bus::Event::MergeIntentReadyToSettle {
+                work_item_id: attempt.work_item_id.clone(),
+                pr_url: attempt.pr_url.clone(),
+                head_sha: head_sha_after
+                    .map(str::to_owned)
+                    .or_else(|| attempt.head_sha_after.clone()),
+            });
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(updated)
     }
 

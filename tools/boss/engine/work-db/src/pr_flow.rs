@@ -12,12 +12,15 @@ pub(crate) use operator_questions::{
     migrate_operator_questions, open_operator_questions_priority_filter_sql, question_dismissal, question_parkable,
     question_restart, withdraw_questions,
 };
-use poll::{read_pr_observation_columns, retain_known_poll_value};
+use poll::{read_pr_observation_columns, retain_known_poll_value, stage_merge_flow_poll_events};
 #[cfg(test)]
 pub(crate) use question_restart::restart_after_answer;
 pub(crate) use question_restart::restart_after_answer_from;
 
 use super::*;
+
+/// Caller identity for merge-flow reconciliation; suppresses self-triggered poll events.
+pub const MERGE_FLOW_EVENT_CALLER: &str = "merge_flow_event";
 
 /// The `blocked_reason` value the incident-002 postmortem tripwire stamps on
 /// a cycle root it halts pending explicit operator sign-off (see
@@ -2392,6 +2395,21 @@ impl WorkDb {
         let _ = reconcile_head_move_in_tx(&tx, Some(&mut pending), work_item_id, input.pr_head_sha)?;
         let conflict_dequeue_cleared = input.pr_mergeable_state == "mergeable"
             && crate::merge_blocking::reconcile_conflict_dequeue(&tx, work_item_id)?;
+        // `merge_flow_event` is the merge-flow subscriber itself writing the
+        // probe it just reconciled; re-emitting a merge-flow poll event would
+        // self-trigger a redundant probe when no attempt row was created (for
+        // example when automatic maintenance is turned off).
+        if input.caller != MERGE_FLOW_EVENT_CALLER {
+            stage_merge_flow_poll_events(
+                &tx,
+                &mut pending,
+                work_item_id,
+                before.as_ref(),
+                mergeable,
+                Some(input.ci_required_state),
+                input.pr_head_sha,
+            )?;
+        }
         commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
@@ -2520,7 +2538,17 @@ impl WorkDb {
             params![work_item_id, mergeable_state, merge_state_status, head_sha, observed_at],
         )?;
         let after = read_pr_observation_columns(&tx, work_item_id)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        stage_merge_flow_poll_events(
+            &tx,
+            &mut pending,
+            work_item_id,
+            before.as_ref(),
+            mergeable_state,
+            after.as_ref().and_then(|row| row.ci_required_state.as_deref()),
+            head_sha,
+        )?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(before != after)
     }
 

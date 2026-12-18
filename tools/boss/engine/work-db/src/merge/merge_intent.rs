@@ -1522,6 +1522,30 @@ impl WorkDb {
         Ok(collect_rows(rows)?.into_iter().collect())
     }
 
+    /// Active standing merge intents joined with their non-deleted work item
+    /// (`PendingMergeCheck`), for the merge-flow event subscriber's startup
+    /// and crash-recovery reconcile pass.
+    pub fn list_active_merge_intent_candidates(&self) -> Result<Vec<PendingMergeCheck>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT mi.work_item_id, t.product_id, mi.pr_url
+               FROM merge_intents mi
+               JOIN tasks t ON t.id = mi.work_item_id AND t.deleted_at IS NULL
+              WHERE mi.status = '{MERGE_INTENT_ACTIVE}'
+                AND t.pr_url = mi.pr_url AND {}
+              ORDER BY CAST(mi.created_at AS INTEGER) ASC, mi.rowid ASC",
+            crate::parking::upkeep_eligible_task_sql("t"),
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PendingMergeCheck {
+                work_item_id: row.get(0)?,
+                product_id: row.get(1)?,
+                pr_url: row.get(2)?,
+            })
+        })?;
+        collect_rows(rows)
+    }
+
     /// The PR's merge attempt left GitHub's merge queue for `queue_reason`.
     /// Failed checks and a merge conflict are what the engine fixes, so the
     /// request stands through them unless a CI fix will not be minted (see
@@ -1626,7 +1650,14 @@ impl WorkDb {
             end_by_id(&tx, &intent.id, &end)?;
             MergeQueueDeparture::Ended
         };
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        pending.push(boss_event_bus::Event::MergeIntentLeftQueue {
+            work_item_id: work_item_id.to_owned(),
+            pr_url: pr_url.to_owned(),
+            reason,
+            head_sha: head_sha.map(str::to_owned),
+        });
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(departure)
     }
 

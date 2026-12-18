@@ -344,6 +344,21 @@ fn seed_waiting_writer(db: &WorkDb, product: &str) -> String {
 
 const PRODUCERS: &[Producer] = &[
     Producer {
+        name: "merge-flow recovery (list_active_merge_intent_candidates)",
+        stance: Stance::Excludes,
+        seed: |db, product| {
+            let id = seed_in_review(db, product);
+            let pr = db.get_pr_status_snapshot(&id).unwrap().unwrap().pr_url.unwrap();
+            db.record_merge_intent(&id, &pr, Some("head")).unwrap();
+            id
+        },
+        nominated: |db| {
+            ids(db.list_active_merge_intent_candidates().unwrap(), |c| {
+                c.work_item_id.clone()
+            })
+        },
+    },
+    Producer {
         name: "stuck-item progression (list_progression_candidates)",
         stance: Stance::Excludes,
         seed: |db, product| {

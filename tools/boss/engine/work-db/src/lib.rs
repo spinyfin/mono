@@ -1085,6 +1085,7 @@ pub use planner_runs::PlannerRunPatch;
 pub use planner_runs::RunningPlannerRun;
 pub use pr_binding::{BLOCKED_REASON_PR_BINDING_UNRESOLVED, PrBindingRepairCandidate, PrBindingSuspicion};
 pub use pr_flow::DeferredReviewAdmissionCandidate;
+pub use pr_flow::MERGE_FLOW_EVENT_CALLER;
 pub use pr_flow::OperatorAnswerOutcome;
 pub use pr_flow::QueuedMergeQueueMember;
 pub use pr_flow::WorkerFailureBasis;

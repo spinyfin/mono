@@ -20,7 +20,7 @@ type PrApplyLock = std::sync::Arc<tokio::sync::Mutex<()>>;
 static PR_APPLY_LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PrObservationKey, PrApplyLock>>> =
     std::sync::OnceLock::new();
 
-async fn with_pr_apply_locks<R, Fut>(work_db: &WorkDb, urls: &[String], fut: Fut) -> R
+pub(crate) async fn with_pr_apply_locks<R, Fut>(work_db: &WorkDb, urls: &[String], fut: Fut) -> R
 where
     Fut: std::future::Future<Output = R>,
 {
@@ -56,7 +56,7 @@ where
 static PR_APPLIED_OBSERVATIONS: std::sync::Mutex<Option<std::collections::HashMap<PrObservationKey, i64>>> =
     std::sync::Mutex::new(None);
 
-fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &HashMap<String, i64>) -> bool {
+pub(crate) fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &HashMap<String, i64>) -> bool {
     let Some(sequence) = sequences.get(pr_url) else {
         // Without an ordering token a full sweep cannot establish freshness.
         return false;
@@ -194,19 +194,26 @@ pub(crate) async fn reconcile_batch_with_state(
         work_db,
         pr_urls,
         Box::pin(reconcile_batch_unlocked(
-            work_db, probe, publisher, handlers, pass_state, pr_urls,
+            work_db,
+            probe,
+            publisher,
+            handlers,
+            pass_state,
+            pr_urls,
+            "adaptive_batch",
         )),
     )
     .await
 }
 
-async fn reconcile_batch_unlocked(
+pub(crate) async fn reconcile_batch_unlocked(
     work_db: &WorkDb,
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     handlers: SweepHandlers<'_>,
     pass_state: Option<&crate::PassState>,
     pr_urls: &[String],
+    caller: &'static str,
 ) -> (SweepOutcome, Vec<PollObservation>) {
     let SweepHandlers {
         cube_client,
@@ -340,7 +347,7 @@ async fn reconcile_batch_unlocked(
             work_db,
             &probe_results,
             &source_observation_sequences,
-            (publisher, "adaptive_batch"),
+            (publisher, caller),
             SweepHandlers {
                 cube_client,
                 completion_handler,
@@ -365,7 +372,7 @@ async fn reconcile_batch_unlocked(
             work_db,
             &probe_results,
             &source_observation_sequences,
-            (publisher, "adaptive_batch"),
+            (publisher, caller),
             SweepHandlers {
                 cube_client,
                 completion_handler,

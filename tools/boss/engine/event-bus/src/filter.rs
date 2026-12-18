@@ -39,6 +39,10 @@ impl TopicFilter {
             EventKind::DispatchReady,
             EventKind::Timer,
             EventKind::AutomationMutation,
+            EventKind::MergeIntentLeftQueue,
+            EventKind::DirectMergeAttemptFailed,
+            EventKind::PrMergeabilityConflicting,
+            EventKind::MergeIntentReadyToSettle,
         ])
     }
 

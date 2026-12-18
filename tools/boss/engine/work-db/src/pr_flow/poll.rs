@@ -45,3 +45,56 @@ pub(super) fn retain_known_poll_value<'a>(prior: Option<&'a str>, incoming: &'a 
     }
     incoming
 }
+
+/// Stage merge-flow event-bus notifications when a PR poll/status update
+/// changes mergeability to conflicting or brings an active merge intent to
+/// clean+green (or a new head while clean+green). Events are staged on
+/// `pending` and published only after the enclosing transaction commits.
+pub(super) fn stage_merge_flow_poll_events(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+    before: Option<&PrObservationColumns>,
+    mergeable: &str,
+    ci_state: Option<&str>,
+    head_sha: Option<&str>,
+) -> Result<()> {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    let Some(pr_url) = before.pr_url.as_deref().filter(|url| !url.is_empty()) else {
+        return Ok(());
+    };
+    let prior_mergeable = before.pr_mergeable_state.as_deref();
+    let became_conflicting = mergeable.eq_ignore_ascii_case("conflicting")
+        && !prior_mergeable.is_some_and(|prior| prior.eq_ignore_ascii_case("conflicting"));
+    let became_ready_to_settle = mergeable.eq_ignore_ascii_case("mergeable")
+        && ci_state == Some("success")
+        && (!prior_mergeable.is_some_and(|prior| prior.eq_ignore_ascii_case("mergeable"))
+            || before.ci_required_state.as_deref() != Some("success")
+            || head_sha.is_some_and(|head| !head.is_empty() && before.pr_head_sha.as_deref() != Some(head)));
+    if !became_conflicting && !became_ready_to_settle {
+        return Ok(());
+    }
+    if crate::merge_intent::query_active(tx, work_item_id, pr_url)?.is_none() {
+        return Ok(());
+    }
+    let resolved_head = head_sha
+        .filter(|head| !head.is_empty())
+        .or(before.pr_head_sha.as_deref())
+        .map(str::to_owned);
+    if became_conflicting {
+        pending.push(boss_event_bus::Event::PrMergeabilityConflicting {
+            work_item_id: work_item_id.to_owned(),
+            pr_url: pr_url.to_owned(),
+            head_sha: resolved_head,
+        });
+    } else if became_ready_to_settle {
+        pending.push(boss_event_bus::Event::MergeIntentReadyToSettle {
+            work_item_id: work_item_id.to_owned(),
+            pr_url: pr_url.to_owned(),
+            head_sha: resolved_head,
+        });
+    }
+    Ok(())
+}

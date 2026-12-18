@@ -1,6 +1,9 @@
 //! Continue the same approved head through the existing merge poller.
 
-use super::{DirectMergeExecutor, MergeFailure, MergeabilityUnsettled, WaitingForChecks, is_merge_conflict};
+use super::{
+    DirectMergeExecutor, MergeFailure, MergeabilityUnsettled, WaitingForChecks, classify_direct_merge_error,
+    is_merge_conflict,
+};
 use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
 use crate::work::{GithubMergeIntentInsertInput, MergeIntentEnd, PendingMergeCheck, WorkDb};
 use anyhow::Result;
@@ -255,15 +258,11 @@ async fn resume(
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", "waiting_checks_passed");
     let result = executor.execute_matching_head(&candidate.pr_url, Some(head)).await;
-    if let Err(err) = &result {
-        db.observe_merge_lifecycle_detail(
-            &candidate.work_item_id,
-            "attempt_failed",
-            "direct_merge_error",
-            Some(&format!("{err:#}")),
-        );
-    }
-    match result {
+    let failure_observation = result
+        .as_ref()
+        .err()
+        .map(|err| (classify_direct_merge_error(err), format!("{err:#}")));
+    let outcome = async { match result {
         Ok(success) => {
             forget_streaks(&intent.id);
             if db
@@ -273,29 +272,35 @@ async fn resume(
                 != Some(&intent.id)
             {
                 db.record_unrecorded_merge_disarm(&candidate.work_item_id, &candidate.pr_url, &success.head_sha, None)?;
-                return Ok(ResumeOutcome::Progressed);
+                Ok(ResumeOutcome::Progressed)
+            } else {
+                let queue_url = boss_engine_merge_poller::verified_github_merge_queue_url(probe);
+                let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
+                    queue_url.as_deref(),
+                );
+                db.record_github_merge_intent(
+                    GithubMergeIntentInsertInput::builder()
+                        .work_item_id(&candidate.work_item_id)
+                        .pr_url(&candidate.pr_url)
+                        .head_sha(success.head_sha)
+                        .build(),
+                    &detail,
+                )?;
+                Ok(ResumeOutcome::Progressed)
             }
-            let queue_url = boss_engine_merge_poller::verified_github_merge_queue_url(probe);
-            let detail = boss_engine_storage_values::merge_queue_section::queued_no_position_detail_with_url(
-                queue_url.as_deref(),
-            );
-            db.record_github_merge_intent(
-                GithubMergeIntentInsertInput::builder()
-                    .work_item_id(&candidate.work_item_id)
-                    .pr_url(&candidate.pr_url)
-                    .head_sha(success.head_sha)
-                    .build(),
-                &detail,
-            )?;
-            Ok(ResumeOutcome::Progressed)
         }
         Err(err) if err.is::<super::MergeNotAnswered>() && super::merge_transient_retry_enabled() => {
             let error = err.downcast_ref::<super::MergeNotAnswered>().expect("typed temporary error");
             if super::schedule_merge_retry(db, &intent.id, error, boss_engine_utils::epoch_time::now_epoch_secs())? {
                 Ok(ResumeOutcome::Progressed)
             } else {
-                pause(MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
-                    format!("Merge paused: {} after six attempts. Merge again to retry.", error.retry_reason()))
+                pause(
+                    MERGE_INTENT_REASON_GITHUB_RETRY_EXHAUSTED,
+                    format!(
+                        "Merge paused: {} after six attempts. Merge again to retry.",
+                        error.retry_reason()
+                    ),
+                )
             }
         }
         // The poller saw checks pass and a ready merge state, but GitHub's
@@ -316,18 +321,19 @@ async fn resume(
                 s.unsettled
             });
             if unsettled > UNSETTLED_SWEEP_LIMIT {
-                return pause(
+                pause(
                     MERGE_INTENT_REASON_REMERGE_REFUSED,
                     "Merge paused: GitHub has not finished checking mergeability.".into(),
+                )
+            } else {
+                tracing::info!(
+                    work_item_id = %candidate.work_item_id,
+                    pr_url = %candidate.pr_url,
+                    unsettled,
+                    "mergeability still UNKNOWN after refusal; keeping waiting request active",
                 );
+                resume_after_stale_retry(db, &intent.id)
             }
-            tracing::info!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                unsettled,
-                "mergeability still UNKNOWN after refusal; keeping waiting request active",
-            );
-            resume_after_stale_retry(db, &intent.id)
         }
         // GitHub refused for a conflict the probe had not yet shown, or for failed checks.
         Err(err)
@@ -336,39 +342,40 @@ async fn resume(
         {
             let is_ci_failure = !is_merge_conflict(&err);
             if let Some((reason, detail)) = repair_unavailable(db, candidate, probe, is_ci_failure)? {
-                return pause(reason, detail);
-            }
-            forget_streaks(&intent.id);
-            let held = db.hold_merge_intent_for_repair(&intent.id)?;
-            if !is_ci_failure {
-                let handed_off = hand_conflict_to_resolution(
-                    db,
-                    candidate,
-                    probe.base_ref_name.as_deref(),
-                    probe.head_ref_oid.as_deref(),
-                )?;
-                // The probe did not show this conflict, so nothing else would
-                // start the fix if GitHub keeps calling the PR mergeable.
-                report_conflict(
-                    db,
-                    &ConflictReport {
-                        source: ConflictSource::WaitingMerge,
-                        work_item_id: &candidate.work_item_id,
-                        pr_url: &candidate.pr_url,
-                        base_branch: probe.base_ref_name.as_deref(),
-                        head_sha: probe.head_ref_oid.as_deref(),
-                    },
-                )?;
-                match handed_off {
-                    ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
-                    outcome => Ok(outcome),
-                }
+                pause(reason, detail)
             } else {
-                Ok(if held {
-                    ResumeOutcome::Progressed
+                forget_streaks(&intent.id);
+                let held = db.hold_merge_intent_for_repair(&intent.id)?;
+                if !is_ci_failure {
+                    let handed_off = hand_conflict_to_resolution(
+                        db,
+                        candidate,
+                        probe.base_ref_name.as_deref(),
+                        probe.head_ref_oid.as_deref(),
+                    )?;
+                    // The probe did not show this conflict, so nothing else would
+                    // start the fix if GitHub keeps calling the PR mergeable.
+                    report_conflict(
+                        db,
+                        &ConflictReport {
+                            source: ConflictSource::WaitingMerge,
+                            work_item_id: &candidate.work_item_id,
+                            pr_url: &candidate.pr_url,
+                            base_branch: probe.base_ref_name.as_deref(),
+                            head_sha: probe.head_ref_oid.as_deref(),
+                        },
+                    )?;
+                    match handed_off {
+                        ResumeOutcome::Unchanged if held => Ok(ResumeOutcome::Progressed),
+                        outcome => Ok(outcome),
+                    }
                 } else {
-                    ResumeOutcome::Unchanged
-                })
+                    Ok(if held {
+                        ResumeOutcome::Progressed
+                    } else {
+                        ResumeOutcome::Unchanged
+                    })
+                }
             }
         }
         Err(err)
@@ -403,15 +410,27 @@ async fn resume(
                 s.refusals
             });
             if refusals >= UNCLASSIFIED_REFUSAL_LIMIT {
-                return pause(
+                pause(
                     MERGE_INTENT_REASON_REMERGE_REFUSED,
                     "Merge paused: GitHub kept refusing this merge. Check the PR on GitHub, then merge again.".into(),
-                );
+                )
+            } else {
+                tracing::warn!(?err, "temporary merge failure; keeping approved request active");
+                Ok(ResumeOutcome::Unchanged)
             }
-            tracing::warn!(?err, "temporary merge failure; keeping approved request active");
-            Ok(ResumeOutcome::Unchanged)
         }
+    } }.await;
+    if let Some((classification, detail)) = failure_observation {
+        db.observe_direct_merge_attempt_failed(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            "direct_merge_error",
+            classification,
+            Some(&detail),
+            Some(head),
+        );
     }
+    outcome
 }
 
 fn repair_unavailable(

@@ -630,7 +630,7 @@ async fn apply_observed_dequeue_events(
 /// the merge request behind it stands. The resolution itself is started by the
 /// conflict watcher later in the same sweep; without this the card would read
 /// as handed back to the person until then. Returns whether the card moved.
-fn show_owed_resolution(work_db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
+pub(crate) fn show_owed_resolution(work_db: &WorkDb, candidate: &PendingMergeCheck) -> bool {
     match work_db.owed_merge_conflict_fix(&candidate.work_item_id) {
         Ok(Some(_)) => boss_work_db::merge_conflict_handoff::start_resolution_for_standing_request(
             work_db,

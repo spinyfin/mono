@@ -14,13 +14,14 @@ macro_rules! merge_failures {
     ($(
         $(#[$doc:meta])*
         $variant:ident $(($carried:ty = $example:expr))? $({ $field:ident: $field_ty:ty = $field_example:expr })?
-            => $kind:ident,
+            => $kind:ident, $classification:literal,
     )+) => {
         /// Why a merge did not happen.
         ///
         /// Declared as a table so that a new refusal cannot be added without
-        /// saying whether it is a conflict: conflicts are routed to the
-        /// engine's own resolution, never back to the person.
+        /// saying whether it is a conflict and giving its stable event-bus
+        /// classification: conflicts are routed to the engine's own resolution,
+        /// never back to the person.
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub enum MergeFailure {
             $($(#[$doc])* $variant $(($carried))? $({ $field: $field_ty })?,)+
@@ -30,6 +31,14 @@ macro_rules! merge_failures {
             pub fn kind(&self) -> MergeFailureKind {
                 match self {
                     $(Self::$variant { .. } => MergeFailureKind::$kind,)+
+                }
+            }
+
+            /// Stable snake_case classification published on
+            /// [`boss_event_bus::Event::DirectMergeAttemptFailed`].
+            pub fn classification(&self) -> &'static str {
+                match self {
+                    $(Self::$variant { .. } => $classification,)+
                 }
             }
 
@@ -50,35 +59,54 @@ pub fn is_merge_conflict(err: &anyhow::Error) -> bool {
             .is_some_and(|failure| failure.kind() == MergeFailureKind::MergeConflict)
 }
 
+/// Stable snake_case classification of any direct-merge error returned by
+/// [`super::DirectMergeExecutor`], for
+/// [`boss_event_bus::Event::DirectMergeAttemptFailed`].
+pub fn classify_direct_merge_error(err: &anyhow::Error) -> &'static str {
+    if err.is::<super::MergeConflictObserved>() {
+        "conflict"
+    } else if err.is::<WaitingForChecks>() {
+        "waiting_for_checks"
+    } else if err.is::<MergeabilityUnsettled>() {
+        "mergeability_unsettled"
+    } else if err.is::<super::MergeNotAnswered>() {
+        "not_answered"
+    } else if let Some(failure) = err.downcast_ref::<MergeFailure>() {
+        failure.classification()
+    } else {
+        "other"
+    }
+}
+
 merge_failures! {
-    AlreadyClean => NotAConflict,
-    AutoMergeDisabled => NotAConflict,
-    Pending => NotAConflict,
-    Conflict => MergeConflict,
-    Closed => NotAConflict,
-    Permission => NotAConflict,
-    HeadChanged => NotAConflict,
-    Other => NotAConflict,
+    AlreadyClean => NotAConflict, "already_clean",
+    AutoMergeDisabled => NotAConflict, "auto_merge_disabled",
+    Pending => NotAConflict, "pending",
+    Conflict => MergeConflict, "conflict",
+    Closed => NotAConflict, "closed",
+    Permission => NotAConflict, "permission",
+    HeadChanged => NotAConflict, "head_changed",
+    Other => NotAConflict, "other",
     PushRestriction {
         github_output: String = "merge_when_ready: last_trunk_state=boss:secret https://github.com/private".into()
-    } => NotAConflict,
-    BranchRules => NotAConflict,
-    BehindBase => NotAConflict,
-    MergeMethodNotAllowed => NotAConflict,
-    Draft => NotAConflict,
-    ReviewRequired => NotAConflict,
-    ChangesRequested => NotAConflict,
-    FailedChecks => NotAConflict,
-    ProbeUnavailable => NotAConflict,
-    ProbeAccessDenied => NotAConflict,
-    IncompletePr => NotAConflict,
-    MissingHead => NotAConflict,
-    RequiredChecksUnreadable => NotAConflict,
-    RequiredChecksUnconfirmed => NotAConflict,
+    } => NotAConflict, "push_restriction",
+    BranchRules => NotAConflict, "branch_rules",
+    BehindBase => NotAConflict, "behind_base",
+    MergeMethodNotAllowed => NotAConflict, "merge_method_not_allowed",
+    Draft => NotAConflict, "draft",
+    ReviewRequired => NotAConflict, "review_required",
+    ChangesRequested => NotAConflict, "changes_requested",
+    FailedChecks => NotAConflict, "failed_checks",
+    ProbeUnavailable => NotAConflict, "probe_unavailable",
+    ProbeAccessDenied => NotAConflict, "probe_access_denied",
+    IncompletePr => NotAConflict, "incomplete_pr",
+    MissingHead => NotAConflict, "missing_head",
+    RequiredChecksUnreadable => NotAConflict, "required_checks_unreadable",
+    RequiredChecksUnconfirmed => NotAConflict, "required_checks_unconfirmed",
     /// `gh` got no answer from GitHub (it did not run, or the request hit the
     /// network, a server error or a rate limit). Carries the diagnostic for logs;
     /// it is never shown on a card.
-    NotAnswered(String = "could not reach GitHub".into()) => NotAConflict,
+    NotAnswered(String = "could not reach GitHub".into()) => NotAConflict, "not_answered",
 }
 
 fn is_transport_failure(text: &str) -> bool {

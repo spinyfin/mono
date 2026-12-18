@@ -1289,3 +1289,43 @@ async fn waiting_resume_does_not_schedule_retry_when_kill_switch_is_off() {
         current.detail
     );
 }
+
+#[tokio::test]
+async fn failed_attempt_is_observed_even_when_failure_handling_cannot_commit() {
+    let (_dir, db, candidate, mut executor) = fixture();
+    let bus = std::sync::Arc::new(boss_event_bus::EventBus::new());
+    let db = db.with_event_bus(bus.clone());
+    let mut events = bus.subscribe(boss_event_bus::TopicFilter::kinds([
+        boss_event_bus::EventKind::DirectMergeAttemptFailed,
+    ]));
+    executor.failure = Some("permission");
+    db.connect()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_merge_failure_handling BEFORE UPDATE OF status ON merge_intents
+         BEGIN SELECT RAISE(ABORT, 'injected failure handling error'); END;",
+        )
+        .unwrap();
+    let clean = probe(&candidate, OpenPrStatus::clean());
+    let err = resume(&db, &candidate, &clean, &executor).await.unwrap_err();
+    assert!(format!("{err:#}").contains("injected failure handling error"));
+    assert_eq!(executor.heads.lock().unwrap().as_slice(), ["approved-head"]);
+    let detail: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT detail FROM task_status_audit WHERE work_item_id = ?1
+         AND property = 'merge_intent' AND json_extract(new_value, '$.event') = 'attempt_failed'",
+            [&candidate.work_item_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!detail.is_empty());
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(event, boss_event_bus::Event::DirectMergeAttemptFailed { classification, .. } if classification == "permission")
+    );
+}

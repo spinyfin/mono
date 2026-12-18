@@ -418,3 +418,138 @@ fn assert_epoch_seconds(value: &str) {
         "changed_at {secs} should be near current epoch {now}"
     );
 }
+
+#[tokio::test]
+async fn merge_flow_producers_publish_events_after_commit() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    let mut sub = db.event_bus().subscribe(TopicFilter::kinds([
+        EventKind::MergeIntentLeftQueue,
+        EventKind::DirectMergeAttemptFailed,
+        EventKind::PrMergeabilityConflicting,
+        EventKind::MergeIntentReadyToSettle,
+    ]));
+
+    // Without an active merge intent, a conflicting mergeability update emits nothing.
+    db.update_task_pr_poll_state(
+        &task,
+        PrPollStateInput {
+            caller: "test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            ci_required_detail: None,
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: true,
+            pr_mergeable_state: "conflicting",
+            pr_merge_state_status: Some("DIRTY"),
+            pr_head_sha: Some("head-0"),
+            pr_updated_at: None,
+        },
+    )
+    .unwrap();
+
+    // Reset to mergeable and record an active merge intent.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_mergeable_state = 'mergeable' WHERE id = ?1",
+            [&task],
+        )
+        .unwrap();
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+
+    // 1. Dequeue publishes MergeIntentLeftQueue with normalized reason; replay emits nothing.
+    db.note_merge_intent_left_queue_at_head(&task, pr, "MERGE_CONFLICT", now + 10, Some("head-1"))
+        .unwrap();
+    db.note_merge_intent_left_queue_at_head(&task, pr, "MERGE_CONFLICT", now + 10, Some("head-1"))
+        .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentLeftQueue {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "merge_conflict".into(),
+            head_sha: Some("head-1".into()),
+        })
+    );
+
+    // 2. Direct-merge failure publishes DirectMergeAttemptFailed with its classification.
+    db.observe_direct_merge_attempt_failed(
+        &task,
+        pr,
+        "direct_merge_error",
+        "conflict",
+        Some("dirty"),
+        Some("head-1"),
+    );
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::DirectMergeAttemptFailed {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            classification: "conflict".into(),
+            head_sha: Some("head-1".into()),
+        })
+    );
+
+    // 3. Mergeability changing to conflicting while an intent is active publishes PrMergeabilityConflicting.
+    db.update_task_pr_poll_state(
+        &task,
+        PrPollStateInput {
+            caller: "test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            ci_required_detail: None,
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: true,
+            pr_mergeable_state: "conflicting",
+            pr_merge_state_status: Some("DIRTY"),
+            pr_head_sha: Some("head-1"),
+            pr_updated_at: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::PrMergeabilityConflicting {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            head_sha: Some("head-1".into()),
+        })
+    );
+
+    // 4. Transition back to mergeable + success on a new head publishes MergeIntentReadyToSettle.
+    db.update_task_pr_poll_state(
+        &task,
+        PrPollStateInput {
+            caller: "test",
+            ci_required_state: "success",
+            review_required_state: "approved",
+            ci_required_detail: None,
+            review_required_detail: None,
+            merge_queue_state: None,
+            merge_queue_detail: None,
+            preserve_merge_queue_state: true,
+            pr_mergeable_state: "mergeable",
+            pr_merge_state_status: Some("CLEAN"),
+            pr_head_sha: Some("head-2"),
+            pr_updated_at: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentReadyToSettle {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            head_sha: Some("head-2".into()),
+        })
+    );
+}

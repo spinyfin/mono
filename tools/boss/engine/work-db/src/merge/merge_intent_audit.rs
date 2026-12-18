@@ -262,6 +262,37 @@ impl WorkDb {
             );
         }
     }
+
+    /// Best-effort direct-merge attempt failure observation: writes the
+    /// `attempt_failed` audit row and publishes
+    /// [`boss_event_bus::Event::DirectMergeAttemptFailed`] after commit.
+    #[track_caller]
+    pub fn observe_direct_merge_attempt_failed(
+        &self,
+        work_item_id: &str,
+        pr_url: &str,
+        reason_code: &str,
+        classification: &str,
+        detail: Option<&str>,
+        head_sha: Option<&str>,
+    ) {
+        let caller = std::panic::Location::caller();
+        let path = format!("{}:{}", caller.file(), caller.line());
+        if let Err(err) = self.record_direct_merge_attempt_failed(
+            (work_item_id, pr_url),
+            (reason_code, classification),
+            ("engine", "engine_internal", &path),
+            (detail, head_sha),
+        ) {
+            tracing::warn!(
+                ?err,
+                work_item_id,
+                pr_url,
+                classification,
+                "could not record direct-merge attempt failure observation"
+            );
+        }
+    }
 }
 
 #[work_db_boundary::instrument]
@@ -288,22 +319,50 @@ impl WorkDb {
         detail: Option<&str>,
         head_sha: Option<&str>,
     ) -> Result<()> {
-        let (actor, surface, path) = attribution;
-        let conn = self.connect()?;
-        conn.execute(
-            "INSERT INTO task_status_audit
-                (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
-             SELECT id, 'merge_intent',
-                json_object('event', ?2, 'pr_url', pr_url, 'head_sha', COALESCE(?8, pr_head_sha),
-                            'surface', ?5), ?4, strftime('%s', 'now'), ?6, ?3, ?7
-             FROM tasks WHERE id = ?1 AND (?2 NOT IN ('deferred', 'dequeued', 'disarm_failed') OR NOT EXISTS (
-                SELECT 1 FROM task_status_audit WHERE id = (
-                    SELECT MAX(id) FROM task_status_audit WHERE work_item_id = ?1 AND property = 'merge_intent')
-                AND json_extract(new_value, '$.event') = ?2 AND reason_code = ?3
-                AND json_extract(new_value, '$.head_sha') IS COALESCE(?8, tasks.pr_head_sha)
-                AND (?2 != 'disarm_failed' OR IFNULL(detail, '') = IFNULL(?7, ''))))",
-            params![work_item_id, event, reason, actor, surface, path, detail, head_sha],
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_merge_observation(
+            &tx,
+            work_item_id,
+            (event, reason),
+            attribution,
+            (detail, head_sha),
+            (None, None),
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a direct-merge attempt failure in `task_status_audit` and
+    /// publish [`boss_event_bus::Event::DirectMergeAttemptFailed`] only after
+    /// the transaction commits.
+    pub fn record_direct_merge_attempt_failed(
+        &self,
+        (work_item_id, pr_url): (&str, &str),
+        (reason_code, classification): (&str, &str),
+        (actor, surface, path): (&str, &str, &str),
+        (detail, head_sha): (Option<&str>, Option<&str>),
+    ) -> Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = insert_merge_observation(
+            &tx,
+            work_item_id,
+            ("attempt_failed", reason_code),
+            (actor, surface, path),
+            (detail, head_sha),
+            (Some(pr_url), Some(classification)),
+        )?;
+        let mut pending = PendingEvents::new();
+        if inserted > 0 {
+            pending.push(boss_event_bus::Event::DirectMergeAttemptFailed {
+                work_item_id: work_item_id.to_owned(),
+                pr_url: pr_url.to_owned(),
+                classification: classification.to_owned(),
+                head_sha: head_sha.map(str::to_owned),
+            });
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 
@@ -367,3 +426,41 @@ fn format_audit_timestamp(raw: Option<String>) -> Option<String> {
 #[cfg(test)]
 #[path = "merge_intent_audit_tests.rs"]
 mod tests;
+
+/// One row shape for lifecycle observations, including classified direct failures.
+fn insert_merge_observation(
+    tx: &rusqlite::Transaction<'_>,
+    work_item_id: &str,
+    (event, reason): (&str, &str),
+    (actor, surface, path): (&str, &str, &str),
+    (detail, head_sha): (Option<&str>, Option<&str>),
+    (pr_url, classification): (Option<&str>, Option<&str>),
+) -> Result<usize> {
+    Ok(tx.execute(
+        "INSERT INTO task_status_audit
+            (work_item_id, property, new_value, actor, changed_at, basis, reason_code, detail)
+         SELECT id, 'merge_intent',
+            json_patch(json_object('event', ?2, 'pr_url', COALESCE(NULLIF(pr_url, ''), ?9),
+                        'head_sha', COALESCE(?8, pr_head_sha), 'surface', ?5),
+                       CASE WHEN ?10 IS NULL THEN '{}' ELSE json_object('classification', ?10) END),
+            ?4, strftime('%s', 'now'), ?6, ?3, ?7
+         FROM tasks WHERE id = ?1 AND (?2 NOT IN ('deferred', 'dequeued', 'disarm_failed') OR NOT EXISTS (
+            SELECT 1 FROM task_status_audit WHERE id = (
+                SELECT MAX(id) FROM task_status_audit WHERE work_item_id = ?1 AND property = 'merge_intent')
+            AND json_extract(new_value, '$.event') = ?2 AND reason_code = ?3
+            AND json_extract(new_value, '$.head_sha') IS COALESCE(?8, tasks.pr_head_sha)
+            AND (?2 != 'disarm_failed' OR IFNULL(detail, '') = IFNULL(?7, ''))))",
+        params![
+            work_item_id,
+            event,
+            reason,
+            actor,
+            surface,
+            path,
+            detail,
+            head_sha,
+            pr_url,
+            classification
+        ],
+    )?)
+}

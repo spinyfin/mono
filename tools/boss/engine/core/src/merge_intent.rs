@@ -1175,14 +1175,9 @@ async fn remerge(
     }
     db.observe_merge_lifecycle(&candidate.work_item_id, "merge_attempted", basis.as_str());
     let result = executor.execute_matching_head(&candidate.pr_url, Some(&head)).await;
-    if let Err(err) = &result {
-        db.observe_merge_lifecycle_detail(
-            &candidate.work_item_id,
-            "attempt_failed",
-            "remerge_error",
-            Some(&format!("{err:#}")),
-        );
-    }
+    let _failure = result.as_ref().err().map(|err| {
+        crate::merge_when_ready::FailedMergeObservation::new(db, candidate, err, Some(&head), "remerge_error")
+    });
     if let Err(err) = &result
         && is_merge_conflict(err)
     {
@@ -1233,9 +1228,10 @@ async fn remerge(
                     "Merge paused: {} after six attempts. Merge again to retry.",
                     error.retry_reason()
                 )),
-                decided_head_sha: Some(head),
+                decided_head_sha: Some(head.clone()),
             };
-            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            let settled = db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end));
+            return Ok(settled);
         }
         Err(err) if err.downcast_ref::<MergeNotAnswered>().is_some() => {
             // Kill switch off: restore the pre-retry in-memory allowance so an
@@ -1262,9 +1258,10 @@ async fn remerge(
                     short(&head),
                     first_line(&message)
                 )),
-                decided_head_sha: Some(head),
+                decided_head_sha: Some(head.clone()),
             };
-            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            let settled = db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end));
+            return Ok(settled);
         }
         Err(err) => {
             forget_unanswered_remerges(&intent.id);
@@ -1285,9 +1282,10 @@ async fn remerge(
                     short(&head),
                     first_line(&message)
                 )),
-                decided_head_sha: Some(head),
+                decided_head_sha: Some(head.clone()),
             };
-            return Ok(db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end)));
+            let settled = db.end_merge_intent(&intent.id, &end)?.then_some(Settled::Ended(end));
+            return Ok(settled);
         }
     };
     forget_unanswered_remerges(&intent.id);

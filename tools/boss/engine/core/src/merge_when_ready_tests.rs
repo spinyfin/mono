@@ -1117,3 +1117,80 @@ async fn a_waiting_rearm_preserves_the_new_request() {
     assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
     assert!(db.get_active_github_merge_intent(&task.id, &pr_url).unwrap().is_some());
 }
+
+#[tokio::test]
+async fn overlapping_disarm_callers_recheck_the_obligation_after_serializing() {
+    struct BlockedDisarm {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl DirectMergeExecutor for BlockedDisarm {
+        async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
+            panic!("no rearm expected")
+        }
+        async fn disarm(&self, _: &str) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+    let db = WorkDb::open(":memory:".into()).unwrap();
+    let product = boss_work_db::test_support::create_test_product_named(&db, "Concurrent disarm");
+    let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
+    let pr = "https://github.com/example/disarm/pull/71";
+    db.update_work_item(
+        &task.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some(pr.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.record_github_merge_intent(
+        boss_work_db::GithubMergeIntentInsertInput::builder()
+            .work_item_id(&task.id)
+            .pr_url(pr)
+            .head_sha("head")
+            .build(),
+        "{}",
+    )
+    .unwrap();
+    db.mark_chore_blocked_merge_conflict(&task.id, pr).unwrap();
+    db.stop_merge_conflict_resolution(&task.id, "manual_abandon").unwrap();
+    let candidate = PendingMergeCheck {
+        work_item_id: task.id,
+        product_id: product.id,
+        pr_url: pr.into(),
+    };
+    let executor = BlockedDisarm {
+        entered: Default::default(),
+        release: Default::default(),
+        calls: AtomicUsize::new(0),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor),
+            async {
+                executor.entered.notified().await;
+                let second = disarm_stopped_merge(&db, &NoopExecutionPublisher, &candidate, &executor);
+                tokio::pin!(second);
+                std::future::poll_fn(|cx| {
+                    assert!(second.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+                executor.release.notify_one();
+                second.await;
+            }
+        );
+    })
+    .await
+    .expect("overlapping disarms finish");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    assert!(!db.merge_disarm_pending(&candidate.work_item_id, pr).unwrap());
+}
