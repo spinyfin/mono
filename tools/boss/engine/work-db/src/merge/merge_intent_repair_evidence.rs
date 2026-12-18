@@ -194,6 +194,15 @@ pub(crate) fn run_pushed_head(conn: &Connection, intent: &MergeIntent, head: &st
     Ok(false)
 }
 
+/// Old repair receipts predate pinned run baselines. Keep their existing
+/// scope-review path; a run with a baseline must instead prove its whole chain.
+pub(crate) fn legacy_receipt_without_run_baseline(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    Ok(
+        crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
+            && !runs_naming(conn, intent, head)?.iter().any(|run| run.start.is_some()),
+    )
+}
+
 /// Walk durable links backwards; cycles cannot manufacture an approved root.
 fn connected(
     conn: &Connection,

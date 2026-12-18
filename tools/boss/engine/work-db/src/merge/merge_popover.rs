@@ -322,6 +322,16 @@ pub(crate) fn attach(
                     status.detail = format!("{REPAIR_UNCONFIRMED}\n{}", status.detail);
                 }
             }
+            if let Some(intent) = card.merge_intent.as_ref()
+                && intent.is_active()
+                && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+                && let Some(bounce) = intent
+                    .head_bounce
+                    .as_ref()
+                    .filter(|bounce| Some(bounce.current_head.as_str()) == current_head)
+            {
+                status.detail = format!("{}\n{}", bounce.explanation(), status.detail);
+            }
             status
         });
     }
@@ -391,7 +401,9 @@ fn load_current_heads(
         .filter(|t| {
             (t.pr_url.is_some() || t.revision_parent_pr_url.is_some())
                 && !t.status.is_terminal()
-                && t.merge_intent.as_ref().is_some_and(|i| !i.is_active())
+                && t.merge_intent
+                    .as_ref()
+                    .is_some_and(|i| !i.is_active() || i.head_bounce.is_some())
         })
         .map(|t| t.id.as_str())
         .collect();
@@ -1045,6 +1057,7 @@ fn resolve_with_admission_and_note(
     if let Some((summary, detail, next)) = task.merge_intent.as_ref().and_then(delta_review_failure_popover) {
         return status(summary, detail, "attention", next);
     }
+
     match task.ai_review_state.as_deref() {
         Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
@@ -1309,6 +1322,20 @@ pub(crate) fn resolve_ended_intent(
     }
     match intent.reason.as_deref() {
         Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION) => {
+            if let Some(bounce) = intent.head_bounce.as_ref() {
+                return status(
+                    "Merge: review needed",
+                    intent.detail.clone().unwrap_or_else(|| {
+                        format!(
+                            "{}\nDecide whether these changes should be included, then request the merge again.",
+                            bounce.explanation()
+                        )
+                    }),
+                    "attention",
+                    ASK_AGAIN,
+                );
+            }
+
             let cause = if raw.contains("automatic fixes account for") {
                 "The pull request changed beyond what automatic fixes account for."
             } else {
@@ -1317,7 +1344,7 @@ pub(crate) fn resolve_ended_intent(
             return status(
                 "Merge: review needed",
                 format!(
-                    "{cause}\nCompare commits added since your merge request with the approved changes, then request the merge again."
+                    "{cause}\nReview the current pull request and decide whether its changes should be included, then request the merge again."
                 ),
                 "attention",
                 ASK_AGAIN,
@@ -1553,7 +1580,7 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         if lower.contains("the pr changed") || lower.contains("changed since the merge was requested") {
             return status(
                 "Merge: review needed",
-                "The pull request changed after the merge was requested.\nCompare commits added since your merge request with the approved changes, then request the merge again."
+                "The pull request changed after the merge was requested.\nReview the current pull request and decide whether its changes should be included, then request the merge again."
                     .into(),
             );
         }

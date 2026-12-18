@@ -839,7 +839,7 @@ fn a_change_beyond_the_automatic_fixes_waits_on_the_person_and_offers_the_merge_
     assert_eq!(popover.summary, "Merge: review needed");
     assert_eq!(
         popover.detail,
-        "The pull request changed beyond what automatic fixes account for.\nCompare commits added since your merge request with the approved changes, then request the merge again."
+        "The pull request changed beyond what automatic fixes account for.\nReview the current pull request and decide whether its changes should be included, then request the merge again."
     );
     assert_eq!(popover.next_actor.as_deref(), Some(NEXT_ACTOR_HUMAN));
     assert_eq!(popover.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));

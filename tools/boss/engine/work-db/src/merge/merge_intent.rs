@@ -106,9 +106,18 @@ fn retry_intent_json() -> String {
     )
 }
 
+fn with_head_bounce(json: String) -> String {
+    json.replacen("'requested_at'", "'head_bounce', json(head_bounce), 'requested_at'", 1)
+}
+
 /// Refresh the persisted card projection for structured retry deadlines.
 pub(crate) fn migrate_retry_display(conn: &Connection) -> Result<()> {
     let intent_json = retry_intent_json();
+    let intent_json = if crate::schema_init::table_has_column(conn, "merge_intents", "head_bounce")? {
+        with_head_bounce(intent_json)
+    } else {
+        intent_json
+    };
     conn.execute_batch(&format!(
         "UPDATE merge_intents SET detail = substr(detail, 1, instr(detail, '; Boss will retry at ') - 1)
              || '; Boss will retry automatically'
@@ -733,7 +742,7 @@ pub(crate) fn query_intent(
     filter: &str,
     params: impl rusqlite::Params,
 ) -> Result<Option<MergeIntent>> {
-    let intent_json = retry_intent_json();
+    let intent_json = with_head_bounce(retry_intent_json());
     conn.query_row(
         &format!("SELECT {intent_json} FROM merge_intents WHERE {filter}"),
         params,
