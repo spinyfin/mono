@@ -290,7 +290,13 @@ fn a_new_heads_batch_on_the_same_cycle_root_shares_the_reservation() {
 #[tokio::test]
 async fn spawn_guard_does_not_abandon_a_new_heads_leaf_behind_a_live_supervisor() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(
+        boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db"))
+            .unwrap()
+            .with_pr_state_checker(Arc::new(
+                crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open).with_head_sha("next-head-sha"),
+            )),
+    );
     for driver in ["claude", "codex"] {
         crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
     }
@@ -385,6 +391,54 @@ async fn spawn_guard_does_not_abandon_a_new_heads_leaf_behind_a_live_supervisor(
         db.get_execution(&supervisor_id).unwrap().status,
         ExecutionStatus::Running,
         "the previous head's supervisor must be left alone",
+    );
+}
+
+#[tokio::test]
+async fn moved_head_never_reaches_the_review_spawn_runner() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(
+        WorkDb::open(dir.path().join("boss.db"))
+            .unwrap()
+            .with_pr_state_checker(Arc::new(
+                crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open).with_head_sha("new-head"),
+            )),
+    );
+    for driver in ["claude", "codex"] {
+        crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
+    }
+    let executions = batch(&db);
+    let execution = &executions[0];
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = 'https://github.com/spinyfin/mono/pull/42' WHERE id = ?1",
+            [&execution.work_item_id],
+        )
+        .unwrap();
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let mut coordinator = ExecutionCoordinator::new(
+        db.clone(),
+        WorkerPool::new(1),
+        Arc::new(FakeCubeClient::default()),
+        runner.clone(),
+    );
+    coordinator.set_review_pool(WorkerPool::new_review(3));
+    let coordinator = Arc::new(coordinator);
+    coordinator
+        .force_dispatch(&execution.id, DispatchAdmission::Queued)
+        .await
+        .unwrap();
+    wait_for_execution_status(&db, &execution.id, ExecutionStatus::Abandoned).await;
+    assert!(runner.calls.lock().await.is_empty());
+    assert!(
+        db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.cycle_root_id == execution.work_item_id)
     );
 }
 

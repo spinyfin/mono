@@ -223,12 +223,13 @@ impl ExecutionCoordinator {
                     .work_db
                     .get_execution(&execution.id)
                     .is_ok_and(|row| row.status.is_terminal());
+                // Unknown heads use normal start-failure backoff. Returning
+                // Deferred would immediately requeue and repeatedly query GitHub.
+                if !retired {
+                    break Err(error);
+                }
                 break Ok(RunOutcome {
-                    wait_state: if retired {
-                        RunWaitState::CancelledDuringSpawn
-                    } else {
-                        RunWaitState::Deferred
-                    },
+                    wait_state: RunWaitState::CancelledDuringSpawn,
                     result_summary: Some(format!("Review head check deferred launch: {error:#}")),
                     attention: None,
                     slot_id: None,

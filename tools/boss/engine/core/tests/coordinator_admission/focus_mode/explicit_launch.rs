@@ -208,7 +208,7 @@ fn review_of_revision_push(h: &Harness, root: &str, revision: &str, head: &str) 
 /// launched is deferred, and a reviewer queued on its root stays held.
 #[tokio::test]
 async fn a_launched_revisions_review_dispatches_though_the_row_owning_its_pr_is_out_of_focus() {
-    let h = harness();
+    let h = harness_with_review_head("head-launched");
     for driver in ["claude", "codex"] {
         boss_engine_test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
     }
