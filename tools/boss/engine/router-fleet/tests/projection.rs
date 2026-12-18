@@ -49,6 +49,7 @@ fn fleet() -> FleetSnapshot {
                 (driver.to_owned(), state)
             })
             .collect(),
+        ..FleetSnapshot::default()
     }
 }
 
