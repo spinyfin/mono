@@ -119,6 +119,85 @@ pub(super) fn run_jj_push(runner: &dyn CommandRunner, invocation: &CommandInvoca
     }
 }
 
+/// Track `<bookmark>@<remote>` if it exists untracked, so that a following
+/// `jj git push` of `bookmark` is not refused with "Non-tracking remote
+/// bookmark exists". jj fetches new remote bookmarks untracked, so this is the
+/// state of a branch that was pushed from another clone or workspace.
+///
+/// Tracking merges the remote target into the local bookmark. When the two
+/// have diverged that leaves the bookmark conflicted, which is returned as an
+/// error: picking a side would discard someone's commits. Failed tracking is
+/// undone so retrying cannot silently accept a different target.
+pub(super) fn track_untracked_remote_bookmark(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    bookmark: &str,
+    remote: &str,
+) -> Result<()> {
+    let jj = |args: &[&str]| runner.run(&RealCommandRunner::invocation(cwd, "jj", args));
+    let untracked = jj(&[
+        "log",
+        "-r",
+        &format!("untracked_remote_bookmarks(exact:\"{bookmark}\", exact:\"{remote}\")"),
+        "--no-graph",
+        "-T",
+        "commit_id",
+        "--ignore-working-copy",
+    ])?;
+    if untracked.trim().is_empty() {
+        return Ok(());
+    }
+
+    let local_ref = format!("bookmarks(exact:\"{bookmark}\")");
+    let target_args = [
+        "log",
+        "-r",
+        &local_ref,
+        "--no-graph",
+        "-T",
+        "commit_id",
+        "--ignore-working-copy",
+    ];
+    let original_target = jj(&target_args)?;
+    let remote_ref = format!("{bookmark}@{remote}");
+    jj(&["bookmark", "track", &remote_ref, "--ignore-working-copy"])?;
+    let conflicted = jj(&[
+        "bookmark",
+        "list",
+        "--conflicted",
+        &format!("exact:{bookmark}"),
+        "--ignore-working-copy",
+    ])?;
+    if !conflicted.trim().is_empty() {
+        jj(&["bookmark", "untrack", &remote_ref, "--ignore-working-copy"])?;
+        return Err(CubeError::InvalidArgument(format!(
+            "tracking `{remote_ref}` left bookmark `{bookmark}` conflicted: the local and remote branches \
+             have diverged, so nothing was pushed. Inspect both sides with `jj bookmark list {bookmark}`, \
+             integrate the remote commits into the revision being pushed (into `@` for `cube workspace push`), \
+             then set `{bookmark}` to that revision and retry.\n\
+             {conflicted}"
+        )));
+    }
+    if jj(&target_args)?.trim() != original_target.trim() {
+        jj(&["bookmark", "untrack", &remote_ref, "--ignore-working-copy"])?;
+        jj(&[
+            "bookmark",
+            "set",
+            bookmark,
+            "-r",
+            original_target.trim(),
+            "--allow-backwards",
+            "--ignore-working-copy",
+        ])?;
+        return Err(CubeError::InvalidArgument(format!(
+            "remote bookmark `{remote_ref}` is ahead of the local bookmark `{bookmark}`, so nothing was pushed. \
+             Integrate the remote commits into the revision being pushed (into `@` for `cube workspace push`), \
+             then set `{bookmark}` to that revision and retry."
+        )));
+    }
+    Ok(())
+}
+
 /// Stable substrings that mark a network failure as transient (worth a
 /// bounded retry) rather than a hard error like an auth or merge failure.
 /// Matched case-insensitively against a failed command's stderr.

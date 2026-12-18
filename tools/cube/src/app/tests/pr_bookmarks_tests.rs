@@ -25,6 +25,7 @@ mod pr_fetch_errors;
 
 /// Runs `jj` invocations with the Bazel-declared binary and a fixed identity,
 /// so the fixture needs no global jj config and cannot read the host's.
+#[derive(Clone)]
 pub(super) struct DeclaredJj {
     pub(super) binary: PathBuf,
     pub(super) config: PathBuf,

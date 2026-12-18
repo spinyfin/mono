@@ -404,6 +404,18 @@ impl FakeRunner {
         {
             return ExpectedCommand::ok(invocation.cwd.clone(), &invocation.program, &["--version"], "jj 0.26.0");
         }
+        // Likewise the read-only probe every push makes for an untracked
+        // remote bookmark: answer "none" unless the test scripted it.
+        let is_untracked_probe = |args: &[String]| args.iter().any(|a| a.starts_with("untracked_remote_bookmarks("));
+        if is_untracked_probe(&invocation.args)
+            && !self
+                .expectations
+                .borrow()
+                .front()
+                .is_some_and(|next| next.args == invocation.args)
+        {
+            return ExpectedCommand::ok(invocation.cwd.clone(), &invocation.program, &[], "");
+        }
         let next = self.expectations.borrow_mut().pop_front();
         let expected = match next {
             Some(expected) => expected,

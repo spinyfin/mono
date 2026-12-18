@@ -485,3 +485,113 @@ fn several_bookmarks_on_one_commit_are_classified_name_by_name() {
         );
     }
 }
+
+/// A branch published by someone else and only fetched here: `boss/exec_x@github`
+/// exists but is untracked, as jj leaves every newly fetched remote bookmark.
+/// The returned runner pushes for real to that remote.
+fn untracked_published_branch() -> (Repo, PushFixtureRunner) {
+    let repo = Repo::new();
+    repo.write("a.txt", "a\n");
+    repo.jj(&repo.root, &["describe", "-m", "published work"]);
+    repo.jj(&repo.root, &["bookmark", "create", "boss/exec_x", "-r", "@"]);
+    add_origin_and_publish(&repo, &["boss/exec_x"]);
+    repo.jj(&repo.root, &["git", "remote", "rename", "origin", "github"]);
+    repo.jj(&repo.root, &["bookmark", "untrack", "boss/exec_x@github"]);
+    let runner = PushFixtureRunner {
+        jj: repo.runner.clone(),
+        origin: "github".to_owned(),
+        build_fails: std::cell::Cell::new(false),
+    };
+    (repo, runner)
+}
+
+fn commit_id(repo: &Repo, revset: &str) -> String {
+    repo.jj(&repo.root, &["log", "-r", revset, "--no-graph", "-T", "commit_id"])
+}
+
+#[test]
+fn workspace_push_tracks_an_untracked_remote_bookmark_then_pushes() {
+    let _lock = ENV_MUTEX.lock().unwrap();
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let (repo, runner) = untracked_published_branch();
+    repo.jj(&repo.root, &["new", "boss/exec_x", "-m", "follow-up"]);
+    repo.write("b.txt", "b\n");
+    repo.jj(&repo.root, &["bookmark", "set", "boss/exec_x", "-r", "@"]);
+    let refused = runner
+        .run(&RealCommandRunner::invocation(
+            &repo.root,
+            "jj",
+            &["git", "push", "-b", "boss/exec_x", "--remote", "github"],
+        ))
+        .expect_err("precondition: jj refuses to push over an untracked remote bookmark");
+    assert!(
+        refused.to_string().contains("Non-tracking remote bookmark"),
+        "{refused}"
+    );
+
+    workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9)).expect("push");
+
+    assert_eq!(commit_id(&repo, "boss/exec_x@github"), commit_id(&repo, "@"));
+}
+
+#[test]
+fn workspace_push_fails_loudly_when_tracking_conflicts() {
+    let _lock = ENV_MUTEX.lock().unwrap();
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let (repo, runner) = untracked_published_branch();
+    let published = commit_id(&repo, "boss/exec_x@github");
+    repo.jj(&repo.root, &["new", "root()", "-m", "unrelated rewrite"]);
+    repo.write("c.txt", "c\n");
+
+    for _ in 0..2 {
+        let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
+            .expect_err("diverged branches must not be pushed, even on retry");
+
+        assert!(error.to_string().contains("conflicted"), "{error}");
+        assert!(error.to_string().contains("into `@`"), "{error}");
+        assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
+    }
+}
+
+#[test]
+fn tracking_refuses_a_remote_ahead_of_local_even_on_retry() {
+    let _lock = ENV_MUTEX.lock().unwrap();
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let (repo, runner) = untracked_published_branch();
+    let local = commit_id(&repo, "boss/exec_x");
+    // Publish from a second workspace, leaving this workspace at the older
+    // revision without editing an immutable published ancestor.
+    let publisher = repo._dir.path().join("publisher");
+    repo.jj(
+        &repo.root,
+        &["workspace", "add", "-r", "boss/exec_x", publisher.to_str().unwrap()],
+    );
+    repo.jj(&publisher, &["describe", "-m", "remote follow-up"]);
+    std::fs::write(publisher.join("remote.txt"), "remote work\n").unwrap();
+    repo.jj(&publisher, &["bookmark", "set", "boss/exec_x", "-r", "@"]);
+    repo.jj(&publisher, &["bookmark", "track", "boss/exec_x@github"]);
+    repo.jj(&publisher, &["git", "push", "-b", "boss/exec_x", "--remote", "github"]);
+    repo.jj(&publisher, &["bookmark", "untrack", "boss/exec_x@github"]);
+    let published = commit_id(&repo, "boss/exec_x@github");
+
+    repo.jj(
+        &repo.root,
+        &[
+            "bookmark",
+            "set",
+            "boss/exec_x",
+            "-r",
+            &local,
+            "--allow-backwards",
+            "--ignore-working-copy",
+        ],
+    );
+    for _ in 0..2 {
+        let error = crate::app::jj::track_untracked_remote_bookmark(&runner, &repo.root, "boss/exec_x", "github")
+            .expect_err("tracking must not substitute the remote head for the checked local revision");
+
+        assert!(error.to_string().contains("is ahead"), "{error}");
+        assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
+        assert_eq!(commit_id(&repo, "boss/exec_x"), local);
+    }
+}
