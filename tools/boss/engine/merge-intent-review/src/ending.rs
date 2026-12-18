@@ -52,7 +52,7 @@ pub(super) fn explanation(
     detail: String,
 ) -> MergeRequestEnded {
     let detail = if reason == MergeRequestEndReason::MissingMainSnapshot {
-        "The automatic fix was rebased, but main's comparison snapshot was unavailable. Review the changed PR contributions before requesting the merge again.".to_owned()
+        boss_protocol::MISSING_MAIN_SNAPSHOT_DETAIL.to_owned()
     } else {
         detail
     };

@@ -222,6 +222,45 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
         LiveRepairReview::new()
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
             .await,
+        Err(SourceError::MainSnapshotUnavailable(_))
+    ));
+    let mut capped = diff("old-main", None);
+    capped["files"] = json!(vec![json!({}); 300]);
+    let mut patchless = diff("old-main", Some(DELETED));
+    patchless["files"][0].as_object_mut().unwrap().remove("patch");
+    for upstream in [
+        Err(SourceError::Incomplete("missing evidence".into())),
+        Ok(capped),
+        Ok(patchless),
+        Ok(diff("rewritten-base", Some(DELETED))),
+        Ok(diff("old-main", Some("@@ -10,3 +9,0 @@\n-truncated"))),
+        Ok(diff(
+            "old-main",
+            Some(&format!("@@ -1 +1 @@\n-old\n+{}", "x".repeat(MAX_COMPARISON_BYTES))),
+        )),
+    ] {
+        let fetcher = Fetcher {
+            upstream,
+            requests: Mutex::new(vec![]),
+        };
+        let result = LiveRepairReview::new()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await;
+        assert!(matches!(result, Err(SourceError::MainSnapshotUnavailable(_))));
+    }
+}
+
+#[tokio::test]
+async fn missing_or_unrelated_main_evidence_cannot_authorize_merge_with_recovery_off() {
+    let review = || LiveRepairReview::new().with_main_snapshot_recovery_enabled(|| false);
+    let fetcher = Fetcher {
+        upstream: Err(SourceError::Fetch("upstream unavailable".into())),
+        requests: Mutex::new(vec![]),
+    };
+    assert!(matches!(
+        review()
+            .repair_comparison_with(&fetcher, "url", "approved", "repaired")
+            .await,
         Err(SourceError::Fetch(_))
     ));
     let mut capped = diff("old-main", None);
@@ -243,7 +282,7 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
             upstream,
             requests: Mutex::new(vec![]),
         };
-        let comparison = LiveRepairReview::new()
+        let comparison = review()
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
             .await
             .unwrap();

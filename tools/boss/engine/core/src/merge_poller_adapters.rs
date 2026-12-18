@@ -68,6 +68,10 @@ impl MergeServices {
         }
         let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
         if let Some(flags) = feature_flags.cloned() {
+            let snapshot_flags = flags.clone();
+            live = live.with_main_snapshot_recovery_enabled(move || {
+                snapshot_flags.is_enabled(boss_feature_flags::MERGE_MAIN_SNAPSHOT_RECOVERY_FLAG)
+            });
             let main_flags = flags.clone();
             live = live.with_main_aware_enabled(move || {
                 main_flags.is_enabled(boss_feature_flags::MERGE_INTENT_MAIN_AWARE_REVIEW_FLAG)
@@ -1034,7 +1038,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(decision, boss_engine_merge_intent_review::Decision::NeedsReview(ref detail) if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
             "flag-off must keep the legacy block, got {decision:?}"
         );
         assert!(

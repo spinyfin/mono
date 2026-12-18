@@ -10,13 +10,16 @@ use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequ
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
     Fetch(String),
+    MainSnapshotUnavailable(String),
     Incomplete(String),
 }
 
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fetch(detail) | Self::Incomplete(detail) => f.write_str(detail),
+            Self::Fetch(detail) | Self::Incomplete(detail) | Self::MainSnapshotUnavailable(detail) => {
+                f.write_str(detail)
+            }
         }
     }
 }
@@ -227,45 +230,8 @@ pub(super) async fn load_verified(
     })
 }
 
-/// Collect main's changes from the approved merge base, pinned to one metadata read.
-/// Keep only PR paths before validating text patches, so unrelated binary files do
-/// not prevent a comparison. Inventory truncation and relevant missing patches still fail closed.
-pub(super) async fn load_current_main(
-    fetcher: &dyn SourceFetcher,
-    pr_url: &str,
-    comparison: &mut RangeDiff,
-) -> Result<(), SourceError> {
-    let metadata = fetcher.metadata(pr_url).await?;
-    let (repository, base, _) = comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
-    let value = fetcher.compare(repository, &comparison.before.merge_base, base).await?;
-    let mut raw = parse_raw_diff(&value, base)?;
-    if raw.merge_base != comparison.before.merge_base {
-        return Err(SourceError::incomplete(
-            "main no longer descends from the approved merge base",
-        ));
-    }
-    let paths: BTreeSet<&str> = comparison
-        .before
-        .files
-        .iter()
-        .chain(&comparison.after.files)
-        .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
-        .collect();
-    raw.entries.retain(|entry| {
-        paths.contains(entry.file.filename.as_str())
-            || entry
-                .file
-                .previous_filename
-                .as_deref()
-                .is_some_and(|path| paths.contains(path))
-    });
-    let missing = collect_missing_text_patch_paths(&raw, &raw);
-    if !missing.is_empty() {
-        populate_missing_patches_from_diff(fetcher, repository, &mut raw, &missing).await?;
-    }
-    comparison.current_main = Some(finalize_raw_diff(raw)?);
-    Ok(())
-}
+mod main_snapshot;
+pub(super) use main_snapshot::load_main_snapshot;
 
 pub(super) fn comparison_endpoints<'a>(
     metadata: &'a boss_github::pr_files::PrComparisonMetadata,
@@ -448,49 +414,54 @@ fn parse_raw_diff(value: &Value, head: &str) -> Result<RawDiff, SourceError> {
     })
 }
 
+/// `counts` is `None` when GitHub supplied no per-file line counts to check.
+fn finalize_entry(
+    entry: RawEntry,
+    counts: Option<boss_engine_unified_patch::ExpectedCounts>,
+) -> Result<FilePatch, SourceError> {
+    let file = entry.file;
+    let patch = match file.patch {
+        _ if entry.binary.is_some() => String::new(),
+        None if is_pure_rename_or_copy(&file) && entry.pure_rename_verified => String::new(),
+        None if is_pure_rename_or_copy(&file) => {
+            return Err(SourceError::incomplete(format!(
+                "could not compare renamed file {}: missing unified diff evidence",
+                file.filename
+            )));
+        }
+        Some(patch) => boss_engine_unified_patch::normalize(&patch, counts).map_err(SourceError::incomplete)?,
+        None => {
+            return Err(SourceError::incomplete(format!(
+                "no complete text patch for {}",
+                file.filename
+            )));
+        }
+    };
+    Ok(FilePatch {
+        path: file.filename,
+        previous_path: file.previous_filename,
+        status: file.status,
+        patch,
+        evidence: FileEvidence {
+            blob_sha: entry.blob_sha,
+            binary: entry.binary,
+            pure_rename_verified: entry.pure_rename_verified,
+        },
+    })
+}
+
 fn finalize_raw_diff(raw: RawDiff) -> Result<PrDiff, SourceError> {
     let mut patches = Vec::with_capacity(raw.entries.len());
     let mut positioned_patches = BTreeMap::new();
     for entry in raw.entries {
-        let file = entry.file;
-        if let Some(patch) = &file.patch {
-            positioned_patches.insert(file.filename.clone(), patch.clone());
-        }
-        let patch = match file.patch {
-            _ if entry.binary.is_some() => String::new(),
-            None if is_pure_rename_or_copy(&file) && entry.pure_rename_verified => String::new(),
-            None if is_pure_rename_or_copy(&file) => {
-                return Err(SourceError::incomplete(format!(
-                    "could not compare renamed file {}: missing unified diff evidence",
-                    file.filename
-                )));
-            }
-            Some(patch) => boss_engine_unified_patch::normalize(
-                &patch,
-                Some(boss_engine_unified_patch::ExpectedCounts {
-                    additions: file.additions,
-                    deletions: file.deletions,
-                }),
-            )
-            .map_err(SourceError::incomplete)?,
-            None => {
-                return Err(SourceError::incomplete(format!(
-                    "no complete text patch for {}",
-                    file.filename
-                )));
-            }
+        let counts = boss_engine_unified_patch::ExpectedCounts {
+            additions: entry.file.additions,
+            deletions: entry.file.deletions,
         };
-        patches.push(FilePatch {
-            path: file.filename,
-            previous_path: file.previous_filename,
-            status: file.status,
-            patch,
-            evidence: FileEvidence {
-                blob_sha: entry.blob_sha,
-                binary: entry.binary,
-                pure_rename_verified: entry.pure_rename_verified,
-            },
-        });
+        if let Some(patch) = &entry.file.patch {
+            positioned_patches.insert(entry.file.filename.clone(), patch.clone());
+        }
+        patches.push(finalize_entry(entry, Some(counts))?);
     }
     patches.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(PrDiff {
@@ -756,30 +727,36 @@ fn apply_unified_diff_to_raw(
             }
             continue;
         };
-        if section.mode_changed {
+        apply_diff_section(entry, section)?;
+    }
+    Ok(())
+}
+
+/// Maps one parsed unified-diff section onto its inventory entry.
+fn apply_diff_section(entry: &mut RawEntry, section: &crate::diff_text::ParsedFileDiff) -> Result<(), SourceError> {
+    if section.mode_changed {
+        return Err(SourceError::incomplete(format!(
+            "file mode changed without complete mode evidence for {}",
+            entry.file.filename
+        )));
+    }
+    if section.is_binary {
+        entry.binary = Some(BinaryChange {
+            size_bytes: entry.size_bytes,
+        });
+        return Ok(());
+    }
+    if let Some(patch) = &section.patch {
+        entry.file.patch = Some(patch.clone());
+        entry.blob_sha = None;
+    } else if is_pure_rename_or_copy(&entry.file) {
+        if section.similarity == Some(100) {
+            entry.pure_rename_verified = true;
+        } else {
             return Err(SourceError::incomplete(format!(
-                "file mode changed without complete mode evidence for {}",
+                "could not compare renamed file {}: unified diff did not confirm a 100% pure rename",
                 entry.file.filename
             )));
-        }
-        if section.is_binary {
-            entry.binary = Some(BinaryChange {
-                size_bytes: entry.size_bytes,
-            });
-            continue;
-        }
-        if let Some(patch) = &section.patch {
-            entry.file.patch = Some(patch.clone());
-            entry.blob_sha = None;
-        } else if is_pure_rename_or_copy(&entry.file) {
-            if section.similarity == Some(100) {
-                entry.pure_rename_verified = true;
-            } else {
-                return Err(SourceError::incomplete(format!(
-                    "could not compare renamed file {}: unified diff did not confirm a 100% pure rename",
-                    entry.file.filename
-                )));
-            }
         }
     }
     Ok(())

@@ -368,17 +368,35 @@ fn parse_findings_from_description(description: &str) -> (Vec<String>, Vec<Strin
 impl WorkDb {
     /// Claim one assessment per head and backoff window, including across restarts.
     pub fn claim_merge_repair_review(&self, intent_id: &str, head: &str) -> Result<Option<i64>> {
+        Ok(self
+            .claim_merge_repair_review_with_snapshot_recovery(intent_id, head, false)?
+            .map(|(attempt, _)| attempt))
+    }
+
+    /// Missing main evidence is infrastructure work, never a review verdict.
+    /// Keep its retry state durable with a backoff capped at fifteen minutes.
+    /// The bool result identifies a snapshot retry, which must not consume the
+    /// semantic review's three-attempt allowance.
+    pub fn claim_merge_repair_review_with_snapshot_recovery(
+        &self,
+        intent_id: &str,
+        head: &str,
+        recover: bool,
+    ) -> Result<Option<(i64, bool)>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count = tx
             .query_row(
                 "INSERT INTO merge_intent_review_attempts(intent_id, head_sha, attempts, last_attempt)
              VALUES (?1, ?2, 1, unixepoch())
-             ON CONFLICT(intent_id, head_sha) DO UPDATE SET attempts = attempts + 1, last_attempt = unixepoch()
-             WHERE attempts < 4 AND last_attempt <= unixepoch() - 60 * attempts
-             RETURNING attempts",
-                params![intent_id, head],
-                |row| row.get(0),
+             ON CONFLICT(intent_id, head_sha) DO UPDATE SET
+               attempts = CASE WHEN error_class = 'main_snapshot' AND NOT ?3 THEN 1 ELSE attempts + 1 END,
+               last_attempt = unixepoch()
+             WHERE (attempts < 4 OR error_class = 'main_snapshot')
+               AND last_attempt <= unixepoch() - 60 * min(attempts, 15)
+             RETURNING attempts, coalesce(error_class = 'main_snapshot' AND ?3, 0)",
+                params![intent_id, head, recover],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
         tx.commit()?;
@@ -394,16 +412,32 @@ impl WorkDb {
     ) -> Result<()> {
         let conn = self.connect()?;
         conn.execute(
-            "UPDATE merge_intent_review_attempts SET error_class = ?4, detail = ?3
+            "UPDATE merge_intent_review_attempts SET error_class = ?4, detail = ?3,
+                 attempts = CASE WHEN error_class = 'main_snapshot' AND ?4 != 'main_snapshot' THEN 1 ELSE attempts END
                       WHERE intent_id = ?1 AND head_sha = ?2",
             params![intent_id, head, detail, class],
         )?;
+        // Some main-check failures never clear by themselves, so do not tell
+        // the owner they are temporary.
+        let shown = if class == "main_snapshot" {
+            format!("Merge requested: Boss cannot yet check the rebase against main; retrying ({detail})")
+        } else {
+            format!("Merge requested: repair review temporarily unavailable; retrying ({detail})")
+        };
         conn.execute(
             "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND status = 'active'",
-            params![
-                intent_id,
-                format!("Merge requested: repair review temporarily unavailable; retrying ({detail})")
-            ],
+            params![intent_id, shown],
+        )?;
+        Ok(())
+    }
+
+    /// The main evidence was obtained and checked, so later failures are
+    /// ordinary review failures with a fresh three-attempt allowance.
+    pub fn clear_main_snapshot_requirement(&self, intent_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE merge_intent_review_attempts SET error_class = NULL, detail = NULL, attempts = 1
+              WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'main_snapshot'",
+            params![intent_id, head],
         )?;
         Ok(())
     }

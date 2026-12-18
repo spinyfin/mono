@@ -1,5 +1,7 @@
 use super::*;
-use boss_engine_merge_intent_review::{Decision, RepairReview, RepairReviewContext, ReviewFixContext};
+use boss_engine_merge_intent_review::{
+    Decision, RepairReview, RepairReviewContext, ReviewFixContext, TransientFailure,
+};
 use boss_protocol::{
     MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW, MERGE_INTENT_REASON_AWAITING_OWNER_DECISION,
     MERGE_INTENT_REASON_NO_DECISION,
@@ -153,10 +155,15 @@ async fn assess_comparison(
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
         return Ok(Assessment::Unchanged);
     }
-    let Some(attempt) = db.claim_merge_repair_review(&intent.id, head)? else {
+    let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
+        &intent.id,
+        head,
+        kind == ReviewKind::Repair && review.main_snapshot_recovery_enabled(),
+    )?
+    else {
         return Ok(Assessment::Unchanged);
     };
-    if attempt > 3 {
+    if attempt > 3 && !snapshot_retry {
         return stop_without_decision(
             db,
             intent,
@@ -199,7 +206,31 @@ async fn assess_comparison(
             (result, Some(revision_count))
         }
     };
+    let result = match result {
+        Ok(Decision::ComparisonUnavailable { detail, .. }) if snapshot_retry => {
+            Ok(Decision::AwaitingMainSnapshot(detail))
+        }
+        Ok(Decision::ComparisonUnavailable {
+            detail,
+            retryable: true,
+        }) => Err(TransientFailure(detail)),
+        Ok(Decision::ComparisonUnavailable { detail, .. }) => Ok(Decision::NeedsReview(detail)),
+        other => other,
+    };
+    // The main check stays outstanding, across any number of failed retries,
+    // until main has been examined. A later failure, such as the model not
+    // answering, is an ordinary one with its own three attempts.
+    if snapshot_retry && !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_))) {
+        db.clear_main_snapshot_requirement(&intent.id, head)?;
+        attempt = 1;
+    }
     match result {
+        Ok(Decision::AwaitingMainSnapshot(detail)) => {
+            db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", &detail)?;
+            tracing::warn!(intent_id = %intent.id, head_sha = %head, attempt, %detail,
+                "merge intent: main snapshot unavailable; keeping request for retry");
+            Ok(Assessment::Progress)
+        }
         Ok(Decision::Equivalent(summary)) => {
             let recorded = match revision_count {
                 Some(generation) => {
@@ -264,7 +295,7 @@ async fn assess_comparison(
             }
             Ok(Assessment::Progress)
         }
-        Ok(Decision::NeedsReview(detail)) => {
+        Ok(Decision::NeedsReview(detail) | Decision::ComparisonUnavailable { detail, .. }) => {
             match kind {
                 ReviewKind::Repair => {
                     if let Some(dispatcher) = delta_review {

@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Explanation shown when a rebased PR could not be checked against main.
+pub const MISSING_MAIN_SNAPSHOT_DETAIL: &str = "The PR was rebased, but main's comparison snapshot was unavailable. Review the changed PR contributions before requesting the merge again.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeRequestEndReason {
@@ -46,9 +49,7 @@ impl MergeRequestEnded {
             MergeRequestEndReason::ReversedOwnerDecision => {
                 "an automatic fix appears to reverse your recorded decision".to_owned()
             }
-            MergeRequestEndReason::MissingMainSnapshot => {
-                "the rebased automatic fix could not be checked against main".to_owned()
-            }
+            MergeRequestEndReason::MissingMainSnapshot => "the rebased PR could not be checked against main".to_owned(),
         };
         format!("Merge request ended: {cause} — review and merge again")
     }

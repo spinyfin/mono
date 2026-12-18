@@ -11,7 +11,7 @@ Return needs_review if behavior is added, removed or changed beyond the approved
 feature, tests are weakened, or equivalence cannot be established from the evidence. \
 ";
 
-const MAIN_POLICY: &str = "The current_main patch shows main's changes from the approved merge base to its pinned current tip. \
+const MAIN_POLICY: &str = "The current_main patch shows main's changes from the approved merge base to a pinned main commit (current_main.head). \
 Its removed lines and context describe the code the approved PR originally edited. \
 Compare all three patches. An approved hunk omitted by the fix is equivalent when main already contains \
 its effect, or main deleted or replaced the code it edited. Do not demand resurrection of code or tests \

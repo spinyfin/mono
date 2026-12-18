@@ -306,6 +306,7 @@ pub fn legacy_explanation(approved: &str, repaired: &str, detail: &str) -> Merge
         files.extend(review.items.into_iter().map(|item| item.file));
     }
     let files = files.into_iter().collect();
+    let missing_main = reason == MergeRequestEndReason::MissingMainSnapshot;
     let cause = detail
         .lines()
         .find_map(|line| {
@@ -313,8 +314,23 @@ pub fn legacy_explanation(approved: &str, repaired: &str, detail: &str) -> Merge
                 .filter(|line| !line.is_empty())
         })
         .unwrap_or("An automatic fix needs review before merging.");
-    MergeRequestEnded::builder().reason(reason).files(files).approved_head(approved).repaired_head(repaired)
-        .detail(format!("{cause}\n\nThe original merge request has ended. Review the automatic fix before requesting the merge again."))
+    // Old missing-snapshot prose blamed an automatic fix, so replace it whole.
+    let detail = if missing_main {
+        format!(
+            "{}\n\nThe original merge request has ended.",
+            boss_protocol::MISSING_MAIN_SNAPSHOT_DETAIL
+        )
+    } else {
+        format!(
+            "{cause}\n\nThe original merge request has ended. Review the automatic fix before requesting the merge again."
+        )
+    };
+    MergeRequestEnded::builder()
+        .reason(reason)
+        .files(files)
+        .approved_head(approved)
+        .repaired_head(repaired)
+        .detail(detail)
         .build()
 }
 

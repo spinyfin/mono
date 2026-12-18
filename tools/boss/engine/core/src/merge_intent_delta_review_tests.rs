@@ -274,6 +274,20 @@ fn repair_return_to_ready_legacy_reason_uses_the_explanation_not_path_fragments(
         legacy("The rebased repair has no main snapshot available.").reason,
         MissingMainSnapshot
     );
+    for old in [
+        "Review before merging: The automatic fix was rebased, but main's comparison snapshot was unavailable",
+        "Review before merging: An automatic fix has no main snapshot available.",
+    ] {
+        let note = legacy(old);
+        assert_eq!(note.reason, MissingMainSnapshot);
+        assert_eq!(
+            note.detail,
+            format!(
+                "{}\n\nThe original merge request has ended.",
+                boss_protocol::MISSING_MAIN_SNAPSHOT_DETAIL
+            )
+        );
+    }
 }
 
 #[test]
@@ -416,6 +430,27 @@ fn repair_return_to_ready_live_switch_stops_legacy_question_migration() {
 
 struct FailingMainFetcher {
     repaired_head: String,
+    recovered: std::sync::atomic::AtomicBool,
+    calls: AtomicUsize,
+    prerequisite_failure: std::sync::Mutex<Option<(Prerequisite, boss_engine_merge_intent_review::SourceError)>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Prerequisite {
+    Metadata,
+    Before,
+    After,
+}
+
+impl FailingMainFetcher {
+    fn fail_prerequisite(&self, which: Prerequisite) -> Result<(), boss_engine_merge_intent_review::SourceError> {
+        if let Some((failing, error)) = self.prerequisite_failure.lock().unwrap().as_ref()
+            && *failing == which
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -424,6 +459,7 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
         &self,
         _pr_url: &str,
     ) -> Result<boss_github::pr_files::PrComparisonMetadata, boss_engine_merge_intent_review::SourceError> {
+        self.fail_prerequisite(Prerequisite::Metadata)?;
         Ok(boss_github::pr_files::PrComparisonMetadata::builder()
             .number(4652)
             .title("Ship PR")
@@ -443,6 +479,7 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
         head: &str,
     ) -> Result<serde_json::Value, boss_engine_merge_intent_review::SourceError> {
         if head == self.repaired_head {
+            self.fail_prerequisite(Prerequisite::After)?;
             Ok(serde_json::json!({
                 "merge_base_commit": { "sha": "base-new" },
                 "files": [{
@@ -451,26 +488,55 @@ impl boss_engine_merge_intent_review::SourceFetcher for FailingMainFetcher {
                     "additions": 1,
                     "deletions": 1,
                     "changes": 2,
-                    "patch": "@@ -1 +1 @@\n-a\n+c"
+                    "patch": "@@ -30 +30 @@\n-old feature\n+new feature"
                 }]
             }))
         } else if base == "base-new" {
+            self.fail_prerequisite(Prerequisite::Before)?;
             Ok(serde_json::json!({
                 "merge_base_commit": { "sha": "base-old" },
                 "files": [{
                     "filename": "src/feature.rs",
                     "status": "modified",
-                    "additions": 1,
-                    "deletions": 1,
-                    "changes": 2,
-                    "patch": "@@ -1 +1 @@\n-a\n+b"
+                    "additions": 2,
+                    "deletions": 2,
+                    "changes": 4,
+                    "patch": "@@ -1 +1 @@\n-a\n+b\n@@ -30 +30 @@\n-old feature\n+new feature"
                 }]
             }))
         } else {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.recovered.load(Ordering::SeqCst) {
+                return Ok(serde_json::json!({
+                    "merge_base_commit": {"sha": "base-old"},
+                    "files": (0..300).map(|index| serde_json::json!({"filename": format!("unrelated/{index}.txt")})).collect::<Vec<_>>()
+                }));
+            }
             Err(boss_engine_merge_intent_review::SourceError::Fetch(
                 "503 Service Unavailable".into(),
             ))
         }
+    }
+
+    async fn compare_diff(
+        &self,
+        _: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<String, boss_engine_merge_intent_review::SourceError> {
+        assert_eq!((base, head), ("base-old", "base-new"));
+        let mut diff = String::new();
+        for index in 0..431 {
+            let path = if index == 430 {
+                "src/feature.rs".into()
+            } else {
+                format!("unrelated/{index}.txt")
+            };
+            diff.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+            ));
+        }
+        Ok(diff)
     }
 }
 
@@ -481,6 +547,9 @@ struct FetcherBackedRepairReview {
 
 #[async_trait::async_trait]
 impl RepairReview for FetcherBackedRepairReview {
+    fn main_snapshot_recovery_enabled(&self) -> bool {
+        self.inner.main_snapshot_recovery_enabled()
+    }
     async fn assess_for_ready(
         &self,
         pr_url: &str,
@@ -522,9 +591,13 @@ async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
         let review = FetcherBackedRepairReview {
             inner: boss_engine_merge_intent_review::LiveRepairReview::new()
+                .with_main_snapshot_recovery_enabled(|| false)
                 .with_lockfile_verification_enabled(|| false),
             fetcher: FailingMainFetcher {
                 repaired_head: FIXED.into(),
+                recovered: std::sync::atomic::AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+                prerequisite_failure: Default::default(),
             },
         };
         settle_with_delta_options(
@@ -2012,3 +2085,6 @@ async fn background_delta_admission_defers_for_capacity_and_live_work() {
             .is_none()
     );
 }
+
+#[path = "merge_intent_snapshot_tests.rs"]
+mod snapshot_tests;
