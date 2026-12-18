@@ -427,6 +427,7 @@ async fn the_request_resolution_limit_is_not_reported_as_an_hourly_one() {
     )
     .unwrap()
     .expect("no prior intent");
+    db.record_merge_intent(&chore, pr, Some("head-0")).unwrap();
     // Ten resolutions that each moved the head, all for this request.
     for round in 0..10 {
         let attempt = db

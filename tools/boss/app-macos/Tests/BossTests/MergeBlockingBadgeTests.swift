@@ -241,6 +241,6 @@ final class MergeBlockingBadgeTests: XCTestCase {
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
         XCTAssertEqual(merge.summary, "Merge: repairing checks")
         XCTAssertEqual(merge.tone, .pending)
-        XCTAssertFalse((merge.detail ?? "").lowercased().contains("queue"))
+        XCTAssertFalse(merge.detail.lowercased().contains("queue"))
     }
 }
