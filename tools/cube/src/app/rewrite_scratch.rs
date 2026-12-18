@@ -54,6 +54,8 @@ pub(super) fn remove_abandoned(repo: &str, source: &Path, database_path: Option<
                     path = path.display().to_string()
                 );
             }
+            // Another pass removed it between the scan and the lock.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => eprintln!("cube: auto gc: cannot remove {}: {error}", path.display()),
         }
     }

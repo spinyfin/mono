@@ -429,10 +429,9 @@ pub(super) fn run_cleanup_pass(
     let mut report = CleanupReport::builder().dry_run(opts.dry_run).build();
     let _pass_lock = match acquire_pass_lock(database_path, opts) {
         Ok(Some(lock)) => lock,
-        Ok(None) => {
-            eprintln!("cube: cleanup: another cleanup pass is running; skipping this one");
-            return report;
-        }
+        // Only the periodic pass yields, and its output is a log: a skipped
+        // pass changed nothing, so it says nothing.
+        Ok(None) => return report,
         Err(e) => {
             eprintln!("cube: cleanup: cannot take the cleanup lock: {e}");
             return report;
@@ -503,14 +502,18 @@ pub(super) fn run_cleanup_pass(
             }
         } else if space.is_below(low) {
             relieving.insert(volume);
-            eprintln!(
-                "cube: cleanup: {} free on the volume holding {} (low-water {}, high-water {}); cleaning \
-                 least recently used workspaces",
-                human_bytes(space.available_bytes),
-                path.display(),
-                human_bytes(low),
-                human_bytes(high),
-            );
+            // The periodic pass cannot yet know it will change anything; its
+            // summary line reports the pressure if it does.
+            if opts.trigger == CleanupTrigger::Manual {
+                eprintln!(
+                    "cube: cleanup: {} free on the volume holding {} (low-water {}, high-water {}); cleaning \
+                     least recently used workspaces",
+                    human_bytes(space.available_bytes),
+                    path.display(),
+                    human_bytes(low),
+                    human_bytes(high),
+                );
+            }
         } else {
             continue;
         }
@@ -655,15 +658,19 @@ fn execute(
             ..
         }) if candidate.reason == CleanupReason::LowDisk => {
             finish(store, record, CleanupResult::Skipped, now, finished_at);
-            eprintln!(
-                "cube: cleanup: {} is busy, leaving it alone{}",
-                record.workspace_id,
-                if stderr.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {stderr}")
-                },
-            );
+            // Nothing changed, so the periodic log stays quiet; the audit
+            // record below keeps the outcome and the command's stderr.
+            if opts.trigger == CleanupTrigger::Manual {
+                eprintln!(
+                    "cube: cleanup: {} is busy, leaving it alone{}",
+                    record.workspace_id,
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    },
+                );
+            }
             audit_outcome(database_path, candidate, opts, "busy", 0, duration_ms, &stderr);
             report.busy.push(record.workspace_id.clone());
         }

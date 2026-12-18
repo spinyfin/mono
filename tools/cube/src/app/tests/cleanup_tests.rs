@@ -678,6 +678,46 @@ fn slow_periodic_cleanup_does_not_delay_a_lease_claim() {
     );
 }
 
+/// The periodic pass's output is a log file, so a pass that removed and failed
+/// nothing writes nothing to it, whether every workspace was busy or another
+/// pass held the lock.
+#[test]
+fn a_periodic_pass_that_changes_nothing_writes_no_log_output() {
+    use crate::lock::RepoLock;
+
+    let _env = super::support::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = Pool::seed(2);
+    for workspace in &pool.workspaces {
+        write_setup_yaml(
+            workspace,
+            "version: 1\ncleanup:\n  command: 'echo in use >&2; exit 75'\n",
+        );
+    }
+    let log = pool.tempdir.path().join("periodic-cleanup.log");
+    let run_periodic = || {
+        let mut command = std::process::Command::new(std::env::var_os("CUBE_TEST_BIN").unwrap());
+        command
+            .arg("periodic-cleanup")
+            .arg("--database")
+            .arg(&pool.database_path)
+            .env("CUBE_CONFIG_DIR", pool.tempdir.path())
+            .env("CUBE_POOL_MIN_FREE_BYTES", u64::MAX.to_string());
+        let mut child = crate::app::periodic_cleanup::spawn_command(&mut command, &log).unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::read_to_string(&log).unwrap()
+    };
+
+    assert_eq!(run_periodic(), "", "every workspace busy");
+    let busy = audit_events(&pool.tempdir)
+        .into_iter()
+        .filter(|e| e["event"] == "workspace.cleanup" && e["outcome"] == "busy")
+        .count();
+    assert_eq!(busy, pool.workspaces.len(), "the pass did try each workspace");
+
+    let _held = RepoLock::acquire(&pool.tempdir.path().join("locks").join("workspace-cleanup.lock")).unwrap();
+    assert_eq!(run_periodic(), "", "another pass running");
+}
+
 #[test]
 fn gc_clear_failed_cleanup_under_pressure_does_not_run_cleanup_again() {
     let pool = Pool::seed(1);
