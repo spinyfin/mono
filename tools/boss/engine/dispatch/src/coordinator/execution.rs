@@ -2052,7 +2052,10 @@ impl ExecutionCoordinator {
                         execution,
                         worker_id,
                         Some(repo.repo_id.as_str()),
-                        ("review_head_check_failed", "Review PR head check failed"),
+                        (
+                            boss_engine_storage_values::attention_kinds::REVIEW_HEAD_CHECK_FAILED_ATTENTION_KIND,
+                            "Review PR head check failed",
+                        ),
                         &err,
                     )
                     .await?;
