@@ -33,6 +33,8 @@ pub(crate) struct JournalRecord {
     #[serde(default)]
     pub seq: Option<u64>,
     #[serde(default)]
+    pub app_session: Option<String>,
+    #[serde(default)]
     pub work_item_id: Option<String>,
     #[serde(default)]
     pub pr_url: Option<String>,
@@ -86,7 +88,7 @@ pub(crate) fn load(
             return Vec::new();
         }
     };
-    let Some((_, first_path)) = files.first() else {
+    if files.is_empty() {
         coverage.gaps.push(
             MergeClickCoverageGap::builder()
                 .kind("journal_empty")
@@ -96,9 +98,7 @@ pub(crate) fn load(
                 ))
                 .build(),
         );
-        return Vec::new();
-    };
-    coverage.journal_starts_at_epoch_ms = first_record_ts(first_path);
+    }
 
     // Filter by press time after joining: replies and flag transitions can
     // fall on a different day from the press or requested window.
@@ -108,9 +108,55 @@ pub(crate) fn load(
         read_records(path, &mut records, coverage);
     }
 
+    let failures = dir.with_file_name(format!(
+        "{}.merge-click-failures",
+        dir.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if failures.exists() {
+        match day_files(&failures, "merge-click-failure-") {
+            Ok(files) => {
+                for (_, path) in files {
+                    read_records(&path, &mut records, coverage);
+                }
+            }
+            Err(error) => coverage.gaps.push(
+                MergeClickCoverageGap::builder()
+                    .kind("failure_evidence_unavailable")
+                    .detail(format!(
+                        "Could not read independent recording failure evidence: {error}"
+                    ))
+                    .build(),
+            ),
+        }
+    }
     let mut seen = HashSet::new();
     records.retain(|record| record.event_id.as_ref().is_none_or(|id| seen.insert(id.clone())));
     records.sort_by_key(|record| (record.ts_epoch_ms, record.seq.unwrap_or(0)));
+
+    coverage.journal_starts_at_epoch_ms = records.iter().map(|record| record.ts_epoch_ms).min();
+    // A successfully written checkpoint cannot attest to later unwritten
+    // presses. Keep each session tail uncertain through the next session,
+    // even if the old process died while its destination was unavailable.
+    let mut sessions: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for record in &records {
+        if let Some(session) = &record.app_session {
+            let range = sessions
+                .entry(session.clone())
+                .or_insert((record.ts_epoch_ms, record.ts_epoch_ms));
+            range.0 = range.0.min(record.ts_epoch_ms);
+            range.1 = range.1.max(record.ts_epoch_ms);
+        }
+    }
+    let mut sessions: Vec<_> = sessions.into_values().collect();
+    sessions.sort();
+    for (index, &(_, last)) in sessions.iter().enumerate() {
+        push_gap_if_overlapping(coverage, window, MergeClickCoverageGap::builder()
+            .kind("unverified_session_tail")
+            .from_epoch_ms(last)
+            .maybe_until_epoch_ms(sessions.get(index + 1).map(|range| range.0.max(last)))
+            .detail("Recording after this session's last durable checkpoint cannot be verified; unwritten presses may have been lost on restart.")
+            .build());
+    }
 
     let mut by_click: BTreeMap<String, Vec<JournalRecord>> = BTreeMap::new();
     let mut disabled_since: Option<i64> = None;
@@ -141,15 +187,6 @@ pub(crate) fn load(
                 && scope.matches(click.work_item_id.as_deref(), click.pr_url.as_deref())
         })
         .collect()
-}
-
-fn first_record_ts(path: &Path) -> Option<i64> {
-    let file = std::fs::File::open(path).ok()?;
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| serde_json::from_str::<JournalRecord>(&line).ok())
-        .map(|record| record.ts_epoch_ms)
 }
 
 fn read_records(path: &Path, records: &mut Vec<JournalRecord>, coverage: &mut MergeClickCoverage) {
@@ -193,7 +230,7 @@ fn session_record(
             MergeClickCoverageGap::builder()
                 .kind("recording_failed")
                 .maybe_from_epoch_ms(record.gap_started_epoch_ms)
-                .until_epoch_ms(record.ts_epoch_ms)
+                .maybe_until_epoch_ms((record.seq == Some(0)).then_some(record.ts_epoch_ms))
                 .detail(
                     record
                         .detail

@@ -365,7 +365,7 @@ fn legacy_merge_diagnostics_fill_in_before_the_journal_and_skip_other_ipc() {
                 "",
                 json!({"work_item_id": "task_a", "reason": "request_in_flight"}),
             ),
-            // At or after the journal's first record: the journal owns it.
+            // An unmatched IPC-only press remains evidence after the journal starts.
             legacy(T0 + 5, "merge_button_clicked", "", json!({"work_item_id": "task_a"})),
         ],
     );
@@ -376,7 +376,7 @@ fn legacy_merge_diagnostics_fill_in_before_the_journal_and_skip_other_ipc() {
         &[receipt(earlier / 1000, "r0")],
     );
     assert_eq!(report.totals.clicks, 1);
-    assert_eq!(report.totals.legacy_clicks, 2);
+    assert_eq!(report.totals.legacy_clicks, 3);
     assert_eq!(report.coverage.unparseable_lines, 0);
     let legacy_clicks: Vec<_> = report
         .clicks
@@ -582,4 +582,86 @@ fn a_new_app_session_closes_an_old_disabled_interval() {
         .unwrap();
     assert_eq!(gap.until_epoch_ms, Some(T0 + 100));
     assert_eq!(result.totals.clicks, 1);
+}
+
+#[test]
+fn recovery_append_order_does_not_duplicate_ipc_presses_or_hide_later_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    journal(
+        dir.path(),
+        &[
+            record(T0 + 100, "", "recording_gap", json!({"gap_started_epoch_ms": T0})),
+            record(T0, "buffered", "press", json!({})),
+            record(T0 + 1, "buffered", "sent", json!({"request_id": "shared"})),
+            record(T0 + 200, "cancelled", "press", json!({})),
+            record(T0 + 201, "cancelled", "confirmation_cancelled", json!({})),
+        ],
+    );
+    write_lines(
+        &dir.path().join("ipc"),
+        "ipc-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_request_sent", "request_id": "shared", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 200, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "cancelled"}}),
+            json!({"ts_epoch_ms": T0 + 300, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "ipc-only"}}),
+        ],
+    );
+    let result = report(dir.path(), MergeClickHistoryFilter::default(), &[]);
+    assert_eq!(result.coverage.journal_starts_at_epoch_ms, Some(T0));
+    assert_eq!(result.totals.clicks, 2);
+    assert_eq!(result.totals.legacy_clicks, 1);
+    assert_eq!(result.totals.requests_sent, 1);
+    assert_eq!(result.clicks.len(), 3);
+    let later = report(
+        dir.path(),
+        MergeClickHistoryFilter::builder().since_epoch_ms(T0 + 250).build(),
+        &[],
+    );
+    assert_eq!(later.totals.legacy_clicks, 1);
+    assert!(later.coverage.gaps.iter().any(|gap| gap.kind == "legacy_inferred"));
+}
+
+#[test]
+fn failed_session_tail_remains_uncertain_after_restart_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = dir.path().join("diagnostics");
+    journal(
+        &journal_dir,
+        &[
+            record(T0, "", "session_started", json!({"app_session": "old"})),
+            record(T0 + 1, "", "session_checkpoint", json!({"app_session": "old"})),
+            // No record for the failed disabled press survives in the journal.
+            record(T0 + 100, "", "session_started", json!({"app_session": "new"})),
+            record(T0 + 101, "blocked", "blocked_press", json!({"app_session": "new"})),
+        ],
+    );
+    write_lines(
+        &dir.path().join("diagnostics.merge-click-failures"),
+        "merge-click-failure-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0 + 10, "click_id": "", "event": "recording_gap", "app_session": "old", "seq": 4,
+            "gap_started_epoch_ms": T0 + 10, "detail": "Journal write failed before restart"}),
+        ],
+    );
+    let filter = MergeClickHistoryFilter::builder()
+        .since_epoch_ms(T0 + 5)
+        .until_epoch_ms(T0 + 50)
+        .build();
+    let result = report(&journal_dir, filter.clone(), &[]);
+    assert_eq!(result.totals.clicks, 0);
+    assert_eq!(result.totals.requests_sent, 0);
+    assert!(result.coverage.gaps.iter().any(|gap| gap.kind == "recording_failed"));
+    // Even if the independent destination failed too, the last durable
+    // session checkpoint does not certify an unwritten tail.
+    std::fs::remove_dir_all(dir.path().join("diagnostics.merge-click-failures")).unwrap();
+    let result = report(&journal_dir, filter, &[]);
+    assert!(
+        result
+            .coverage
+            .gaps
+            .iter()
+            .any(|gap| gap.kind == "unverified_session_tail")
+    );
+    assert!(result.engine_requests.is_empty());
 }

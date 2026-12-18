@@ -6,6 +6,7 @@ private let mergeRequestLog = Logger(subsystem: "dev.spinyfin.bossmacapp", categ
 struct MergeRequestBaseline {
     let prURL: String?
     let intentID: String?
+    var requestID: String? = nil
     var startedAt: ContinuousClock.Instant = .now
 }
 
@@ -116,7 +117,7 @@ extension ChatViewModel {
         let freshIntent = intentID.map { !$0.isEmpty && $0 != baseline.intentID } ?? false
         // Merged cards may no longer carry a standing intent at all.
         guard freshIntent || task.status == "done" else { return }
-        MergeRequestDiagnostics.record("settled_from_intent", requestID: mergeRequestIDsByTaskID[task.id] ?? "",
+        MergeRequestDiagnostics.record("settled_from_intent", requestID: baseline.requestID ?? "",
                                        body: ["work_item_id": task.id, "intent_id": intentID ?? "merged"])
         let originatedInViewerWindow = mergeViewerPresentationIDsByTaskID[task.id] == reviewGuideViewerPresentationID
         recordMergeAcknowledgement(for: task.id)
