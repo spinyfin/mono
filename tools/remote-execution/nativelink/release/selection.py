@@ -8,7 +8,7 @@ PREFIX = "tools/remote-execution/nativelink/"
 INVENTORY = PREFIX + "release/hosts.json"
 CONFIG_INPUTS = {
     PREFIX + name for name in (
-        "release/hosts.json", "release/config.py", "release/managed_files.py", "release/log_service.py",
+        "release/hosts.json", "release/managed_files.py", "release/log_service.py",
         "release/log_writer.py", "com.brianduff.nativelink.plist",
         "worker-macos.json5", "headcrash-worker/worker.json5", "action-env.sh",
     )
@@ -23,6 +23,12 @@ RELEASE_INPUTS = {
 }
 
 
+def never_ships(path):
+    """Tests and NativeLink docs are not part of any release payload."""
+    return path.startswith("tools/remote-execution/tests/") or (
+        path.startswith(PREFIX) and path.endswith(".md"))
+
+
 def hub_inventory(text):
     """The part of hosts.json that is rendered into the hub's hub.env."""
     value = json.loads(text)
@@ -34,7 +40,9 @@ def select(paths, inventories=None):
                 or p in RELEASE_INPUTS}
     if not relevant:
         return "none"
-    if not relevant <= CONFIG_INPUTS:
+    # Non-shipping files may accompany config inputs; alone they stay binary.
+    shipped = {p for p in relevant if not never_ships(p)}
+    if not shipped or not shipped <= CONFIG_INPUTS:
         return "binary"
     # Only the binary pipeline offers a hub rollout.
     if inventories and hub_inventory(inventories[0]) != hub_inventory(inventories[1]):
