@@ -23,6 +23,9 @@ mod store_gc_predecessor;
 #[path = "pr_fetch_errors_tests.rs"]
 mod pr_fetch_errors;
 
+#[path = "squash_bookmark_gc_tests.rs"]
+mod squash_bookmark_gc;
+
 /// Runs `jj` invocations with the Bazel-declared binary and a fixed identity,
 /// so the fixture needs no global jj config and cannot read the host's.
 #[derive(Clone)]

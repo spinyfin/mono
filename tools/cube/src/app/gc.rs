@@ -1,8 +1,9 @@
 //! Garbage collection: consumed bookmarks, aged
 //! unhealthy workspaces, stale logs, and the background pool GC trigger.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::command_runner::{CommandRunner, RealCommandRunner};
@@ -25,6 +26,7 @@ use crate::app::salvage::{
     ProbeSalvageError, ProbedAndSalvaged, attributed_holder, attributed_task, discard_salvage_record,
     gc_aged_salvage_records, probe_and_salvage,
 };
+use crate::app::squash_bookmark_gc;
 use crate::app::store_gc::{spawn_detached_store_gc, store_gc_due};
 use crate::app::util::current_epoch_s;
 use workspace_procs::WorkspaceProcessTable;
@@ -93,7 +95,9 @@ pub(super) const POOL_GC_CLEANUP_PROGRESS_KEY: &str = "last_pool_gc_cleanup_made
 /// List and optionally forget consumed `boss/exec_*` bookmarks.
 ///
 /// A `boss/exec_*` bookmark is "consumed" when its tip is reachable from `main`
-/// (`bookmarks(glob:"boss/exec_*") & ::main`). A bookmark that is *conflicted*
+/// (`bookmarks(glob:"boss/exec_*") & ::main`), or, for squash-merge repos, when
+/// GitHub reports its PR merged or closed (see [`squash_bookmark_gc`]). A
+/// bookmark in use by a working copy is kept. A bookmark that is *conflicted*
 /// has one tip per side, and `jj bookmark forget` drops every side at once, so
 /// a name is forgotten only when no side holds unpublished non-empty work: a
 /// side that is merged, published to a remote, or an empty commit over such
@@ -117,6 +121,18 @@ pub(super) fn gc_workspace_bookmarks(
     do_fetch: bool,
     dry_run: bool,
 ) -> Result<Vec<String>> {
+    sweep_bookmarks(runner, database_path, workspace_path, do_fetch, dry_run, None)
+}
+
+/// [`gc_workspace_bookmarks`] that stops making GitHub lookups at `deadline`.
+fn sweep_bookmarks(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    workspace_path: &Path,
+    do_fetch: bool,
+    dry_run: bool,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>> {
     if do_fetch {
         run_jj_network(
             runner,
@@ -134,30 +150,66 @@ pub(super) fn gc_workspace_bookmarks(
             workspace_path.display()
         ))
     })?;
-    if exec_bookmarks.is_empty() || dry_run {
-        return Ok(exec_bookmarks);
+    if !dry_run {
+        forget_bookmarks(runner, database_path, workspace_path, &exec_bookmarks)?;
+        if !exec_bookmarks.is_empty() {
+            audit!(
+                database_path,
+                "workspace.merged_bookmarks_forgotten",
+                workspace_path = workspace_path.display().to_string(),
+                bookmarks = exec_bookmarks.join(",")
+            );
+            eprintln!("cube: merged bookmarks forgotten: {}", exec_bookmarks.join(","));
+        }
     }
 
+    // After the merged set, so a GitHub failure cannot hold that back.
+    let squashed = squash_bookmark_gc::sweep(runner, database_path, workspace_path, dry_run, deadline)?;
+    let mut swept = exec_bookmarks;
+    for name in squashed {
+        if !swept.contains(&name) {
+            swept.push(name);
+        }
+    }
+    Ok(swept)
+}
+
+pub(super) fn forget_bookmarks(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    workspace_path: &Path,
+    names: &[String],
+) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
     let mut args: Vec<&str> = vec!["bookmark", "forget"];
-    args.extend(exec_bookmarks.iter().map(String::as_str));
+    args.extend(names.iter().map(String::as_str));
     run_jj(
         runner,
         database_path,
         &RealCommandRunner::invocation(workspace_path, "jj", &args),
     )?;
-
-    Ok(exec_bookmarks)
+    Ok(())
 }
 
 /// Tips of `boss/exec_*` bookmark sides that main does not contain.
 const UNMERGED_EXEC_TIPS: &str = r#"bookmarks(glob:"boss/exec_*") ~ ::main"#;
 
-/// Unmerged tips whose history holds a non-empty commit that neither main nor
-/// any remote bookmark contains: the unpublished work a forget would orphan.
+/// Exec bookmark tips a forget must not touch: those in use by a working copy,
+/// and unmerged ones whose history holds a non-empty commit that neither main,
+/// any remote bookmark, nor any of the `published` commits contains.
+pub(super) fn holding_exec_tips(published: &[String]) -> String {
+    let published: String = published.iter().map(|sha| format!(" ~ ::present({sha})")).collect();
+    let unpublished = format!(
+        "({UNMERGED_EXEC_TIPS}) & descendants((::({UNMERGED_EXEC_TIPS}) ~ ::main ~ ::remote_bookmarks(){published}) ~ empty())"
+    );
+    let in_use = r#"bookmarks(glob:"boss/exec_*") & ((::working_copies() ~ ::main) | working_copies())"#;
+    format!("({unpublished}) | ({in_use})")
+}
+
 pub(super) fn unpublished_exec_tips() -> String {
-    format!(
-        "({UNMERGED_EXEC_TIPS}) & descendants((::({UNMERGED_EXEC_TIPS}) ~ ::main ~ ::remote_bookmarks()) ~ empty())"
-    )
+    holding_exec_tips(&[])
 }
 
 fn collect_consumed_exec_bookmarks(
@@ -568,11 +620,10 @@ fn run_pool_gc_background(
         }
     }
 
-    // Sweep consumed bookmarks from every non-leased workspace. Each workspace
-    // runs jj git fetch; a broken/unreachable remote times out after
-    // network_cmd_timeout() and is skipped so one slow workspace cannot block
-    // the rest of the pass. Bounded by the same deadline as the aged-unhealthy
-    // pass above, checked before starting each workspace.
+    // Sweep consumed bookmarks once per shared store: bookmarks belong to the
+    // store, so one fetch and one sweep cover every workspace on it. A broken
+    // or unreachable remote times out after network_cmd_timeout() and is not
+    // retried from a sibling. Bounded by the same deadline as the passes above.
     let records = match store.list_workspaces_filtered(&WorkspaceListFilter::default()) {
         Ok(r) => r,
         Err(e) => {
@@ -580,6 +631,7 @@ fn run_pool_gc_background(
             return;
         }
     };
+    let mut swept_stores = HashSet::new();
     let mut budget_exhausted = false;
     for record in &records {
         if record.state == WorkspaceState::Leased {
@@ -588,24 +640,44 @@ fn run_pool_gc_background(
         if !workspace_path_exists(record) {
             continue;
         }
+        let key = store_key(&record.workspace_path);
+        if swept_stores.contains(&key) {
+            continue;
+        }
         if Instant::now() >= deadline {
             budget_exhausted = true;
             break;
         }
+        let path = sweep_path(&store, record, &key);
+        swept_stores.insert(key);
         // As on the release path, a failure here is reported as an error
         // rather than absorbed: this sweep is the only thing that prunes
         // either bookmark namespace, so a silent failure is unbounded growth
         // with no signal.
-        if let Err(e) = gc_workspace_bookmarks(runner, database_path.as_deref(), &record.workspace_path, true, false) {
-            eprintln!(
-                "cube: auto gc: error: bookmark gc for {} failed, nothing pruned: {e}",
-                record.workspace_id,
-            );
+        if let Err(e) = sweep_bookmarks(runner, database_path.as_deref(), &path, true, false, Some(deadline)) {
+            eprintln!("cube: auto gc: error: bookmark gc for {} failed: {e}", path.display());
         }
     }
     if budget_exhausted {
         eprintln!("cube: auto gc: time budget exhausted, deferred remaining bookmark gc to next pass");
     }
+}
+
+/// Identifies the jj store behind a workspace, so siblings are swept once.
+pub(super) fn store_key(workspace_path: &Path) -> PathBuf {
+    crate::lock::workspace_repo_dir(workspace_path).unwrap_or_else(|| workspace_path.to_path_buf())
+}
+
+/// Where to run a store's sweep from: the repo's source checkout when it is on
+/// the same store as `record`, else `record`'s workspace.
+pub(super) fn sweep_path(store: &Store, record: &WorkspaceRecord, key: &Path) -> PathBuf {
+    store
+        .get_repo(&record.repo)
+        .ok()
+        .flatten()
+        .and_then(|repo| repo.source)
+        .filter(|source| store_key(source) == key)
+        .unwrap_or_else(|| record.workspace_path.clone())
 }
 
 /// How many quarantined workspaces one lease call will probe before giving up

@@ -115,6 +115,17 @@ worker, then drives `heartbeat` and `release` over the lease's lifetime.
 `cube` has no internal crate dependencies and is not depended on as a
 library — it is consumed purely as a binary at the process boundary.
 
+## Consumed bookmark sweep
+
+`boss/exec_*` bookmarks are forgotten once their tip is in `main`, or, for squash merges, once no remote holds the branch and GitHub reports its PR merged or closed with every local commit in the PR head. Checked-out tips, unmerged ancestors of working copies, and bookmarks holding unpushed commits are kept. In-main ancestors of a working copy can lose their bookmark names; the commits remain in main. Each shared store is fetched and swept once per pass, with at most 30 GitHub lookups per round and at least five minutes between lookup rounds, including failed rounds and dry runs. Working-copy ancestors and branches still on a remote are filtered before GitHub lookup.
+
+To switch the GitHub-backed half off, set this in `cube.toml` (or export `CUBE_SWEEP_SQUASH_MERGED_BOOKMARKS=0`):
+
+```toml
+[bookmark-gc]
+sweep-squash-merged = false
+```
+
 ## Recovering a damaged store
 
 To recover a damaged shared jj store, run `cube repo reclone <repo>` after

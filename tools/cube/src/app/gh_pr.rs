@@ -68,11 +68,36 @@ pub(super) fn list_open_prs_for_branch(
     owner_repo: &str,
     branch: &str,
 ) -> Result<Vec<Value>> {
+    list_prs_for_branch(runner, cwd, owner_repo, branch, "open", None)
+}
+
+/// List every PR, open or not, whose head is `branch`, bounded by `timeout`.
+pub(super) fn list_all_prs_for_branch(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    owner_repo: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>> {
+    list_prs_for_branch(runner, cwd, owner_repo, branch, "all", Some(timeout))
+}
+
+fn list_prs_for_branch(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    owner_repo: &str,
+    branch: &str,
+    state: &str,
+    timeout: Option<Duration>,
+) -> Result<Vec<Value>> {
     let owner = owner_repo.split('/').next().unwrap_or(owner_repo);
-    let api_path = format!("repos/{owner_repo}/pulls?head={owner}:{branch}&state=open");
-    let json = runner
-        .run(&RealCommandRunner::invocation(cwd, "gh", &["api", &api_path]))
-        .map_err(|e| enrich_rate_limit_error(runner, cwd, e, RATE_LIMIT_HINT_TIMEOUT))?;
+    let api_path = format!("repos/{owner_repo}/pulls?head={owner}:{branch}&state={state}");
+    let invocation = RealCommandRunner::invocation(cwd, "gh", &["api", &api_path]);
+    let json = match timeout {
+        Some(timeout) => runner.run_with_timeout(&invocation, timeout),
+        None => runner.run(&invocation),
+    }
+    .map_err(|e| enrich_rate_limit_error(runner, cwd, e, RATE_LIMIT_HINT_TIMEOUT))?;
     Ok(serde_json::from_str(&json)?)
 }
 

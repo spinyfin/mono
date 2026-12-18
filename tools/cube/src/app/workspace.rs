@@ -28,6 +28,7 @@ use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::excludes::ensure_boss_infra_excluded;
 use crate::app::gc::{
     gc_aged_unhealthy_workspaces, gc_workspace_bookmarks, maybe_trigger_pool_gc, reclaim_quarantined_workspace,
+    store_key, sweep_path,
 };
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within, read_head_status};
 use crate::app::jj::{cleanup_workspace_logs, current_workspace_commit, workspace_path_exists};
@@ -2345,6 +2346,7 @@ pub(super) fn run_workspace_with_process_table(
             }
 
             let mut results: Vec<WorkspaceGcResult> = Vec::new();
+            let mut swept_stores = std::collections::HashSet::new();
             for record in &records {
                 if record.state == WorkspaceState::Leased {
                     results.push(WorkspaceGcResult {
@@ -2366,7 +2368,17 @@ pub(super) fn run_workspace_with_process_table(
                     });
                     continue;
                 }
-                match gc_workspace_bookmarks(runner, database_path, &record.workspace_path, true, dry_run) {
+                // Bookmarks belong to the shared store: fetch and sweep it
+                // once, reporting the result on the first workspace.
+                let key = store_key(&record.workspace_path);
+                let outcome = if swept_stores.contains(&key) {
+                    Ok(Vec::new())
+                } else {
+                    let path = sweep_path(&store, record, &key);
+                    swept_stores.insert(key);
+                    gc_workspace_bookmarks(runner, database_path, &path, true, dry_run)
+                };
+                match outcome {
                     Ok(bookmarks) => {
                         results.push(WorkspaceGcResult {
                             workspace_id: record.workspace_id.clone(),

@@ -35,6 +35,7 @@ mod reset;
 mod resolution_build_gate;
 mod rewrite_scratch;
 mod salvage;
+mod squash_bookmark_gc;
 mod stage;
 pub(crate) mod store_gc;
 mod store_gc_integrity;
