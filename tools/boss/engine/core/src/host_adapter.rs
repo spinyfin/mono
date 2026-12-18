@@ -1265,6 +1265,9 @@ impl HostAdapter for SshHostAdapter {
                 !self
                     .feature_flags
                     .is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG),
+                !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG),
             )
             .await?;
             let command = stage_remote_initial_input(
@@ -1942,6 +1945,7 @@ pub(crate) async fn stage_remote_agent_rules(
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
     restore_in_turn_polling: bool,
+    disable_native_command_waiting: bool,
 ) -> Result<()> {
     let path = driver.agent_rules_destination(&input.workspace_path, &input.run_id);
     let parent = path.parent().context("remote agent rules have no parent directory")?;
@@ -1951,6 +1955,7 @@ pub(crate) async fn stage_remote_agent_rules(
     let descriptor = driver.descriptor();
     let launch_options = crate::driver::LaunchOptions {
         restore_in_turn_polling,
+        disable_native_command_waiting,
         ..crate::driver::LaunchOptions::default()
     };
     let rules = crate::worker_setup::with_compact_instructions_for_driver(
@@ -1962,11 +1967,7 @@ pub(crate) async fn stage_remote_agent_rules(
         ),
         descriptor.name,
     );
-    let rules = if restore_in_turn_polling {
-        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&rules)
-    } else {
-        rules
-    };
+    let rules = boss_execution_runner::turn_end_wording::apply(&rules, &launch_options);
     ship_file(
         transport,
         &input.run_id,

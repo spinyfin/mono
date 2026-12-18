@@ -206,8 +206,8 @@ pub(crate) fn execution_kind_has_bound_pr(execution_kind: &str, existing_pr_url:
         )
 }
 
-/// How a worker runs a long command: in the background behind a declared wait,
-/// with the turn ended rather than held open to poll.
+/// Legacy long-command wording, retained for rollback. The final waiting-policy
+/// render replaces it with native runtime guidance when enabled.
 ///
 /// This is the single copy of that wording, shared by the long-running command
 /// rules and by the prompts that carry their own gate (triage excepted: a

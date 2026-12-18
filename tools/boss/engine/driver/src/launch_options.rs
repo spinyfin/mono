@@ -32,9 +32,8 @@ pub struct LaunchOptions {
     pub lean_environment: bool,
     /// Codex `background_terminal_max_timeout` in milliseconds: the longest
     /// an empty `write_stdin` poll may wait for a running command. `None`
-    /// keeps Codex's own default (300000). The same value is written into
-    /// the rules preamble as the poll yield, so the agent is asked for a
-    /// yield the setting actually allows.
+    /// keeps Codex's own default (300000). Legacy polling guidance uses the
+    /// same value; native guidance leaves the tool arguments to Codex.
     pub codex_background_terminal_timeout_ms: Option<u64>,
     /// Skip the local pre-push checkleft gate (`ci_as_checkleft` experiment):
     /// omit the PreToolUse checkleft push guard, update the generated agent
@@ -52,8 +51,12 @@ pub struct LaunchOptions {
     #[builder(default)]
     pub disable_ci_polling_guard: bool,
     /// Keep the in-turn waiting instructions when the `end_turn_while_waiting`
-    /// kill-switch feature flag is off. `false` (the default) tells workers to
-    /// declare a wait and end their turn.
+    /// kill-switch feature flag is off. Applies only when native waiting is
+    /// disabled; then false restores the declare-wait-and-end-turn policy.
     #[builder(default)]
     pub restore_in_turn_polling: bool,
+    /// Restore legacy waiting guidance when `native_command_waiting` is off.
+    /// False lets the installed runtime own command waiting and completion.
+    #[builder(default)]
+    pub disable_native_command_waiting: bool,
 }

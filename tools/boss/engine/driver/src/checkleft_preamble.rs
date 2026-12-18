@@ -41,3 +41,16 @@ pub fn checkleft_preamble_sentence_for_options(
          modifying checkleft itself or with a strong stated justification)."
     }
 }
+
+/// Render the CI instruction using the same waiting policy as the driver.
+pub(crate) fn checkleft_preamble_for_launch(checkleft_pinned: bool, options: &crate::LaunchOptions) -> String {
+    let sentence = checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate);
+    if options.disable_native_command_waiting {
+        sentence.to_owned()
+    } else {
+        sentence.replace(
+            "Check CI after pushing, behind `propose wait`,",
+            "Observe CI completion after pushing",
+        )
+    }
+}

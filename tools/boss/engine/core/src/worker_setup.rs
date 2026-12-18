@@ -1400,11 +1400,7 @@ pub fn write_workspace_files_with_options(
         ),
         descriptor.name,
     );
-    let rules = if options.restore_in_turn_polling {
-        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&rules)
-    } else {
-        rules
-    };
+    let rules = boss_execution_runner::turn_end_wording::apply(&rules, options);
     std::fs::write(&agent_rules_path, rules)?;
     driver.attest_worker_rules(&input.run_id)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;

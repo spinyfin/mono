@@ -529,40 +529,55 @@ fn a_cell_that_completes_with_an_exit_code_is_terminal_for_the_command() {
 
 #[test]
 fn multi_cell_session_is_not_flagged_after_a_later_poll_reports_its_exit_code() {
-    let mut session = cell_harness_session();
-    session
-        .normalize_progress_events(&cell_exec_call("call-start", PR_CELL_SCRIPT))
-        .unwrap();
-    session
-        .normalize_progress_events(&cell_completed_output("call-start", P6_RUNNING_CHUNK))
-        .unwrap();
-    session
-        .normalize_progress_events(&cell_session_poll_call("call-poll-1", 8467))
-        .unwrap();
-    session
-        .normalize_progress_events(&cell_completed_output("call-poll-1", P6_RUNNING_CHUNK))
-        .unwrap();
-    session
-        .normalize_progress_events(&cell_session_poll_call("call-poll-2", 8467))
-        .unwrap();
-    let completed = session
-        .normalize_progress_events(&cell_completed_output(
-            "call-poll-2",
-            r#"{"chunk_id":"d0540d","session_id":8467,"exit_code":0,"output":"done\n"}"#,
-        ))
-        .unwrap();
-    assert!(matches!(completed.as_slice(), [WorkerEvent::PostToolUse { .. }]));
+    for exit_code in [0, 7] {
+        let mut session = cell_harness_session();
+        session
+            .normalize_progress_events(&cell_exec_call("call-start", PR_CELL_SCRIPT))
+            .unwrap();
+        session
+            .normalize_progress_events(&cell_completed_output("call-start", P6_RUNNING_CHUNK))
+            .unwrap();
+        session
+            .normalize_progress_events(&cell_session_poll_call("call-poll-1", 8467))
+            .unwrap();
+        session
+            .normalize_progress_events(&cell_completed_output("call-poll-1", P6_RUNNING_CHUNK))
+            .unwrap();
+        session
+            .normalize_progress_events(&cell_session_poll_call("call-poll-2", 8467))
+            .unwrap();
+        let completed = session
+            .normalize_progress_events(&cell_completed_output(
+                "call-poll-2",
+                &json!({"session_id":8467, "exit_code":exit_code, "output":"finished\n"}).to_string(),
+            ))
+            .unwrap();
+        let Some(WorkerEvent::PostToolUse { tool_response, .. }) = completed.first() else {
+            panic!("expected observed completion, got {completed:?}");
+        };
+        let output = crate::codex::flatten_tool_output_text(tool_response);
+        assert!(output.contains(&format!("\"exit_code\":{exit_code}")), "{output}");
+        if exit_code == 0 {
+            assert!(matches!(completed.as_slice(), [WorkerEvent::PostToolUse { .. }]));
+        } else {
+            assert!(
+                matches!(completed.as_slice(), [WorkerEvent::PostToolUse { .. }, WorkerEvent::Notification { message, .. }]
+                if message.contains("non-zero exit status")),
+                "{completed:?}"
+            );
+        }
 
-    let boundary = session
-        .normalize_progress_events(&json!({
-            "type":"event_msg",
-            "payload":{"type":"task_complete","last_agent_message":"done","error":null}
-        }))
-        .unwrap();
-    assert!(
-        matches!(boundary.as_slice(), [WorkerEvent::Stop { .. }]),
-        "a session whose exit code was observed must not produce an unobserved-command notification: {boundary:?}"
-    );
+        let boundary = session
+            .normalize_progress_events(&json!({
+                "type":"event_msg",
+                "payload":{"type":"task_complete","last_agent_message":"done","error":null}
+            }))
+            .unwrap();
+        assert!(
+            matches!(boundary.as_slice(), [WorkerEvent::Stop { .. }]),
+            "a session whose exit code was observed must not produce an unobserved-command notification: {boundary:?}"
+        );
+    }
 }
 
 #[test]

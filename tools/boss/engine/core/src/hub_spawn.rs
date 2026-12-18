@@ -274,11 +274,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         ),
         driver.descriptor().name,
     );
-    let remote_rules = if launch_options.restore_in_turn_polling {
-        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&remote_rules)
-    } else {
-        remote_rules
-    };
+    let remote_rules = boss_execution_runner::turn_end_wording::apply(&remote_rules, &launch_options);
 
     let mut spawn = Spawn {
         lease_id: lease_id.to_owned(),
@@ -465,6 +461,10 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
             .feature_flags
             .as_deref()
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
+        disable_native_command_waiting: opts
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG)),
         ..crate::driver::LaunchOptions::default()
     };
     let settings_json =
