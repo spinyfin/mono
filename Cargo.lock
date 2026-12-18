@@ -2978,6 +2978,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-backoff",
+ "capture-protocol",
+ "capture-service",
+ "clap",
+ "futures",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "capture-protocol"
 version = "0.1.0"
 dependencies = [

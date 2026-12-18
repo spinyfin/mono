@@ -181,6 +181,7 @@ struct Threads(Arc<Script>);
 
 impl Executor for Threads {
     fn supervise(&self, root: &Path) -> Result<Identity> {
+        self.0.at("supervise")?;
         {
             let mut state = self.0.lock();
             assert!(!std::mem::take(&mut state.crash_publication), "simulated service crash");
@@ -224,6 +225,12 @@ impl Executor for Threads {
 pub struct Root {
     directory: tempfile::TempDir,
     pub script: Arc<Script>,
+}
+
+impl Default for Root {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Root {
