@@ -185,6 +185,7 @@ pub(super) fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant
         return None;
     }
     let args = normalize_fetch_args(&invocation.args, &config.stdout);
+    let jj_config = effective_jj_fetch_config(&config.stdout);
     let env: Vec<_> = env
         .into_iter()
         .filter(|(key, _)| {
@@ -198,7 +199,7 @@ pub(super) fn fetch_key(invocation: &CommandInvocation, deadline: Option<Instant
         "git_program": git,
         "args": args,
         "env": env,
-        "jj_config": config.stdout,
+        "jj_config": jj_config,
         "git_config": git_config.stdout,
     })
     .to_string();
@@ -245,17 +246,19 @@ fn is_key_env_var(key: &str, invocation: &CommandInvocation) -> bool {
 /// `git.fetch` remotes so bare `jj git fetch` coalesces with equivalent
 /// `jj git fetch --remote <name>` calls.
 fn normalize_fetch_args(args: &[String], jj_config_stdout: &[u8]) -> Vec<String> {
-    if args.len() == 2 && args[0] == "git" && args[1] == "fetch" {
-        if let Some(remotes) = effective_jj_fetch_remotes(jj_config_stdout) {
-            let mut normalized = Vec::with_capacity(2 + remotes.len() * 2);
-            normalized.push("git".to_owned());
-            normalized.push("fetch".to_owned());
-            for remote in remotes {
-                normalized.push("--remote".to_owned());
-                normalized.push(remote);
-            }
-            return normalized;
+    if args.len() == 2
+        && args[0] == "git"
+        && args[1] == "fetch"
+        && let Some(remotes) = effective_jj_fetch_remotes(jj_config_stdout)
+    {
+        let mut normalized = Vec::with_capacity(2 + remotes.len() * 2);
+        normalized.push("git".to_owned());
+        normalized.push("fetch".to_owned());
+        for remote in remotes {
+            normalized.push("--remote".to_owned());
+            normalized.push(remote);
         }
+        return normalized;
     }
     let mut normalized = Vec::with_capacity(args.len());
     for arg in args {
@@ -267,6 +270,22 @@ fn normalize_fetch_args(args: &[String], jj_config_stdout: &[u8]) -> Vec<String>
         }
     }
     normalized
+}
+
+fn effective_jj_fetch_config(jj_config_stdout: &[u8]) -> serde_json::Value {
+    let Some(text) = std::str::from_utf8(jj_config_stdout).ok() else {
+        return serde_json::json!(jj_config_stdout);
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return serde_json::json!(jj_config_stdout);
+    };
+    let mut relevant = toml::Table::new();
+    for section in ["git", "remotes"] {
+        if let Some(value) = table.get(section) {
+            relevant.insert(section.to_owned(), value.clone());
+        }
+    }
+    serde_json::json!(relevant)
 }
 
 fn effective_jj_fetch_remotes(jj_config_stdout: &[u8]) -> Option<Vec<String>> {
