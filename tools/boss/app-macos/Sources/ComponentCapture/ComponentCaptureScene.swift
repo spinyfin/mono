@@ -90,6 +90,7 @@ enum ComponentCaptureRegistry {
         FriendlyDatesComponentScene.scene,
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
+        DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         ExperimentReadoutComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,

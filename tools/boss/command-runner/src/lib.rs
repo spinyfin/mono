@@ -18,7 +18,8 @@ pub use process_runner::output_blocking_timeout;
 pub use process_runner::retry_on_etxtbsy;
 #[cfg(unix)]
 pub use process_runner::{
-    kill_process_group, output_blocking_timeout_in_group, output_blocking_timeout_in_group_with_lifecycle,
+    child_exited_without_reaping, kill_process_group, output_blocking_timeout_in_group,
+    output_blocking_timeout_in_group_with_lifecycle,
 };
 
 /// Process-spawning seam for components that construct commands.

@@ -156,7 +156,7 @@ impl QuotaCache {
             return false;
         };
         matches!(
-            tokio::time::timeout(self.probe_timeout, probe.probe()).await,
+            tokio::time::timeout(probe.timeout().unwrap_or(self.probe_timeout), probe.probe()).await,
             Ok(DriverQuotaOutcome::Reading(_))
         )
     }
