@@ -66,6 +66,7 @@
 //! until the volume itself approaches exhaustion, the free-space floor still
 //! fires on every lease and compacts everything free that is left.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -79,8 +80,12 @@ use crate::{audit, config};
 use crate::app::bazel_output_base::{BazelUserRootCache, CleanupOutcome, cleanup_output_base_for_workspace};
 use crate::app::disk::{DiskSpace, human_bytes};
 use crate::app::errors::Result;
+use crate::app::gc::POOL_GC_CLEANUP_PROGRESS_KEY;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, budgeted_timeout, cleanup_workspace_logs, workspace_path_exists};
+use crate::app::orphan_bazel_bases::{
+    OrphanBazelReclaimReport, OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases,
+};
 use crate::app::process_guard::{
     audit_sweep, ensure_reused_leftover_removal, ensure_staged_removal, inspect_workspace_processes,
 };
@@ -98,6 +103,19 @@ use workspace_procs::WorkspaceProcessTable;
 /// probe answers `None` — unknown, therefore untouched.
 const LOCAL_JJ_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct CompactedWorkspace {
+    pub(super) workspace_id: String,
+    pub(super) dirs: Vec<String>,
+    pub(super) available_delta_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct SkippedWorkspaceCompaction {
+    pub(super) workspace_id: String,
+    pub(super) reason: &'static str,
+}
+
 /// What one reclamation pass achieved. `available_delta_bytes` is measured as
 /// the change in the volume's available space across the pass, not by walking
 /// the trees removed: walking a 20 GiB `target/` to produce a number for an
@@ -105,16 +123,27 @@ const LOCAL_JJ_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// observation of the volume, and can be perturbed by anything else writing
 /// concurrently — accurate enough to answer "did this help, and roughly how
 /// much", which is what it is for.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct ReclaimReport {
     /// Workspaces that had at least one artifact tree removed.
+    #[builder(default)]
     pub(super) workspaces_compacted: usize,
     /// Artifact directories removed across all workspaces.
+    #[builder(default)]
     pub(super) dirs_removed: usize,
     /// Whole workspaces removed by the free-pool trim.
+    #[builder(default)]
     pub(super) workspaces_removed: usize,
     /// Change in the volume's available space across the pass.
+    #[builder(default)]
     pub(super) available_delta_bytes: u64,
+    /// Per-workspace details for workspaces compacted in this pass.
+    #[builder(default)]
+    pub(super) compacted: Vec<CompactedWorkspace>,
+    /// Per-candidate reasons for every workspace compaction declined to touch.
+    #[builder(default)]
+    pub(super) skipped_workspaces: Vec<SkippedWorkspaceCompaction>,
 }
 
 impl ReclaimReport {
@@ -122,11 +151,21 @@ impl ReclaimReport {
         self.workspaces_compacted == 0 && self.workspaces_removed == 0
     }
 
+    pub(super) fn workspace_skip_counts(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for skipped in &self.skipped_workspaces {
+            *counts.entry(skipped.reason).or_insert(0) += 1;
+        }
+        counts
+    }
+
     fn merge(&mut self, other: ReclaimReport) {
         self.workspaces_compacted += other.workspaces_compacted;
         self.dirs_removed += other.dirs_removed;
         self.workspaces_removed += other.workspaces_removed;
         self.available_delta_bytes = self.available_delta_bytes.saturating_add(other.available_delta_bytes);
+        self.compacted.extend(other.compacted);
+        self.skipped_workspaces.extend(other.skipped_workspaces);
     }
 }
 
@@ -216,14 +255,24 @@ fn compact_workspace(
     workspace_path: &Path,
     artifact_dirs: &[String],
     deadline: Option<Instant>,
-) -> Vec<String> {
+) -> (Vec<String>, &'static str) {
     let mut removed = Vec::new();
+    let mut skip_reason: Option<&'static str> = None;
+    let mut note_skip = |reason: &'static str, rank: u8, best_rank: &mut u8| {
+        if rank >= *best_rank {
+            *best_rank = rank;
+            skip_reason = Some(reason);
+        }
+    };
+    let mut best_rank = 0u8;
+
     for dir_name in artifact_dirs {
         if !is_safe_artifact_dir_name(dir_name) {
             eprintln!(
                 "cube: compaction: refusing to reclaim `{dir_name}`: only a plain child directory of \
                  the workspace root is eligible (and never .jj/.git)"
             );
+            note_skip("unsafe_artifact_dir_name", 1, &mut best_rank);
             continue;
         }
         let candidate = workspace_path.join(dir_name);
@@ -232,7 +281,11 @@ fn compact_workspace(
         let Ok(meta) = fs::symlink_metadata(&candidate) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            note_skip("symlink_artifact_dir", 2, &mut best_rank);
+            continue;
+        }
+        if !meta.is_dir() {
             continue;
         }
         match artifact_dir_is_tracked(runner, workspace_path, dir_name, deadline) {
@@ -242,19 +295,24 @@ fn compact_workspace(
                     "cube: compaction: {} holds files jj is tracking; leaving it alone",
                     candidate.display(),
                 );
+                note_skip("tracked_by_jj", 4, &mut best_rank);
                 continue;
             }
             None => {
                 // Could not ask. Skip rather than guess.
+                note_skip("tracked_probe_failed", 3, &mut best_rank);
                 continue;
             }
         }
         match fs::remove_dir_all(&candidate) {
             Ok(()) => removed.push(dir_name.clone()),
-            Err(e) => eprintln!("cube: compaction: failed to remove {}: {e}", candidate.display()),
+            Err(e) => {
+                eprintln!("cube: compaction: failed to remove {}: {e}", candidate.display());
+                note_skip("remove_failed", 5, &mut best_rank);
+            }
         }
     }
-    removed
+    (removed, skip_reason.unwrap_or("no_artifact_dirs"))
 }
 
 /// Reclaim build-artifact trees from every free workspace, optionally scoped
@@ -278,18 +336,6 @@ pub(super) fn compact_free_workspaces(
 ) -> ReclaimReport {
     let pool = config::load_config().unwrap_or_default().pool;
     let artifact_dirs = pool.build_artifact_dirs();
-    if artifact_dirs.is_empty() {
-        return ReclaimReport::default();
-    }
-    // The threshold is an upper bound on "last used at", so admitting
-    // everything means i64::MAX, not i64::MIN — a workspace qualifies when its
-    // last activity is at or before it.
-    let idle_threshold = if urgent {
-        i64::MAX
-    } else {
-        now_epoch_s.saturating_sub(pool.compact_idle_secs())
-    };
-
     let records = match store.list_workspaces_filtered(&WorkspaceListFilter {
         repo,
         ..Default::default()
@@ -300,31 +346,93 @@ pub(super) fn compact_free_workspaces(
             return ReclaimReport::default();
         }
     };
+    if artifact_dirs.is_empty() {
+        return ReclaimReport::builder()
+            .skipped_workspaces(
+                records
+                    .into_iter()
+                    .map(|r| SkippedWorkspaceCompaction {
+                        workspace_id: r.workspace_id,
+                        reason: "no_configured_artifact_dirs",
+                    })
+                    .collect(),
+            )
+            .build();
+    }
+    // The threshold is an upper bound on "last used at", so admitting
+    // everything means i64::MAX, not i64::MIN — a workspace qualifies when its
+    // last activity is at or before it.
+    let idle_threshold = if urgent {
+        i64::MAX
+    } else {
+        now_epoch_s.saturating_sub(pool.compact_idle_secs())
+    };
 
     let mut report = ReclaimReport::default();
+    let mut logged_deadline = false;
     for record in &records {
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            eprintln!("cube: compaction: time budget exhausted, deferring the rest to the next pass");
-            break;
+            if !logged_deadline {
+                eprintln!("cube: compaction: time budget exhausted, deferring the rest to the next pass");
+                logged_deadline = true;
+            }
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "budget_exhausted",
+            });
+            continue;
         }
         // Leased is a hard stop, not a heuristic: a live worker's build tree
         // is in use, and cube does not get to decide otherwise.
-        if record.state != WorkspaceState::Free || !workspace_path_exists(record) {
+        if record.state != WorkspaceState::Free {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "leased",
+            });
+            continue;
+        }
+        if !workspace_path_exists(record) {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "directory_missing",
+            });
             continue;
         }
         if !is_idle_enough(record, idle_threshold) {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "within_idle_window",
+            });
             continue;
         }
         // Re-read state immediately before acting. The routine pass runs
         // without the repo lock, so a lease could have claimed this row
         // since the list above.
+        let cleanup_mark_free = store
+            .get_workspace_cleanup_status(&record.repo, &record.workspace_id)
+            .is_ok_and(|status| status.is_none());
+        if !cleanup_mark_free {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "cleanup_marked",
+            });
+            continue;
+        }
         if !still_free(store, record) {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: "claimed_concurrently",
+            });
             continue;
         }
 
         let before = DiskSpace::probe(&record.workspace_path).ok();
-        let removed = compact_workspace(runner, &record.workspace_path, &artifact_dirs, deadline);
+        let (removed, skip_reason) = compact_workspace(runner, &record.workspace_path, &artifact_dirs, deadline);
         if removed.is_empty() {
+            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                workspace_id: record.workspace_id.clone(),
+                reason: skip_reason,
+            });
             continue;
         }
         let freed = before
@@ -346,11 +454,16 @@ pub(super) fn compact_free_workspaces(
             "workspace.compacted",
             repo = record.repo,
             workspace_id = record.workspace_id,
-            dirs = removed,
+            dirs = &removed,
             urgent = urgent,
             idle_secs = idle_secs(record, now_epoch_s),
             available_delta_bytes = freed,
         );
+        report.compacted.push(CompactedWorkspace {
+            workspace_id: record.workspace_id.clone(),
+            dirs: removed,
+            available_delta_bytes: freed,
+        });
     }
     report
 }
@@ -1069,12 +1182,14 @@ fn remove_workspace_from_disk(
 /// A disk-pressure reading taken on the lease path, and what reclamation did
 /// about it. Returned only when the volume was actually below its floor —
 /// this is the record of an intervention, not a routine measurement.
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, bon::Builder)]
+#[builder(on(String, into))]
 pub(super) struct DiskPressureRelief {
     pub(super) before: DiskSpace,
     pub(super) after: DiskSpace,
     pub(super) floor_bytes: u64,
     pub(super) report: ReclaimReport,
+    pub(super) orphan_bazel_bases: OrphanBazelReclaimReport,
     /// Whether the volume cleared its floor once reclamation was done. `false`
     /// does not fail the lease: reusing an existing workspace costs no disk
     /// and is still allowed. It only means a *mint* in this same call will be
@@ -1082,26 +1197,24 @@ pub(super) struct DiskPressureRelief {
     pub(super) recovered: bool,
 }
 
-/// If the pool's volume is below its free-space floor, compact everything free
-/// in `repo` and re-measure.
+/// If the pool's volume is below its free-space floor, reclaim orphaned Bazel
+/// output bases whose workspace directory no longer exists first, then compact
+/// free workspaces' in-tree build-artifact directories if the volume is still
+/// below the floor, and re-measure.
 ///
-/// This is the "free space is a first-class input" path, and it is
-/// reclaim-then-proceed by design: the lease is not refused for being on a
-/// full disk, it is made to pay for the space it is about to use. Compaction
-/// is the only thing it does — it is fast, needs no network, and touches
-/// nothing but regenerable build output, which makes it safe to run on the
-/// hot path. Whole-workspace trimming needs a `jj git fetch` per candidate and
-/// stays in the periodic pass.
-///
-/// Scoped to `repo` because the caller holds that repo's lock, so a workspace
-/// cannot be claimed out from under the sweep. The periodic pass covers every
-/// repo.
+/// Warm output bases of existing workspaces are deliberately untouched here:
+/// orphan bases belong to vanished checkouts and cost the warm pool nothing,
+/// whereas live workspaces' out-of-tree caches are deferred to the detached
+/// repo-cleanup pass if orphan removal and in-tree compaction cannot recover
+/// the shortfall.
 ///
 /// Returns `None` when the volume is above its floor, or when the probe itself
 /// fails — an unreadable `statvfs` must never be the reason a lease does
 /// something drastic.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn relieve_disk_pressure(
     runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
     store: &Store,
     database_path: Option<&Path>,
     repo: &str,
@@ -1117,13 +1230,48 @@ pub(super) fn relieve_disk_pressure(
     }
 
     eprintln!(
-        "cube: disk pressure: {} free on the volume holding {} (floor {}); compacting free \
-         workspaces for `{repo}` before continuing",
+        "cube: disk pressure: {} free on the volume holding {} (floor {}); reclaiming orphaned \
+         Bazel output bases and compacting free workspaces for `{repo}` before continuing",
         human_bytes(before.available_bytes),
         workspace_root.display(),
         human_bytes(floor_bytes),
     );
-    let report = compact_free_workspaces(runner, store, database_path, Some(repo), now_epoch_s, true, deadline);
+    let orphan_bazel_bases = reclaim_orphaned_bazel_output_bases(
+        process_table,
+        store,
+        &OrphanReclaimOptions {
+            database_path,
+            volume_path: Some(workspace_root),
+            dry_run: false,
+            deadline,
+        },
+    );
+    if !orphan_bazel_bases.removed.is_empty() || orphan_bazel_bases.deadline_reached {
+        // Ensure periodic cleanup stays eligible to drain remaining orphans or
+        // follow up if pressure returns.
+        let _ = store.set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, 1);
+    }
+
+    let recovered_by_orphans = !orphan_bazel_bases.removed.is_empty()
+        && DiskSpace::probe(workspace_root).is_ok_and(|space| !space.is_below(floor_bytes));
+
+    let report = if recovered_by_orphans {
+        let skipped = store
+            .list_workspaces_filtered(&WorkspaceListFilter {
+                repo: Some(repo),
+                ..Default::default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| SkippedWorkspaceCompaction {
+                workspace_id: r.workspace_id,
+                reason: "recovered_after_orphan_reclaim",
+            })
+            .collect();
+        ReclaimReport::builder().skipped_workspaces(skipped).build()
+    } else {
+        compact_free_workspaces(runner, store, database_path, Some(repo), now_epoch_s, true, deadline)
+    };
     let after = DiskSpace::probe(workspace_root).unwrap_or(before);
     let recovered = !after.is_below(floor_bytes);
 
@@ -1140,24 +1288,40 @@ pub(super) fn relieve_disk_pressure(
         shortfall_after_bytes = after.shortfall_below(floor_bytes),
         workspaces_compacted = report.workspaces_compacted,
         dirs_removed = report.dirs_removed,
+        compacted_workspaces = &report.compacted,
+        workspace_skips = &report.skipped_workspaces,
+        workspace_skip_counts = report.workspace_skip_counts(),
+        orphan_reclaim_enabled = orphan_bazel_bases.enabled,
+        bazel_roots_scanned = &orphan_bazel_bases.roots_scanned,
+        orphan_candidates_examined = orphan_bazel_bases.candidates_examined,
+        orphan_output_bases_removed = orphan_bazel_bases.removed.len(),
+        removed_output_bases = &orphan_bazel_bases.removed,
+        output_base_skips = &orphan_bazel_bases.skipped,
+        output_base_skip_counts = orphan_bazel_bases.skip_counts(),
+        output_base_failures = &orphan_bazel_bases.failed,
         recovered = recovered,
     );
     if !recovered {
         eprintln!(
-            "cube: disk pressure: still {} free after compacting {} workspace(s) (floor {}); \
-             leasing an existing workspace remains available, growing the pool does not",
+            "cube: disk pressure: still {} free after removing {} orphaned Bazel base(s) and \
+             compacting {} workspace(s) (floor {}); leasing an existing workspace remains \
+             available, growing the pool does not",
             human_bytes(after.available_bytes),
+            orphan_bazel_bases.removed.len(),
             report.workspaces_compacted,
             human_bytes(floor_bytes),
         );
     }
-    Some(DiskPressureRelief {
-        before,
-        after,
-        floor_bytes,
-        report,
-        recovered,
-    })
+    Some(
+        DiskPressureRelief::builder()
+            .before(before)
+            .after(after)
+            .floor_bytes(floor_bytes)
+            .report(report)
+            .orphan_bazel_bases(orphan_bazel_bases)
+            .recovered(recovered)
+            .build(),
+    )
 }
 
 /// Refuse to mint a workspace onto a volume below its free-space floor.

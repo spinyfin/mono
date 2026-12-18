@@ -729,7 +729,7 @@ the group. Both stdout and stderr are logged and audited on success or failure.
   command. Every cleanup is logged and audited (`workspace.cleanup`: workspace,
   outcome, reason, trigger, bytes freed, duration, the command's output).
 
-### Bazel cleanup and the existing reclaim command
+### Bazel cleanup and orphaned output-base reclamation
 
 Mono's pressure hook discovers bases through workspace symlinks and verifies
 `DO_NOT_BUILD_HERE`. It atomically renames each base before removal, retaining
@@ -738,19 +738,38 @@ finished without exposing a partial base to Bazel. Shutdown failure is busy,
 not a failed deletion. A legacy partial base without ownership evidence stays
 withheld and requires operator inspection.
 
+When a volume falls below its free-space floor, cube also automatically reclaims
+**orphaned Bazel output bases** — output bases whose `DO_NOT_BUILD_HERE` (or
+`<hash>.cube-removing-owner`) names a workspace directory that no longer exists
+on disk — **ahead** of sacrificing warm caches of existing workspaces:
+
+- On the lease path (`relieve_disk_pressure`, audited as `pool.disk_pressure`),
+  orphaned Bazel output bases across both macOS (`~/Library/Caches/bazel`) and
+  XDG (`$XDG_CACHE_HOME/bazel`, `~/.cache/bazel`) cache roots (plus any
+  `startup --output_user_root` in `~/.bazelrc` or `[pool] bazel-output-roots`)
+  are reclaimed before in-workspace compaction (`target/`, `.build`). If
+  removing orphaned bases restores the volume above the floor, live workspaces'
+  in-tree build directories are spared (`recovered_after_orphan_reclaim`).
+- In periodic and manual cleanup passes (`run_cleanup_pass`, audited under
+  pressure as `pool.cleanup_pass`), orphaned Bazel output bases are reclaimed
+  before running repo-declared `cleanup:` commands on live healthy free
+  workspaces, so warm output bases of existing healthy workspaces are never the
+  first thing sacrificed.
+- Every output base or workspace that cleanup declines to touch is recorded with
+  a per-candidate skip reason (`workspace_exists`, `workspace_leased`,
+  `cleanup_marked`, `workspace_staging`, `workspace_removing`,
+  `bazel_server_running`, `active_process`, `missing_ownership_marker`,
+  `no_artifact_dirs`, `leased`, etc.). Neither path touches `install/`,
+  `cache/`, or any output base whose owning checkout still exists on disk
+  (including non-Cube checkouts).
+- Set `[pool] reclaim-orphan-bazel-bases = false` in `cube.toml` or
+  `CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES=0` (`false`/`off`) to switch automatic
+  orphan reclamation off at runtime. Override scanned roots with
+  `[pool] bazel-output-roots` or `CUBE_POOL_BAZEL_OUTPUT_ROOTS`.
+
 Cube also retains `bazel_output_base.rs` for explicit teardown (`workspace remove
---expunge` and pool trimming) and `cube workspace reclaim-bazel-bases` for orphan
-sweeps. That older module derives workspace base names using path hashes; the
-pressure hook deliberately does not use that rule. These implementations coexist
-because the generic cleanup contract must not embed Bazel-specific discovery in
-Cube, while existing teardown and orphan-reclaim commands remain supported.
-The repo hook handles only bases linked from an existing workspace. Orphans are
-covered by `cube workspace reclaim-bazel-bases`, including interrupted
-`<hash>.cube-removing` trees and their ownership records. Both teardown and
-the sweep remove those leftovers, and the sweep preserves them for registered
-workspaces. There is no generic
-repo-level sweep hook yet. Neither path targets the shared download cache or
-the Bazel installation tree.
+--expunge` and pool trimming) and `cube workspace reclaim-bazel-bases` for
+explicit operator sweeps.
 
 Configure under `[pool]` in `cube.toml`:
 
@@ -768,6 +787,8 @@ cleanup-headroom-bytes = 17179869184   # 16 GiB: how far above the floor cleanup
 prune-stuck-workspaces = true
 stuck-prune-unhealthy-hours = 48
 stuck-prune-probe-fail-hours = 6
+reclaim-orphan-bazel-bases = true      # CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES=0 to disable
+# bazel-output-roots = ["/custom/bazel/root"]  # CUBE_POOL_BAZEL_OUTPUT_ROOTS overrides
 
 [pool.repos.flunge]
 max-free-workspaces = 6

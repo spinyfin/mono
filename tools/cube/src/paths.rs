@@ -39,6 +39,23 @@ pub fn cleanup_lock_path() -> Result<PathBuf, CubeError> {
     Ok(cleanup_lock_path_in(&data_dir()?))
 }
 
+/// Advisory lock stripe for concurrent orphaned-Bazel-base removals, keyed by
+/// the first hex nibble of the 32-char output-base digest so at most 16 lock
+/// files ever exist under `locks/`.
+pub fn orphan_bazel_lock_path_in(data_dir: &std::path::Path, hash: &str) -> PathBuf {
+    let stripe = hash
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .unwrap_or('0');
+    data_dir.join("locks").join(format!("bazel-orphan-{stripe}.lock"))
+}
+
+pub fn orphan_bazel_lock_path(hash: &str) -> Result<PathBuf, CubeError> {
+    Ok(orphan_bazel_lock_path_in(&data_dir()?, hash))
+}
+
 pub fn audit_dir() -> Result<PathBuf, CubeError> {
     Ok(audit_dir_in(&data_dir()?))
 }

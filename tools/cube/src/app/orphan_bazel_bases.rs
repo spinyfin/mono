@@ -1,0 +1,979 @@
+//! Automatic discovery and reclamation of orphaned Bazel output bases.
+//!
+//! Bazel places each workspace's private output tree outside the workspace at
+//! `<output_user_root>/<md5(workspace_path)>` and writes the owning workspace's
+//! absolute path into `<output_base>/DO_NOT_BUILD_HERE`. On macOS hosts where
+//! both native macOS Bazel (`~/Library/Caches/bazel/_bazel_<user>/`) and
+//! XDG/custom-root invocations (`~/.cache/bazel/_bazel_<user>/` or
+//! `~/.cache/bazel/`) have run, orphaned trees accumulate in both hierarchies
+//! whenever workspace directories disappear without a matching output-base
+//! removal.
+//!
+//! Unlike the manual `cube workspace reclaim-bazel-bases` verb (which probes a
+//! single root via `bazel info output_base`), automatic reclamation under disk
+//! pressure must:
+//! - run without spawning a cold `bazel` server subprocess on the lease path;
+//! - scan every configured or standard per-user Bazel cache root on the
+//!   pressured volume;
+//! - prove ownership from `DO_NOT_BUILD_HERE` (or `.cube-removing-owner` for an
+//!   interrupted retirement) so non-Cube checkouts on the same host are never
+//!   mistaken for orphans;
+//! - spare every existing workspace's warm output base (leased, free,
+//!   unhealthy, staged, or external to Cube), any base with a live Bazel server
+//!   or occupant process, and shared `install/` or `cache/` trees;
+//! - record an explicit per-candidate reason whenever it declines to remove an
+//!   output base.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+use bazel_support::{is_output_base_dir_name, logical_bazelrc_lines, shell_split};
+use workspace_procs::{LiveProcess, WorkspaceProcessTable, bazel as bazel_procs};
+
+use crate::config::PoolConfig;
+use crate::lock::RepoLock;
+use crate::metadata::{WorkspaceRecord, WorkspaceState};
+use crate::store::{Store, WorkspaceListFilter};
+use crate::{audit, config};
+
+use crate::app::bazel_output_base::{hash_workspace_path, remove_output_base, remove_owner_record};
+use crate::app::disk::{DiskSpace, human_bytes};
+use crate::app::errors::{CubeError, Result};
+use crate::app::util::orphan_bazel_lock_path;
+
+const MAX_BAZELRC_IMPORT_DEPTH: usize = 8;
+const ANCESTRY_WALK_DEPTH: usize = 64;
+
+pub(super) struct OrphanReclaimOptions<'a> {
+    pub(super) database_path: Option<&'a Path>,
+    /// When set, only output bases sitting on the same filesystem volume as
+    /// `volume_path` are reclaimed; bases on other volumes are skipped with
+    /// `different_volume`.
+    pub(super) volume_path: Option<&'a Path>,
+    pub(super) dry_run: bool,
+    pub(super) deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PlannedOrphanBase {
+    pub(super) path: PathBuf,
+    pub(super) workspace_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct RemovedOrphanBase {
+    pub(super) path: PathBuf,
+    pub(super) workspace_path: PathBuf,
+    pub(super) available_delta_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct SkippedOutputBase {
+    pub(super) path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_path: Option<PathBuf>,
+    pub(super) reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct FailedOrphanBase {
+    pub(super) path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_path: Option<PathBuf>,
+    pub(super) error: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, bon::Builder)]
+#[builder(on(String, into))]
+pub(super) struct OrphanBazelReclaimReport {
+    #[builder(default)]
+    pub(super) enabled: bool,
+    #[builder(default)]
+    pub(super) roots_scanned: Vec<PathBuf>,
+    #[builder(default)]
+    pub(super) candidates_examined: usize,
+    #[builder(default)]
+    pub(super) planned: Vec<PlannedOrphanBase>,
+    #[builder(default)]
+    pub(super) removed: Vec<RemovedOrphanBase>,
+    #[builder(default)]
+    pub(super) skipped: Vec<SkippedOutputBase>,
+    #[builder(default)]
+    pub(super) failed: Vec<FailedOrphanBase>,
+    #[builder(default)]
+    pub(super) available_delta_bytes: u64,
+    #[builder(default)]
+    pub(super) deadline_reached: bool,
+}
+
+impl OrphanBazelReclaimReport {
+    pub(super) fn skip_counts(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for skipped in &self.skipped {
+            *counts.entry(skipped.reason).or_insert(0) += 1;
+        }
+        counts
+    }
+}
+
+/// Resolve existing ancestor symlinks (for example `/tmp` -> `/private/tmp` on
+/// macOS) even when the leaf directory itself has already been deleted.
+pub(super) fn normalize_existing_ancestors(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let mut normalized = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+            _ => {}
+        }
+        if let Ok(canonical) = fs::canonicalize(&normalized) {
+            normalized = canonical;
+        }
+    }
+    normalized
+}
+
+/// Read the workspace path recorded in an output base's `DO_NOT_BUILD_HERE`
+/// marker (or `.cube-removing-owner` record), without following symlinks on the
+/// marker file itself.
+pub(super) fn read_regular_marker_path(marker: &Path) -> std::result::Result<Option<PathBuf>, &'static str> {
+    let meta = match fs::symlink_metadata(marker) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("invalid_ownership_marker"),
+    };
+    if !meta.file_type().is_file() {
+        return Err("invalid_ownership_marker");
+    }
+    let raw = fs::read_to_string(marker).map_err(|_| "invalid_ownership_marker")?;
+    let first_line = raw.lines().next().unwrap_or("").trim_end_matches(['\r', '\n']);
+    if first_line.trim().is_empty() {
+        return Err("invalid_ownership_marker");
+    }
+    let owner = PathBuf::from(first_line);
+    if !owner.is_absolute() {
+        return Err("invalid_ownership_marker");
+    }
+    Ok(Some(owner))
+}
+
+/// Default Bazel cache parent directories for `home` and `xdg_cache_home`,
+/// covering both macOS (`~/Library/Caches/bazel`) and XDG/Linux
+/// (`$XDG_CACHE_HOME/bazel` and `~/.cache/bazel`), plus any explicit
+/// `startup --output_user_root` configured in `~/.bazelrc`.
+pub(super) fn host_bazel_cache_bases_for_env(home: Option<&Path>, xdg_cache_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) {
+        bases.push(home.join("Library/Caches/bazel"));
+        if let Some(xdg) = xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+            bases.push(xdg.join("bazel"));
+        }
+        bases.push(home.join(".cache/bazel"));
+        for rc_root in bazelrc_output_user_roots(&home.join(".bazelrc"), home, 0) {
+            bases.push(rc_root);
+        }
+    } else if let Some(xdg) = xdg_cache_home.filter(|p| !p.as_os_str().is_empty()) {
+        bases.push(xdg.join("bazel"));
+    }
+    bases
+}
+
+fn bazelrc_output_user_roots(rc: &Path, home: &Path, depth: usize) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Ok(text) = fs::read_to_string(rc) else {
+        return roots;
+    };
+    let Ok(lines) = logical_bazelrc_lines(&text) else {
+        return roots;
+    };
+    for (_, line) in lines {
+        let Ok(tokens) = shell_split(&line) else {
+            continue;
+        };
+        let mut iter = tokens.iter().map(String::as_str);
+        match iter.next() {
+            Some("import" | "try-import") if depth < MAX_BAZELRC_IMPORT_DEPTH => {
+                if let Some(nested) = iter.next().and_then(|raw| expand_home_path(raw, home)) {
+                    roots.extend(bazelrc_output_user_roots(&nested, home, depth + 1));
+                }
+            }
+            Some("startup") => {
+                while let Some(token) = iter.next() {
+                    let value = if let Some(v) = token.strip_prefix("--output_user_root=") {
+                        Some(v)
+                    } else if token == "--output_user_root" {
+                        iter.next()
+                    } else {
+                        None
+                    };
+                    if let Some(root) = value.and_then(|raw| expand_home_path(raw, home)) {
+                        roots.push(root);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    roots
+}
+
+fn expand_home_path(raw: &str, home: &Path) -> Option<PathBuf> {
+    if raw.is_empty() || raw.starts_with("%workspace%") {
+        return None;
+    }
+    let path = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    path.is_absolute().then_some(path)
+}
+
+/// Expand seed Bazel directories into concrete scan roots: each existing seed
+/// directory itself (for `--output_user_root=<dir>` layouts) plus any
+/// `_bazel_*` child directories inside it (for default `<cache>/bazel/_bazel_<user>`
+/// layouts), deduplicated by canonical path.
+pub(super) fn expand_scan_roots(seeds: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut roots = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+        if seen.insert(canonical.clone()) {
+            roots.push(canonical);
+        }
+    };
+
+    for seed in seeds {
+        if !seed.is_dir() {
+            continue;
+        }
+        let subdirs: Vec<PathBuf> = fs::read_dir(&seed)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                if name.starts_with("_bazel_") && entry.path().is_dir() {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for subdir in subdirs {
+            push_dir(subdir);
+        }
+        push_dir(seed);
+    }
+    roots
+}
+
+fn discover_scan_roots(pool: &PoolConfig, store: &Store) -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(injected) = testing::injected_roots() {
+        return expand_scan_roots(injected);
+    }
+    if let Some(configured) = pool.configured_bazel_output_roots() {
+        return expand_scan_roots(configured);
+    }
+    #[cfg(test)]
+    {
+        // Under cfg(test), never fall back to the host user's real Bazel cache
+        // directories when a test did not configure fixture roots.
+        let _ = store;
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+        let mut seeds = host_bazel_cache_bases_for_env(home.as_deref(), xdg.as_deref());
+        for ws in store
+            .list_workspaces_filtered(&WorkspaceListFilter::default())
+            .unwrap_or_default()
+        {
+            if let Some(base) = bazel_procs::output_base_from_symlink(&ws.workspace_path)
+                && let Some(parent) = base.parent()
+            {
+                seeds.push(parent.to_path_buf());
+            }
+        }
+        expand_scan_roots(seeds)
+    }
+}
+
+#[derive(Default)]
+struct CandidateEntry {
+    base_dir: Option<PathBuf>,
+    removing_dir: Option<PathBuf>,
+    owner_file: Option<PathBuf>,
+    invalid_reason: Option<&'static str>,
+}
+
+impl CandidateEntry {
+    fn primary_path(&self, root: &Path, hash: &str) -> PathBuf {
+        self.base_dir
+            .clone()
+            .or_else(|| self.removing_dir.clone())
+            .or_else(|| self.owner_file.clone())
+            .unwrap_or_else(|| root.join(hash))
+    }
+}
+
+struct RegistryView {
+    by_norm_path: HashMap<PathBuf, WorkspaceRecord>,
+    by_hash: HashMap<String, WorkspaceRecord>,
+    cleanup_marked: HashSet<(String, String)>,
+    repo_sources_norm: HashSet<PathBuf>,
+    repo_source_hashes: HashSet<String>,
+}
+
+impl RegistryView {
+    fn capture(store: &Store) -> Self {
+        let mut by_norm_path = HashMap::new();
+        let mut by_hash = HashMap::new();
+        for record in store
+            .list_workspaces_filtered(&WorkspaceListFilter::default())
+            .unwrap_or_default()
+        {
+            let norm = normalize_existing_ancestors(&record.workspace_path);
+            by_hash.insert(hash_workspace_path(&record.workspace_path), record.clone());
+            by_hash.insert(hash_workspace_path(&norm), record.clone());
+            by_norm_path.insert(norm, record);
+        }
+        let cleanup_marked = store
+            .list_workspace_cleanup_states(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.status.is_some())
+            .map(|s| (s.repo, s.workspace_id))
+            .collect();
+        let mut repo_sources_norm = HashSet::new();
+        let mut repo_source_hashes = HashSet::new();
+        for repo in store.list_repos().unwrap_or_default() {
+            if let Some(source) = repo.source {
+                let norm = normalize_existing_ancestors(&source);
+                repo_source_hashes.insert(hash_workspace_path(&source));
+                repo_source_hashes.insert(hash_workspace_path(&norm));
+                repo_sources_norm.insert(norm);
+            }
+        }
+        Self {
+            by_norm_path,
+            by_hash,
+            cleanup_marked,
+            repo_sources_norm,
+            repo_source_hashes,
+        }
+    }
+
+    fn lookup(&self, hash: &str, owner_norm: Option<&Path>) -> Option<&WorkspaceRecord> {
+        owner_norm
+            .and_then(|p| self.by_norm_path.get(p))
+            .or_else(|| self.by_hash.get(hash))
+    }
+
+    fn is_cleanup_marked(&self, record: &WorkspaceRecord) -> bool {
+        self.cleanup_marked
+            .contains(&(record.repo.clone(), record.workspace_id.clone()))
+    }
+}
+
+struct ProcessView<'a> {
+    table: &'a dyn WorkspaceProcessTable,
+    processes: std::result::Result<Vec<LiveProcess>, String>,
+    protected_pids: HashSet<i32>,
+    has_unknown_cwd: bool,
+}
+
+impl<'a> ProcessView<'a> {
+    fn capture(table: &'a dyn WorkspaceProcessTable) -> Self {
+        match table.list() {
+            Ok(processes) => {
+                let by_pid: HashMap<i32, &LiveProcess> = processes.iter().map(|p| (p.pid, p)).collect();
+                let protected_pids = own_ancestry(table.own_pid(), &by_pid);
+                let has_unknown_cwd = processes.iter().any(|p| p.cwd.is_none());
+                Self {
+                    table,
+                    processes: Ok(processes),
+                    protected_pids,
+                    has_unknown_cwd,
+                }
+            }
+            Err(err) => Self {
+                table,
+                processes: Err(err.to_string()),
+                protected_pids: HashSet::new(),
+                has_unknown_cwd: false,
+            },
+        }
+    }
+
+    fn check_candidate(
+        &self,
+        entry: &CandidateEntry,
+        owner_norm: &Path,
+    ) -> std::result::Result<(), (&'static str, Option<String>)> {
+        let processes = match &self.processes {
+            Ok(list) => list,
+            Err(err) => return Err(("process_verification_failed", Some(err.clone()))),
+        };
+        if self.has_unknown_cwd {
+            return Err((
+                "process_verification_failed",
+                Some("one or more live processes have an unreadable working directory".to_string()),
+            ));
+        }
+
+        let mut base_paths = Vec::new();
+        if let Some(base) = &entry.base_dir {
+            base_paths.push(normalize_existing_ancestors(base));
+        }
+        if let Some(removing) = &entry.removing_dir {
+            base_paths.push(normalize_existing_ancestors(removing));
+        }
+
+        // Check `server/server.pid.txt` in either tree first.
+        for dir in entry.base_dir.iter().chain(entry.removing_dir.iter()) {
+            let pid_file = dir.join("server/server.pid.txt");
+            if let Ok(meta) = fs::symlink_metadata(&pid_file)
+                && meta.file_type().is_file()
+                && let Ok(raw) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+                && pid > 1
+                && self.table.snapshot(pid).is_ok()
+            {
+                return Err(("bazel_server_running", Some(format!("server pid {pid}"))));
+            }
+        }
+
+        for proc in processes {
+            if proc.pid <= 1 || self.protected_pids.contains(&proc.pid) {
+                continue;
+            }
+            let proc_cwd_norm = proc.cwd.as_deref().map(normalize_existing_ancestors);
+            let inside_base = proc_cwd_norm
+                .as_ref()
+                .is_some_and(|cwd| base_paths.iter().any(|base| cwd.starts_with(base)));
+
+            if bazel_procs::is_bazel_server(proc) {
+                let matches_output_base = bazel_procs::server_output_base(proc)
+                    .map(|p| normalize_existing_ancestors(&p))
+                    .is_some_and(|p| base_paths.contains(&p));
+                let matches_workspace = bazel_procs::server_workspace_directory(proc)
+                    .map(|p| normalize_existing_ancestors(&p))
+                    .is_some_and(|ws| ws == owner_norm);
+                if matches_output_base || matches_workspace || inside_base {
+                    return Err(("bazel_server_running", Some(format!("server pid {}", proc.pid))));
+                }
+            } else if inside_base {
+                return Err(("active_process", Some(format!("pid {} ({})", proc.pid, proc.command))));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn own_ancestry(own_pid: i32, by_pid: &HashMap<i32, &LiveProcess>) -> HashSet<i32> {
+    let mut chain = HashSet::new();
+    let mut current = own_pid;
+    for _ in 0..ANCESTRY_WALK_DEPTH {
+        if current <= 0 || !chain.insert(current) {
+            break;
+        }
+        match by_pid.get(&current) {
+            Some(proc) => current = proc.ppid,
+            None => break,
+        }
+    }
+    chain
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        safe fn geteuid() -> u32;
+    }
+    geteuid()
+}
+
+fn volume_id(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|m| m.dev())
+}
+
+/// Reclaim Bazel output bases whose workspace directory no longer exists.
+///
+/// Honouring `[pool] reclaim-orphan-bazel-bases` /
+/// `CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES`: when switched off, returns
+/// immediately with `enabled: false` and touches nothing on disk.
+pub(super) fn reclaim_orphaned_bazel_output_bases(
+    process_table: &dyn WorkspaceProcessTable,
+    store: &Store,
+    opts: &OrphanReclaimOptions<'_>,
+) -> OrphanBazelReclaimReport {
+    let pool = config::load_config().unwrap_or_default().pool;
+    if !pool.reclaim_orphan_bazel_bases() {
+        return OrphanBazelReclaimReport::builder().enabled(false).build();
+    }
+
+    let roots = discover_scan_roots(&pool, store);
+    let mut report = OrphanBazelReclaimReport::builder()
+        .enabled(true)
+        .roots_scanned(roots.clone())
+        .build();
+    if roots.is_empty() {
+        return report;
+    }
+
+    let target_volume = opts.volume_path.and_then(volume_id);
+    let process_view = ProcessView::capture(process_table);
+    let euid = current_euid();
+
+    for root in &roots {
+        let root_same_volume = match (target_volume, volume_id(root)) {
+            (Some(want), Some(have)) => want == have,
+            _ => true,
+        };
+        let candidates = match collect_root_candidates(root) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!(
+                    "cube: orphan bazel base cleanup: failed to read {}: {err}",
+                    root.display()
+                );
+                continue;
+            }
+        };
+
+        for (hash, entry) in candidates {
+            report.candidates_examined += 1;
+            let display_path = entry.primary_path(root, &hash);
+
+            if !root_same_volume {
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: None,
+                    reason: "different_volume",
+                    detail: None,
+                });
+                continue;
+            }
+
+            if let Some(reason) = entry.invalid_reason {
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: None,
+                    reason,
+                    detail: None,
+                });
+                continue;
+            }
+
+            if fs::symlink_metadata(&display_path).is_ok_and(|m| m.uid() != euid) {
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: None,
+                    reason: "foreign_uid",
+                    detail: None,
+                });
+                continue;
+            }
+
+            let registry = RegistryView::capture(store);
+            let owner_path = match resolve_candidate_owner(&entry) {
+                Ok(Some(owner)) => owner,
+                Ok(None) => {
+                    let reason = match registry.lookup(&hash, None) {
+                        Some(rec) if rec.state == WorkspaceState::Leased => "workspace_leased",
+                        Some(rec) if registry.is_cleanup_marked(rec) => "cleanup_marked",
+                        Some(rec) if rec.workspace_path.exists() => "workspace_exists",
+                        _ if registry.repo_source_hashes.contains(&hash) => "workspace_exists",
+                        _ => "missing_ownership_marker",
+                    };
+                    report.skipped.push(SkippedOutputBase {
+                        path: display_path,
+                        workspace_path: registry.lookup(&hash, None).map(|r| r.workspace_path.clone()),
+                        reason,
+                        detail: None,
+                    });
+                    continue;
+                }
+                Err(reason) => {
+                    report.skipped.push(SkippedOutputBase {
+                        path: display_path,
+                        workspace_path: None,
+                        reason,
+                        detail: None,
+                    });
+                    continue;
+                }
+            };
+
+            let owner_norm = normalize_existing_ancestors(&owner_path);
+            if let Some(reason) = live_workspace_skip_reason(&registry, &hash, &owner_path, &owner_norm) {
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason,
+                    detail: None,
+                });
+                continue;
+            }
+
+            if let Err((reason, detail)) = process_view.check_candidate(&entry, &owner_norm) {
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason,
+                    detail,
+                });
+                continue;
+            }
+
+            if opts.dry_run {
+                report.planned.push(PlannedOrphanBase {
+                    path: display_path,
+                    workspace_path: owner_path,
+                });
+                continue;
+            }
+
+            if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                report.deadline_reached = true;
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason: "budget_exhausted",
+                    detail: None,
+                });
+                continue;
+            }
+
+            let lock_guard = match orphan_bazel_lock_path(&hash, opts.database_path)
+                .and_then(|lock_path| RepoLock::try_acquire(&lock_path))
+            {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    report.skipped.push(SkippedOutputBase {
+                        path: display_path,
+                        workspace_path: Some(owner_path),
+                        reason: "removal_in_progress",
+                        detail: None,
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    report.skipped.push(SkippedOutputBase {
+                        path: display_path,
+                        workspace_path: Some(owner_path),
+                        reason: "lock_failed",
+                        detail: Some(err.to_string()),
+                    });
+                    continue;
+                }
+            };
+
+            // Re-verify under the stripe lock so a concurrent provision or
+            // sibling pass that just finished is never raced.
+            let fresh_registry = RegistryView::capture(store);
+            if let Some(reason) = live_workspace_skip_reason(&fresh_registry, &hash, &owner_path, &owner_norm) {
+                drop(lock_guard);
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason,
+                    detail: None,
+                });
+                continue;
+            }
+
+            let probe_target = opts.volume_path.unwrap_or(root.as_path());
+            let before = DiskSpace::probe(probe_target).ok();
+            let removal = retire_and_remove_orphan(root, &hash, &owner_path);
+            drop(lock_guard);
+
+            match removal {
+                Ok(true) => {
+                    let freed = before
+                        .zip(DiskSpace::probe(probe_target).ok())
+                        .map(|(b, a)| a.available_bytes.saturating_sub(b.available_bytes))
+                        .unwrap_or(0);
+                    report.available_delta_bytes = report.available_delta_bytes.saturating_add(freed);
+                    eprintln!(
+                        "cube: reclaimed orphaned Bazel output base {} (vanished workspace {}, {})",
+                        display_path.display(),
+                        owner_path.display(),
+                        human_bytes(freed),
+                    );
+                    audit!(
+                        opts.database_path,
+                        "workspace.bazel_orphan_output_base_removed",
+                        path = display_path.display().to_string(),
+                        workspace_path = owner_path.display().to_string(),
+                        available_delta_bytes = freed,
+                    );
+                    report.removed.push(RemovedOrphanBase {
+                        path: display_path,
+                        workspace_path: owner_path,
+                        available_delta_bytes: freed,
+                    });
+                }
+                Ok(false) => {
+                    // Another pass finished removing it before we took the lock.
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    eprintln!(
+                        "warning: cube failed to remove orphaned Bazel output base {}: {message}",
+                        display_path.display()
+                    );
+                    audit!(
+                        opts.database_path,
+                        "workspace.bazel_orphan_output_base_remove_failed",
+                        path = display_path.display().to_string(),
+                        workspace_path = owner_path.display().to_string(),
+                        error = message,
+                    );
+                    report.skipped.push(SkippedOutputBase {
+                        path: display_path.clone(),
+                        workspace_path: Some(owner_path.clone()),
+                        reason: "remove_failed",
+                        detail: Some(message.clone()),
+                    });
+                    report.failed.push(FailedOrphanBase {
+                        path: display_path,
+                        workspace_path: Some(owner_path),
+                        error: message,
+                    });
+                }
+            }
+        }
+    }
+
+    report
+}
+
+fn collect_root_candidates(root: &Path) -> io::Result<BTreeMap<String, CandidateEntry>> {
+    let mut map: BTreeMap<String, CandidateEntry> = BTreeMap::new();
+    for dir_entry in fs::read_dir(root)? {
+        let dir_entry = dir_entry?;
+        let file_name = dir_entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let (hash, kind) = if let Some(h) = name.strip_suffix(".cube-removing-owner") {
+            (h, EntryKind::OwnerRecord)
+        } else if let Some(h) = name.strip_suffix(".cube-removing") {
+            (h, EntryKind::RemovingDir)
+        } else {
+            (name, EntryKind::BaseDir)
+        };
+        if !is_output_base_dir_name(hash) {
+            continue;
+        }
+        let Ok(ft) = dir_entry.file_type() else {
+            continue;
+        };
+        let entry = map.entry(hash.to_string()).or_default();
+        let path = dir_entry.path();
+        if ft.is_symlink() {
+            entry.invalid_reason = Some("symlink_entry");
+            match kind {
+                EntryKind::BaseDir => entry.base_dir = Some(path),
+                EntryKind::RemovingDir => entry.removing_dir = Some(path),
+                EntryKind::OwnerRecord => entry.owner_file = Some(path),
+            }
+            continue;
+        }
+        match kind {
+            EntryKind::BaseDir if ft.is_dir() => entry.base_dir = Some(path),
+            EntryKind::RemovingDir if ft.is_dir() => entry.removing_dir = Some(path),
+            EntryKind::OwnerRecord if ft.is_file() => entry.owner_file = Some(path),
+            EntryKind::OwnerRecord => {
+                entry.owner_file = Some(path);
+                entry.invalid_reason = Some("invalid_ownership_marker");
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+#[derive(Clone, Copy)]
+enum EntryKind {
+    BaseDir,
+    RemovingDir,
+    OwnerRecord,
+}
+
+fn resolve_candidate_owner(entry: &CandidateEntry) -> std::result::Result<Option<PathBuf>, &'static str> {
+    let mut recorded: Vec<PathBuf> = Vec::new();
+    if let Some(owner_file) = &entry.owner_file
+        && let Some(path) = read_regular_marker_path(owner_file)?
+    {
+        recorded.push(path);
+    }
+    if let Some(base_dir) = &entry.base_dir
+        && let Some(path) = read_regular_marker_path(&base_dir.join("DO_NOT_BUILD_HERE"))?
+    {
+        recorded.push(path);
+    }
+    if let Some(removing_dir) = &entry.removing_dir
+        && let Some(path) = read_regular_marker_path(&removing_dir.join("DO_NOT_BUILD_HERE"))?
+    {
+        recorded.push(path);
+    }
+
+    let Some(first) = recorded.first().cloned() else {
+        return Ok(None);
+    };
+    let first_norm = normalize_existing_ancestors(&first);
+    for other in &recorded[1..] {
+        if normalize_existing_ancestors(other) != first_norm {
+            return Err("conflicting_ownership_markers");
+        }
+    }
+    Ok(Some(first))
+}
+
+fn live_workspace_skip_reason(
+    registry: &RegistryView,
+    hash: &str,
+    owner_path: &Path,
+    owner_norm: &Path,
+) -> Option<&'static str> {
+    if let Some(record) = registry.lookup(hash, Some(owner_norm)) {
+        if record.state == WorkspaceState::Leased {
+            return Some("workspace_leased");
+        }
+        if registry.is_cleanup_marked(record) {
+            return Some("cleanup_marked");
+        }
+    }
+    if fs::symlink_metadata(owner_path).is_ok()
+        || fs::symlink_metadata(owner_norm).is_ok()
+        || registry.repo_sources_norm.contains(owner_norm)
+    {
+        return Some("workspace_exists");
+    }
+    for candidate_ws in [owner_path, owner_norm] {
+        if let (Some(parent), Some(name)) = (candidate_ws.parent(), candidate_ws.file_name().and_then(|n| n.to_str())) {
+            if fs::symlink_metadata(parent.join(format!(".incoming-{name}"))).is_ok() {
+                return Some("workspace_staging");
+            }
+            if fs::symlink_metadata(parent.join(format!(".removing-{name}"))).is_ok() {
+                return Some("workspace_removing");
+            }
+        }
+    }
+    None
+}
+
+fn retire_and_remove_orphan(root: &Path, hash: &str, owner_path: &Path) -> Result<bool> {
+    let base_path = root.join(hash);
+    let removing_path = root.join(format!("{hash}.cube-removing"));
+    let owner_record_path = root.join(format!("{hash}.cube-removing-owner"));
+
+    for path in [&base_path, &removing_path, &owner_record_path] {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CubeError::BazelOutputBaseRemove {
+                path: path.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "refusing to remove symlinked output base"),
+            });
+        }
+    }
+
+    let base_exists = fs::symlink_metadata(&base_path).is_ok();
+    let removing_exists = fs::symlink_metadata(&removing_path).is_ok();
+    let owner_exists = fs::symlink_metadata(&owner_record_path).is_ok();
+    if !base_exists && !removing_exists && !owner_exists {
+        return Ok(false);
+    }
+
+    if (base_exists || removing_exists) && !owner_exists {
+        write_owner_record_atomic(root, hash, &owner_record_path, owner_path)?;
+    }
+
+    if base_exists {
+        if removing_exists {
+            remove_output_base(&removing_path)?;
+        }
+        fs::rename(&base_path, &removing_path).map_err(|source| CubeError::BazelOutputBaseRemove {
+            path: base_path,
+            source,
+        })?;
+    }
+
+    let tree_removed = remove_output_base(&removing_path)?;
+    let owner_removed = remove_owner_record(&owner_record_path)?;
+    Ok(base_exists || tree_removed || owner_removed)
+}
+
+fn write_owner_record_atomic(root: &Path, hash: &str, destination: &Path, owner_path: &Path) -> Result<()> {
+    let tmp = root.join(format!(".cube-owner-{hash}-{}.tmp", std::process::id()));
+    let body = format!("{}\n", owner_path.display());
+    if let Err(source) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CubeError::BazelOutputBaseRemove {
+            path: destination.to_path_buf(),
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp, destination) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CubeError::BazelOutputBaseRemove {
+            path: destination.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod testing {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static ROOTS: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn injected_roots() -> Option<Vec<PathBuf>> {
+        ROOTS.with(|r| r.borrow().clone())
+    }
+
+    #[must_use = "injected Bazel output roots are restored when this guard drops"]
+    pub(in crate::app) struct OutputRootsGuard(Option<Vec<PathBuf>>);
+
+    impl Drop for OutputRootsGuard {
+        fn drop(&mut self) {
+            ROOTS.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(in crate::app) fn with_output_roots(roots: &[PathBuf]) -> OutputRootsGuard {
+        let prev = ROOTS.with(|r| r.borrow_mut().replace(roots.to_vec()));
+        OutputRootsGuard(prev)
+    }
+}

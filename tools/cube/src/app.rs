@@ -24,6 +24,7 @@ mod jj;
 mod jj_registrations;
 mod lease_reclaim;
 mod lease_scan;
+mod orphan_bazel_bases;
 mod periodic_cleanup;
 mod pr;
 mod pr_body;

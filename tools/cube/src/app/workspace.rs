@@ -416,6 +416,7 @@ pub(super) fn run_workspace_with_process_table(
             // covered by construction.
             let disk_relief = relieve_disk_pressure(
                 runner,
+                process_table,
                 &store,
                 database_path,
                 &repo,
@@ -2680,6 +2681,7 @@ pub(super) fn run_workspace_with_process_table(
             // changes nothing.
             let cleanup = run_cleanup_pass(
                 runner,
+                process_table,
                 &store,
                 database_path,
                 &CleanupOptions {
