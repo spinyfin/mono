@@ -3027,7 +3027,6 @@ dependencies = [
  "boss-engine-structured-output",
  "boss-engine-utils",
  "boss-engine-worker-bin",
- "boss-execution-contracts",
  "boss-feature-flags",
  "boss-pr-review",
  "boss-prose-vocabulary",

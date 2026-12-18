@@ -7,7 +7,7 @@ use std::path::PathBuf;
 mod terminal;
 pub use terminal::WorkerTerminalProtocol;
 
-pub use boss_execution_contracts::{WorkerKind, worker_kind_for_execution};
+pub use boss_engine_storage_values::worker_kind::{WorkerKind, worker_kind_for_execution};
 
 /// All the inputs a worker-config render needs. The shape is
 /// deliberately minimal — anything more (project-specific guidance,
