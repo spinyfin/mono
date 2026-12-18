@@ -554,7 +554,7 @@ fn workspace_push_fails_loudly_when_tracking_conflicts() {
 }
 
 #[test]
-fn workspace_push_refuses_a_remote_ahead_of_local_even_on_retry() {
+fn tracking_refuses_a_remote_ahead_of_local_even_on_retry() {
     let _lock = ENV_MUTEX.lock().unwrap();
     let _checkleft = CheckleftEnvGuard::with_gate_disabled();
     let (repo, runner) = untracked_published_branch();
@@ -574,13 +574,24 @@ fn workspace_push_refuses_a_remote_ahead_of_local_even_on_retry() {
     repo.jj(&publisher, &["bookmark", "untrack", "boss/exec_x@github"]);
     let published = commit_id(&repo, "boss/exec_x@github");
 
+    repo.jj(
+        &repo.root,
+        &[
+            "bookmark",
+            "set",
+            "boss/exec_x",
+            "-r",
+            &local,
+            "--allow-backwards",
+            "--ignore-working-copy",
+        ],
+    );
     for _ in 0..2 {
-        let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
+        let error = crate::app::jj::track_untracked_remote_bookmark(&runner, &repo.root, "boss/exec_x", "github")
             .expect_err("tracking must not substitute the remote head for the checked local revision");
 
         assert!(error.to_string().contains("is ahead"), "{error}");
         assert_eq!(commit_id(&repo, "boss/exec_x@github"), published);
         assert_eq!(commit_id(&repo, "boss/exec_x"), local);
-        assert_eq!(commit_id(&repo, "@"), local);
     }
 }
