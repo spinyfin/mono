@@ -343,7 +343,7 @@ impl CiFailureClassification {
                     "Background coordinator declined an extra repair attempt: {reason}; automatic repair exhausted"
                 ),
                 _ => {
-                    if matches!(self.verdict.as_str(), "code" | "deterministic") {
+                    if matches!(self.verdict.as_str(), "code" | "deterministic" | "flaky") {
                         format!("Background coordinator judged this a code failure: {reason}; dispatching CI repair")
                     } else {
                         format!("Background coordinator judged this unclear: {reason}; dispatching CI repair")
@@ -1147,6 +1147,15 @@ mod tests {
         assert_eq!(
             infra.format_summary(),
             "Background coordinator judged this infrastructure: network reset fetching crates; retried"
+        );
+
+        let mut flaky = infra.clone();
+        flaky.verdict = "flaky".into();
+        flaky.decision = "dispatch".into();
+        flaky.signal_label = Some("test passed in recent history".into());
+        assert_eq!(
+            flaky.format_summary(),
+            "Background coordinator judged this a code failure: test passed in recent history; dispatching CI repair"
         );
 
         let refund = CiFailureClassification::builder()
