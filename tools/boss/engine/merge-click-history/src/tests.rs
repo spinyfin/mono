@@ -604,6 +604,9 @@ fn recovery_append_order_does_not_duplicate_ipc_presses_or_hide_later_evidence()
             json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a"}}),
             json!({"ts_epoch_ms": T0 + 1, "kind": "merge_request_sent", "request_id": "shared", "body": {"work_item_id": "task_a"}}),
             json!({"ts_epoch_ms": T0 + 200, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "cancelled"}}),
+            // The old item-based IPC grouping can attach a resend to a
+            // different press; the explicit click ID must take precedence.
+            json!({"ts_epoch_ms": T0 + 202, "kind": "merge_request_scheduled", "request_id": "shared", "body": {"work_item_id": "task_a"}}),
             json!({"ts_epoch_ms": T0 + 300, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "ipc-only"}}),
         ],
     );
@@ -613,6 +616,21 @@ fn recovery_append_order_does_not_duplicate_ipc_presses_or_hide_later_evidence()
     assert_eq!(result.totals.legacy_clicks, 1);
     assert_eq!(result.totals.requests_sent, 1);
     assert_eq!(result.clicks.len(), 3);
+    let cancelled = result
+        .clicks
+        .iter()
+        .find(|click| click.click_id == "cancelled")
+        .unwrap();
+    assert!(
+        cancelled
+            .events
+            .iter()
+            .any(|event| event.event == "legacy_button_clicked")
+    );
+    assert!(
+        cancelled.request_ids.is_empty(),
+        "an inferred IPC grouping cannot steal another journal click's request"
+    );
     let later = report(
         dir.path(),
         MergeClickHistoryFilter::builder().since_epoch_ms(T0 + 250).build(),
@@ -664,4 +682,33 @@ fn failed_session_tail_remains_uncertain_after_restart_and_recovery() {
             .any(|gap| gap.kind == "unverified_session_tail")
     );
     assert!(result.engine_requests.is_empty());
+}
+
+#[test]
+fn ipc_press_with_only_later_journal_events_is_counted_once_as_inferred() {
+    let dir = tempfile::tempdir().unwrap();
+    journal(
+        dir.path(),
+        &[record(
+            T0 + 1,
+            "partial",
+            "sent",
+            json!({"request_id": "partial-request"}),
+        )],
+    );
+    write_lines(
+        &dir.path().join("ipc"),
+        "ipc-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "partial"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_request_sent", "request_id": "partial-request", "body": {"work_item_id": "task_a"}}),
+        ],
+    );
+    let result = report(dir.path(), MergeClickHistoryFilter::default(), &[]);
+    assert_eq!(result.totals.clicks, 0);
+    assert_eq!(result.totals.legacy_clicks, 1);
+    assert_eq!(result.totals.requests_sent, 1);
+    assert_eq!(result.clicks.len(), 1);
+    assert_eq!(result.clicks[0].pressed_at_epoch_ms, T0);
+    assert_eq!(result.clicks[0].certainty, "inferred");
 }

@@ -125,18 +125,50 @@ impl LoadedClicks {
 pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks {
     let mut coverage = MergeClickCoverage::default();
     let mut clicks = journal::load(sources.journal_dir, window, scope, &mut coverage);
+    let journal_request_owners: std::collections::HashMap<_, _> = clicks
+        .iter()
+        .flat_map(|click| {
+            click
+                .events
+                .iter()
+                .filter_map(|event| event.request_id.as_ref())
+                .map(|id| (id.clone(), click.click_id.clone()))
+        })
+        .collect();
     for legacy in legacy::load(sources.legacy_ipc_dir, window, scope, &mut coverage) {
-        let matched = clicks.iter_mut().find(|click| {
-            click.click_id == legacy.click_id
-                || legacy
-                    .events
-                    .iter()
-                    .filter_map(|e| e.request_id.as_ref())
-                    .any(|id| click.events.iter().any(|event| event.request_id.as_ref() == Some(id)))
-        });
-        if let Some(click) = matched {
+        // An explicit press identity outranks the legacy reader's inferred
+        // request grouping (a dropped repeat can intervene before a resend).
+        let matched = clicks
+            .iter()
+            .position(|click| click.click_id == legacy.click_id)
+            .or_else(|| {
+                clicks.iter().position(|click| {
+                    legacy
+                        .events
+                        .iter()
+                        .filter_map(|event| event.request_id.as_ref())
+                        .any(|id| journal_request_owners.get(id) == Some(&click.click_id))
+                })
+            });
+        if let Some(index) = matched {
+            let click = &mut clicks[index];
+            if click.kind == "orphan_events" && legacy.kind == "press" {
+                // IPC can retain the press while only later journal events
+                // survived. Count it once as inferred, never as recorded.
+                click.kind = "press".into();
+                click.source = "legacy_ipc".into();
+                click.certainty = "inferred".into();
+                click.pressed_at_epoch_ms = legacy.pressed_at_epoch_ms;
+                if click.surface.is_none() {
+                    click.surface = legacy.surface.clone();
+                }
+            }
             for id in legacy.request_ids {
-                if !click.request_ids.contains(&id) {
+                if journal_request_owners
+                    .get(&id)
+                    .is_none_or(|owner| owner == &click.click_id)
+                    && !click.request_ids.contains(&id)
+                {
                     click.request_ids.push(id);
                 }
             }
