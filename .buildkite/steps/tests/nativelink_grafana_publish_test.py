@@ -7,10 +7,13 @@ only a non-tip commit touched publication inputs.
 """
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 WORKSPACE = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
 spec = importlib.util.spec_from_file_location(
@@ -24,10 +27,46 @@ TIP = 'b' * 40
 OTHER = 'c' * 40
 GRAFANA = 'tools/remote-execution/grafana/dashboards/nativelink-overview.json'
 PROMETHEUS = 'tools/remote-execution/prometheus/prometheus.yml'
+_DEFAULT_PARENT = object()
 
 
-def commit(oid=TIP, **contexts):
-    return selector.CommitStatus(oid, dict(contexts), {TIP: BASE, OTHER: BASE}.get(oid))
+def commit(oid=TIP, first_parent=_DEFAULT_PARENT, **contexts):
+    if first_parent is _DEFAULT_PARENT:
+        first_parent = {TIP: OTHER, OTHER: BASE}.get(oid)
+    return selector.CommitStatus(oid, dict(contexts), first_parent)
+
+
+def git_env(home):
+    env = os.environ.copy()
+    env.update({
+        'GIT_AUTHOR_NAME': 'grafana-test',
+        'GIT_AUTHOR_EMAIL': 'grafana-test@example.com',
+        'GIT_COMMITTER_NAME': 'grafana-test',
+        'GIT_COMMITTER_EMAIL': 'grafana-test@example.com',
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': os.path.join(home, 'gitconfig'),
+        'HOME': home,
+        'HUSKY': '0',
+    })
+    return env
+
+
+def git(repo, env, *args, capture=False):
+    command = ['git', '-C', str(repo), *args]
+    if capture:
+        return subprocess.check_output(command, env=env).decode('utf-8', 'replace').strip()
+    subprocess.check_call(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return None
+
+
+def write_commit(repo, env, message, files):
+    for relative, content in files.items():
+        path = Path(repo) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        git(repo, env, 'add', '--', relative)
+    git(repo, env, 'commit', '-m', message)
+    return git(repo, env, 'rev-parse', 'HEAD', capture=True)
 
 
 def passed(skip=False, **extra):
@@ -80,12 +119,12 @@ class DecisionTest(unittest.TestCase):
     def decide(self, commits, paths=(), workspace=None, first_parent=None):
         workspace = workspace or FakeWorkspace(paths)
         return selector.decide(
-            workspace, commits, TIP,
-            first_parent=first_parent or [TIP, OTHER, BASE]), workspace
+            workspace, commits, TIP, first_parent=first_parent), workspace
 
     def test_single_commit_push_touching_grafana_publishes(self):
         decision, workspace = self.decide(
-            [commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            [commit(TIP, first_parent=BASE),
+             commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             [GRAFANA],
         )
         self.assertTrue(decision.publish)
@@ -109,7 +148,8 @@ class DecisionTest(unittest.TestCase):
 
     def test_prometheus_change_publishes(self):
         decision, _ = self.decide(
-            [commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            [commit(TIP, first_parent=BASE),
+             commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             [PROMETHEUS],
         )
         self.assertTrue(decision.publish)
@@ -117,7 +157,8 @@ class DecisionTest(unittest.TestCase):
 
     def test_no_grafana_change_since_last_publish_skips(self):
         decision, _ = self.decide(
-            [commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            [commit(TIP, first_parent=BASE),
+             commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             ['tools/boss/engine/core/src/main.rs', 'README.md'],
         )
         self.assertFalse(decision.publish)
@@ -133,14 +174,15 @@ class DecisionTest(unittest.TestCase):
         # Before this selector ran, a passed build's publish step could have
         # been skipped by the old HEAD^ logic. Do not treat that build as a
         # published base; publish once to establish the baseline.
-        decision, _ = self.decide([commit(TIP), commit(BASE, **passed())], [])
+        decision, _ = self.decide(
+            [commit(TIP, first_parent=BASE), commit(BASE, **passed())], [])
         self.assertTrue(decision.publish)
         self.assertIsNone(decision.base)
         self.assertIn('has not run before', decision.reason)
 
     def test_last_passed_build_is_the_fallback_once_selection_has_run(self):
         commits = [
-            commit(TIP, **passed()),
+            commit(TIP, first_parent=BASE, **passed()),
             commit(BASE, **passed(skip=True, **{selector.SELECTION_CONTEXT: 'SUCCESS'})),
         ]
         decision, _ = self.decide(commits, [])
@@ -165,12 +207,11 @@ class DecisionTest(unittest.TestCase):
         # PR's changes, so using it as a base would hide them from the diff.
         pr_head = 'd' * 40
         commits = [
-            commit(TIP),
+            commit(TIP, first_parent=BASE),
             commit(pr_head, **passed(skip=True, **{selector.SELECTION_CONTEXT: 'SUCCESS'})),
             commit(BASE, **passed(skip=True, **{selector.SELECTION_CONTEXT: 'SUCCESS'})),
         ]
-        decision, _ = self.decide(
-            commits, [], first_parent=[TIP, BASE])
+        decision, _ = self.decide(commits, [])
         self.assertFalse(decision.publish)
         self.assertEqual(BASE, decision.base)
 
@@ -203,7 +244,8 @@ class DecisionTest(unittest.TestCase):
     def test_diff_failure_publishes(self):
         workspace = FakeWorkspace([GRAFANA], missing=True)
         decision, _ = self.decide(
-            [commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            [commit(TIP, first_parent=BASE),
+             commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             workspace=workspace,
         )
         self.assertTrue(decision.publish)
@@ -247,6 +289,60 @@ class StatusParsingTest(unittest.TestCase):
         self.assertEqual([TIP, OTHER, BASE],
                          selector.first_parent_chain(commits, TIP))
 
+    def test_retried_check_run_keeps_the_newest(self):
+        nodes = [
+            {'oid': TIP, 'parents': {'nodes': [{'oid': BASE}]},
+             'statusCheckRollup': {'contexts': {'nodes': [
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'FAILURE',
+                 'status': 'COMPLETED',
+                 'startedAt': '2026-01-01T00:00:00Z',
+                 'completedAt': '2026-01-01T00:01:00Z'},
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'SUCCESS',
+                 'status': 'COMPLETED',
+                 'startedAt': '2026-01-01T00:02:00Z',
+                 'completedAt': '2026-01-01T00:03:00Z'},
+             ]}}},
+        ]
+        payload = {'data': {'repository': {'object': {'history': {'nodes': nodes}}}}}
+        commits = selector.parse_graphql(payload)
+        self.assertEqual({'ci/one': 'SUCCESS'}, commits[0].contexts)
+
+    def test_older_check_run_after_newer_does_not_replace_it(self):
+        nodes = [
+            {'oid': TIP, 'parents': {'nodes': [{'oid': BASE}]},
+             'statusCheckRollup': {'contexts': {'nodes': [
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'SUCCESS',
+                 'status': 'COMPLETED',
+                 'startedAt': '2026-01-01T00:02:00Z',
+                 'completedAt': '2026-01-01T00:03:00Z'},
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'FAILURE',
+                 'status': 'COMPLETED',
+                 'startedAt': '2026-01-01T00:00:00Z',
+                 'completedAt': '2026-01-01T00:01:00Z'},
+             ]}}},
+        ]
+        payload = {'data': {'repository': {'object': {'history': {'nodes': nodes}}}}}
+        commits = selector.parse_graphql(payload)
+        self.assertEqual({'ci/one': 'SUCCESS'}, commits[0].contexts)
+
+    def test_retried_check_run_without_timestamps_keeps_the_last(self):
+        nodes = [
+            {'oid': TIP, 'parents': {'nodes': [{'oid': BASE}]},
+             'statusCheckRollup': {'contexts': {'nodes': [
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'FAILURE',
+                 'status': 'COMPLETED'},
+                {'__typename': 'CheckRun', 'name': 'ci/one', 'conclusion': 'SUCCESS',
+                 'status': 'COMPLETED'},
+             ]}}},
+        ]
+        payload = {'data': {'repository': {'object': {'history': {'nodes': nodes}}}}}
+        commits = selector.parse_graphql(payload)
+        self.assertEqual({'ci/one': 'SUCCESS'}, commits[0].contexts)
+
+    def test_graphql_query_asks_for_check_run_times(self):
+        self.assertIn('startedAt', selector.GRAPHQL_QUERY)
+        self.assertIn('completedAt', selector.GRAPHQL_QUERY)
+
     def test_graphql_error_is_cannot_decide(self):
         with self.assertRaises(selector.CannotDecide):
             selector.parse_graphql({'data': {'repository': {'object': None}}})
@@ -265,7 +361,8 @@ class SelectTest(unittest.TestCase):
         workspace = FakeWorkspace([GRAFANA])
         decision = selector.select(
             Path('/repo'), {}, workspace=workspace,
-            commits=[commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            commits=[commit(TIP, first_parent=BASE),
+                     commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             run=run, log=lambda message: None)
         self.assertTrue(decision.publish)
         upload_calls = [call for call in run.calls if call[0][0] == 'buildkite-agent']
@@ -279,7 +376,8 @@ class SelectTest(unittest.TestCase):
         workspace = FakeWorkspace([])
         decision = selector.select(
             Path('/repo'), {}, workspace=workspace,
-            commits=[commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            commits=[commit(TIP, first_parent=BASE),
+                     commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             run=run, log=lambda message: None)
         self.assertFalse(decision.publish)
         self.assertEqual([], [call for call in run.calls if call[0][0] == 'buildkite-agent'])
@@ -292,7 +390,8 @@ class SelectTest(unittest.TestCase):
         workspace = FakeWorkspace([])
         decision = selector.select(
             Path('/repo'), {}, workspace=workspace,
-            commits=[commit(TIP), commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
+            commits=[commit(TIP, first_parent=BASE),
+                     commit(BASE, **{selector.PUBLISH_CONTEXT: 'SUCCESS'})],
             run=run, log=lambda message: None)
         self.assertFalse(decision.publish)
         self.assertEqual([], [call for call in run.calls if call[0][0] == 'buildkite-agent'])
@@ -306,6 +405,137 @@ class SelectTest(unittest.TestCase):
         self.assertTrue(decision.publish)
         self.assertIn('cannot read build statuses', decision.reason)
         self.assertTrue(any(call[0][0] == 'buildkite-agent' for call in run.calls))
+
+
+def history_payload(nodes):
+    return {'data': {'repository': {'object': {'history': {'nodes': nodes}}}}}
+
+
+class FetchStatusesTest(unittest.TestCase):
+    def test_valid_graphql_json(self):
+        nodes = [
+            {'oid': TIP, 'parents': {'nodes': [{'oid': BASE}]},
+             'statusCheckRollup': {'contexts': {'nodes': [
+                {'__typename': 'StatusContext', 'context': 'ci/one', 'state': 'SUCCESS'},
+             ]}}},
+        ]
+        run = FakeRun(gh_result=subprocess.CompletedProcess(
+            [], 0, json.dumps(history_payload(nodes)).encode(), b''))
+        commits = selector.fetch_statuses(('spinyfin', 'mono'), TIP, run=run)
+        self.assertEqual(TIP, commits[0].oid)
+        self.assertEqual(BASE, commits[0].first_parent)
+        self.assertEqual({'ci/one': 'SUCCESS'}, commits[0].contexts)
+        self.assertEqual('gh', run.calls[0][0][0])
+        self.assertTrue(any(isinstance(part, str) and 'startedAt' in part
+                            for part in run.calls[0][0]))
+
+    def test_malformed_json_is_cannot_decide(self):
+        run = FakeRun(gh_result=subprocess.CompletedProcess([], 0, b'not json', b''))
+        with self.assertRaises(selector.CannotDecide) as raised:
+            selector.fetch_statuses(('spinyfin', 'mono'), TIP, run=run)
+        self.assertIn('not JSON', str(raised.exception))
+
+    def test_graphql_errors_are_cannot_decide(self):
+        run = FakeRun(gh_result=subprocess.CompletedProcess(
+            [], 0, json.dumps({'errors': [{'message': 'rate limit'}]}).encode(), b''))
+        with self.assertRaises(selector.CannotDecide) as raised:
+            selector.fetch_statuses(('spinyfin', 'mono'), TIP, run=run)
+        self.assertIn('rate limit', str(raised.exception))
+
+    def test_timeout_is_cannot_decide(self):
+        def run(command, **kwargs):
+            raise subprocess.TimeoutExpired(command, selector.STATUS_TIMEOUT_SECONDS)
+        with self.assertRaises(selector.CannotDecide) as raised:
+            selector.fetch_statuses(('spinyfin', 'mono'), TIP, run=run)
+        self.assertIn('did not finish', str(raised.exception))
+
+    def test_gh_failure_is_cannot_decide(self):
+        run = FakeRun(gh_result=subprocess.CompletedProcess([], 1, b'', b'no network'))
+        with self.assertRaises(selector.CannotDecide) as raised:
+            selector.fetch_statuses(('spinyfin', 'mono'), TIP, run=run)
+        self.assertIn('exit status 1', str(raised.exception))
+
+
+class WorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'repo'
+        self.root.mkdir()
+        self.env = git_env(self.temp.name)
+        Path(self.env['GIT_CONFIG_GLOBAL']).write_text('')
+        subprocess.check_call(
+            ['git', 'init', '-q', str(self.root)],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git(self.root, self.env, 'config', 'user.email', 'grafana-test@example.com')
+        git(self.root, self.env, 'config', 'user.name', 'grafana-test')
+        git(self.root, self.env, 'config', 'commit.gpgsign', 'false')
+        git(self.root, self.env, 'remote', 'add', 'origin',
+            'git@github.com:spinyfin/mono.git')
+
+    def test_diff_includes_grafana_change_from_a_non_tip_commit(self):
+        weird = 'tools/remote-execution/grafana/dashboards/über board.json'
+        base = write_commit(self.root, self.env, 'base', {'README.md': 'one\n'})
+        write_commit(self.root, self.env, 'grafana', {
+            GRAFANA: '{}\n',
+            weird: '{}\n',
+        })
+        write_commit(self.root, self.env, 'tip', {'README.md': 'two\n'})
+        workspace = selector.Workspace(self.root)
+        self.assertEqual(git(self.root, self.env, 'rev-parse', 'HEAD', capture=True),
+                         workspace.head())
+        self.assertEqual('git@github.com:spinyfin/mono.git', workspace.remote_url())
+        changed = workspace.changed_paths(base)
+        self.assertIn(GRAFANA, changed)
+        self.assertIn(weird, changed)
+        self.assertIn('README.md', changed)
+        workspace.ensure_commit(base)
+
+    def test_ensure_commit_fetches_when_the_object_is_missing(self):
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            if command[3] == 'cat-file':
+                return subprocess.CompletedProcess(command, 1, b'', b'missing')
+            if command[3] == 'fetch':
+                return subprocess.CompletedProcess(command, 0, b'', b'')
+            raise AssertionError('unexpected command: %r' % (command,))
+
+        workspace = selector.Workspace(self.root, run=run)
+        workspace.ensure_commit(BASE)
+        self.assertEqual(['cat-file', 'fetch'], [call[3] for call in calls])
+        self.assertEqual(['--no-tags', '--quiet', 'origin', BASE], calls[1][4:])
+
+    def test_ensure_commit_rejects_a_short_id(self):
+        workspace = selector.Workspace(self.root)
+        with self.assertRaises(selector.CannotDecide):
+            workspace.ensure_commit('abc')
+
+
+class MainTest(unittest.TestCase):
+    def test_usage_when_the_verb_is_missing(self):
+        self.assertEqual(2, selector.main(['nativelink_grafana_publish.py']))
+        self.assertEqual(2, selector.main(['nativelink_grafana_publish.py', 'upload']))
+
+    def test_cannot_decide_uploads_the_pipeline(self):
+        with mock.patch.object(selector, 'select',
+                               side_effect=selector.CannotDecide('no HEAD')), \
+                mock.patch.object(selector, 'upload_pipeline') as upload:
+            self.assertEqual(0, selector.main(['nativelink_grafana_publish.py', 'select']))
+            upload.assert_called_once()
+
+    def test_cannot_decide_then_upload_failure_exits_1(self):
+        with mock.patch.object(selector, 'select',
+                               side_effect=selector.CannotDecide('no HEAD')), \
+                mock.patch.object(selector, 'upload_pipeline',
+                                  side_effect=selector.UploadFailed('denied')):
+            self.assertEqual(1, selector.main(['nativelink_grafana_publish.py', 'select']))
+
+    def test_upload_failed_exits_1(self):
+        with mock.patch.object(selector, 'select',
+                               side_effect=selector.UploadFailed('denied')):
+            self.assertEqual(1, selector.main(['nativelink_grafana_publish.py', 'select']))
 
 
 if __name__ == '__main__':

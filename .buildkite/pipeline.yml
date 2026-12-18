@@ -50,7 +50,7 @@ steps:
   # main -e NATIVELINK_GRAFANA_PUBLISH=1`). That skips boss-release-decide and
   # does not wait for the three verification steps.
   - label: ":grafana: select NativeLink publication"
-    if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
+    if: build.branch == "main" && build.pull_request.id == null && build.source == "webhook" && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
     command: python3 -B .buildkite/steps/nativelink_grafana_publish.py select
     depends_on:
       - "bazel-build-test"
@@ -61,7 +61,6 @@ steps:
     notify:
       - github_commit_status:
           context: "buildkite/mono/nativelink-grafana-selection"
-        if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") != "1"
 
   - label: ":grafana: select NativeLink catch-up publication"
     if: build.branch == "main" && build.pull_request.id == null && build.env("NATIVELINK_GRAFANA_PUBLISH") == "1"

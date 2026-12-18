@@ -77,7 +77,7 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $limit: Int!) {
                 nodes {
                   __typename
                   ... on StatusContext { context state }
-                  ... on CheckRun { name conclusion status }
+                  ... on CheckRun { name conclusion status startedAt completedAt }
                 }
               }
             }
@@ -180,8 +180,8 @@ class Workspace:
             self.git('fetch', '--no-tags', '--quiet', 'origin', commit)
 
     def changed_paths(self, base):
-        output = self.git('diff', '--name-only', '--no-renames', base, 'HEAD', '--')
-        return [line for line in output.decode('utf-8', 'replace').splitlines() if line]
+        output = self.git('diff', '-z', '--name-only', '--no-renames', base, 'HEAD', '--')
+        return [path for path in output.decode('utf-8', 'surrogateescape').split('\0') if path]
 
     def remote_url(self):
         return self.git('remote', 'get-url', 'origin').decode('utf-8', 'replace').strip()
@@ -222,6 +222,7 @@ def parse_graphql(payload):
         if not isinstance(node, dict) or not SHA_RE.match(node.get('oid', '')):
             continue
         contexts = {}
+        check_ranks = {}
         rollup = node.get('statusCheckRollup') or {}
         context_nodes = ((rollup.get('contexts') or {}).get('nodes') or [])
         for item in context_nodes:
@@ -229,17 +230,28 @@ def parse_graphql(payload):
                 continue
             if item.get('__typename') == 'StatusContext':
                 name, state = item.get('context'), item.get('state')
-            elif item.get('__typename') == 'CheckRun':
-                name = item.get('name')
-                if item.get('status') != 'COMPLETED':
-                    state = 'PENDING'
-                else:
-                    state = CHECK_RUN_STATES.get(item.get('conclusion'), item.get('conclusion'))
-            else:
+                # StatusContext entries are unique per context; GitHub returns
+                # the newest first. Keep the first occurrence.
+                if name and name not in contexts:
+                    contexts[name] = state
                 continue
-            # GitHub returns the newest status first; keep the first occurrence.
-            if name and name not in contexts:
+            if item.get('__typename') != 'CheckRun':
+                continue
+            name = item.get('name')
+            if not name:
+                continue
+            if item.get('status') != 'COMPLETED':
+                state = 'PENDING'
+            else:
+                state = CHECK_RUN_STATES.get(item.get('conclusion'), item.get('conclusion'))
+            # Retried CheckRun entries share a name and are oldest-first in
+            # the contexts connection. Prefer a later timestamp; when GitHub
+            # omits times, later entries overwrite earlier ones.
+            rank = item.get('completedAt') or item.get('startedAt') or ''
+            previous = check_ranks.get(name)
+            if previous is None or rank >= previous:
                 contexts[name] = state
+                check_ranks[name] = rank
         parent_nodes = ((node.get('parents') or {}).get('nodes') or [])
         first_parent = None
         if parent_nodes and isinstance(parent_nodes[0], dict):
