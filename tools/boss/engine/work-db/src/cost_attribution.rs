@@ -66,12 +66,17 @@ pub(crate) fn fill_cost(conn: &Connection, runs: &mut [CostRunRecord]) -> Result
     let ids: Vec<_> = runs.iter().map(|r| r.execution_id.as_str()).collect();
     let attribution = execution_attribution(conn, &ids)?;
     for run in runs {
+        let found = attribution.get(&run.execution_id);
         run.pr_outcome = Some(
-            attribution
-                .get(&run.execution_id)
+            found
                 .and_then(|a| a.pr_outcome.clone())
                 .unwrap_or_else(|| "none".to_owned()),
         );
+        // A utility call has no family readout of its own to fill its round
+        // in the window, task and top reads.
+        if boss_usage_report::is_utility_call_kind(&run.execution_kind) {
+            run.review_round = found.and_then(|a| a.review_round);
+        }
     }
     Ok(())
 }
@@ -130,6 +135,13 @@ pub(crate) fn fill_family_review_rounds(conn: &Connection, records: &mut [Family
         return Ok(());
     }
     let batches: Vec<_> = batches.iter().map(String::as_str).collect();
+    let utility_ids: Vec<_> = records
+        .iter()
+        .flat_map(|family| &family.runs)
+        .filter(|run| boss_usage_report::is_utility_call_kind(&run.execution_kind))
+        .map(|run| run.execution_id.as_str())
+        .collect();
+    let calls = crate::utility_call_usage::query_utility_call_provenance(conn, &utility_ids)?;
     let claimed: HashSet<String> = conn
         .prepare(&format!(
             "{} SELECT id FROM selected_executions",
@@ -140,8 +152,9 @@ pub(crate) fn fill_family_review_rounds(conn: &Connection, records: &mut [Family
     let ids: Vec<_> = records
         .iter()
         .flat_map(|family| &family.runs)
-        .filter(|run| claimed.contains(&run.execution_id))
         .map(|run| run.execution_id.as_str())
+        .chain(calls.iter().filter_map(|call| call.source_execution_id.as_deref()))
+        .filter(|id| claimed.contains(*id))
         .collect();
     let owner = batch_for_execution_sql();
     let prior = prior_verdicts_sql();
@@ -159,20 +172,41 @@ pub(crate) fn fill_family_review_rounds(conn: &Connection, records: &mut [Family
             round_of(&row.get::<_, String>(1)?, row.get(2)?)?,
         );
     }
+    let call_rounds: Vec<_> = calls
+        .into_iter()
+        .filter_map(|call| {
+            let round = *rounds.get(&call.source_execution_id?)?;
+            Some((call.execution_id, round))
+        })
+        .collect();
+    rounds.extend(call_rounds);
     for run in records.iter_mut().flat_map(|family| family.runs.iter_mut()) {
         run.review_round = rounds.get(&run.execution_id).copied();
     }
     Ok(())
 }
 
+/// Provenance by execution id. A utility call's projected id takes its PR
+/// outcome from the owning task, as that task's own runs do, and its review
+/// round from the source execution.
 fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, CostAttribution>> {
-    let owner_tasks: Vec<String> = conn
+    let calls = crate::utility_call_usage::query_utility_call_provenance(conn, ids)?;
+    let ids: Vec<&str> = ids
+        .iter()
+        .copied()
+        .chain(calls.iter().filter_map(|call| call.source_execution_id.as_deref()))
+        .collect();
+    let ids = ids.as_slice();
+    let mut owner_tasks: Vec<String> = conn
         .prepare(
             "SELECT DISTINCT COALESCE(owner_task_id, work_item_id) FROM work_executions
          WHERE id IN (SELECT value FROM json_each(?1))",
         )?
         .query_map([query_ensure::id_array(ids)], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    owner_tasks.extend(calls.iter().filter_map(|call| call.owner_task_id.clone()));
+    owner_tasks.sort_unstable();
+    owner_tasks.dedup();
     let roots = chain_helpers::chain_roots(conn, &owner_tasks)?;
     let root_ids: Vec<_> = roots.values().map(String::as_str).collect();
     let urls: Vec<(String, Option<String>, bool)> = conn
@@ -211,6 +245,13 @@ fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<Stri
                 ON o.root_task_id=root_id AND o.canonical_pr_url=url")?
         .query_map([serde_json::to_string(&urls)?], |r| Ok((r.get(0)?,r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let task_outcome = |task: &str| {
+        roots
+            .get(task)
+            .and_then(|root| outcomes.get(root))
+            .cloned()
+            .unwrap_or_else(|| "none".to_owned())
+    };
     let batch = batch_for_execution_sql();
     let prior = prior_verdicts_sql();
     let sql = format!(
@@ -245,17 +286,27 @@ fn execution_attribution(conn: &Connection, ids: &[&str]) -> Result<HashMap<Stri
         result.insert(
             row.get(0)?,
             CostAttribution {
-                pr_outcome: Some(
-                    roots
-                        .get(&task)
-                        .and_then(|root| outcomes.get(root))
-                        .cloned()
-                        .unwrap_or_else(|| "none".to_owned()),
-                ),
+                pr_outcome: Some(task_outcome(&task)),
                 review_round,
                 review_batch_outcome,
             },
         );
+    }
+    for call in &calls {
+        let attribution = CostAttribution {
+            pr_outcome: Some(
+                call.owner_task_id
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), task_outcome),
+            ),
+            review_round: call
+                .source_execution_id
+                .as_ref()
+                .and_then(|id| result.get(id))
+                .and_then(|source| source.review_round),
+            review_batch_outcome: None,
+        };
+        result.insert(call.execution_id.clone(), attribution);
     }
     Ok(result)
 }

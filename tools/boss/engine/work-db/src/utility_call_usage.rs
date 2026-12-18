@@ -14,7 +14,10 @@
 //!   all records why in `usage_unavailable`.
 //! * **Attribution is frozen at record time.** The owning task, the source
 //!   execution, the family root and the experiment arms are stored on the row,
-//!   so a later retry, retention sweep or arm change cannot move spend.
+//!   so a later retry, retention sweep or arm change cannot move spend. PR
+//!   outcome and review round are not stored: the report readers resolve them
+//!   at read time, from the owning task and the source execution (see
+//!   [`query_utility_call_provenance`]).
 //! * **Projection, not new reports.** [`query_utility_cost_records`] and
 //!   [`query_utility_usage_records`] map rows onto the existing
 //!   [`CostRunRecord`] and [`UsageRunRecord`] shapes, so the cost window, rows,
@@ -235,6 +238,41 @@ fn driver_slug(provider: &str) -> Option<&'static str> {
     (provider == PROVIDER_ANTHROPIC).then_some(boss_protocol::DRIVER_SLUG_CLAUDE)
 }
 
+/// Where a ledger call's PR outcome and review round are read from.
+pub(super) struct UtilityCallProvenance {
+    /// The call's projected execution id.
+    pub(super) execution_id: String,
+    pub(super) owner_task_id: Option<String>,
+    pub(super) source_execution_id: Option<String>,
+}
+
+/// Provenance of the ledger calls among `execution_ids`; ids of real
+/// executions are ignored.
+pub(super) fn query_utility_call_provenance(
+    conn: &Connection,
+    execution_ids: &[&str],
+) -> Result<Vec<UtilityCallProvenance>> {
+    let row_ids: Vec<i64> = execution_ids
+        .iter()
+        .filter_map(|id| id.strip_prefix(UTILITY_CALL_ID_PREFIX)?.parse().ok())
+        .collect();
+    if row_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, owner_task_id, source_execution_id FROM utility_call_usage
+         WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map([serde_json::to_string(&row_ids)?], |row| {
+        Ok(UtilityCallProvenance {
+            execution_id: projected_id(row.get(0)?),
+            owner_task_id: row.get(1)?,
+            source_execution_id: row.get(2)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
 const COST_SELECT_COLUMNS: &str = "SELECT u.id, u.utility_task, u.provider, u.model, u.created_at,
         u.input_tokens, u.output_tokens, u.cache_creation_tokens,
         u.cache_creation_5m_tokens, u.cache_creation_1h_tokens, u.cache_read_tokens,
@@ -282,7 +320,8 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     let owner: Option<String> = row.get(12)?;
     let stage = boss_usage_report::pipeline_stage_of(&kind, None, None);
     Ok(CostRunRecord {
-        // A ledger row has no execution; the report readers resolve provenance.
+        // A ledger row has no execution; the report readers resolve provenance
+        // through `query_utility_call_provenance`.
         pr_outcome: None,
         review_round: None,
         tool_calls_json: None,

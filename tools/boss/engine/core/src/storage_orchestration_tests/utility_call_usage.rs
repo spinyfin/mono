@@ -8,6 +8,7 @@ use crate::cost_report::{build_task_cost_report, build_top_cost_report, build_wi
 use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
 use crate::work::utility_call_usage::UtilityCallUsageInput;
 use crate::work::{ExecutionLaunchRecord, WorkDb};
+use boss_protocol::ReviewYieldPhase;
 use rusqlite::params;
 
 const PR: &str = "https://github.com/org/repo/pull/1";
@@ -146,4 +147,100 @@ fn both_experiment_arms_include_their_families_utility_spend() {
     };
     assert_eq!(merged_tokens("treatment"), 2 * CALL_TOTAL);
     assert_eq!(merged_tokens("control"), CALL_TOTAL);
+}
+
+/// A pre-merge review batch of `root` whose supervisor is `execution`.
+fn first_round_review(db: &WorkDb, root: &str, execution: &str) {
+    let conn = raw(db);
+    conn.execute(
+        "INSERT INTO pr_review_batches (id, cycle_root_id, base_sha, classification_json, created_at, phase,
+            pr_number, pr_url, status, target_sha, updated_at)
+         VALUES ('batch', ?1, 'base', '{}', '1000', 'pre_merge', 1, ?2, 'completed', 'head', '1000')",
+        params![root, PR],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_batch_members (id, batch_id, attempt, created_at, provider_effort,
+            requested_driver, resolved_model, role, status, updated_at, execution_id)
+         VALUES ('member', 'batch', 1, '1000', 'high', 'claude', 'model', 'supervisor', 'reported', '1000', ?1)",
+        [execution],
+    )
+    .unwrap();
+}
+
+#[test]
+fn utility_spend_follows_its_owners_pr_outcome_and_its_source_executions_review_round() {
+    let (_dir, db) = open_db();
+    let product = create_product(&db);
+    let task = create_test_chore(&db, &product, "Merged owner");
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_url=?2, status='in_review' WHERE id=?1",
+            params![task.id, PR],
+        )
+        .unwrap();
+    let review = create_ready_chore_execution(&db, &task.id);
+    db.record_execution_launch(
+        &ExecutionLaunchRecord::builder()
+            .execution_id(&review.id)
+            .driver("claude")
+            .model("model")
+            .experiment_arms(TREATED)
+            .build(),
+    )
+    .unwrap();
+    first_round_review(&db, &task.id, &review.id);
+    let mut sourced = call("sourced", "review_guide", Some(&task.id), Some(TREATED));
+    sourced.source_execution_id = Some(review.id.clone());
+    record(&db, &sourced);
+    record(&db, &call("unsourced", "live_status", Some(&task.id), None));
+    record(&db, &call("loose", "planner", None, None));
+    db.mark_chore_pr_merged(&task.id, PR).unwrap();
+
+    let records = db.cost_records_for_window(1_000, 2_000).unwrap();
+    let provenance = |kind: &str| {
+        let record = records.iter().find(|r| r.execution_kind == kind).unwrap();
+        (record.pr_outcome.as_deref(), record.review_round)
+    };
+    let first_round = Some(ReviewYieldPhase::PreMergeRound1);
+    assert_eq!(provenance("utility:review_guide"), (Some("merged"), first_round));
+    assert_eq!(provenance("utility:live_status"), (Some("merged"), None));
+    assert_eq!(provenance("utility:planner"), (Some("none"), None));
+
+    let window = build_window_cost_report(1_000, 2_000, &records, true, 2_000);
+    let outcome_tokens = |label: &str| {
+        window
+            .by_pr_outcome
+            .iter()
+            .find(|bucket| bucket.label == label)
+            .map(|bucket| bucket.measurement.total_tokens)
+    };
+    assert_eq!(outcome_tokens("merged"), Some(2 * CALL_TOTAL));
+    assert_eq!(outcome_tokens("none"), Some(CALL_TOTAL));
+    assert_eq!(window.overall.total_tokens, 3 * CALL_TOTAL);
+
+    let usage = db.usage_records_for_window(1_000, 2_000).unwrap();
+    let usage_of = |kind: &str| {
+        let run = usage.runs.iter().find(|r| r.execution_kind == kind).unwrap();
+        (
+            run.cost_attribution.pr_outcome.as_deref(),
+            run.cost_attribution.review_round,
+        )
+    };
+    assert_eq!(usage_of("utility:review_guide"), (Some("merged"), first_round));
+    assert_eq!(usage_of("utility:planner"), (Some("none"), None));
+
+    let families = db.family_outcome_records(Some("alpha"), None, None).unwrap();
+    let rounds = build_experiment_outcomes(Some("alpha"), &families)
+        .arms
+        .into_iter()
+        .find(|arm| arm.arm == "treatment")
+        .unwrap()
+        .outcomes
+        .review_round_tokens;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(
+        (rounds[0].round, rounds[0].review_tokens + rounds[0].revision_tokens),
+        (ReviewYieldPhase::PreMergeRound1, CALL_TOTAL as u64)
+    );
 }
