@@ -1,5 +1,5 @@
-use super::dispatch_admission::{delivered_or_completed, primary_pr_awaits_review, work_item_is_deliberately_parked};
-use super::*;
+use crate::dispatch_admission::{delivered_or_completed, primary_pr_awaits_review, work_item_is_deliberately_parked};
+use crate::*;
 
 /// Outcome of applying a permanent pre-start failure to a review-batch member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,7 @@ pub enum BoardExecutionRollback {
 }
 
 // Keep this column set paired with BoardExecutionRollback::RestoreStaleCiRemediation.
-pub(super) fn requeue_ci_remediation_in_place(
+pub(crate) fn requeue_ci_remediation_in_place(
     conn: &Connection,
     existing: &WorkExecution,
     preferred_workspace_id: Option<String>,
@@ -193,7 +193,7 @@ impl WorkDb {
             stamp_owner_or_board_start(tx, &execution.id)?;
             let mut allocation_refusal = None;
             let claimed = if execution.status == ExecutionStatus::Ready {
-                match super::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {
+                match crate::dispatch_claim::claim_execution_in_tx(tx, pending, &execution.id) {
                     Ok(DispatchClaimOutcome::Won) => true,
                     Ok(_) => false,
                     Err(err) => {
@@ -379,7 +379,7 @@ impl WorkDb {
 
     /// The writes of [`Self::commit_board_launch`], for a caller that adds
     /// its own to the same transaction.
-    pub(super) fn commit_board_launch_in_tx(
+    pub(crate) fn commit_board_launch_in_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
         pending: &mut PendingEvents,
@@ -391,10 +391,10 @@ impl WorkDb {
             .as_deref()
             .unwrap_or(boss_protocol::LAST_STATUS_ACTOR_ENGINE);
         let restore_review = (input.restore_review
-            || super::dispatch_review_recovery::is_bounced_review_in(tx, &input.work_item_id)?)
+            || crate::dispatch_review_recovery::is_bounced_review_in(tx, &input.work_item_id)?)
             && query_execution(tx, execution_id)?.is_some_and(|execution| execution.kind == ExecutionKind::PrReview);
         if restore_review {
-            super::dispatch_review_recovery::restore_review_in(tx, &input.work_item_id, actor)?;
+            crate::dispatch_review_recovery::restore_review_in(tx, &input.work_item_id, actor)?;
         } else {
             self.update_task_in_tx(
                 tx,
@@ -875,8 +875,8 @@ impl WorkDb {
         // A parked row's stale failure stamp says nothing about now: the sweep
         // must not retry a parked row, and it re-enters this listing once
         // un-parked.
-        let upkeep = super::parking::upkeep_eligible_task_sql("t");
-        let owed_guide = super::review_recovery_eligibility::owed_pre_start_failed_guide_sql(
+        let upkeep = crate::parking::upkeep_eligible_task_sql("t");
+        let owed_guide = crate::review_recovery_eligibility::owed_pre_start_failed_guide_sql(
             "t.id",
             "AND CAST(a.finished_at AS INTEGER) < ?1",
         );
@@ -936,12 +936,12 @@ impl WorkDb {
     ) -> Result<ReviewBatchDispatchFailure> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let member = super::review_batches::member_for_execution_in(&tx, execution_id)?;
+        let member = crate::review_batches::member_for_execution_in(&tx, execution_id)?;
         let Some(member) = member else {
             tx.commit()?;
             return Ok(ReviewBatchDispatchFailure::NotAMember);
         };
-        let batch = super::review_batches::review_batch_by_id_in(&tx, &member.batch_id)?;
+        let batch = crate::review_batches::review_batch_by_id_in(&tx, &member.batch_id)?;
         let Some(batch) = batch else {
             tx.commit()?;
             return Ok(ReviewBatchDispatchFailure::NotAMember);
@@ -953,7 +953,7 @@ impl WorkDb {
         let none_started: bool = tx.query_row(
             &format!(
                 "SELECT {} FROM pr_review_batches b WHERE b.id = ?1",
-                super::review_batches::NO_BATCH_MEMBER_STARTED
+                crate::review_batches::NO_BATCH_MEMBER_STARTED
             ),
             [&batch.id],
             |row| row.get(0),
@@ -971,7 +971,7 @@ impl WorkDb {
                 // for this permanently settled role.
                 let registry = boss_engine_driver::DriverRegistry::default();
                 let mut pending = PendingEvents::new();
-                super::review_batches::try_advance_review_batch_quorum_in_tx(&tx, &batch.id, &registry, &mut pending)?;
+                crate::review_batches::try_advance_review_batch_quorum_in_tx(&tx, &batch.id, &registry, &mut pending)?;
                 commit_and_publish(tx, pending, &self.event_bus)?;
                 return Ok(ReviewBatchDispatchFailure::MemberMarked);
             }
@@ -1012,7 +1012,7 @@ impl WorkDb {
             batch.status,
             boss_protocol::ReviewBatchStatus::Completed | boss_protocol::ReviewBatchStatus::Failed
         ) {
-            super::review_batches::fail_review_batch_with_attention(
+            crate::review_batches::fail_review_batch_with_attention(
                 &mut pending,
                 &tx,
                 &batch,
@@ -1441,7 +1441,7 @@ impl WorkDb {
     /// non-terminal (`collecting`/`supervising`/`applying`) **pre_merge**
     /// batch on the task's review-cycle root (resolved the same way
     /// [`WorkDb::review_cycle_root_id`] does: walk `parent_task_id` while
-    /// `kind = 'revision'`, via the shared [`super::cycle_root_walk_cte`]).
+    /// `kind = 'revision'`, via the shared [`crate::cycle_root_walk_cte`]).
     /// This matches
     /// [`Self::list_tasks_awaiting_pre_merge_review_admission`]'s live-batch
     /// predicate, with one extra freshness check: the live batch only masks
@@ -1493,7 +1493,7 @@ impl WorkDb {
     /// died," not "is a pr_review the single most recent row of any kind."
     pub fn list_dead_pr_review_candidates(&self) -> Result<Vec<DeadPrReviewCandidate>> {
         let conn = self.connect()?;
-        let candidate_where = super::review_verdicts::dead_pr_review_candidate_where_sql("t", "we", "we2");
+        let candidate_where = crate::review_verdicts::dead_pr_review_candidate_where_sql("t", "we", "we2");
         // Releasing a never-started batch abandons its leaves and removes
         // their membership rows. The deferred marker (part of `eligible`)
         // routes those roots back through batch admission rather than minting
@@ -1560,7 +1560,7 @@ impl WorkDb {
         kind: Option<ExecutionKind>,
     ) -> Result<i64> {
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM work_executions
@@ -1583,7 +1583,7 @@ impl WorkDb {
     /// churn guard after a couple of generations of one outage.
     pub fn count_recent_review_dispatch_failures(&self, work_item_id: &str, since_epoch_secs: i64) -> Result<i64> {
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         conn.query_row(
             &format!(
                 "SELECT
@@ -1616,7 +1616,7 @@ impl WorkDb {
         kind: Option<ExecutionKind>,
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let mut stmt = conn.prepare(&format!(
             "SELECT id FROM work_executions
               WHERE id IN ({ids})
@@ -1721,7 +1721,7 @@ impl WorkDb {
         since_epoch_secs: i64,
     ) -> Result<i64> {
         let conn = self.connect()?;
-        let dead = super::review_verdicts::dead_pr_review_attempt_sql("we");
+        let dead = crate::review_verdicts::dead_pr_review_attempt_sql("we");
         let sql = format!(
             "SELECT COUNT(*) FROM work_executions we
              WHERE we.work_item_id = ?1
@@ -1743,7 +1743,7 @@ impl WorkDb {
         since_epoch_secs: i64,
     ) -> Result<Vec<String>> {
         let conn = self.connect()?;
-        let dead = super::review_verdicts::dead_pr_review_attempt_sql("we");
+        let dead = crate::review_verdicts::dead_pr_review_attempt_sql("we");
         let sql = format!(
             "SELECT we.id FROM work_executions we
              WHERE we.work_item_id = ?1
@@ -1921,8 +1921,8 @@ impl WorkDb {
             params![execution_id, host_id],
         )?;
         if updated > 0 {
-            let roots = super::review_recovery_eligibility::item_and_guide_roots_for_execution_sql("?1");
-            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("tasks.id");
+            let roots = crate::review_recovery_eligibility::item_and_guide_roots_for_execution_sql("?1");
+            let due = crate::review_recovery_eligibility::dispatch_failed_review_due_sql("tasks.id");
             crate::task_status_audit::execute(
                 &conn,
                 "record_pre_start_host_dispatch_failure_clear",
@@ -1946,7 +1946,7 @@ impl WorkDb {
     /// review-guide executions whose series root is that item.
     pub fn latest_non_progression_execution_kind(&self, work_item_id: &str) -> Result<Option<ExecutionKind>> {
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let kind: Option<String> = conn
             .query_row(
                 &format!(
@@ -2709,7 +2709,7 @@ pub(crate) fn live_pre_merge_batch_holds_among<S: AsRef<str>>(
 
 /// Latest review attempts owned by review recovery, shared with wait classification.
 pub(crate) fn review_recovery_holds_sql(item: &str) -> String {
-    let unproductive_completed = super::review_verdicts::unproductive_completed_pr_review_sql();
+    let unproductive_completed = crate::review_verdicts::unproductive_completed_pr_review_sql();
     format!(
         r#"EXISTS (
                SELECT 1 FROM work_executions we
@@ -2732,13 +2732,13 @@ pub(crate) fn review_recovery_holds_sql(item: &str) -> String {
 
 /// The members of `ids` that review handling owns rather than the orphan
 /// sweep: a delivered primary PR or completed revision
-/// ([`super::dispatch_admission::delivered_or_completed`]) or a live review
+/// ([`crate::dispatch_admission::delivered_or_completed`]) or a live review
 /// batch ([`live_pre_merge_batch_holds_among`]). Three statements however many ids.
 pub(crate) fn review_handling_holds<S: AsRef<str>>(conn: &Connection, ids: &[S]) -> Result<HashSet<String>> {
     if ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut held = super::dispatch_admission::delivered_or_completed_among(conn, ids)?;
+    let mut held = crate::dispatch_admission::delivered_or_completed_among(conn, ids)?;
     let roots = chain_roots(conn, ids)?;
     held.extend(live_pre_merge_batch_holds_among(conn, ids, &roots)?);
     Ok(held)
@@ -2787,7 +2787,7 @@ pub(crate) fn orphan_active_candidates_sql(scoped: bool) -> String {
     // and reconcile such a row to `orphaned`/`abandoned`. This query
     // legitimately picks the work item up on the pass after that.
     let review_recovery = review_recovery_holds_sql("t.id");
-    let upkeep = super::parking::upkeep_eligible_task_sql("t");
+    let upkeep = crate::parking::upkeep_eligible_task_sql("t");
     // A named set is an `IN` over the ids so the walk seeks each row by
     // primary key. Folded into one statement with `?2 IS NULL OR ...` it
     // left SQLite no usable term and the walk scanned every task.

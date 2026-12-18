@@ -14,7 +14,7 @@ use boss_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value as SqlValue};
 
-use super::WorkDb;
+use crate::WorkDb;
 
 /// Default number of historical items returned per `FetchHistory` page when
 /// the caller passes `limit == 0`.

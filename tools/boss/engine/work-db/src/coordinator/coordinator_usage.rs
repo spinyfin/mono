@@ -42,20 +42,20 @@ use boss_usage_report::{RecordedDriver, UsageRunRecord};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::WorkDb;
+use crate::WorkDb;
 use crate::schema_init::table_has_column;
 
 /// Unique migration id for [`migrate`].
-pub(super) const MIGRATION_ID: &str = "20261127_2035_coordinator_usage_slices";
+pub(crate) const MIGRATION_ID: &str = "20261127_2035_coordinator_usage_slices";
 
 /// Unique migration id for [`migrate_facts_typed_and_indexes`].
-pub(super) const FACTS_TYPED_AND_INDEXES_MIGRATION_ID: &str = "20261128_0235_coordinator_usage_facts_typed_and_indexes";
+pub(crate) const FACTS_TYPED_AND_INDEXES_MIGRATION_ID: &str = "20261128_0235_coordinator_usage_facts_typed_and_indexes";
 
 /// Unique migration id for [`migrate_context_events`].
-pub(super) const CONTEXT_EVENTS_MIGRATION_ID: &str = "20261130_1500_coordinator_usage_context_events";
+pub(crate) const CONTEXT_EVENTS_MIGRATION_ID: &str = "20261130_1500_coordinator_usage_context_events";
 
 /// Unique migration id for [`migrate_kind`].
-pub(super) const KIND_MIGRATION_ID: &str = "20261205_1800_coordinator_usage_kind";
+pub(crate) const KIND_MIGRATION_ID: &str = "20261205_1800_coordinator_usage_kind";
 
 fn default_coordinator_kind() -> String {
     COORDINATOR_USAGE_KIND.to_owned()
@@ -67,7 +67,7 @@ const LEGACY_FLOOR_GAP: &str =
 
 pub use boss_protocol::{COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX};
 
-pub(super) fn migrate(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS coordinator_usage_slices (
              id TEXT NOT NULL UNIQUE,
@@ -103,7 +103,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn migrate_facts(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_facts(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS coordinator_usage_facts (
         session_id TEXT NOT NULL, fact_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -112,7 +112,7 @@ pub(super) fn migrate_facts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn migrate_capture_state(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_capture_state(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS coordinator_usage_capture_state (
         session_id TEXT PRIMARY KEY, gap TEXT, legacy_slices TEXT);",
@@ -124,7 +124,7 @@ pub(super) fn migrate_capture_state(conn: &Connection) -> Result<()> {
 /// indexed by `(session_id, bucket_start_epoch_s, model_key)`, adds session
 /// metadata columns to `coordinator_usage_capture_state`, and adds a partial
 /// index on active `coordinator_usage_slices`.
-pub(super) fn migrate_facts_typed_and_indexes(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_facts_typed_and_indexes(conn: &Connection) -> Result<()> {
     let mut session_meta: HashMap<String, SessionMeta> = HashMap::new();
     if table_has_column(conn, "coordinator_usage_facts", "payload")? {
         conn.execute_batch(
@@ -275,7 +275,7 @@ pub(super) fn migrate_facts_typed_and_indexes(conn: &Connection) -> Result<()> {
 /// unseen fact could exceed. Re-reading a surviving transcript replaces the
 /// marker with the real figure. A fact whose transcript is gone stays unknown,
 /// which the report shows as "not exposed" rather than as zero.
-pub(super) fn migrate_context_events(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_context_events(conn: &Connection) -> Result<()> {
     let additions: [(&str, &str, &str); 9] = [
         ("coordinator_usage_slices", "peak_context_tokens", "INTEGER"),
         ("coordinator_usage_slices", "compactions", "INTEGER"),
@@ -307,7 +307,7 @@ pub(super) fn migrate_context_events(conn: &Connection) -> Result<()> {
 /// Adds `kind` so interactive coordinator slices stay `"coordinator"` and
 /// background coordinator slices store `"bg_coordinator"`. Existing rows
 /// default to the interactive kind.
-pub(super) fn migrate_kind(conn: &Connection) -> Result<()> {
+pub(crate) fn migrate_kind(conn: &Connection) -> Result<()> {
     if !table_has_column(conn, "coordinator_usage_slices", "kind")? {
         conn.execute_batch(&format!(
             "ALTER TABLE coordinator_usage_slices ADD COLUMN kind TEXT NOT NULL DEFAULT '{COORDINATOR_USAGE_KIND}';"
@@ -596,7 +596,7 @@ impl WorkDb {
                  WHERE status = 'active'
                    AND kind = ?1
                    AND session_id NOT IN (SELECT value FROM json_each(?2))",
-                rusqlite::params![kind, super::query_ensure::id_array(active_session_ids)],
+                rusqlite::params![kind, crate::query_ensure::id_array(active_session_ids)],
             )?
         };
         tx.commit()?;
@@ -647,7 +647,7 @@ impl WorkDb {
                    )",
             )?;
             stmt.query_map(
-                rusqlite::params![kind, super::query_ensure::id_array(listed_session_ids)],
+                rusqlite::params![kind, crate::query_ensure::id_array(listed_session_ids)],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -657,7 +657,7 @@ impl WorkDb {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stale_refs: Vec<&str> = stale_sessions.iter().map(String::as_str).collect();
-        let id_json = super::query_ensure::id_array(&stale_refs);
+        let id_json = crate::query_ensure::id_array(&stale_refs);
         let deleted_facts = tx.execute(
             "DELETE FROM coordinator_usage_facts WHERE session_id IN (SELECT value FROM json_each(?1))",
             [&id_json],
@@ -1742,7 +1742,7 @@ fn finish_context(slice: &mut CoordinatorUsageSlice, compactions_unknown: bool, 
 /// (a compaction or inbound turn in an hour with no model call) have every
 /// token class NULL and no `usage_unavailable` reason; they belong to usage
 /// rows for context figures, not to token measurement.
-pub(super) fn query_coordinator_cost_records(
+pub(crate) fn query_coordinator_cost_records(
     conn: &Connection,
     since_epoch_s: i64,
     until_epoch_s: i64,
@@ -1832,7 +1832,7 @@ fn map_cost_record(row: &Row) -> rusqlite::Result<CostRunRecord> {
     })
 }
 
-pub(super) fn query_coordinator_usage_records(
+pub(crate) fn query_coordinator_usage_records(
     conn: &Connection,
     since_epoch_s: i64,
     until_epoch_s: i64,

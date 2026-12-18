@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use boss_engine_storage_values::{CoordinatorHandoff, HandoffState};
 
-use super::*;
+use crate::*;
 
 /// Metadata key holding the JSON-encoded [`CoordinatorHandoff`].
 pub const HANDOFF_METADATA_KEY: &str = "coordinator.handoff";

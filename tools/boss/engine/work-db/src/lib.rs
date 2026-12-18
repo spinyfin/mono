@@ -813,12 +813,7 @@ mod comment_thread_entries;
 mod comments;
 mod conflict;
 mod connection_wait;
-mod coordinator_guidance_cache;
-mod coordinator_handoff_store;
-mod coordinator_history;
-mod coordinator_threads;
-mod coordinator_tmux;
-pub mod coordinator_usage;
+mod coordinator;
 mod cost_report_db;
 mod cost_waste_db;
 mod create_entities;
@@ -836,12 +831,6 @@ mod dep_helpers;
 mod description_guard;
 mod design_postmortem;
 mod dispatch;
-mod dispatch_admission;
-mod dispatch_claim;
-mod dispatch_class;
-mod dispatch_focus;
-mod dispatch_helpers;
-mod dispatch_review_recovery;
 mod done_history;
 mod done_sections;
 mod driver;
@@ -955,11 +944,7 @@ mod schema_init;
 mod schema_provider_credits;
 mod semantic_progress;
 mod signal_retirement;
-mod spoke_custody;
-mod spoke_hub;
-mod spoke_ingress;
-mod spoke_probe;
-mod spoke_projection;
+mod spoke;
 mod status_reason;
 mod stuck_activity;
 mod stuck_report;
@@ -1017,22 +1002,7 @@ pub use candidate_tasks::{CandidateIntake, CandidateIntakeOutcome, CandidateOrig
 pub use chain_helpers::*;
 pub use ci::*;
 pub use conflict::*;
-pub use coordinator_guidance_cache::{
-    COORDINATOR_GUIDANCE_CACHE_NAMESPACE, CachedGuidance, REPO_BOSS_GUIDANCE_CACHE_NAMESPACE,
-};
-pub use coordinator_handoff_store::HANDOFF_METADATA_KEY;
-pub use coordinator_history::{
-    COORDINATOR_HISTORY_SOURCE_CHAT_GENERATION, COORDINATOR_HISTORY_SOURCE_CLAUDE_TRANSCRIPT,
-    COORDINATOR_HISTORY_SOURCE_CODEX_TRANSCRIPT, CoordinatorHistoryCursor, CoordinatorHistoryItemInput,
-    CoordinatorHistoryPersistStats, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput,
-    DEFAULT_COORDINATOR_HISTORY_LIMIT, MAX_COORDINATOR_HISTORY_LIMIT, PRODUCT_SOURCE_EXPLICIT,
-    PRODUCT_SOURCE_SELECTED_PRODUCT, PRODUCT_SOURCE_UNSCOPED, PRODUCT_SOURCE_WORK_ITEM,
-};
-pub use coordinator_tmux::{CoordinatorDriver, CoordinatorTmuxRecord};
-pub use coordinator_usage::{
-    COORDINATOR_EXECUTION_ID_PREFIX, COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot,
-    CoordinatorUsageSlice, coordinator_slice_id,
-};
+pub use coordinator::*;
 pub use cost_report_db::RunQueryFilter;
 pub use critical_priority::{
     PRIORITY_CRITICAL, authorize_priority_write, critical_refusal, inherited_priority, is_critical,
@@ -1040,11 +1010,7 @@ pub use critical_priority::{
 };
 pub use decision_terminal::DecisionAuditContext;
 pub use dep_helpers::*;
-pub use dispatch::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
-pub use dispatch_admission::{DEFAULT_DISPATCH_CONCURRENCY_LIMIT, METADATA_KEY_DISPATCH_CONCURRENCY_LIMIT};
-pub use dispatch_claim::PrerequisiteDispatchHold;
-pub use dispatch_class::DispatchClass;
-pub use dispatch_helpers::*;
+pub use dispatch::*;
 pub use driver::*;
 pub use effort_escalation_release::EffortEscalationRelease;
 pub use engine_rebase_hold::{EngineRebaseBlocker, EngineRebaseHold};
@@ -1170,22 +1136,7 @@ pub use route_decisions::{
 pub use run_rows::REDISPATCH_PID_TRUST_SECS;
 pub use schema_init::table_exists;
 pub use signal_retirement::{ClearResolvedSignal, SignalRetirement};
-pub use spoke_custody::{CustodyState, SpokeCustody};
-pub use spoke_hub::{
-    AmbiguousSpokeAssignment, HOST_COMMAND_LEASE_PREFIX, HOST_COMMAND_SPAWN_PREFIX, HOST_COMMAND_STOP_PREFIX,
-    HostOutboxFault, HostTransport, LegacyDestinationHeld, MAX_UNSETTLED_HOST_COMMAND_BYTES,
-    MAX_UNSETTLED_HOST_COMMANDS, MIN_RETAINED_SETTLED_HOST_COMMANDS, RunAdmission, SETTLED_HOST_COMMAND_RETENTION_MS,
-    SpokeAssignment, SpokeHeldByOtherHost, SpokeHostInUse, SpokeRelease, SpokeRunKey, StoredHostCommand,
-    StoredLeaseCommand, host_command_lease_id, host_command_spawn_id, host_command_stop_id,
-};
-pub use spoke_ingress::{
-    MAX_HOST_INGRESS_BYTES, MAX_HOST_INGRESS_RECORDS, SpokeIngressCommit, SpokeIngressResult, SpokeJournalAdmission,
-};
-pub use spoke_projection::{
-    NewSpokeEffect, SpokeAdvance, SpokeAppliedWrite, SpokeEffect, SpokeEffectOutcome, SpokeEffectState,
-    SpokeIngressRow, SpokePaneObservation, SpokeProjectionFault, SpokeProjectionPosition, SpokeProjectionStatus,
-    SpokeTurnState,
-};
+pub use spoke::*;
 pub use sweep_reads::{TaskWaitLabel, TerminalExecutionRef};
 pub use task_status_audit::RECONCILIATION_PROPERTY;
 pub use task_status_audit::ReviewGuideViewedObservation;
@@ -1238,8 +1189,6 @@ use schema_init::table_has_column;
 mod answer_proposed_edit_tests;
 #[cfg(test)]
 mod creation_triggers_tests;
-#[cfg(test)]
-mod dispatch_review_recovery_tests;
 #[cfg(test)]
 mod read_only_tests;
 #[cfg(test)]

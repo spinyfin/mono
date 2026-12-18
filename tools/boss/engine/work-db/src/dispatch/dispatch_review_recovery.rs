@@ -1,6 +1,6 @@
 //! Admission and status restoration for reviews interrupted before worker start.
-use super::dispatch_admission::primary_pr_awaits_review;
-use super::*;
+use crate::dispatch_admission::primary_pr_awaits_review;
+use crate::*;
 
 pub(super) fn is_bounced_review_in(conn: &Connection, id: &str) -> Result<bool> {
     Ok(primary_pr_awaits_review(conn, id)?
@@ -23,7 +23,7 @@ pub(super) fn restore_review_in(conn: &Connection, id: &str, actor: &str) -> Res
     resolve_attention_kind_in_tx(
         conn,
         id,
-        super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+        crate::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     )?;
     Ok(())
 }
@@ -49,7 +49,7 @@ fn clear_dispatch_failed_stamp_and_resolve_deferred(conn: &Connection, id: &str)
     resolve_attention_kind_in_tx(
         conn,
         id,
-        super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+        crate::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     )?;
     Ok(updated)
 }
@@ -75,14 +75,14 @@ impl WorkDb {
         }
         let batch_owed = {
             let conn = self.connect()?;
-            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
+            let due = crate::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
             conn.query_row(&format!("SELECT {due}"), [id], |row| row.get::<_, bool>(0))?
         };
         if batch_owed || self.dispatch_failed_review_guide_is_owed(id)? || self.legacy_review_is_owed(id)? {
             return Ok(true);
         }
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         let kind: Option<String> = conn
             .query_row(
                 &format!(
@@ -101,7 +101,7 @@ impl WorkDb {
     /// Count permanent attempts, including repeated failures of a reused CI row.
     pub fn count_recent_dispatch_failure_attempts(&self, id: &str, since: i64) -> Result<i64> {
         let conn = self.connect()?;
-        let ids = super::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
+        let ids = crate::review_recovery_eligibility::item_and_guide_execution_ids_sql("?1");
         Ok(conn.query_row(
             &format!(
                 "SELECT COALESCE(SUM(MAX(
@@ -201,10 +201,10 @@ impl WorkDb {
             clear_dispatch_failed_stamp_and_resolve_deferred(&tx, id)?;
             // The marker hands even capped generations to normal admission,
             // which fetches the new head's base and classification.
-            super::workitems::upsert_refreshing_work_item_attention_in_tx(
+            crate::workitems::upsert_refreshing_work_item_attention_in_tx(
                 &tx,
                 id,
-                super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                crate::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
                 "Review waiting for updated PR metadata",
                 "The PR head changed after dispatch failed. Automatic admission will capture the new base and classification before scheduling reviewers.",
             )?;
@@ -212,7 +212,7 @@ impl WorkDb {
             return Ok(None);
         }
         if !explicit && batch.status == boss_protocol::ReviewBatchStatus::Failed {
-            let due = super::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
+            let due = crate::review_recovery_eligibility::dispatch_failed_review_due_sql("?1");
             if !self
                 .connect()?
                 .query_row(&format!("SELECT {due}"), [id], |row| row.get::<_, bool>(0))?
@@ -296,11 +296,11 @@ impl WorkDb {
                 resolve_attention_kind_in_tx(
                     &tx,
                     &id,
-                    super::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
+                    crate::review_batches::PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
                 )?;
                 // The failed attempts stay as history; only their automatic
                 // retry eligibility ends with the PR.
-                super::review_guide_jobs::retire_pre_start_failed_guide_attempts_in(&tx, &id)?;
+                crate::review_guide_jobs::retire_pre_start_failed_guide_attempts_in(&tx, &id)?;
                 stage_task_board_change(&mut pending, &tx, &id)?;
                 commit_and_publish(tx, pending, &self.event_bus)?;
                 return Ok(None);
