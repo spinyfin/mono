@@ -11,12 +11,16 @@ pub const CODEX_BLOCKING_WAITS_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 900_000;
 
 /// Plain launch knobs the runner builds from a launch's experiment arms
 /// and hands to the driver. Drivers never see an experiment key: they
-/// apply these options, and the default (every field unset) is today's
-/// launch line aside from Claude's permanent `--autocompact` window.
+/// apply these options. Defaults include Claude's unattended-launch protection
+/// and permanent `--autocompact` window.
 /// Later launch experiments append fields here, with [`Default`] leaving
 /// existing call sites on the control path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, bon::Builder)]
 pub struct LaunchOptions {
+    /// Emergency opt-out of Claude worker panel, prompt, and updater suppression.
+    /// False keeps unattended launches protected, including callers without a flag store.
+    #[builder(default)]
+    pub disable_claude_noninteractive: bool,
     /// Runtime native admission switches used when spawning or resuming a worker.
     pub boundary_control: Option<crate::BoundaryControlOptions>,
     /// Launch Claude without the personal environment: disable skills and slash commands, ignore inherited MCP

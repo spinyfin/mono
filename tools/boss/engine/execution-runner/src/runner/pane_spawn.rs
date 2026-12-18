@@ -1483,6 +1483,9 @@ impl ExecutionRunner for PaneSpawnRunner {
             &applications,
             checkleft_guard_script,
         );
+        launch_options.disable_claude_noninteractive = !self
+            .feature_flags
+            .is_enabled(crate::feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG);
         launch_options.disable_ci_polling_guard = !self
             .feature_flags
             .is_enabled(crate::feature_flags::CI_POLLING_GUARD_FLAG);

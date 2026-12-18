@@ -276,6 +276,7 @@ pub async fn compose_remote_spawn_with_config(request: ComposeRemoteSpawn<'_>) -
         model: composed.spawn_config.model.clone(),
         prompt_utf8: prompt_text.into_bytes(),
         settings_json: settings_json.into_bytes(),
+        disable_claude_noninteractive: launch_options.disable_claude_noninteractive,
         env,
         effort: composed.spawn_config.effort_value.map(str::to_owned),
         structured_output_kind,
@@ -438,6 +439,10 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
         .build();
     crate::host_adapter::reject_unobservable_remote_driver(driver.as_ref(), driver_slug, &settings_input, host)?;
     let remote_launch_options = crate::driver::LaunchOptions {
+        disable_claude_noninteractive: opts
+            .feature_flags
+            .as_deref()
+            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG)),
         disable_ci_polling_guard: opts
             .feature_flags
             .as_deref()
@@ -508,6 +513,44 @@ mod tests {
             .review_signal_checks(|_| &[])
             .maybe_bazel_workspace(bazel_workspace)
             .build()
+    }
+
+    #[tokio::test]
+    async fn remote_claude_kill_switch_matches_settings_and_wire_launch_options() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (db, execution, item) = chore_fixture(workspace.path());
+        let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+            workspace.path().join("flags.toml"),
+        ));
+        for enabled in [true, false] {
+            flags
+                .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
+                .unwrap();
+            let mut options = opts(Some(true));
+            options.feature_flags = Some(flags.clone());
+            let spawn = compose_remote_spawn(
+                ComposeRemoteSpawn::builder()
+                    .db(&db)
+                    .worker_id("worker")
+                    .host_id("spoke")
+                    .execution(&execution)
+                    .item(&item)
+                    .workspace_path(workspace.path())
+                    .events_socket_path(Path::new("/spoke/events.sock"))
+                    .lease_id("lease")
+                    .workspace_id("workspace")
+                    .opts(options)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(spawn.disable_claude_noninteractive, !enabled);
+            let settings: serde_json::Value = serde_json::from_slice(&spawn.settings_json).unwrap();
+            assert_eq!(
+                settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),
+                enabled.then_some(false)
+            );
+        }
     }
 
     #[tokio::test]

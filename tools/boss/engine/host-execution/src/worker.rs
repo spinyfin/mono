@@ -597,14 +597,20 @@ impl<T: CubeJsonTransport, S: ExecutionStore> Supervisor<T, S> {
         if let Some(path) = &record.settings_file {
             initial_prompt::write_private(path, &spawn.settings_json)?;
         }
-        let plan = driver.spawn_invocation(SpawnRequest {
-            model: &spawn.model,
-            effort: spawn.effort.as_deref(),
-            settings_path: record.settings_file.as_deref(),
-            non_opus_auto_mode: false,
-            permission_mode_override: spawn.permission_mode.as_deref(),
-            run_id: Some(&record.run_id),
-        });
+        let plan = driver.spawn_invocation_with_options(
+            SpawnRequest {
+                model: &spawn.model,
+                effort: spawn.effort.as_deref(),
+                settings_path: record.settings_file.as_deref(),
+                non_opus_auto_mode: false,
+                permission_mode_override: spawn.permission_mode.as_deref(),
+                run_id: Some(&record.run_id),
+            },
+            &boss_engine_driver::LaunchOptions {
+                disable_claude_noninteractive: spawn.disable_claude_noninteractive,
+                ..Default::default()
+            },
+        );
         self.tmux.start_private_server().await?;
         // Caller environment first; the identity keys are stamped last so a
         // caller can never make the worker look foreign to its own supervisor.

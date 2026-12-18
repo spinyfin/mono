@@ -1168,7 +1168,7 @@ impl HostAdapter for SshHostAdapter {
             settings_json,
             structured_output_kind,
             pr_url_output,
-            launch_options: _,
+            launch_options,
         } = crate::hub_spawn::prepare_remote_launch(
             crate::hub_spawn::RemoteLaunchInput::builder()
                 .db(&self.work_db)
@@ -1202,14 +1202,17 @@ impl HostAdapter for SshHostAdapter {
         // exec limits. The brief is read by the terminal launcher, never argv.
         let worker_kind = &settings_input.worker_kind;
         let driver_binary = driver.descriptor().binary.to_owned();
-        let driver_spawn_plan = driver.spawn_invocation(crate::driver::SpawnRequest {
-            model: &spawn_config.model,
-            effort: spawn_config.effort_value,
-            settings_path: Some(std::path::Path::new(&remote_settings_path)),
-            non_opus_auto_mode: self.non_opus_auto_mode,
-            permission_mode_override: worker_kind.forced_permission_mode(),
-            run_id: Some(&run_id),
-        });
+        let driver_spawn_plan = driver.spawn_invocation_with_options(
+            crate::driver::SpawnRequest {
+                model: &spawn_config.model,
+                effort: spawn_config.effort_value,
+                settings_path: Some(std::path::Path::new(&remote_settings_path)),
+                non_opus_auto_mode: self.non_opus_auto_mode,
+                permission_mode_override: worker_kind.forced_permission_mode(),
+                run_id: Some(&run_id),
+            },
+            &launch_options,
+        );
         let engine_socket = self.events_socket_path.display().to_string();
         boss_execution_runner::remote_launch_options(&mut applications);
         let experiment_directives = boss_execution_runner::launch_experiment_directives(driver.as_ref(), &applications);
