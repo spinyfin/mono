@@ -48,6 +48,7 @@ pub const COMPANIONS: &[(u32, FeatureFlagSpec)] = &[(
     },
 )];
 pub const EXPERIMENT: ExperimentSpec = ExperimentSpec {
+    description: "Treated local Claude Standard workers delegate codebase-discovery lookups to a read-only Haiku subagent and re-read exact lines before editing; control workers keep the standard exploration workflow.",
     key: EXPLORATION_SUBAGENT_EXPERIMENT,
     lane: Some(ExperimentLane::WorkerPrompt),
     requires: &[],
