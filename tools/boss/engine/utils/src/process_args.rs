@@ -1,2 +1,2 @@
 //! Shared OS process arguments.
-pub use workspace_procs::process_args::command;
+pub use workspace_procs::process_args::{arguments, command};

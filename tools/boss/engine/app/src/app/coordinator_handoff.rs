@@ -667,12 +667,24 @@ pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, present
         chain.push(pid);
         next = boss_engine_runtime::worker_registry::parent_pid(pid).ok().flatten();
     }
+    rejected_caller_details(&chain, expected, presented, |pid| {
+        boss_engine_utils::process_args::arguments(pid as u32)
+    })
+}
+
+pub(super) fn rejected_caller_details(
+    chain: &[libc::pid_t],
+    expected: &str,
+    presented: &str,
+    arguments: impl Fn(libc::pid_t) -> Option<Vec<String>>,
+) -> serde_json::Value {
     let argv = chain
         .iter()
         .map(|pid| {
-            let command = boss_engine_utils::process_args::command(*pid as u32)
+            let command = arguments(*pid)
+                .map(|args| redact_inline_handoff_text(&args))
                 .unwrap_or_else(|| "[argv unavailable]".to_owned());
-            format!("{pid}: {}", redact_inline_handoff_text(&command))
+            format!("{pid}: {command}")
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -682,17 +694,27 @@ pub(super) fn rejected_caller(peer: Option<libc::pid_t>, expected: &str, present
     })
 }
 
-/// Drop everything from an inline `--text` handoff onward in one process's
-/// command. The handoff may span lines and contain any text, so its end cannot
-/// be found reliably; the command's earlier words stay for diagnosis.
-pub(super) fn redact_inline_handoff_text(command: &str) -> String {
-    let start = [" --text ", " --text="]
+/// Use OS argument boundaries for CLI flags. Shell payloads have their own
+/// quoting, expansion and redirection grammar, so retain only the executable
+/// instead of attempting to recover safe boundaries within a script.
+pub(super) fn redact_inline_handoff_text(arguments: &[String]) -> String {
+    let Some(executable) = arguments.first() else {
+        return "[argv unavailable]".to_owned();
+    };
+    let name = std::path::Path::new(executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .trim_start_matches('-');
+    if matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "csh" | "tcsh") {
+        return format!("{executable} [shell arguments redacted]");
+    }
+    match arguments
         .iter()
-        .filter_map(|flag| command.find(flag))
-        .min();
-    match start {
-        Some(start) => format!("{} --text [handoff text redacted]", &command[..start]),
-        None => command.to_owned(),
+        .position(|arg| arg == "--text" || arg.starts_with("--text="))
+    {
+        Some(start) => format!("{} --text [handoff text redacted]", arguments[..start].join(" ")),
+        None => arguments.join(" "),
     }
 }
 

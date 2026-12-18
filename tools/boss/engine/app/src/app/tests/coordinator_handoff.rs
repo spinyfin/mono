@@ -479,30 +479,46 @@ async fn human_terminal_can_read_without_a_coordinator_pid() {
     );
 }
 
-/// A refused inline write keeps its handoff out of the audit: the body can span
-/// lines and hold anything, so all of it after `--text` goes, for the CLI and
-/// for the shell that launched it.
+/// Inspect the complete audit payload: redacting the child alone must not
+/// leave a second copy of the private body in its retained parent shell.
 #[test]
 fn inline_handoff_text_is_dropped_from_a_rejected_callers_argv() {
     let body = "private plan\nline two --authorization x\n123: fake pid line";
-    let cli = format!("boss handoff write --authorization wrong --text {body}");
-    let shell = format!("/bin/zsh -c boss handoff write --authorization wrong --text '{body}'");
-    for command in [cli, shell] {
-        let redacted = coordinator_handoff::redact_inline_handoff_text(&command);
-        assert!(!redacted.contains("private plan"), "{redacted}");
-        assert!(!redacted.contains("fake pid line"), "{redacted}");
-        assert!(
-            redacted.ends_with("--authorization wrong --text [handoff text redacted]"),
-            "{redacted}"
-        );
-        let audited = coordinator_handoff::redact_rejected_caller_argv(&format!("1: {redacted}"), "expected", "wrong");
-        assert!(
-            audited.contains("--authorization [redacted] --text [handoff text redacted]"),
-            "{audited}"
-        );
+    for flag in [
+        "--text",
+        "\"--text\"",
+        "'--text'",
+        "\"--text=private plan\"",
+        "'--text=private plan'",
+    ] {
+        for separator in [" ", "\t"] {
+            for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+                let script = format!("boss handoff write --authorization wrong{separator}{flag}{separator}'{body}'; :");
+                let child = ["boss", "handoff", "write", "--authorization", "wrong", "--text", body]
+                    .map(str::to_owned)
+                    .to_vec();
+                let parent = [shell, "-lc", &script].map(str::to_owned).to_vec();
+                let audited = coordinator_handoff::rejected_caller_details(&[1, 2], "expected", "wrong", |pid| {
+                    Some(if pid == 1 { child.clone() } else { parent.clone() })
+                });
+                let json = audited.to_string();
+                assert!(!json.contains("private plan"), "{json}");
+                assert!(!json.contains("fake pid line"), "{json}");
+                assert!(!json.contains("wrong"), "{json}");
+                assert!(
+                    json.contains("--authorization [redacted] --text [handoff text redacted]"),
+                    "{json}"
+                );
+                assert!(json.contains("[shell arguments redacted]"), "{json}");
+                assert_eq!(audited["parent_chain"], serde_json::json!([1, 2]));
+            }
+        }
     }
-    let attached = coordinator_handoff::redact_inline_handoff_text("boss handoff write --text=secret body");
-    assert_eq!(attached, "boss handoff write --text [handoff text redacted]");
-    let stdin = "boss handoff write --authorization wrong -";
-    assert_eq!(coordinator_handoff::redact_inline_handoff_text(stdin), stdin);
+    let attached = ["boss", "handoff", "write", "--text=secret body"].map(str::to_owned);
+    assert_eq!(
+        coordinator_handoff::redact_inline_handoff_text(&attached),
+        "boss handoff write --text [handoff text redacted]"
+    );
+    let stdin = ["boss", "handoff", "write", "--authorization", "wrong", "-"].map(str::to_owned);
+    assert_eq!(coordinator_handoff::redact_inline_handoff_text(&stdin), stdin.join(" "));
 }
