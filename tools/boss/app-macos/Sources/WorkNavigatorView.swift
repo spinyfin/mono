@@ -155,7 +155,7 @@ struct WorkNavigatorList: View, @MainActor Equatable {
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: SidebarRowStyle.rowSpacing) {
                             ForEach(sections) { section in
                                 sectionHeader(section, value: value)
                                 if !value.collapsed.contains(section.section) {
@@ -192,13 +192,16 @@ struct WorkNavigatorList: View, @MainActor Equatable {
                     }
                     .modifier(WorkNavigatorScrollPosition(model: model, scope: scope))
                     .onAppear {
-                        if let id = model.navigatorRevealRootID {
+                        if let id = model.navigatorRevealRootID ?? model.navigator.pendingRevealScrollID {
+                            model.navigator.pendingRevealScrollID = nil
+                            focus.wrappedValue = .row(id)
                             proxy.scrollTo(id)
                             model.confirmNavigatorReveal(rootID: id)
                         }
                     }
                     .onChange(of: value.revealGeneration) { _, _ in
                         if let id = model.navigator.selectedRootID {
+                            model.navigator.pendingRevealScrollID = nil
                             focus.wrappedValue = .row(id)
                             proxy.scrollTo(id)
                             model.confirmNavigatorReveal(rootID: id)

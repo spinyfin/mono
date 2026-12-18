@@ -419,6 +419,8 @@ extension ChatViewModel {
         let section = navigatorSection(for: root)
         setNavigatorSection(section, expanded: true)
         navigator.selectedAtSection = section
+        isWorkSidebarHidden = false
+        navigator.pendingRevealScrollID = root.id
         navigator.revealGeneration = UUID()
     }
 

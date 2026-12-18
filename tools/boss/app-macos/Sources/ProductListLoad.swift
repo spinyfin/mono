@@ -76,6 +76,30 @@ func workMainPresentation(
     }
 }
 
+/// What the Work sidebar column shows in Navigator mode.
+enum NavigatorSidebarPresentation: Equatable {
+    case list
+    case loading
+    /// Nothing to list; the main area says why.
+    case empty
+}
+
+/// The navigator list is mounted only for a selected product whose board has
+/// loaded, so it never reports empty sections for work it has not heard about.
+func navigatorSidebarPresentation(
+    main: WorkMainPresentation,
+    isBoardLoaded: (String) -> Bool
+) -> NavigatorSidebarPresentation {
+    switch main {
+    case .board(let productID):
+        return isBoardLoaded(productID) ? .list : .loading
+    case .loadingProducts:
+        return .loading
+    case .productsFailed, .noProducts, .selectProduct:
+        return .empty
+    }
+}
+
 /// Stands in for the work board until the engine has said which products
 /// exist.
 struct ProductListLoadingView: View {

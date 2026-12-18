@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 /// Everything the navigator list derives from the model,
-/// as one value. `WorkNavigatorView` renders from this behind a
+/// as one value. `WorkNavigatorList` renders from this behind a
 /// `WorkPresentationValue`, so a model publish that leaves it unchanged (a
 /// worker live-status tick, an unrelated notice) never re-evaluates the list.
 struct NavigatorChromeValue: Equatable {

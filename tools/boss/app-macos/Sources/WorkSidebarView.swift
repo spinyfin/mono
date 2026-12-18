@@ -77,7 +77,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                         trailing: nil,
                         showsCheckbox: false
                     )
-                    .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
+                    .listRowInsets(SidebarRowStyle.rowInsets)
                     .listRowBackground(Color.clear)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -96,7 +96,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                         unblockedCount: choresUnblocked > 0 ? choresUnblocked : nil,
                         blockedCount: choresBlocked > 0 ? choresBlocked : nil
                     )
-                    .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
+                    .listRowInsets(SidebarRowStyle.rowInsets)
                     .listRowBackground(Color.clear)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -128,7 +128,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
                             designDocPresentation: docPresentation,
                             onOpenDesignDoc: docPresentation != nil ? { model.openProjectDesignDoc(project) } : nil
                         )
-                        .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
+                        .listRowInsets(SidebarRowStyle.rowInsets)
                         .listRowBackground(Color.clear)
                         .contentShape(Rectangle())
                         .onTapGesture {
@@ -229,5 +229,68 @@ struct SidebarSectionTitle: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
             .textCase(.uppercase)
+    }
+}
+
+/// Shared metrics, typography and selection styling for rows in the Work
+/// sidebar column (`WorkSidebarFilterRow` and `WorkNavigatorRow`).
+enum SidebarRowStyle {
+    static let rowInsets = EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8)
+    /// Padding a row applies around its own content, inside `rowInsets`.
+    static let contentPadding = EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 4)
+    /// Height of a single-line row's content (its title beside the icon).
+    static let contentHeight: CGFloat = 17
+    static let accessibilityMinHeight: CGFloat = 52
+    static let rowSpacing: CGFloat = 0
+    static let iconSize: CGFloat = 14
+    static let iconWeight: Font.Weight = .medium
+    static let iconWidth: CGFloat = 15
+
+    static func titleWeight(isSelected: Bool) -> Font.Weight {
+        isSelected ? .semibold : .regular
+    }
+
+    static func titleFont(isSelected: Bool, isAccessibilitySize: Bool = false) -> Font {
+        isAccessibilitySize
+            ? .system(size: 17, weight: titleWeight(isSelected: isSelected))
+            : .body.weight(titleWeight(isSelected: isSelected))
+    }
+
+    static func iconStyle(isSelected: Bool, dimmed: Bool = false) -> HierarchicalShapeStyle {
+        (isSelected && !dimmed) ? .primary : .secondary
+    }
+}
+
+/// Leading icon styled identically across sidebar row types.
+struct SidebarRowIcon: View {
+    let systemName: String
+    let isSelected: Bool
+    var dimmed: Bool = false
+
+    var body: some View {
+        Image(systemName: systemName)
+            .foregroundStyle(SidebarRowStyle.iconStyle(isSelected: isSelected, dimmed: dimmed))
+            .font(.system(size: SidebarRowStyle.iconSize, weight: SidebarRowStyle.iconWeight))
+            .frame(width: SidebarRowStyle.iconWidth, alignment: .center)
+    }
+}
+
+extension View {
+    /// Gives a row outside a sidebar `List` the padding and height a
+    /// single-line project row has inside one. The standard height is fixed so
+    /// that taller trailing symbols draw into the padding instead of growing the
+    /// row; accessibility sizes grow with their content.
+    func sidebarRowFrame(isAccessibilitySize: Bool = false) -> some View {
+        let padding = SidebarRowStyle.contentPadding
+        return frame(height: isAccessibilitySize ? nil : SidebarRowStyle.contentHeight)
+            .padding(.leading, padding.leading)
+            .padding(.trailing, padding.trailing)
+            .padding(.vertical, isAccessibilitySize ? 0 : padding.top)
+            .padding(SidebarRowStyle.rowInsets)
+            .frame(
+                maxWidth: .infinity,
+                minHeight: isAccessibilitySize ? SidebarRowStyle.accessibilityMinHeight : nil,
+                alignment: .leading
+            )
     }
 }
