@@ -1,4 +1,4 @@
-use capture_protocol::plan::{Argument, CapturePlan};
+use capture_protocol::plan::{Argument, CapturePlan, required_modes};
 use capture_protocol::v1::{HealthResponse, Job, JobReference, SlotState, job_reference};
 use prost::Message;
 use serde_json::{Value, json};
@@ -142,6 +142,35 @@ fn validates_app_reuse_across_capture_modes() {
     let mut changed_app = window_reuse;
     changed_app["states"][1]["app"]["argv"][0]["value"] = json!("--different");
     assert!(decode(&changed_app).is_err());
+}
+
+#[test]
+fn required_modes_include_fixtures_window_and_app_reuse() {
+    assert_eq!(
+        required_modes(&decode(&plan()).unwrap()),
+        vec!["fixtures/1", "app-produced-capture/1"]
+    );
+
+    let mut window = plan();
+    window["states"][0]["capture"] = json!({
+        "mode": "window",
+        "driver": window["fixtures"][0]["command"],
+        "window": {"kind": "exact_title", "value": "Fixture"}
+    });
+    let mut second = window["states"][0].clone();
+    second["name"] = json!("second");
+    second["output_png"] = json!("second.png");
+    second["reuse_previous_app"] = json!(true);
+    window["states"].as_array_mut().unwrap().push(second);
+    assert_eq!(
+        required_modes(&decode(&window).unwrap()),
+        vec!["fixtures/1", "window-capture/1", "app-reuse/1"]
+    );
+
+    let mut plain = plan();
+    plain.as_object_mut().unwrap().remove("fixtures");
+    plain["states"][0]["app"]["argv"] = json!([{"kind": "literal", "value": "--capture-to"}]);
+    assert_eq!(required_modes(&decode(&plain).unwrap()), vec!["app-produced-capture/1"]);
 }
 
 #[test]

@@ -23,13 +23,22 @@ Deployment generates this versioned endpoint inventory from the fleet inventory:
 
 `ConfigFiles` supplies that document, a PEM client certificate, its PEM private
 key, and the service CA. Publish configuration files atomically. Each pending
-routing pass reloads inventory; each connection reloads credentials and trust.
-Invalid replacements fail closed. There is no background health task and no
-cached channel holding an old identity indefinitely. Explicit status, watch,
-cancel and download calls only contact the journaled host.
+routing pass reloads inventory and validates local TLS files once before probing
+hosts, so a missing or invalid PEM fails immediately rather than looking like
+every host is unreachable. Status, watch, cancel and download reload credentials
+and trust on each connection. Invalid replacements fail closed. There is no
+background health task and no cached channel holding an old identity indefinitely.
+Explicit status, watch, cancel and download calls only contact the journaled host.
 
 Health probes have five-second deadlines bounded by the caller's queue deadline.
-Unready, unauthorized, incompatible and profile-mismatched hosts are excluded.
+Required capabilities come from `capture_protocol::plan::required_modes` plus
+`capture-api/1`, so fixture and app-reuse plans skip hosts that do not advertise
+those modes. Unready, unauthorized, incompatible and profile-mismatched hosts are
+excluded. When a request includes an upload, hosts whose advertised
+`upload_bytes` or `chunk_bytes` cannot carry it are skipped too. A retryable
+upload failure cools that host and tries another eligible host before journaling
+`SubmitJob`.
+
 With one slot per host, least busy means idle; ties rotate in inventory order.
 Pending requests retry with jittered exponential backoff capped at 3.2 seconds.
 An explicit busy rejection allows another compatible host immediately and honors
@@ -50,14 +59,22 @@ refuses admissions, rather than evicting unresolved work.
 
 `Upload` takes a validated manifest and explicit paths to frozen file content.
 Uploads stream with two buffered chunks of at most 256 KiB and verify file
-digests on both ends. Interrupted uploads restart on the selected host with a
-fresh upload ID; the wire protocol does not acknowledge partial upload offsets.
-`watch` reconnects from the last successfully delivered cursor and passes explicit
-retention gaps to its callback. Callbacks own log retention; the router does not
-accumulate logs. `download` resumes from a caller-owned partial file, checks every
-chunk's offset and metadata, hashes the complete content, and syncs verified
-bytes. The consumer owns path confinement, PNG validation, and final atomic
-publication. A digest mismatch resets the partial file before returning an error.
+digests on both ends. A retryable failure on one host is returned to routing so
+another eligible host can take the bytes before `SubmitJob`; the admission switch
+stops upload retries. The wire protocol does not acknowledge partial upload
+offsets. `watch` waits until the caller's deadline for the next event rather than
+the five-second unary RPC bound, because the service does not heartbeat idle
+streams. HTTP/2 keepalives on the client endpoint detect a dead peer during those
+quiet intervals. Watch reconnects from the last successfully delivered cursor and
+passes explicit retention gaps to its callback. Callbacks own log retention; the
+router does not accumulate logs. `download` resumes from a caller-owned partial
+file, checks every chunk's offset and metadata, hashes the complete content, and
+syncs verified bytes. The consumer owns path confinement, PNG validation, and
+final atomic publication. A digest mismatch resets the partial file before
+returning an error.
+
+Request UUIDs are stored and looked up in hyphenated lowercase form, so status,
+cancel, watch and download accept the same UUID in uppercase or without hyphens.
 
 Telemetry uses fixed counters and structured tracing for request/host correlation
 and verified byte counts. It never logs credentials, environment values or source

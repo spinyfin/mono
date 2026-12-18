@@ -15,6 +15,11 @@ use tokio::time::Instant;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
 
+/// Canonical hyphenated lowercase spelling used as the journal key.
+pub fn request_uuid(id: &str) -> Result<String> {
+    Ok(uuid::Uuid::parse_str(id)?.hyphenated().to_string())
+}
+
 pub(crate) async fn bounded<T>(deadline: Instant, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout_at(deadline.min(Instant::now() + RPC_TIMEOUT), future).await?
 }

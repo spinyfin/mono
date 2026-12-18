@@ -135,6 +135,24 @@ pub fn relative_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+/// Capture modes a plan requires from the installed runner.
+pub fn required_modes(plan: &CapturePlan) -> Vec<&'static str> {
+    let mut required = Vec::new();
+    if !plan.fixtures.is_empty() {
+        required.push("fixtures/1");
+    }
+    if plan.states.iter().any(|s| matches!(s.capture, Capture::AppProduced)) {
+        required.push("app-produced-capture/1");
+    }
+    if plan.states.iter().any(|s| matches!(s.capture, Capture::Window { .. })) {
+        required.push("window-capture/1");
+    }
+    if plan.states.iter().any(|s| s.reuse_previous_app) {
+        required.push("app-reuse/1");
+    }
+    required
+}
+
 impl CapturePlan {
     pub fn decode(bytes: &[u8]) -> Result<Self, PlanError> {
         require(bytes.len() <= crate::MAX_PLAN_BYTES, "plan exceeds byte limit")?;

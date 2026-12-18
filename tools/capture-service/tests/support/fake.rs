@@ -177,18 +177,21 @@ impl capture_runner::Host for Machine {
     }
 }
 
-struct Threads(Arc<Script>);
+struct Threads {
+    script: Arc<Script>,
+    modes: Vec<String>,
+}
 
 impl Executor for Threads {
     fn supervise(&self, root: &Path) -> Result<Identity> {
-        self.0.at("supervise")?;
+        self.script.at("supervise")?;
         {
-            let mut state = self.0.lock();
+            let mut state = self.script.lock();
             assert!(!std::mem::take(&mut state.crash_publication), "simulated service crash");
             state.launches += 1;
         }
         let me = identity_of(std::process::id().try_into()?)?;
-        let (script, root, identity) = (self.0.clone(), root.to_owned(), me.clone());
+        let (script, root, identity) = (self.script.clone(), root.to_owned(), me.clone());
         thread::spawn(move || {
             let run = catch_unwind(AssertUnwindSafe(|| {
                 run_published(|_| Ok(Machine(script.clone())), &root, &identity, WAIT)
@@ -212,12 +215,12 @@ impl Executor for Threads {
 
     fn watch(&self, root: &Path) -> Result<()> {
         let journal = Journal::existing(root)?;
-        capture_runner::watchdog::tick(&mut Machine(self.0.clone()), &journal, 30_000)?;
+        capture_runner::watchdog::tick(&mut Machine(self.script.clone()), &journal, 30_000)?;
         Ok(())
     }
 
     fn capture_modes(&self) -> Result<Vec<String>> {
-        Ok(CAPTURE_MODES.iter().map(|mode| (*mode).into()).collect())
+        Ok(self.modes.clone())
     }
 }
 
@@ -265,7 +268,20 @@ impl Root {
     }
 
     pub fn open(&self, limits: Limits) -> Arc<Jobs> {
-        Arc::new(Jobs::open(self.config(limits), Box::new(Threads(self.script.clone()))).unwrap())
+        self.open_with_modes(limits, CAPTURE_MODES.iter().map(|mode| (*mode).into()).collect())
+    }
+
+    pub fn open_with_modes(&self, limits: Limits, modes: Vec<String>) -> Arc<Jobs> {
+        Arc::new(
+            Jobs::open(
+                self.config(limits),
+                Box::new(Threads {
+                    script: self.script.clone(),
+                    modes,
+                }),
+            )
+            .unwrap(),
+        )
     }
 }
 

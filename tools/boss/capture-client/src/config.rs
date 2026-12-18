@@ -2,6 +2,7 @@
 //! or cached channel can keep using a replaced identity while the client is idle.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use capture_protocol::MAX_MESSAGE_BYTES;
@@ -9,6 +10,12 @@ use capture_protocol::v1::capture_service_client::CaptureServiceClient;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+
+#[derive(Clone)]
+pub(crate) struct TlsMaterial {
+    ca: Certificate,
+    identity: Identity,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -76,19 +83,42 @@ impl ConfigFiles {
         Ok(inventory)
     }
 
+    pub(crate) async fn load_tls(&self) -> Result<TlsMaterial> {
+        let ca = read(&self.ca).await.context("capture CA")?;
+        let certificate = read(&self.certificate).await.context("capture client certificate")?;
+        let private_key = read(&self.private_key).await.context("capture client private key")?;
+        pem(&ca, "CA")?;
+        pem(&certificate, "client certificate")?;
+        pem(&private_key, "client private key")?;
+        Ok(TlsMaterial {
+            ca: Certificate::from_pem(ca),
+            identity: Identity::from_pem(certificate, private_key),
+        })
+    }
+
     pub(crate) async fn connect(&self, host: &Host, deadline: Instant) -> Result<CaptureServiceClient<Channel>> {
+        let tls = self.load_tls().await?;
+        self.connect_with(&tls, host, deadline).await
+    }
+
+    pub(crate) async fn connect_with(
+        &self,
+        tls: &TlsMaterial,
+        host: &Host,
+        deadline: Instant,
+    ) -> Result<CaptureServiceClient<Channel>> {
         crate::bounded(deadline, async {
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let tls = ClientTlsConfig::new()
-                .ca_certificate(Certificate::from_pem(read(&self.ca).await?))
-                .identity(Identity::from_pem(
-                    read(&self.certificate).await?,
-                    read(&self.private_key).await?,
-                ))
+            let config = ClientTlsConfig::new()
+                .ca_certificate(tls.ca.clone())
+                .identity(tls.identity.clone())
                 .domain_name(&host.server_name);
             let channel = Endpoint::from_shared(host.endpoint.clone())?
-                .tls_config(tls)?
+                .tls_config(config)?
                 .connect_timeout(crate::RPC_TIMEOUT)
+                .http2_keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(10))
+                .keep_alive_while_idle(true)
                 .connect()
                 .await?;
             Ok(CaptureServiceClient::new(channel)
@@ -97,4 +127,13 @@ impl ConfigFiles {
         })
         .await
     }
+}
+
+fn pem(bytes: &[u8], kind: &str) -> Result<()> {
+    let text = std::str::from_utf8(bytes).with_context(|| format!("capture {kind} is not UTF-8"))?;
+    ensure!(
+        text.contains("BEGIN ") && text.contains("END "),
+        "capture {kind} is not a PEM document"
+    );
+    Ok(())
 }

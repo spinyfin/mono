@@ -1,6 +1,6 @@
 //! Operator caller; credentials are file paths and never printed.
 use anyhow::{Context, Result};
-use capture_client::{ConfigFiles, Router};
+use capture_client::{ConfigFiles, Router, request_uuid};
 use capture_protocol::v1::{Deadlines, PinnedSource, SubmitJobRequest};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -82,7 +82,7 @@ async fn main() -> Result<()> {
             render_profile,
             request_id,
         } => {
-            let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let request_id = request_uuid(&request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
             println!("request_id={request_id}");
             let request = SubmitJobRequest {
                 request_uuid: request_id,
@@ -104,9 +104,16 @@ async fn main() -> Result<()> {
             };
             println!("{:?}", router.submit(request, None, deadline).await?);
         }
-        Action::Status { request_id } => println!("{:?}", router.status(&request_id, deadline).await?),
-        Action::Cancel { request_id } => println!("{:?}", router.cancel(&request_id, deadline).await?),
+        Action::Status { request_id } => {
+            let request_id = request_uuid(&request_id)?;
+            println!("{:?}", router.status(&request_id, deadline).await?)
+        }
+        Action::Cancel { request_id } => {
+            let request_id = request_uuid(&request_id)?;
+            println!("{:?}", router.cancel(&request_id, deadline).await?)
+        }
         Action::Watch { request_id, cursor } => {
+            let request_id = request_uuid(&request_id)?;
             let job = router
                 .watch(&request_id, cursor, deadline, |event| {
                     println!(
@@ -126,6 +133,7 @@ async fn main() -> Result<()> {
             artifact,
             output,
         } => {
+            let request_id = request_uuid(&request_id)?;
             let job = router.status(&request_id, deadline).await?;
             let manifest = job.manifest.context("job has no result manifest")?;
             let artifact = manifest
