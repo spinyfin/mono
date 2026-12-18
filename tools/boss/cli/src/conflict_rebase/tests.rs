@@ -654,7 +654,8 @@ async fn only_day_old_leftover_bookmarks_are_forgotten() {
 fn leftover_pruning_requires_an_explicit_successful_permission() {
     let absent: boss_protocol::ConflictRulesView = serde_json::from_str(r#"{"recipes":[],"keep_both":[]}"#).unwrap();
     assert!(!pruning_allowed(&Ok(FrontendEvent::ConflictRulesResult {
-        rules: absent
+        rules: absent,
+        repair_divergence: true,
     })));
     assert!(!pruning_allowed(&Err("hub unavailable".into())));
     assert!(!pruning_allowed(&Ok(FrontendEvent::WorkError {
@@ -666,7 +667,8 @@ fn leftover_pruning_requires_an_explicit_successful_permission() {
                 rules: boss_protocol::ConflictRulesView {
                     forget_leftover_bookmarks: enabled,
                     ..Default::default()
-                }
+                },
+                repair_divergence: true,
             })),
             enabled
         );
