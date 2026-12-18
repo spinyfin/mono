@@ -1995,6 +1995,7 @@ dependencies = [
  "boss-engine-test-git",
  "boss-engine-test-process",
  "boss-engine-utils",
+ "boss-feature-flags",
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-tmux",

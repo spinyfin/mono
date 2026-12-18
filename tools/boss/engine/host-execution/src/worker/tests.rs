@@ -1,6 +1,7 @@
 use super::worker_paths::outputs_root;
 use super::*;
 
+mod driver_hooks;
 mod grok_teardown;
 mod permissions_tests;
 use crate::cube::CubeJsonTransport;
