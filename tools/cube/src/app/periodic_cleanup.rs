@@ -8,6 +8,8 @@ use crate::app::cleanup::{CleanupOptions, CleanupTrigger, run_cleanup_pass};
 use crate::app::disk::human_bytes;
 use crate::app::errors::{Result, RunResult};
 use crate::app::gc::POOL_GC_CLEANUP_PROGRESS_KEY;
+use crate::app::stuck_prune::prune_stuck_workspaces;
+use crate::app::util::current_epoch_s;
 use crate::command_runner::RealCommandRunner;
 use crate::store::Store;
 
@@ -77,6 +79,24 @@ pub(super) fn run(database: Option<&Path>) -> Result<RunResult> {
                 pressure.workspace,
                 human_bytes(pressure.low_water_bytes),
                 human_bytes(pressure.high_water_bytes),
+            );
+        }
+    }
+    // Stuck prune is independent of disk pressure: a quarantined or
+    // probe-failing workspace occupies a slot whether or not the volume is
+    // low, and this process is the non-lease path with an adequate budget.
+    if let Ok(now) = current_epoch_s() {
+        let pruned = prune_stuck_workspaces(
+            &RealCommandRunner,
+            &workspace_procs::SystemWorkspaceProcessTable,
+            &store,
+            database,
+            now,
+        );
+        if !pruned.is_empty() {
+            eprintln!(
+                "cube: auto gc: stuck prune: {} removed, {} recovered, {} holding unpushed work",
+                pruned.pruned, pruned.recovered, pruned.preserved_unpushed,
             );
         }
     }

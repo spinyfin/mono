@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -479,6 +480,7 @@ impl Store {
                     last_release_reason = NULL,
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
+                    probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = ?5,
                     lease_generation = ?10
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
@@ -576,7 +578,9 @@ impl Store {
                         WHEN ?3 IN ('dirty', 'conflicted', 'quarantined')
                             THEN COALESCE(unhealthy_since_epoch_s, unixepoch())
                         ELSE NULL
-                    END
+                    END,
+                    -- A successful health verdict means `jj status` completed.
+                    probe_failed_since_epoch_s = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?4
                 "#,
                 params![repo, workspace_id, health.as_str(), WorkspaceState::Free.as_str(),],
@@ -612,6 +616,80 @@ impl Store {
         Ok(())
     }
 
+    /// Stamp the first consecutive health-probe failure on a free workspace.
+    /// Subsequent failures keep the original clock (`COALESCE`).
+    pub fn record_workspace_probe_failure(
+        &self,
+        repo: &str,
+        workspace_id: &str,
+        now_epoch_s: i64,
+    ) -> Result<(), CubeError> {
+        self.connection
+            .execute(
+                r#"
+                UPDATE workspaces
+                SET probe_failed_since_epoch_s = COALESCE(probe_failed_since_epoch_s, ?3)
+                WHERE repo = ?1 AND workspace_id = ?2 AND state = ?4
+                "#,
+                params![repo, workspace_id, now_epoch_s, WorkspaceState::Free.as_str()],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(())
+    }
+
+    /// Clear the probe-failure clock after a successful `jj status` (or any
+    /// other path that proved the working copy is inspectable).
+    pub fn clear_workspace_probe_failure(&self, repo: &str, workspace_id: &str) -> Result<(), CubeError> {
+        self.connection
+            .execute(
+                "UPDATE workspaces SET probe_failed_since_epoch_s = NULL WHERE repo = ?1 AND workspace_id = ?2",
+                params![repo, workspace_id],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(())
+    }
+
+    /// `(repo, workspace_id) → first consecutive probe-failure epoch` for every
+    /// free workspace that currently has a stamp. One query for a prune pass.
+    pub fn probe_failed_since_by_workspace(&self) -> Result<HashMap<(String, String), i64>, CubeError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                r#"
+                SELECT repo, workspace_id, probe_failed_since_epoch_s
+                FROM workspaces
+                WHERE state = ?1 AND probe_failed_since_epoch_s IS NOT NULL
+                "#,
+            )
+            .map_err(CubeError::Storage)?;
+        let rows = statement
+            .query_map(params![WorkspaceState::Free.as_str()], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(CubeError::Storage)?;
+        rows.collect::<Result<HashMap<_, _>, _>>().map_err(CubeError::Storage)
+    }
+
+    /// Directly override `probe_failed_since_epoch_s`. Tests only.
+    #[cfg(test)]
+    pub fn set_workspace_probe_failed_since(
+        &self,
+        repo: &str,
+        workspace_id: &str,
+        epoch_s: i64,
+    ) -> Result<(), CubeError> {
+        self.connection
+            .execute(
+                "UPDATE workspaces SET probe_failed_since_epoch_s = ?3 WHERE repo = ?1 AND workspace_id = ?2",
+                params![repo, workspace_id, epoch_s],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(())
+    }
+
     /// Mark a workspace's health as clean after pool GC has reset it.
     /// Clears both `health_status` and `unhealthy_since_epoch_s`, but only
     /// if the workspace is still free — if it was claimed mid-pass, this
@@ -624,7 +702,8 @@ impl Store {
                 UPDATE workspaces
                 SET
                     health_status = NULL,
-                    unhealthy_since_epoch_s = NULL
+                    unhealthy_since_epoch_s = NULL,
+                    probe_failed_since_epoch_s = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?3
                 "#,
                 params![repo, workspace_id, WorkspaceState::Free.as_str()],
@@ -706,6 +785,7 @@ impl Store {
                     last_release_reason = NULL,
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
+                    probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = ?5,
                     lease_generation = ?10
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
@@ -896,6 +976,7 @@ impl Store {
                     last_release_reason = ?3,
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
+                    probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = ?4
                 WHERE lease_id = ?1
                 "#,
@@ -967,6 +1048,7 @@ impl Store {
                     last_release_reason = ?3,
                     health_status = ?4,
                     unhealthy_since_epoch_s = COALESCE(unhealthy_since_epoch_s, unixepoch()),
+                    probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = unixepoch()
                 WHERE lease_id = ?1
                 "#,
@@ -1526,6 +1608,7 @@ impl Store {
                     cleanup_started_at_epoch_s INTEGER,
                     last_cleaned_at_epoch_s INTEGER,
                     lease_generation INTEGER NOT NULL DEFAULT 0,
+                    probe_failed_since_epoch_s INTEGER,
                     PRIMARY KEY(repo, workspace_id),
                     FOREIGN KEY(repo) REFERENCES repos(repo) ON DELETE CASCADE
                 );
@@ -1614,6 +1697,15 @@ impl Store {
         try_add_column(
             &self.connection,
             "ALTER TABLE workspaces ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Clock of the first consecutive `jj status` failure on a free
+        // workspace. Cleared on a successful probe, claim, or release. The
+        // background stuck-prune pass uses it to age out workspaces whose
+        // health probe never completes (the lease scan used to skip those
+        // without recording anything).
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_failed_since_epoch_s INTEGER",
         )?;
         // Per-repo high-water mark of issued stamps. It outlives workspace
         // rows, so a workspace id re-minted after its row was deleted can never

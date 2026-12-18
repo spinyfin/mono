@@ -54,6 +54,7 @@ use crate::app::reset::{
     reset_workspace_on_release,
 };
 use crate::app::salvage::list_salvage_records;
+use crate::app::stuck_prune::prune_stuck_workspaces;
 use crate::app::util::{current_epoch_s, holder_identity, repo_lock_path, resolve_release_lease};
 use crate::app::workspace_ops::{workspace_goto, workspace_push, workspace_rebase};
 
@@ -798,6 +799,7 @@ pub(super) fn run_workspace_with_process_table(
                             workspace_id = ws_id,
                             error = err_str,
                         );
+                        let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
                         continue;
                     }
                 };
@@ -816,6 +818,7 @@ pub(super) fn run_workspace_with_process_table(
                         // If the workspace was previously marked unhealthy in the
                         // DB (stale dirty/conflicted), update the DB so
                         // subsequent `list` and GC passes see the correct state.
+                        let _ = store.clear_workspace_probe_failure(&repo, ws_id);
                         if was_stale_dirty {
                             promoted_to_clean += 1;
                             store.update_workspace_health(&repo, ws_id, WorkspaceHealth::Clean)?;
@@ -958,6 +961,8 @@ pub(super) fn run_workspace_with_process_table(
                             "skipped": true,
                             "reason": "dirty_working_copy",
                         }));
+                        // `update_workspace_health` also clears the probe-fail
+                        // clock: `jj status` completed, even if the tree is dirty.
                         store.update_workspace_health(&repo, ws_id, WorkspaceHealth::Dirty)?;
                         scan_probes.insert(ws_id.clone());
                         audit!(
@@ -2430,23 +2435,27 @@ pub(super) fn run_workspace_with_process_table(
             // clears long-lived dirty/conflicted workspaces — the operator's
             // mental model is that gc cleans up dirty workspaces, not just
             // consumed bookmarks. Skipped in dry-run mode.
-            let unhealthy_recycled: usize = if !dry_run {
+            let (unhealthy_recycled, stuck_pruned) = if !dry_run {
                 let gc_config = config::load_config().unwrap_or_default().unhealthy_gc;
                 let max_age_secs = gc_config.max_age_secs();
                 match current_epoch_s() {
-                    Ok(now) => gc_aged_unhealthy_workspaces(
-                        runner,
-                        process_table,
-                        &store,
-                        database_path,
-                        now,
-                        max_age_secs,
-                        None,
-                    ),
-                    Err(_) => 0,
+                    Ok(now) => {
+                        let recycled = gc_aged_unhealthy_workspaces(
+                            runner,
+                            process_table,
+                            &store,
+                            database_path,
+                            now,
+                            max_age_secs,
+                            None,
+                        );
+                        let pruned = prune_stuck_workspaces(runner, process_table, &store, database_path, now);
+                        (recycled, pruned.pruned)
+                    }
+                    Err(_) => (0, 0),
                 }
             } else {
-                0
+                (0, 0)
             };
 
             let registrations_forgotten = if !dry_run && workspace.is_none() {
@@ -2492,11 +2501,13 @@ pub(super) fn run_workspace_with_process_table(
                     String::new()
                 };
                 format!(
-                    "{} workspace(s): {} bookmark(s) forgotten, {} unhealthy workspace(s) recycled;{cleared} \
+                    "{} workspace(s): {} bookmark(s) forgotten, {} unhealthy workspace(s) recycled, \
+                     {} stuck workspace(s) pruned;{cleared} \
                      workspace cleanup: {}. {registrations_forgotten} jj registration(s) forgotten.",
                     results.len(),
                     total_forgotten,
                     unhealthy_recycled,
+                    stuck_pruned,
                     cleanup.summary(),
                 )
             };
@@ -2505,6 +2516,7 @@ pub(super) fn run_workspace_with_process_table(
                 json!({
                     "results": results,
                     "unhealthy_recycled": unhealthy_recycled,
+                    "stuck_pruned": stuck_pruned,
                     "registrations_forgotten": registrations_forgotten,
                     "cleanup_marks_cleared": cleanup_marks_cleared,
                     "workspace_cleanup": cleanup,

@@ -386,6 +386,9 @@ pub(super) fn reclaim_unhealthy_workspace_for_lease(
                     } else {
                         "health_check_error"
                     };
+                    if let Ok(now) = crate::app::util::current_epoch_s() {
+                        let _ = store.record_workspace_probe_failure(repo, ws_id, now);
+                    }
                     record_skip(
                         database_path,
                         &mut report,

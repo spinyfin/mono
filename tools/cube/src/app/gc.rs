@@ -30,6 +30,7 @@ use crate::app::salvage::{
 };
 use crate::app::squash_bookmark_gc;
 use crate::app::store_gc::{spawn_detached_store_gc, store_gc_due};
+use crate::app::stuck_prune::has_stuck_prune_candidates;
 use crate::app::util::current_epoch_s;
 use workspace_procs::WorkspaceProcessTable;
 
@@ -393,7 +394,11 @@ pub(super) fn maybe_trigger_pool_gc_with_spawner(
         // volume cannot wait a day — but, like the surplus, only while the last
         // cleanup pass demonstrated it could act.
         let cleanup_made_progress = store.get_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY)?.unwrap_or(1) != 0;
+        // Stuck-prune candidates are backlog too: the 6h probe-fail window is
+        // useless if the next pass is a day away, and the prune itself lives
+        // in the detached periodic-cleanup process this pass launches.
         let has_backlog = pool_gc_has_aged_unhealthy_backlog(store, now_epoch_s).unwrap_or(true)
+            || has_stuck_prune_candidates(store, now_epoch_s)
             || (trim_made_progress && has_free_workspace_surplus(store))
             || (cleanup_made_progress && (any_volume_below_low_water(store) || any_cleanup_awaiting_retry(store)));
         let interval = if has_backlog {
@@ -490,11 +495,16 @@ fn run_pool_gc_background(
 
     // Repo commands have their own timeout and can take minutes. Launch them
     // independently so lease dispatch never waits for shutdown or removal.
-    if any_volume_below_low_water(&store) || any_cleanup_awaiting_retry(&store) {
-        if let Err(error) = spawn_cleanup(database_path.as_deref()) {
-            eprintln!("cube: auto gc: cannot launch workspace cleanup: {error}");
-        }
-    } else {
+    // Stuck prune shares this process: it must not run on the lease path.
+    let now_for_stuck = current_epoch_s().unwrap_or(0);
+    let needs_cleanup = any_volume_below_low_water(&store) || any_cleanup_awaiting_retry(&store);
+    let needs_stuck_prune = has_stuck_prune_candidates(&store, now_for_stuck);
+    if (needs_cleanup || needs_stuck_prune)
+        && let Err(error) = spawn_cleanup(database_path.as_deref())
+    {
+        eprintln!("cube: auto gc: cannot launch workspace cleanup: {error}");
+    }
+    if !needs_cleanup {
         // A healthy pass resets the signal so future pressure gets a chance.
         let _ = store
             .set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, 1)

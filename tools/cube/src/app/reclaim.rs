@@ -621,18 +621,17 @@ fn trim_one_repo(
             }
         };
 
-        let context = TrimContext {
-            now_epoch_s,
-            mark,
-            free_on_disk,
-        };
         match remove_workspace_from_disk(
             process_table,
             database_path,
             repo_record,
             record,
             &staged_path,
-            context,
+            RemovalAudit::Trim(TrimContext {
+                now_epoch_s,
+                mark,
+                free_on_disk,
+            }),
             &bazel_root_cache,
         ) {
             Ok(freed) => {
@@ -677,6 +676,12 @@ struct TrimContext {
     now_epoch_s: i64,
     mark: usize,
     free_on_disk: usize,
+}
+
+/// Why a workspace is being unlinked, for the log and audit line.
+enum RemovalAudit<'a> {
+    Trim(TrimContext),
+    StuckPrune { reason: &'a str, age_secs: i64 },
 }
 
 /// The staging basename a workspace is moved to once its registry row is gone
@@ -855,6 +860,72 @@ fn stage_prepared_workspace(
     Ok(staged_path)
 }
 
+/// The workspace [`expunge_stuck_workspace`] is about to destroy.
+pub(super) struct StuckExpungeTarget<'a> {
+    pub repo: &'a RepoRecord,
+    pub workspace: &'a WorkspaceRecord,
+    pub bazel_root_cache: &'a BazelUserRootCache<'a>,
+    pub reason: &'a str,
+    pub age_secs: i64,
+}
+
+/// Forget, stage, and unlink a free workspace that the stuck-prune pass has
+/// already decided is safe to destroy. Rechecks that the row is still `free`
+/// under the repo lock; a running cleanup mark from this pass is allowed
+/// (the row is about to be deleted).
+pub(super) fn expunge_stuck_workspace(
+    runner: &dyn CommandRunner,
+    process_table: &dyn WorkspaceProcessTable,
+    store: &Store,
+    database_path: Option<&Path>,
+    target: StuckExpungeTarget<'_>,
+    deadline: Option<Instant>,
+) -> Result<u64> {
+    reap_removal_leftover(
+        process_table,
+        database_path,
+        target.repo,
+        target.workspace,
+        target.bazel_root_cache,
+    )?;
+    let lock_path = repo_lock_path(&target.workspace.repo, database_path)?;
+    let staged = {
+        let _lock = RepoLock::acquire(&lock_path)?;
+        if !still_free_for_stuck_prune(store, target.workspace) {
+            return Err(crate::app::errors::CubeError::InvalidArgument(format!(
+                "{} is no longer free; skipping prune",
+                target.workspace.workspace_id
+            )));
+        }
+        store.forget_workspace(&target.workspace.repo, &target.workspace.workspace_id)?;
+        stage_prepared_workspace(runner, target.repo, target.workspace, deadline)?
+    };
+    remove_workspace_from_disk(
+        process_table,
+        database_path,
+        target.repo,
+        target.workspace,
+        &staged,
+        RemovalAudit::StuckPrune {
+            reason: target.reason,
+            age_secs: target.age_secs,
+        },
+        target.bazel_root_cache,
+    )
+}
+
+fn still_free_for_stuck_prune(store: &Store, record: &WorkspaceRecord) -> bool {
+    store
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some(&record.repo),
+            workspace_id: Some(&record.workspace_id),
+            ..Default::default()
+        })
+        .ok()
+        .and_then(|mut v| v.pop())
+        .is_some_and(|r| r.state == WorkspaceState::Free)
+}
+
 /// Unlink a workspace already staged out of circulation by
 /// [`stage_prepared_workspace`], and clear up everything else it left
 /// behind.
@@ -871,7 +942,7 @@ fn remove_workspace_from_disk(
     repo_record: &RepoRecord,
     record: &WorkspaceRecord,
     staged_path: &Path,
-    context: TrimContext,
+    audit: RemovalAudit<'_>,
     bazel_root_cache: &BazelUserRootCache<'_>,
 ) -> Result<u64> {
     // This is the first signalling sweep. Match cwd under the staged name,
@@ -931,7 +1002,7 @@ fn remove_workspace_from_disk(
         CleanupOutcome::NothingToRemove | CleanupOutcome::RootUnknown => {}
         CleanupOutcome::Failed(e) => {
             eprintln!(
-                "warning: pool trim: failed to remove bazel output base for {}: {e}",
+                "warning: failed to remove bazel output base for {}: {e}",
                 record.workspace_id
             );
             audit!(
@@ -944,29 +1015,54 @@ fn remove_workspace_from_disk(
         }
     }
 
-    eprintln!(
-        "cube: pool trim: removed {} (idle {}s; {} free for {}, mark {}), reclaiming {}",
-        record.workspace_id,
-        idle_secs(record, context.now_epoch_s),
-        context.free_on_disk,
-        record.repo,
-        context.mark,
-        human_bytes(freed),
-    );
-    audit!(
-        database_path,
-        "workspace.gc_removed",
-        repo = record.repo,
-        workspace_id = record.workspace_id,
-        workspace_path = record.workspace_path.display().to_string(),
-        prior_health = record.health_status.map(|h| h.as_str()),
-        prior_holder = record.last_holder.as_deref(),
-        prior_task = record.last_task.as_deref(),
-        idle_secs = idle_secs(record, context.now_epoch_s),
-        free_before = context.free_on_disk,
-        mark = context.mark,
-        available_delta_bytes = freed,
-    );
+    match audit {
+        RemovalAudit::Trim(context) => {
+            eprintln!(
+                "cube: pool trim: removed {} (idle {}s; {} free for {}, mark {}), reclaiming {}",
+                record.workspace_id,
+                idle_secs(record, context.now_epoch_s),
+                context.free_on_disk,
+                record.repo,
+                context.mark,
+                human_bytes(freed),
+            );
+            audit!(
+                database_path,
+                "workspace.gc_removed",
+                repo = record.repo,
+                workspace_id = record.workspace_id,
+                workspace_path = record.workspace_path.display().to_string(),
+                prior_health = record.health_status.map(|h| h.as_str()),
+                prior_holder = record.last_holder.as_deref(),
+                prior_task = record.last_task.as_deref(),
+                idle_secs = idle_secs(record, context.now_epoch_s),
+                free_before = context.free_on_disk,
+                mark = context.mark,
+                available_delta_bytes = freed,
+            );
+        }
+        RemovalAudit::StuckPrune { reason, age_secs } => {
+            eprintln!(
+                "cube: stuck prune: removed {} ({reason}, age {age_secs}s), reclaiming {}",
+                record.workspace_id,
+                human_bytes(freed),
+            );
+            audit!(
+                database_path,
+                "workspace.stuck_pruned",
+                repo = record.repo,
+                workspace_id = record.workspace_id,
+                workspace_path = record.workspace_path.display().to_string(),
+                prior_health = record.health_status.map(|h| h.as_str()),
+                prior_holder = record.last_holder.as_deref(),
+                prior_task = record.last_task.as_deref(),
+                prior_release_reason = record.last_release_reason.as_deref(),
+                reason = reason,
+                age_secs = age_secs,
+                available_delta_bytes = freed,
+            );
+        }
+    }
     Ok(freed)
 }
 
