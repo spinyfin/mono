@@ -401,16 +401,30 @@ impl FakeRunner {
     pub(super) fn new(expectations: Vec<ExpectedCommand>) -> Self {
         // A mint reserves store-side names before adding its workspace. Retry
         // attempts for the same name share that initial listing.
-        let mut mints = std::collections::HashSet::new();
+        let mut mints: std::collections::HashSet<_> = expectations
+            .iter()
+            .filter(|command| {
+                command.args.get(2).map(String::as_str) == Some("workspace")
+                    && command.args.get(3).map(String::as_str) == Some("add")
+            })
+            .map(|command| (command.args[1].clone(), command.args[5].clone()))
+            .collect();
         Self {
             expectations: RefCell::new(
                 expectations
                     .into_iter()
                     .flat_map(|command| {
                         let mut commands = Vec::new();
+                        let name_index = match command.args.get(3).map(String::as_str) {
+                            Some("add") => 5,
+                            Some("forget") => 4,
+                            _ => usize::MAX,
+                        };
                         if command.args.get(2).map(String::as_str) == Some("workspace")
-                            && command.args.get(3).map(String::as_str) == Some("add")
-                            && mints.insert((command.args[1].clone(), command.args[5].clone()))
+                            && command
+                                .args
+                                .get(name_index)
+                                .is_some_and(|id| mints.remove(&(command.args[1].clone(), id.clone())))
                         {
                             commands.push(ExpectedCommand::ok(
                                 std::path::PathBuf::from(&command.args[1]),

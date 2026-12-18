@@ -1288,7 +1288,7 @@ mod purge_verification {
         let path = root.join("mono-agent-001");
         std::fs::create_dir_all(&path).unwrap();
         seed_mono_repo(&root, &database_path);
-        let runner = FakeRunner::new(vec![]);
+        let runner = FakeRunner::new(super::super::support::retire_commands(&root, "mono-agent-001"));
         let quiet = StaticProcessTable::new(vec![], 900);
         for (table, removed) in [(&UnreadableTable as &dyn WorkspaceProcessTable, false), (&quiet, true)] {
             let Command::Repo { command } =
@@ -1314,6 +1314,7 @@ mod purge_verification {
                 assert_eq!(result.payload["refused_dirs"][0]["error"], "process list unavailable");
             }
         }
+        runner.assert_exhausted();
     }
 
     #[test]
