@@ -1315,7 +1315,7 @@ async fn failed_attempt_is_observed_even_when_failure_handling_cannot_commit() {
         .unwrap()
         .query_row(
             "SELECT detail FROM task_status_audit WHERE work_item_id = ?1
-         AND json_extract(new_value, '$.event') = 'attempt_failed'",
+         AND property = 'merge_intent' AND json_extract(new_value, '$.event') = 'attempt_failed'",
             [&candidate.work_item_id],
             |r| r.get(0),
         )

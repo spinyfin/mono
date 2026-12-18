@@ -1532,8 +1532,9 @@ impl WorkDb {
                FROM merge_intents mi
                JOIN tasks t ON t.id = mi.work_item_id AND t.deleted_at IS NULL
               WHERE mi.status = '{MERGE_INTENT_ACTIVE}'
-                AND t.pr_url = mi.pr_url
-              ORDER BY CAST(mi.created_at AS INTEGER) ASC, mi.rowid ASC"
+                AND t.pr_url = mi.pr_url AND {}
+              ORDER BY CAST(mi.created_at AS INTEGER) ASC, mi.rowid ASC",
+            crate::parking::upkeep_eligible_task_sql("t"),
         ))?;
         let rows = stmt.query_map([], |row| {
             Ok(PendingMergeCheck {
