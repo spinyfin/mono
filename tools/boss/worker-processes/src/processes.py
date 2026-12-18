@@ -352,7 +352,15 @@ if __name__ == "__main__":
     if sys.argv[1] == "--register":
         try:
             register(int(sys.argv[2]))
-        except (OSError, ValueError) as error:
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                # Sandboxed runs (e.g. codex review) may deny writes to /tmp;
+                # exit 0 so shell startup stays silent and continues unregistered.
+                pass
+            else:
+                print(f"boss: worker process registration failed: {error}", file=sys.stderr)
+                sys.exit(1)
+        except ValueError as error:
             print(f"boss: worker process registration failed: {error}", file=sys.stderr)
             sys.exit(1)
     elif sys.argv[1] == "--install":
