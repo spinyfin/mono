@@ -137,6 +137,13 @@ fn verify_durable_brain(process_home: &Path) -> anyhow::Result<PathBuf> {
     verified_durable_link(&brain_link(process_home), &store_root, AGY_TRANSCRIPT_DRIVER, &run_id)
 }
 
+/// Where the durable store keeps this run's conversations: the target of its
+/// `brain/` link.
+pub(super) fn sessions_dir_for_run(run_id: &str) -> anyhow::Result<PathBuf> {
+    let durable_id = durable_run_id(&process_home_for_run(run_id)?)?;
+    crate::transcript_store::durable_sessions_dir(&transcript_store_root()?, AGY_TRANSCRIPT_DRIVER, &durable_id)
+}
+
 /// The canonical directory a local `agy` transcript for `run_id` must remain
 /// beneath at every read.
 ///

@@ -147,6 +147,7 @@ fn golden_settings_plan() -> SettingsPlan<'static> {
         hooks_dir: Path::new("/boss-test-absent/agy-homes/run-1/process-home/.gemini/config"),
         control_dir: Path::new("/boss-test-absent/agy-homes/run-1/control"),
         rules_root: Path::new("/boss-test-absent/agy-homes/run-1/rules-root"),
+        own_sessions_dir: Some(Path::new("/boss-test-absent/executions/run-1/transcripts/agy/sessions")),
     }
 }
 
@@ -520,7 +521,23 @@ const GOLDEN_SETTINGS_STANDARD: &str = r#"{
   ],
   "permissions": {
     "deny": [
-      "read_file(/boss-test-absent/Library/Application Support/Boss)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/state.db)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/state.db-wal)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/state.db-shm)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/state.db-journal)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine-control.token)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/events.sock)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine.sock)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/tmux.sock)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine.pid)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine.log)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine-trace.jsonl)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/engine-audit.log)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/feature-flags.toml)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/settings.toml)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/dispatch-events)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/diagnostics)",
+      "read_file(/boss-test-absent/Library/Application Support/Boss/backups)",
       "write_file(/boss-test-absent/Library/Application Support/Boss)",
       "write_file(/boss-test-absent/agy-homes/run-1/process-home/.gemini/config)",
       "write_file(/boss-test-absent/agy-homes/run-1/control)",

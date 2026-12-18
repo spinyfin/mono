@@ -211,12 +211,11 @@ corrupting inline code. Always write the body to a temp file and pass `--body-fi
 ```sh
 jj describe -m "your commit message"
 jj bookmark set my-feature -r @
-body=$(mktemp)
-cat > "$body" << 'PRBODY'
+cat > /tmp/boss-pr-body-lease-conformance-golden.md << 'PRBODY'
 ## Summary
 Your description here. Inline code like `crate-name` and `$(cmd)` is safe.
 PRBODY
-"$CUBE_BIN" pr create --branch my-feature --title "Your PR title" --body-file "$body"
+"$CUBE_BIN" pr create --branch my-feature --title "Your PR title" --body-file /tmp/boss-pr-body-lease-conformance-golden.md
 ```
 
 `"$CUBE_BIN" pr create` is safe to retry: if an open PR already exists for

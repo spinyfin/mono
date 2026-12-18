@@ -12,6 +12,7 @@ fn run_settings_relay_mode(mode: &str) {
         hooks_dir: Path::new("/private/hooks"),
         control_dir: Path::new("/private/control"),
         rules_root: Path::new("/rules-root"),
+        own_sessions_dir: None,
     })
     .unwrap();
     let expected = expected_initialized_fragment(&settings);
@@ -162,6 +163,7 @@ fn relay_forwards_terminal_query_replies_before_settings_initialize() {
         hooks_dir: Path::new("/private/hooks"),
         control_dir: Path::new("/private/control"),
         rules_root: Path::new("/rules-root"),
+        own_sessions_dir: None,
     })
     .unwrap();
     let expected = expected_initialized_fragment(&settings);
@@ -306,6 +308,7 @@ fn relay_refuses_keyboard_input_before_settings_initialize() {
         hooks_dir: Path::new("/private/hooks"),
         control_dir: Path::new("/private/control"),
         rules_root: Path::new("/rules-root"),
+        own_sessions_dir: None,
     })
     .unwrap();
     let expected = expected_initialized_fragment(&settings);
@@ -378,6 +381,7 @@ fn run_hooks_loaded_relay_mode(mode: &str) {
         hooks_dir: Path::new("/private/hooks"),
         control_dir: Path::new("/private/control"),
         rules_root: Path::new("/rules-root"),
+        own_sessions_dir: None,
     })
     .unwrap();
     let expected = expected_initialized_fragment(&settings);

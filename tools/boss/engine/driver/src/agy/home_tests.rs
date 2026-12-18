@@ -336,6 +336,7 @@ CLI settings initialized: permissions=&{Allow:[] Deny:[] Ask:[]}, toolPermission
         hooks_dir: &tmp.path().join("hooks"),
         control_dir: &tmp.path().join("control"),
         rules_root: &tmp.path().join("rules-root"),
+        own_sessions_dir: None,
     })
     .unwrap();
     fs::write(&settings_path, settings.to_json().unwrap()).unwrap();
