@@ -668,10 +668,11 @@ impl CommandRunner for Hooked<'_> {
             }
         }
         let output = self.f.runner.run(invocation)?;
-        if has("abandon") && invocation.cwd.to_string_lossy().contains("cube-rewrite-") {
-            if let Some(error) = (self.after_scratch_abandon)(self.f, self.scratch_abandons.get() - 1) {
-                return Err(error);
-            }
+        if has("abandon")
+            && invocation.cwd.to_string_lossy().contains("cube-rewrite-")
+            && let Some(error) = (self.after_scratch_abandon)(self.f, self.scratch_abandons.get() - 1)
+        {
+            return Err(error);
         }
         if has(crate::app::store_gc::OP_LOG_TEMPLATE) {
             return Ok(output
