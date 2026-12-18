@@ -84,7 +84,6 @@ coverage of plan readings. Billing and authentication failures always hold;
 a run refused after admission on credits remains held even if observations
 subsequently fail or the switches change.
 
-
 ## What the probe deadline covers
 
 The reported fraction-of-a-second `/usage` in an already-running Claude Code
