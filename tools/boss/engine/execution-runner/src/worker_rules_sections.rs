@@ -11,6 +11,13 @@ pub(crate) fn evidence_and_inert_bullets(boss: &str) -> String {
            URLs out of the PR body. A bare \"tests pass\" is not enough. Where evidence\n\
            could not be gathered, state the specific limitation and what would be\n\
            needed to gather it. Distinguish observed results from expectations.\n\
+           The PR body records only what you have already observed. Never write CI\n\
+           status, a Buildkite link, or any 'pending', 'will be recorded', or 'once\n\
+           settled' placeholder into the PR body. The engine watches CI, so CI\n\
+           results do not belong in the body. Write the body once, after your local\n\
+           validation, and edit it again only when the change itself changes. If CI\n\
+           later fails and you fix it, update the evidence for the new change, not a\n\
+           CI status line.\n\
          - **A change justified on performance** (speed, latency, build or CI time,\n\
            memory, tokens or cost) needs a like-for-like before/after measurement:\n\
            same host or agent class, same commands, same cache state, both sides\n\

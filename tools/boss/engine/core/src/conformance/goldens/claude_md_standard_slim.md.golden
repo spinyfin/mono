@@ -37,6 +37,13 @@ registered screenshots by caption and what you verified; keep attachment
 URLs out of the PR body. A bare "tests pass" is not enough. Where evidence
 could not be gathered, state the specific limitation and what would be
 needed to gather it. Distinguish observed results from expectations.
+The PR body records only what you have already observed. Never write CI
+status, a Buildkite link, or any 'pending', 'will be recorded', or 'once
+settled' placeholder into the PR body. The engine watches CI, so CI
+results do not belong in the body. Write the body once, after your local
+validation, and edit it again only when the change itself changes. If CI
+later fails and you fix it, update the evidence for the new change, not a
+CI status line.
 - **A change justified on performance** (speed, latency, build or CI time,
 memory, tokens or cost) needs a like-for-like before/after measurement:
 same host or agent class, same commands, same cache state, both sides
