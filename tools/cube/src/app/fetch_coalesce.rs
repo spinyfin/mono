@@ -54,7 +54,7 @@ pub(super) fn enabled_from_flags(path: &Path) -> bool {
     toml::from_str::<toml::Table>(&text).ok().is_some_and(|flags| {
         flags
             .get("cube_fetch_coalescing")
-            .map_or(true, |value| value.as_bool() == Some(true))
+            .is_none_or(|value| value.as_bool() == Some(true))
     })
 }
 
