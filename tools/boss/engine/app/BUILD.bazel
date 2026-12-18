@@ -59,6 +59,7 @@ APP_DEPS = [
     "//tools/boss/engine/feature-flags",
     "//tools/boss/engine/frame-lanes",
     "//tools/boss/engine/gh-invocation",
+    "//tools/boss/engine/live-status-runtime",
     "//tools/boss/engine/live-worker-state",
     "//tools/boss/engine/merge-poller",
     "//tools/boss/engine/metrics",

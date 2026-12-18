@@ -12,7 +12,7 @@
 
 use super::test_support::status_reply;
 use super::*;
-use crate::driver::{AgentDriver, CodexDriver};
+use boss_engine_driver::{AgentDriver, CodexDriver};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -206,7 +206,7 @@ async fn codex_tool_heavy_segment_is_what_the_model_is_sent() {
         .expect(1)
         .mount(&server)
         .await;
-    let provider = crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+    let provider = boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
         .with_endpoint(format!("{}/v1/messages", server.uri()));
 
     let mut raw = rollout_fixture_tool_heavy();

@@ -141,8 +141,7 @@ pub mod ladder_lease_reap;
 pub mod ladder_lease_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod libproc;
-pub mod live_status;
-pub mod live_status_loop;
+pub use boss_engine_live_status_runtime::{live_status, live_status_loop};
 pub mod live_worker_metadata;
 pub use boss_engine_live_worker_state as live_worker_state;
 pub use boss_engine_live_worker_state::semantic_progress;
@@ -255,6 +254,7 @@ pub use boss_engine_utility_model as utility_model;
 pub use boss_work_db as work;
 pub use work::work_dependencies;
 pub mod worker_readoption;
+#[path = "worker_refresh_liveness_adapter.rs"]
 pub mod worker_refresh_liveness;
 pub mod worker_registry;
 pub mod worker_sandbox_audit;
