@@ -25,6 +25,7 @@ fn operations() -> [CoordinatorChatOperation; 4] {
     [
         CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             text: "hi".into(),
             client_message_id: "c1".into(),
             attachments: vec![],
@@ -401,6 +402,7 @@ async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
     let (state, _dir) = app_state_with(Some(backend.clone())).await;
     let operation = CoordinatorChatOperation::Send {
         active_thread_id: None,
+        queue_only: false,
         text: String::new(),
         client_message_id: "image".into(),
         attachments: vec![boss_protocol::CoordinatorChatSendAttachment {
@@ -494,6 +496,7 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
         client_message_id: "filtered-send".into(),
         attachments: Vec::new(),
         active_thread_id: Some(thread.id.clone()),
+        queue_only: false,
     };
     assert!(matches!(
         ask(&state, "session-app", send).await,
@@ -610,6 +613,7 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reach
                 client_message_id: "rejected".into(),
                 attachments: Vec::new(),
                 active_thread_id: Some(id.into()),
+                queue_only: false,
             },
         )
         .await;
@@ -620,6 +624,7 @@ async fn coordinator_rejected_send_does_not_reopen_thread_and_stale_filter_reach
         &backend.asked()[0],
         CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             ..
         }
     ));
@@ -782,6 +787,7 @@ async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
         client_message_id: "accepted".into(),
         attachments: Vec::new(),
         active_thread_id: Some(thread.id.clone()),
+        queue_only: false,
     };
     assert!(matches!(
         ask(&state, "session-app", send.clone()).await,
@@ -800,6 +806,7 @@ async fn coordinator_send_resolves_filter_context_and_disabled_send_drops_it() {
         backend.asked().last(),
         Some(CoordinatorChatOperation::Send {
             active_thread_id: None,
+            queue_only: false,
             ..
         })
     ));
@@ -836,6 +843,7 @@ async fn coordinator_disabled_history_sends_without_filter() {
                 client_message_id: "disabled-history".into(),
                 attachments: Vec::new(),
                 active_thread_id: Some("stale".into()),
+                queue_only: false,
             }
         )
         .await,
@@ -902,6 +910,7 @@ async fn coordinator_filtered_send_cannot_overwrite_newer_live_history() {
             client_message_id: "filtered-send".into(),
             attachments: Vec::new(),
             active_thread_id: Some(thread.id),
+            queue_only: false,
         },
     )
     .await;
@@ -957,6 +966,7 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
         client_message_id: "recovered".into(),
         attachments: Vec::new(),
         active_thread_id: Some(filter),
+        queue_only: false,
     };
     assert!(matches!(
         ask(&state, "session-app", send(thread.id.clone())).await,

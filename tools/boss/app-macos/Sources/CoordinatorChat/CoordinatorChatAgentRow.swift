@@ -92,7 +92,7 @@ extension CoordinatorChatModel {
     }
 
     var queuedMessageLabel: String {
-        let base = "Queued — sent when the coordinator finishes its current turn"
+        let base = "Queued — waiting for the coordinator to receive this message"
         let names = waitingAgents.map(\.name)
         return names.isEmpty ? base : "\(base) (waiting on agent: \(names.joined(separator: "; ")))"
     }

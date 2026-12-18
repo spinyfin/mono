@@ -401,6 +401,7 @@ fn coordinator_verbs_stay_closed() {
         FrontendRequest::CoordinatorChat {
             operation: CoordinatorChatOperation::Send {
                 active_thread_id: None,
+                queue_only: false,
                 text: "hi".into(),
                 client_message_id: "c1".into(),
                 attachments: vec![],

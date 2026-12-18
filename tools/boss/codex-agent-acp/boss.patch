@@ -200,7 +200,24 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                  AIR_ASYNC_TASKS_KEY,
                  AIR_RECOMMENDED_CONFIG_VALUE_KEY,
                  AIR_RAW_INPUT_RENDERING_KEY,
-@@ -2768,7 +2770,7 @@
+@@ -1113,6 +1115,7 @@
+         return {
+             steering: {
+                 supported: true,
++                acknowledgedInput: true,
+             },
+             [SESSION_READ_META_KEY]: sessionReadCapability(),
+             ...(this.capabilities.airClient ? {
+@@ -2070,6 +2073,8 @@
+         }
+         for (const [clientUserMessageId, entry] of this.pendingSteerLandings) {
+             if (entry.sessionId === sessionState.sessionId
++                && (event.method === "item/started" || event.method === "item/completed")
++                && event.params.turnId === entry.turnId
+                 && isInsertedUserMessage(event, sessionState.sessionId, clientUserMessageId)) {
+                 if (!entry.hasLanded) {
+                     await this.emitLiveSteerUserMessage(sessionState.sessionId, clientUserMessageId, entry.prompt);
+@@ -2768,7 +2773,7 @@
              }
              closeGeneration = this.bumpSessionGeneration(params.sessionId);
              if (sessionState) {
@@ -209,7 +226,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                  await sessionState.asyncTasks.finishAll("stopped");
              }
              await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
-@@ -3141,7 +3143,7 @@
+@@ -3141,7 +3146,7 @@
              // `turn/completed` ever arrives for it.
              const previousClient = this.codexAcpClient;
              for (const session of this.sessions.values()) {
@@ -218,7 +235,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
              }
              apply(replacement);
              if (this.initializeRequest === null) {
-@@ -3363,6 +3365,13 @@
+@@ -3363,6 +3368,13 @@
                          session.subagentTransition = session.subagents.finishOutstanding("disconnected")
                              .catch(error => logger.error("Failed to report child observability loss", error));
                          session.subagents = this.createSubagentRouter(session.sessionId);
@@ -232,7 +249,59 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                      }
                      session.asyncTasks.finishAll("failed").catch(error => {
                          logger.error("Failed to finish background terminal tasks after the Codex process exited", error);
-@@ -4780,6 +4789,7 @@
+@@ -3997,11 +4009,16 @@
+                 && (activePrompt.inputKind.name === "compact" || activePrompt.inputKind.name === "review"));
+         const turnId = mustWait ? null : await this.getSteerableTurnId(sessionState);
+         if (insertion?.signal.aborted) throw RequestError.requestCancelled();
++        const expected = params._meta?.steering?.expectedTurnId;
++        if (expected !== undefined && expected !== turnId) {
++            return {outcome: "promptRequired", reason: "noRunningTurn"};
++        }
+         if (turnId) {
+-            const injected = await this.injectSteerIntoActiveTurn(params, turnId, sessionState, clientUserMessageId, insertion !== undefined);
++            const injected = await this.injectSteerIntoActiveTurn(params, turnId, sessionState, clientUserMessageId,
++                insertion !== undefined || params._meta?.steering?.acknowledgeInsertion === true);
+             if (injected) {
+                 logger.log("Steering session injected", {sessionId: params.sessionId, turnId});
+-                return {outcome: "injected"};
++                return {outcome: "injected", turnId};
+             }
+         }
+         return params._meta?.steering?.idleBehavior === "promptRequired"
+@@ -4050,6 +4067,8 @@
+         if (!delivered) return false;
+         const result = first.kind === "ended" ? first : await landing.result;
+         if (result.kind === "inserted") return true;
++        // A confirmed turn end without an insertion leaves ownership with the host.
++        if (params._meta?.steering?.acknowledgeInsertion === true) return false;
+         if (result.cancelled) throw RequestError.requestCancelled();
+         throw RequestError.internalError(undefined, "The turn ended before Codex recorded the user message");
+     }
+@@ -4219,11 +4238,22 @@
+         if (idleBehavior !== undefined && idleBehavior !== "promptRequired") {
+             throw RequestError.invalidParams(undefined, "unsupported steering idleBehavior");
+         }
++        const expectedTurnId = steering?.["expectedTurnId"];
++        const acknowledgeInsertion = steering?.["acknowledgeInsertion"];
++        if (expectedTurnId !== undefined && (typeof expectedTurnId !== "string" || expectedTurnId.length === 0)
++            || acknowledgeInsertion !== undefined && typeof acknowledgeInsertion !== "boolean"
++            || acknowledgeInsertion === true && (idleBehavior !== "promptRequired" || expectedTurnId === undefined)) {
++            throw RequestError.invalidParams(undefined, "acknowledged steering requires an expected turn and promptRequired fallback");
++        }
+         return {
+             sessionId: sessionId,
+             prompt: prompt as acp.ContentBlock[],
+             ...(idleBehavior === "promptRequired" ? {
+-                _meta: {steering: {idleBehavior}},
++                _meta: {steering: {
++                    idleBehavior,
++                    ...(expectedTurnId !== undefined ? {expectedTurnId} : {}),
++                    ...(acknowledgeInsertion !== undefined ? {acknowledgeInsertion} : {}),
++                }},
+             } : {}),
+         };
+     }
+@@ -4780,6 +4810,7 @@
                              name,
                              task: `Delegated task for ${name}`,
                              capabilities: {},
@@ -240,7 +309,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                          });
                          announced.set(item.agentThreadId, {
                              generation,
-@@ -6064,6 +6074,7 @@
+@@ -6064,6 +6095,7 @@
          let agentFileChangeReportTurnId: string | null = null;
          let agentFileChangeReportUnavailableReason: AgentFileChangeReportUnavailableReason = "providerError";
          let promptWasCancelled = false;
@@ -248,7 +317,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
          let recoverableSessionFailure = sessionState.sessionFailure;
          // v1 does not report the client's own prompt, so its cursor lies after the entity before it. That
          // entity is taken now, before any output of this prompt.
-@@ -6321,6 +6332,7 @@
+@@ -6321,6 +6353,7 @@
                  if (activePrompt.inputKind.kind === "localCommand" && activePrompt.signal.aborted) {
                      return cancelledPromptResponse();
                  }
@@ -256,7 +325,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                  return {
                      stopReason: "end_turn",
                      usage: this.buildPromptUsage(sessionState),
-@@ -6581,6 +6593,7 @@
+@@ -6581,6 +6614,7 @@
              // A predicted follow-up comes after the answer and is skipped in plan mode.
              if (turnCompleted.turn.status === "completed" && sessionState.collaborationMode !== PLAN_COLLABORATION_MODE) sessionState.promptSuggestions?.onTurnCompleted(sessionState.sessionId, turnCompleted.turn.id);
  
@@ -264,7 +333,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
              return {
                  stopReason: "end_turn",
                  usage: this.buildPromptUsage(sessionState),
-@@ -6639,10 +6652,10 @@
+@@ -6639,10 +6673,10 @@
              promptNotificationsActive = false;
              try {
                  await promptClient.waitForSessionNotifications(params.sessionId);
@@ -280,7 +349,8 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
 diff --git a/src/CodexEventHandler.ts b/src/CodexEventHandler.ts
 --- a/src/CodexEventHandler.ts
 +++ b/src/CodexEventHandler.ts
-@@ -349,7 +349,6 @@
+@@ -356,8 +356,7 @@
+      */
      async handleSessionScopedNotification(notification: ServerNotification): Promise<void> {
          const threadId = (notification.params as {threadId?: unknown}).threadId;
 -        if (this.subagents instanceof StandardSubagentEventRouter && typeof threadId === "string"
@@ -305,7 +375,27 @@ diff --git a/src/CodexEventHandler.ts b/src/CodexEventHandler.ts
          }
      }
  
-@@ -1214,6 +1222,12 @@
+@@ -687,7 +695,7 @@
+                 // completion keep the parent id already set from the `review/start` response.
+                 this.sessionState.currentTurnId ??= notification.params.turn.id;
+                 await this.flushPendingErrors();
+-                return null;
++                return this.createCodexSessionInfoUpdate({activeTurnId: notification.params.turn.id});
+             case "turn/completed":
+                 await this.plans.flush();
+                 this.plans.clearTurn();
+@@ -704,7 +712,7 @@
+                     this.sessionState.openToolCalls.clear();
+                 }
+                 this.sessionState.toolCallReports.releaseOpen(this.subagents.notificationSessionId(notification));
+-                return null;
++                return this.createCodexSessionInfoUpdate({completedTurnId: notification.params.turn.id});
+             case "thread/tokenUsage/updated":
+                 return this.createUsageUpdate(notification.params);
+             case "thread/name/updated": {
+@@ -1204,6 +1212,12 @@
+     }
+ 
      private async createErrorEvent(params: ErrorNotification): Promise<UpdateSessionEvent | null> {
 +        if (params.threadId !== this.sessionState.sessionId) {
 +            // Native child errors are routed to that child, never recorded on the root prompt.
@@ -328,4 +418,24 @@ diff --git a/src/subagents/AcpSubagents.ts b/src/subagents/AcpSubagents.ts
 +    launchMode?: "background";
      _meta?: Record<string, unknown> | null;
  };
+
+diff --git a/src/AcpExtensions.ts b/src/AcpExtensions.ts
+--- a/src/AcpExtensions.ts
++++ b/src/AcpExtensions.ts
+@@ -157,12 +157,15 @@
+         steering?: {
+             /** Leave idle input unconsumed so the host can own a normal prompt lifecycle. */
+             idleBehavior?: "promptRequired";
++            /** Confirm insertion into this exact turn, without an adapter-owned fallback. */
++            expectedTurnId?: string;
++            acknowledgeInsertion?: boolean;
+         };
+     };
+ }
  
+ export type SessionSteeringResponse =
+-    | {outcome: "injected" | "startedNewTurn" | "failed"}
++    | {outcome: "injected" | "startedNewTurn" | "failed", turnId?: string}
+     | {outcome: "promptRequired", reason: "noRunningTurn"}
+ 
+ export type SessionSteeringExtRequest = {

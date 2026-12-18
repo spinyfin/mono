@@ -103,6 +103,7 @@ enum ComponentCaptureRegistry {
         TokenUsageWasteComponentScene.scene,
         ExperimentReadoutComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
+        CoordinatorChatSteeringComponentScene.scene,
         DeclaredIncompleteComponentScene.scene,
         ForwardedDecisionComponentScene.scene,
         CrossProductDependencyComponentScene.scene,

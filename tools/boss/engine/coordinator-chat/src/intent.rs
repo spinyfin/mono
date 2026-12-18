@@ -80,10 +80,18 @@ pub enum IntentRecordKind {
         /// UI thread filter active at send time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_filter: Option<ActiveThreadFilter>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_only: bool,
     },
     /// A previously queued prompt was dispatched as `session/prompt` carrying
     /// `request_id`.
     Sent { intent_id: u64, request_id: RequestId },
+    /// Reserve ordinary input for acknowledged insertion into this exact turn.
+    Steering {
+        intent_id: u64,
+        request_id: RequestId,
+        turn_id: String,
+    },
     /// A previously `Sent` prompt that never reached the wire journal before a
     /// crash was returned to the queue on recovery, abandoning the earlier
     /// dispatch attempt so it can no longer bind a wire prompt during replay.
@@ -110,6 +118,7 @@ impl IntentRecord {
         match &self.kind {
             IntentRecordKind::Queued { intent_id, .. }
             | IntentRecordKind::Sent { intent_id, .. }
+            | IntentRecordKind::Steering { intent_id, .. }
             | IntentRecordKind::Requeued { intent_id }
             | IntentRecordKind::Withdrawn { intent_id, .. } => *intent_id,
             IntentRecordKind::Notice { .. } => 0,
@@ -131,7 +140,29 @@ pub struct IntentLog {
     failed: bool,
 }
 
+#[derive(Default)]
+struct QueueOptions {
+    thread_filter: Option<ActiveThreadFilter>,
+    queue_only: bool,
+}
+
 impl IntentLog {
+    pub(crate) fn append_steering(
+        &mut self,
+        intent_id: u64,
+        request_id: RequestId,
+        turn_id: String,
+    ) -> io::Result<IntentRecord> {
+        self.append_kind(
+            now_ms(),
+            IntentRecordKind::Steering {
+                intent_id,
+                request_id,
+                turn_id,
+            },
+        )
+    }
+
     /// Opens an existing intent log for appending or creates a new private
     /// (`0600`) file at `path`.
     ///
@@ -201,7 +232,14 @@ impl IntentLog {
         client_message_id: Option<String>,
         images: Vec<PromptImageRef>,
     ) -> io::Result<IntentRecord> {
-        self.append_queued_record(ts_ms, origin, text.into(), client_message_id, images, None)
+        self.append_queued_record(
+            ts_ms,
+            origin,
+            text.into(),
+            client_message_id,
+            images,
+            QueueOptions::default(),
+        )
     }
 
     /// Appends an operator `Queued` record that carries the UI thread filter it
@@ -212,6 +250,7 @@ impl IntentLog {
         client_message_id: String,
         images: Vec<PromptImageRef>,
         thread_filter: Option<ActiveThreadFilter>,
+        queue_only: bool,
     ) -> io::Result<IntentRecord> {
         self.append_queued_record(
             now_ms(),
@@ -219,7 +258,10 @@ impl IntentLog {
             text.into(),
             Some(client_message_id),
             images,
-            thread_filter,
+            QueueOptions {
+                thread_filter,
+                queue_only,
+            },
         )
     }
 
@@ -230,7 +272,7 @@ impl IntentLog {
         text: String,
         client_message_id: Option<String>,
         images: Vec<PromptImageRef>,
-        thread_filter: Option<ActiveThreadFilter>,
+        options: QueueOptions,
     ) -> io::Result<IntentRecord> {
         let intent_id = self.next_intent_id;
         let record = self.append_kind(
@@ -241,7 +283,8 @@ impl IntentLog {
                 text,
                 client_message_id,
                 images,
-                thread_filter,
+                thread_filter: options.thread_filter,
+                queue_only: options.queue_only,
             },
         )?;
         self.next_intent_id = intent_id + 1;
