@@ -1,19 +1,18 @@
 //! Qualified Codex coordinator permission profile.
 //!
-//! Renders the isolated `CODEX_HOME/config.toml`, `CODEX_HOME/rules/coordinator.rules`,
-//! launch environment, and coordinator PreToolUse guard that qualification
-//! established: `approval_policy = "on-request"`, `sandbox_mode = "read-only"`,
-//! and `INITIAL_AGENT_MODE=read-only`. Production selection is not wired here;
-//! a later runtime consumes these artifacts.
+//! Config, adapter mode and session setup share one generation-scoped launch policy.
+//! Routine access permits workspace/temp writes and network reads; on-request
+//! approvals, explicit execpolicy prompt rules and credential guards remain active.
+//! The runtime kill switch restores the original read-only policy for new sessions.
 //!
-//! `codex-cli` 0.177.3 rejects `approval_policy = "untrusted"`. `codex-acp`
-//! 2.14.1 falls back to its own Auto mode unless `INITIAL_AGENT_MODE` is set
-//! explicitly. The spawn_agent PreToolUse script is installed as a
-//! fail-closed wrapper, but `codex-cli` 0.177.3 does not deliver
-//! `spawn_agent` to PreToolUse (openai/codex#49736), so the wrapper does
-//! not block child spawns on the qualified CLI. Codex execpolicy prefixes
-//! are enumerated per subcommand so a global flag before the verb
-//! (`boss --json project delete`) is not precleared.
+//! The spawn guard remains fail-closed when invoked, but the qualified CLI
+//! 0.177.3 does not deliver spawn_agent to PreToolUse (openai/codex#49736).
+//! Fresh-child and credential confidentiality instructions remain necessary.
+//! Execpolicy prefixes enumerate subcommands rather than preclearing whole tools.
+
+#[path = "codex_launch_policy.rs"]
+mod launch;
+pub use launch::CodexLaunchPolicy;
 
 use std::fs;
 #[cfg(test)]
@@ -55,7 +54,6 @@ pub const EXECPOLICY_RULES_NAME: &str = "coordinator.rules";
 
 /// Launch environment that keeps `codex-acp` out of its Auto default.
 pub const INITIAL_AGENT_MODE_ENV: &str = "INITIAL_AGENT_MODE";
-pub const INITIAL_AGENT_MODE_VALUE: &str = "read-only";
 
 /// Qualified coordinator approval policy. Never `"untrusted"`.
 pub const APPROVAL_POLICY: &str = "on-request";
@@ -290,9 +288,9 @@ fn spawn_agent_guard_script() -> &'static str {
 }
 
 /// Launch env for a Codex coordinator session. Always sets
-/// `INITIAL_AGENT_MODE=read-only`; never Auto.
-pub fn coordinator_codex_launch_env() -> Vec<(String, String)> {
-    vec![(INITIAL_AGENT_MODE_ENV.to_owned(), INITIAL_AGENT_MODE_VALUE.to_owned())]
+/// the selected generation policy; never the adapter Auto default.
+pub fn coordinator_codex_launch_env(policy: CodexLaunchPolicy) -> Vec<(String, String)> {
+    vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]
 }
 
 /// Render `$CODEX_HOME/rules/coordinator.rules` from the shared
@@ -338,7 +336,7 @@ fn format_starlark_string_list(items: &[String]) -> String {
 ///
 /// `guard_command` is the absolute path Codex will execute for the
 /// spawn_agent PreToolUse hook. Callers materialise the script first.
-pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path) -> String {
+pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path, policy: CodexLaunchPolicy) -> String {
     let trust_keys: Vec<String> = trust_path_variants(workspace)
         .iter()
         .map(|key| toml_basic_string(key))
@@ -349,12 +347,14 @@ pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path) -
         .map(|key| format!("[projects.{key}]\ntrust_level = \"trusted\"\n\n"))
         .collect();
     let max_bytes = project_doc_max_bytes();
+    let sandbox_config = policy.config();
+    let permission_tables = policy.tables();
     let base = format!(
         "# Boss-owned coordinator Codex config. Regenerated for the isolated home.\n\
          \n\
          cli_auth_credentials_store = \"file\"\n\
          approval_policy = \"{APPROVAL_POLICY}\"\n\
-         sandbox_mode = \"{SANDBOX_MODE}\"\n\
+         {sandbox_config}\
          allow_login_shell = false\n\
          project_doc_max_bytes = {max_bytes}\n\
          \n\
@@ -371,7 +371,8 @@ pub fn render_coordinator_codex_config(workspace: &Path, guard_command: &Path) -
          inherit = \"all\"\n\
          experimental_use_profile = false\n\
          \n\
-         {trusted_projects}"
+         {trusted_projects}\n\
+         {permission_tables}"
     );
     let guards = [MaterializedGuard {
         command_path: guard_command.to_path_buf(),
@@ -389,6 +390,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     codex_home: &Path,
     workspace: &Path,
     observer: &O,
+    policy: CodexLaunchPolicy,
 ) -> Result<HookTrustAttestation> {
     let materialized = materialize_fail_closed_guard(
         codex_home,
@@ -406,7 +408,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
         .with_context(|| format!("writing {}", rules_path.display()))?;
 
     let config_path = codex_home.join("config.toml");
-    let config = render_coordinator_codex_config(workspace, &guard_abs);
+    let config = render_coordinator_codex_config(workspace, &guard_abs, policy);
     fs::write(&config_path, &config).with_context(|| format!("writing {}", config_path.display()))?;
 
     let config_abs = resolve_absolute(&config_path);
@@ -666,7 +668,7 @@ mod tests {
     fn config_is_the_qualified_on_request_read_only_profile() {
         let workspace = Path::new("/tmp/boss-coord-session");
         let guard = Path::new("/tmp/home/guards/00_spawn_agent_fork_turns.sh");
-        let rendered = render_coordinator_codex_config(workspace, guard);
+        let rendered = render_coordinator_codex_config(workspace, guard, CodexLaunchPolicy::ReadOnly);
         let value = parse_config(&rendered);
         assert_eq!(value["approval_policy"].as_str(), Some(APPROVAL_POLICY));
         assert_eq!(value["sandbox_mode"].as_str(), Some(SANDBOX_MODE));
@@ -702,14 +704,13 @@ mod tests {
     }
 
     #[test]
-    fn launch_env_pins_read_only_and_never_auto() {
-        let env = coordinator_codex_launch_env();
-        assert_eq!(
-            env,
-            vec![(INITIAL_AGENT_MODE_ENV.to_owned(), INITIAL_AGENT_MODE_VALUE.to_owned())]
-        );
-        assert_eq!(INITIAL_AGENT_MODE_VALUE, "read-only");
-        assert_ne!(INITIAL_AGENT_MODE_VALUE.to_ascii_lowercase(), "auto");
+    fn launch_env_pins_selected_policy_and_never_auto() {
+        for policy in [CodexLaunchPolicy::ReadOnly, CodexLaunchPolicy::RoutineAccess] {
+            let env = coordinator_codex_launch_env(policy);
+            assert_eq!(env, vec![(INITIAL_AGENT_MODE_ENV.to_owned(), policy.mode().to_owned())]);
+            assert_ne!(policy.mode(), "agent");
+            assert_ne!(policy.mode(), "agent-full-access");
+        }
         assert_ne!(APPROVAL_POLICY, "untrusted");
     }
 
@@ -848,7 +849,7 @@ mod tests {
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &guard_abs),
+            render_coordinator_codex_config(&workspace, &guard_abs, CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
 
@@ -1089,7 +1090,8 @@ mod tests {
         let observer = FakeObserver::new();
         observer.set(&key, "trusted", &hash);
 
-        let attestation = materialize_coordinator_codex_home(&home, &workspace, &observer).unwrap();
+        let attestation =
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly).unwrap();
         assert_eq!(attestation.hooks.len(), 1);
         assert_eq!(attestation.hooks[0].matcher.as_deref(), Some(SPAWN_AGENT_GUARD_MATCHER));
         assert_eq!(attestation.hooks[0].observed_trust_status, "trusted");
@@ -1117,7 +1119,8 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let observer = FakeObserver::new();
         observer.fail_with("silence is not success");
-        let err = materialize_coordinator_codex_home(&home, &workspace, &observer).unwrap_err();
+        let err =
+            materialize_coordinator_codex_home(&home, &workspace, &observer, CodexLaunchPolicy::ReadOnly).unwrap_err();
         assert!(err.to_string().contains("silence is not success"));
     }
 
@@ -1249,7 +1252,7 @@ mod tests {
         .unwrap();
         fs::write(
             codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &wrapper),
+            render_coordinator_codex_config(&workspace, &wrapper, CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
 

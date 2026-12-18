@@ -193,6 +193,9 @@ pub struct ChatLaunchContext {
     /// kill switch: a Codex session's start brief names the inline write.
     #[builder(default = true)]
     pub codex_inline_handoff_write: bool,
+    /// Runtime policy snapshot for a newly provisioned Codex generation only.
+    #[builder(default = true)]
+    pub codex_routine_access: bool,
     /// Isolated fixture paths; production resolves the packaged binaries and operator auth.
     pub codex_runtime: Option<codex_backend::CodexRuntimePaths>,
     /// A separate session identity must not use the interactive credential.
@@ -1650,10 +1653,16 @@ pub(super) async fn complete_chat_launch(
             PreparedRuntime::Claude(_) => {
                 initialize_acp_session(&endpoint, working_directory, model, inbound_settings, setup_timeout).await?;
             }
-            PreparedRuntime::Codex(_) => {
+            PreparedRuntime::Codex(codex) => {
                 let effort = work_db.coordinator_tmux_record()?.and_then(|record| record.effort);
-                codex_backend::initialize(&endpoint, working_directory, (model, effort.as_deref()), setup_timeout)
-                    .await?;
+                codex_backend::initialize(
+                    &endpoint,
+                    working_directory,
+                    (model, effort.as_deref()),
+                    setup_timeout,
+                    codex.policy,
+                )
+                .await?;
             }
         }
         let marker = OpenOptions::new()

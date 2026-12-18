@@ -250,6 +250,7 @@ for line in sys.stdin:
         dir.path(),
         ("gpt-5.3-codex", Some("high")),
         Duration::from_secs(15),
+        codex_policy::CodexLaunchPolicy::ReadOnly,
     )
     .await
     .unwrap();
@@ -360,6 +361,13 @@ for line in sys.stdin:
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn packaged_runtime_uses_isolated_auth_policy_and_genuine_host_setup() {
+    for enabled in [true, false] {
+        packaged_runtime_policy(enabled).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn packaged_runtime_policy(enabled: bool) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let cwd = dir.path().join("session");
@@ -375,6 +383,7 @@ async fn packaged_runtime_uses_isolated_auth_policy_and_genuine_host_setup() {
     let ctx = chat::ChatLaunchContext::builder()
         .driver(CoordinatorDriver::Codex)
         .codex_enabled(true)
+        .codex_routine_access(enabled)
         .codex_runtime(CodexRuntimePaths {
             host: helper("BOSS_TEST_AGENT_HOST"),
             adapter: helper("BOSS_TEST_COORDINATOR_CODEX_ADAPTER"),
@@ -408,14 +417,20 @@ async fn packaged_runtime_uses_isolated_auth_policy_and_genuine_host_setup() {
         socket_path: socket,
         peer_pid: host.id().unwrap() as libc::pid_t,
     };
-    initialize(&endpoint, &cwd, ("gpt-6.2-sol", Some("high")), Duration::from_secs(30))
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "{error:#}; fixture wire: {}",
-                fs::read_to_string(generation.wire_path()).unwrap()
-            )
-        });
+    initialize(
+        &endpoint,
+        &cwd,
+        ("gpt-6.2-sol", Some("high")),
+        Duration::from_secs(30),
+        prepared.policy,
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "{error:#}; fixture wire: {}",
+            fs::read_to_string(generation.wire_path()).unwrap()
+        )
+    });
     let service = chat::start_and_wait_for_service(
         generation,
         endpoint.clone(),
@@ -425,7 +440,10 @@ async fn packaged_runtime_uses_isolated_auth_policy_and_genuine_host_setup() {
     )
     .await
     .unwrap();
-    assert_eq!(service.fetch(0).await.unwrap().state.mode.as_deref(), Some("read-only"));
+    assert_eq!(
+        service.fetch(0).await.unwrap().state.mode.as_deref(),
+        Some(prepared.policy.mode())
+    );
     service.shutdown().await;
     close_endpoint(&endpoint).await.unwrap();
     // The durable host remains until the pane is terminated. SIGTERM follows

@@ -34,6 +34,7 @@ pub(super) struct PreparedCodex {
     paths: CodexRuntimePaths,
     home: PathBuf,
     pub version: String,
+    pub policy: codex_policy::CodexLaunchPolicy,
 }
 
 pub use boss_engine_coordinator_chat::reducer::is_codex_agent;
@@ -136,6 +137,7 @@ pub(super) async fn prepare(
     let home = generation.join("codex-home");
     fs::create_dir(&home).context("creating isolated coordinator CODEX_HOME")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    let policy = codex_policy::CodexLaunchPolicy::from_enabled(ctx.is_some_and(|ctx| ctx.codex_routine_access));
     let provision_paths = paths.clone();
     let provision_home = home.clone();
     let provision_generation = generation.to_path_buf();
@@ -145,21 +147,32 @@ pub(super) async fn prepare(
             .map_err(classify_snapshot_error)?;
         persist_auth_provision(&provision_generation, &snapshot)?;
         let observer = boss_engine_codex_hook_trust::CodexAppServerObserver::new(provision_paths.cli);
-        codex_policy::materialize_coordinator_codex_home(&provision_home, &cwd, &observer)?;
+        codex_policy::materialize_coordinator_codex_home(&provision_home, &cwd, &observer, policy)?;
         Ok(())
     })
     .await??;
-    Ok(PreparedCodex { paths, home, version })
+    Ok(PreparedCodex {
+        paths,
+        home,
+        version,
+        policy,
+    })
 }
 
 impl PreparedCodex {
     pub(super) fn launch_command(&self, socket: &Path, journal: &Path) -> String {
         let quote = |path: &Path| boss_ssh_transport::shell_quote(&path.display().to_string());
+        let env = codex_policy::coordinator_codex_launch_env(self.policy)
+            .into_iter()
+            .map(|(key, value)| format!("{key}={}", boss_ssh_transport::shell_quote(&value)))
+            .collect::<Vec<_>>()
+            .join(" ");
         format!(
-            "{}unset OPENAI_API_KEY CODEX_API_KEY; export CODEX_HOME={} CODEX_PATH={} INITIAL_AGENT_MODE=read-only; exec {} --socket {} --journal {} -- {}",
+            "{}unset OPENAI_API_KEY CODEX_API_KEY; export CODEX_HOME={} CODEX_PATH={} {}; exec {} --socket {} --journal {} -- {}",
             crate::runner::pane_spawn::path_prepend_clause("BOSS_BIN_DIR"),
             quote(&self.home),
             quote(&self.paths.cli),
+            env,
             quote(&self.paths.host),
             quote(socket),
             quote(journal),
@@ -222,7 +235,9 @@ pub(super) async fn initialize(
     cwd: &Path,
     model_and_effort: (&str, Option<&str>),
     timeout: Duration,
+    policy: codex_policy::CodexLaunchPolicy,
 ) -> Result<()> {
+    let mode = policy.mode();
     let (model, effort) = model_and_effort;
     let deadline = Instant::now() + timeout;
     let mut connection = chat::connect_for_setup(endpoint, deadline).await?;
@@ -252,8 +267,8 @@ pub(super) async fn initialize(
             session
                 .pointer("/modes/availableModes")
                 .and_then(Value::as_array)
-                .is_some_and(|modes| modes.iter().any(|mode| mode["id"] == "read-only")),
-            "Codex adapter does not offer the qualified read-only mode"
+                .is_some_and(|modes| modes.iter().any(|available| available["id"] == mode)),
+            "Codex adapter does not offer the selected coordinator mode {mode}"
         );
         chat::send_setup_rpc(
             &mut connection,
@@ -267,12 +282,12 @@ pub(super) async fn initialize(
         chat::send_setup_rpc(
             &mut connection,
             4,
-            &chat::build_set_mode_request(4, session_id, "read-only"),
+            &chat::build_set_mode_request(4, session_id, mode),
             deadline,
             &mut unauthenticated,
         )
         .await
-        .context("Codex ACP selecting read-only mode")?;
+        .with_context(|| format!("Codex ACP selecting {mode} mode"))?;
         if let Some(effort) = effort {
             let mut request = chat::build_set_model_request(5, session_id, effort);
             request["params"]["configId"] = json!("reasoning_effort");

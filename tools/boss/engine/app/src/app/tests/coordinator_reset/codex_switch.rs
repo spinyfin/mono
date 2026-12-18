@@ -238,7 +238,7 @@ impl MockCodexHost {
                                         "id": id,
                                         "result": {
                                             "sessionId": "codex-sess-1",
-                                            "modes": { "availableModes": [{ "id": "read-only" }] }
+                                            "modes": { "availableModes": [{ "id": "read-only" }, { "id": "permission-profile:boss-coordinator" }] }
                                         }
                                     })
                                 }
@@ -358,7 +358,7 @@ fn codex_session_established_records(session_id: &str) -> Vec<WireRecord> {
         "id": 2,
         "result": {
             "sessionId": session_id,
-            "modes": { "availableModes": [{ "id": "read-only" }] }
+            "modes": { "availableModes": [{ "id": "read-only" }, { "id": "permission-profile:boss-coordinator" }] }
         }
     });
     vec![
@@ -1254,6 +1254,35 @@ async fn failed_target_startup_retains_recovery_and_supports_retry_and_return_to
     assert_eq!(rec2.spawn_state, "created");
     let brief2 = std::fs::read_to_string(private_initial_prompt_path(&session_dir2)).unwrap();
     assert!(brief2.contains("Preserve P7 across return to Claude"), "{brief2}");
+}
+
+#[tokio::test]
+async fn routine_access_switch_is_sampled_for_each_launch_without_replacing_live_session() {
+    let (state, _sink, _session_dir, _gen, _src_claude, _src_codex, _target_codex, _target_claude, _store, _temp) =
+        setup_switch_fixture(CoordinatorDriver::Codex, true, false, true, Duration::from_secs(5)).await;
+    let lifecycle = state.coordinator.tmux_lock.lock().await;
+    let original = state.work_db.coordinator_tmux_record().unwrap().unwrap();
+    let enabled = state.coordinator_chat_launch_context(&lifecycle);
+    assert!(enabled.codex_routine_access);
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG, false)
+        .unwrap();
+    let disabled = state.coordinator_chat_launch_context(&lifecycle);
+    assert!(!disabled.codex_routine_access);
+    assert!(
+        enabled.codex_routine_access,
+        "an in-progress launch retains its policy snapshot"
+    );
+    assert_eq!(
+        state.work_db.coordinator_tmux_record().unwrap().unwrap().spawn_token,
+        original.spawn_token
+    );
+    state
+        .feature_flags
+        .set(boss_feature_flags::COORDINATOR_CODEX_ROUTINE_ACCESS_FLAG, true)
+        .unwrap();
+    assert!(state.coordinator_chat_launch_context(&lifecycle).codex_routine_access);
 }
 
 #[tokio::test]
