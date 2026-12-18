@@ -262,7 +262,7 @@ async fn resume(
         .as_ref()
         .err()
         .map(|err| (classify_direct_merge_error(err), format!("{err:#}")));
-    let outcome = match result {
+    let outcome = async { match result {
         Ok(success) => {
             forget_streaks(&intent.id);
             if db
@@ -419,7 +419,7 @@ async fn resume(
                 Ok(ResumeOutcome::Unchanged)
             }
         }
-    };
+    } }.await;
     if let Some((classification, detail)) = failure_observation {
         db.observe_direct_merge_attempt_failed(
             &candidate.work_item_id,

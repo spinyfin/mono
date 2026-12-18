@@ -85,7 +85,7 @@ impl Drop for EventBusMergeFixture {
 }
 
 impl EventBusMergeFixture {
-    fn new(flag_enabled: bool) -> Self {
+    async fn new(flag_enabled: bool) -> Self {
         static NEXT_PR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(6100);
         let number = NEXT_PR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pr = format!("https://github.com/eventbus/merge/pull/{number}");
@@ -128,6 +128,7 @@ impl EventBusMergeFixture {
         );
         let publisher = Arc::new(RecordingPublisher::default());
         let probe = StubProbe::new();
+        let ready = Arc::new(tokio::sync::Notify::new());
         let subscriber = spawn_merge_flow_subscriber(
             MergeFlowSubscriberServices::builder()
                 .work_db(db.clone())
@@ -136,8 +137,12 @@ impl EventBusMergeFixture {
                 .host(host.clone())
                 .event_bus(bus.clone())
                 .feature_flags(flags.clone())
+                .ready(ready.clone())
                 .build(),
         );
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("subscriber ready");
         Self::builder()
             .db(db)
             .pr(pr)
@@ -207,9 +212,7 @@ impl EventBusMergeFixture {
 /// merge-poller sweep tick.
 #[tokio::test]
 async fn dequeue_for_conflict_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true);
-    // Yield once so the subscriber finishes subscribing before we publish.
-    tokio::task::yield_now().await;
+    let f = EventBusMergeFixture::new(true).await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
 
@@ -236,8 +239,7 @@ async fn dequeue_for_conflict_starts_resolution_without_a_sweep_tick() {
 /// resolution without any sweep tick.
 #[tokio::test]
 async fn direct_merge_conflict_failure_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true);
-    tokio::task::yield_now().await;
+    let f = EventBusMergeFixture::new(true).await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "merge_conflict").unwrap();
     report_conflict(
@@ -273,8 +275,7 @@ async fn direct_merge_conflict_failure_starts_resolution_without_a_sweep_tick() 
 /// conflict resolution without any sweep tick.
 #[tokio::test]
 async fn mergeability_conflicting_with_active_intent_starts_resolution_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true);
-    tokio::task::yield_now().await;
+    let f = EventBusMergeFixture::new(true).await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.connect()
         .unwrap()
@@ -315,8 +316,7 @@ async fn mergeability_conflicting_with_active_intent_starts_resolution_without_a
 /// re-submits the resolved head without any sweep tick.
 #[tokio::test]
 async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_tick() {
-    let f = EventBusMergeFixture::new(true);
-    tokio::task::yield_now().await;
+    let f = EventBusMergeFixture::new(true).await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
 
@@ -327,6 +327,44 @@ async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_t
         f.resolving_revision().is_some()
     })
     .await;
+
+    let first_revision = f.resolving_revision().unwrap();
+    let services = MergeFlowSubscriberServices::builder()
+        .work_db(f.db.clone())
+        .probe(f.probe.clone())
+        .publisher(f.publisher.clone())
+        .host(f.host.clone())
+        .event_bus(Arc::new(EventBus::new()))
+        .build();
+    let dequeue = boss_event_bus::Event::MergeIntentLeftQueue {
+        work_item_id: f.id.clone(),
+        pr_url: f.pr.clone(),
+        reason: "merge_conflict".into(),
+        head_sha: Some(REJECTED.into()),
+    };
+    for _ in 0..2 {
+        boss_engine_merge_poller::handle_merge_flow_event(&services, dequeue.clone()).await;
+    }
+    run_one_pass(
+        &f.db,
+        f.probe.as_ref(),
+        f.publisher.as_ref(),
+        None,
+        None,
+        Some(f.host.as_ref()),
+    )
+    .await;
+    assert_eq!(f.resolving_revision().as_deref(), Some(first_revision.as_str()));
+    let attempts: i64 =
+        f.db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM conflict_resolutions WHERE work_item_id = ?1",
+                [&f.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(attempts, 1, "replayed dequeue plus sweep must create one attempt");
 
     // The conflict-resolution worker pushes RESOLVED and completes.
     let revision = f.resolving_revision().expect("active conflict revision");
@@ -373,6 +411,23 @@ async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_t
     })
     .await;
 
+    let ready_event = boss_event_bus::Event::MergeIntentReadyToSettle {
+        work_item_id: f.id.clone(),
+        pr_url: f.pr.clone(),
+        head_sha: Some(RESOLVED.into()),
+    };
+    for _ in 0..2 {
+        boss_engine_merge_poller::handle_merge_flow_event(&services, ready_event.clone()).await;
+    }
+    run_one_pass(
+        &f.db,
+        f.probe.as_ref(),
+        f.publisher.as_ref(),
+        None,
+        None,
+        Some(f.host.as_ref()),
+    )
+    .await;
     assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
     assert!(
         f.db.active_merge_intent(&f.id, &f.pr).unwrap().is_some(),
@@ -385,8 +440,7 @@ async fn conflict_resolution_landing_retries_and_settles_merge_without_a_sweep_t
 /// kill switch restores the previous sweep-only behaviour unchanged.
 #[tokio::test]
 async fn flag_off_leaves_merge_flow_sweep_driven_as_before() {
-    let f = EventBusMergeFixture::new(false);
-    tokio::task::yield_now().await;
+    let f = EventBusMergeFixture::new(false).await;
     f.set_probe(OpenPrMergeability::Conflict, REJECTED);
     f.db.retire_github_merge_intent(&f.id, &f.pr, "dequeued").unwrap();
 
@@ -433,8 +487,7 @@ async fn measure_observe_to_act_latency_before_and_after() {
     // real production sweep latency is uniform in [0, 60 s], mean 30 s, and
     // was 39 s in the mono#5055 incident).
     let sweep_wait = Duration::from_millis(250);
-    let before_fixture = EventBusMergeFixture::new(false);
-    tokio::task::yield_now().await;
+    let before_fixture = EventBusMergeFixture::new(false).await;
     before_fixture.set_probe(OpenPrMergeability::Conflict, REJECTED);
     before_fixture
         .db
@@ -470,8 +523,7 @@ async fn measure_observe_to_act_latency_before_and_after() {
     let before_latency = before_observed.elapsed();
 
     // Event-bus path (flag ON): zero sweep ticks.
-    let after_fixture = EventBusMergeFixture::new(true);
-    tokio::task::yield_now().await;
+    let after_fixture = EventBusMergeFixture::new(true).await;
     after_fixture.set_probe(OpenPrMergeability::Conflict, REJECTED);
     after_fixture
         .db

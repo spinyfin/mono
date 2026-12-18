@@ -19,6 +19,9 @@ pub(crate) use question_restart::restart_after_answer_from;
 
 use super::*;
 
+/// Caller identity for merge-flow reconciliation; suppresses self-triggered poll events.
+pub const MERGE_FLOW_EVENT_CALLER: &str = "merge_flow_event";
+
 /// The `blocked_reason` value the incident-002 postmortem tripwire stamps on
 /// a cycle root it halts pending explicit operator sign-off (see
 /// `WorkerPrCompletionTarget::BlockedDeletionSignoff` below and
@@ -2396,7 +2399,7 @@ impl WorkDb {
         // probe it just reconciled; re-emitting a merge-flow poll event would
         // self-trigger a redundant probe when no attempt row was created (for
         // example when automatic maintenance is turned off).
-        if input.caller != "merge_flow_event" {
+        if input.caller != MERGE_FLOW_EVENT_CALLER {
             stage_merge_flow_poll_events(
                 &tx,
                 &mut pending,

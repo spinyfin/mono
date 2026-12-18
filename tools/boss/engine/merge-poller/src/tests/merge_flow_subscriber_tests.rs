@@ -156,6 +156,7 @@ async fn subscriber_reacts_to_each_merge_outcome_event_without_a_sweep_tick() {
     let dir = tempdir().unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
 
+    let ready = Arc::new(Notify::new());
     let handle = spawn_merge_flow_subscriber(
         MergeFlowSubscriberServices::builder()
             .work_db(db.clone())
@@ -163,9 +164,14 @@ async fn subscriber_reacts_to_each_merge_outcome_event_without_a_sweep_tick() {
             .publisher(publisher.clone())
             .host(host.clone())
             .event_bus(bus.clone())
+            .ready(ready.clone())
             .feature_flags(flags)
             .build(),
     );
+
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("subscriber ready");
 
     // 1. Dequeue for conflict drives conflict detection immediately.
     probe.set_with_base_head(
@@ -272,6 +278,7 @@ async fn kill_switch_off_restores_sweep_only_behaviour_and_toggles_live() {
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
     flags.set(MERGE_FLOW_EVENT_BUS_FLAG, false).unwrap();
 
+    let ready = Arc::new(Notify::new());
     let handle = spawn_merge_flow_subscriber(
         MergeFlowSubscriberServices::builder()
             .work_db(db.clone())
@@ -279,10 +286,14 @@ async fn kill_switch_off_restores_sweep_only_behaviour_and_toggles_live() {
             .publisher(publisher.clone())
             .host(host.clone())
             .event_bus(bus.clone())
+            .ready(ready.clone())
             .feature_flags(flags.clone())
             .build(),
     );
 
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("subscriber ready");
     let now = boss_engine_utils::epoch_time::now_epoch_secs() + 10;
     db.note_merge_intent_left_queue_at_head(&id, pr, "merge_conflict", now, Some("head-1"))
         .unwrap();
@@ -343,6 +354,7 @@ async fn supervised_subscriber_restarts_after_panic_and_reconciles_owed_conflict
     let host = Arc::new(RecordingMergeHost::default());
     let publisher = Arc::new(RecordingPublisher::default());
 
+    let ready = Arc::new(Notify::new());
     let handle = spawn_merge_flow_subscriber(
         MergeFlowSubscriberServices::builder()
             .work_db(db.clone())
@@ -350,12 +362,16 @@ async fn supervised_subscriber_restarts_after_panic_and_reconciles_owed_conflict
             .publisher(publisher.clone())
             .host(host.clone())
             .event_bus(bus.clone())
+            .ready(ready.clone())
             .build(),
     );
 
     // Triggering a dequeue causes attempt #1 to panic inside `probe.probe`.
     // `spawn_supervised` restarts the subscriber, whose startup recovery scan
     // picks up the still-owed conflict fix and invokes `on_conflict_detected`.
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("subscriber ready");
     let now = boss_engine_utils::epoch_time::now_epoch_secs() + 10;
     db.note_merge_intent_left_queue_at_head(&id, pr, "merge_conflict", now, Some("head-1"))
         .unwrap();

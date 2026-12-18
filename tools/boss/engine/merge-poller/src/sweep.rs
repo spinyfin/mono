@@ -194,19 +194,26 @@ pub(crate) async fn reconcile_batch_with_state(
         work_db,
         pr_urls,
         Box::pin(reconcile_batch_unlocked(
-            work_db, probe, publisher, handlers, pass_state, pr_urls,
+            work_db,
+            probe,
+            publisher,
+            handlers,
+            pass_state,
+            pr_urls,
+            "adaptive_batch",
         )),
     )
     .await
 }
 
-async fn reconcile_batch_unlocked(
+pub(crate) async fn reconcile_batch_unlocked(
     work_db: &WorkDb,
     probe: &dyn MergeProbe,
     publisher: &dyn ExecutionPublisher,
     handlers: SweepHandlers<'_>,
     pass_state: Option<&crate::PassState>,
     pr_urls: &[String],
+    caller: &str,
 ) -> (SweepOutcome, Vec<PollObservation>) {
     let SweepHandlers {
         cube_client,
@@ -340,7 +347,7 @@ async fn reconcile_batch_unlocked(
             work_db,
             &probe_results,
             &source_observation_sequences,
-            (publisher, "adaptive_batch"),
+            (publisher, caller),
             SweepHandlers {
                 cube_client,
                 completion_handler,
@@ -365,7 +372,7 @@ async fn reconcile_batch_unlocked(
             work_db,
             &probe_results,
             &source_observation_sequences,
-            (publisher, "adaptive_batch"),
+            (publisher, caller),
             SweepHandlers {
                 cube_client,
                 completion_handler,

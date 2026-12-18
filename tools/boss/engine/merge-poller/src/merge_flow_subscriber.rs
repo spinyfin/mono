@@ -23,21 +23,17 @@
 //! Runtime kill switch: `merge_flow_event_bus` (default ON). When turned off,
 //! this subscriber becomes a no-op and the sweep-only path runs unchanged.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, spawn_supervised};
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
 use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG};
-use boss_gh_telemetry::{callers, scope as gh_scope};
 use boss_observation_contracts::CompletionRequests;
 use boss_work_db::{PendingMergeCheck, TaskStatus, WorkDb, WorkItem};
 
 use crate::host::SweepHost;
-use crate::pass::allocate_source_observation_sequences;
 use crate::probe::MergeProbe;
-use crate::sweep::{SweepHandlers, accept_observation, sweep_one, with_pr_apply_locks};
-use crate::{RECONCILE_ONE_TIMEOUT, SweepOutcome};
+use crate::sweep::{SweepHandlers, reconcile_batch_unlocked, with_pr_apply_locks};
 
 /// Dependencies injected into [`spawn_merge_flow_subscriber`].
 #[derive(bon::Builder)]
@@ -52,6 +48,10 @@ pub struct MergeFlowSubscriberServices {
     /// Live runtime kill switch store (`merge_flow_event_bus`). When `None`,
     /// the subscriber uses the flag's default-enabled behaviour.
     pub feature_flags: Option<Arc<FeatureFlagsStore>>,
+    /// Signals subscription and completion of the initial recovery scan.
+    pub ready: Option<Arc<tokio::sync::Notify>>,
+    #[builder(default)]
+    pass_state: crate::PassState,
 }
 
 impl MergeFlowSubscriberServices {
@@ -86,6 +86,9 @@ pub fn spawn_merge_flow_subscriber(services: MergeFlowSubscriberServices) -> tok
             if services.enabled() {
                 reconcile_active_merge_intents(&services).await;
             }
+            if let Some(ready) = &services.ready {
+                ready.notify_one();
+            }
             while let Some(event) = subscription.recv().await {
                 if !services.enabled() {
                     continue;
@@ -103,18 +106,6 @@ enum MergeFlowTrigger<'a> {
     MergeabilityConflicting,
     ReadyToSettle,
     RecoveryScan,
-}
-
-impl MergeFlowTrigger<'_> {
-    fn label(self) -> &'static str {
-        match self {
-            Self::LeftQueue { .. } => "merge_intent_left_queue",
-            Self::DirectMergeFailed { .. } => "direct_merge_attempt_failed",
-            Self::MergeabilityConflicting => "pr_mergeability_conflicting",
-            Self::ReadyToSettle => "merge_intent_ready_to_settle",
-            Self::RecoveryScan => "merge_flow_recovery_scan",
-        }
-    }
 }
 
 /// Startup and post-panic crash-recovery pass: inspect active merge intents
@@ -269,13 +260,6 @@ async fn reconcile_item_unlocked(
 ) {
     let work_db = services.work_db.as_ref();
     let publisher = services.publisher.as_ref();
-    let host = services.host.as_ref();
-
-    crate::disarm_drain::trace_ended_merge_requests(work_db);
-    host.emit_merge_intent_audit(work_db);
-    if work_db.merge_disarm_pending(work_item_id, pr_url).unwrap_or(false) {
-        crate::disarm_drain::drain_pending_merge_disarms(work_db, services.probe.as_ref(), publisher, host).await;
-    }
 
     let Some(loaded) = load_candidate(work_db, work_item_id, pr_url) else {
         return;
@@ -307,19 +291,12 @@ async fn reconcile_item_unlocked(
     // Ensure an actionable owed conflict immediately enters `resolving_conflicts`
     // and records `waiting_for_conflict_resolution` without waiting for a sweep.
     if owed_actionable {
-        if !resolving_requested
-            && boss_work_db::merge_conflict_handoff::start_resolution_for_standing_request(
-                work_db,
-                work_item_id,
-                pr_url,
-                None,
-            )
-        {
+        if !resolving_requested && crate::merge_queue::show_owed_resolution(work_db, candidate) {
             resolving_requested = true;
             publisher
                 .publish_work_item_changed(
                     &candidate.product_id,
-                    &candidate.work_item_id,
+                    work_item_id,
                     "merge_conflict_resolution_requested",
                 )
                 .await;
@@ -332,7 +309,10 @@ async fn reconcile_item_unlocked(
     // An ended request that still shows `resolving_conflicts` can settle
     // immediately without probing GitHub.
     if resolving_requested && intent_ended {
-        host.resume_merge_after_conflict(work_db, publisher, candidate).await;
+        services
+            .host
+            .resume_merge_after_conflict(work_db, publisher, candidate)
+            .await;
         return;
     }
 
@@ -394,68 +374,19 @@ async fn reconcile_item_unlocked(
     }
 
     let urls = [candidate.pr_url.clone()];
-    let sequences = allocate_source_observation_sequences(work_db, &urls);
-    let probed = gh_scope(
-        callers::MERGE_POLLER_REQUESTED,
-        tokio::time::timeout(RECONCILE_ONE_TIMEOUT, services.probe.probe(&candidate.pr_url)),
-    )
-    .await;
-    let probe_result = match probed {
-        Ok(Ok(result)) => result,
-        Ok(Err(err)) => {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                trigger = trigger.label(),
-                %err,
-                "merge flow subscriber: PR probe failed; periodic sweep will retry",
-            );
-            return;
-        }
-        Err(_) => {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                trigger = trigger.label(),
-                "merge flow subscriber: PR probe timed out; periodic sweep will retry",
-            );
-            return;
-        }
-    };
-    if !accept_observation(work_db, &candidate.pr_url, &sequences) {
-        return;
-    }
-
-    let mut probe_results = HashMap::new();
-    probe_results.insert(candidate.pr_url.clone(), Ok(probe_result));
-    let mut outcome = SweepOutcome::default();
-    let completion_handler = services.completion_handler.as_deref();
-    sweep_one(
+    reconcile_batch_unlocked(
         work_db,
-        &probe_results,
-        &sequences,
-        (publisher, "merge_flow_event"),
+        services.probe.as_ref(),
+        publisher,
         SweepHandlers {
             cube_client: services.cube_client.as_deref(),
-            completion_handler,
-            host: Some(host),
+            completion_handler: services.completion_handler.as_deref(),
+            host: Some(services.host.as_ref()),
             parked_ids: None,
         },
-        candidate,
-        &mut outcome,
+        Some(&services.pass_state),
+        &urls,
+        boss_work_db::MERGE_FLOW_EVENT_CALLER,
     )
     .await;
-
-    if outcome.total_transitions() > 0 {
-        tracing::info!(
-            work_item_id = %candidate.work_item_id,
-            pr_url = %candidate.pr_url,
-            trigger = trigger.label(),
-            transitions = outcome.total_transitions(),
-            conflict_flagged = outcome.conflict_flagged,
-            conflict_cleared = outcome.conflict_cleared,
-            merged = outcome.merged,
-            "merge flow subscriber: acted on merge-flow event",
-        );
-    }
 }
