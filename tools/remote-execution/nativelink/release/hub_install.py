@@ -1433,7 +1433,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("preflight", "deploy", "rollback", "recover_pending"),
+        choices=("preflight", "deploy", "rollback", "recover_pending", "sync-alerts"),
     )
     parser.add_argument("release", type=Path)
     parser.add_argument("--pending-release", type=Path, default=None)
@@ -1466,6 +1466,11 @@ def main(argv=None):
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, interrupted)
 
+        if args.command == "sync-alerts":
+            verify(release)
+            SystemdHubRuntime(hub_cfg).sync_alerts(
+                release / "hub/nativelink-hub-alerts.yaml", hub_cfg["alerts_dest"])
+            return
         pending_release = args.pending_release.resolve() if args.pending_release else None
         hub_inst = HubInstallation(
             release,

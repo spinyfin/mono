@@ -1206,6 +1206,7 @@ class HubReleaseTests(unittest.TestCase):
                     "--identity", str(self.root / "id"),
                     "--known-hosts", str(self.root / "kh"),
                 ])
+        transport.sync_worker_alerts.assert_called_once()
         transport.record_latest.assert_called_once()
         self.assertEqual(transport.record_latest.call_args.args[1], "built")
         self.assertEqual(transport.record_latest.call_args.args[2], version)
@@ -1249,7 +1250,10 @@ class HubReleaseTests(unittest.TestCase):
         record_deps = transitive_deps("nativelink-record-release")
 
         # Worker deploy must not depend on hub approval/deploy.
-        self.assertIn("nativelink-approve", worker_deps)
+        self.assertNotIn("nativelink-approve", worker_deps)
+        self.assertIn("nativelink-build-linux", worker_deps)
+        self.assertIn("nativelink-build-darwin", worker_deps)
+        self.assertIn("nativelink-record-release", worker_deps)
         self.assertNotIn("nativelink-hub-approve", worker_deps)
         self.assertNotIn("nativelink-hub-deploy", worker_deps)
 

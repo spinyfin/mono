@@ -25,20 +25,13 @@ steps:
     retry:
       automatic: false
 
-  - block: "Roll out NativeLink ${NATIVELINK_RELEASE_VERSION}?"
-    key: "nativelink-approve"
-    prompt: "Deploy this build's signed, checksummed release to every inventoried worker, one host at a time. Stop and restore the previous installation on the first failed health check."
-    depends_on:
-      - "nativelink-build-darwin"
-      - "nativelink-build-linux"
-
   - label: ":rocket: roll out NativeLink workers"
     key: "nativelink-deploy"
     command: "bash .buildkite/steps/nativelink-release.sh deploy"
     artifact_paths:
       - "bazel-execlogs/**/*"
     depends_on:
-      - "nativelink-approve"
+      - "nativelink-record-release"
       - "nativelink-build-darwin"
       - "nativelink-build-linux"
     agents:
@@ -48,7 +41,7 @@ steps:
     retry:
       automatic: false
 
-  - label: ":bookmark: record NativeLink release"
+  - label: ":bookmark: record NativeLink release and provision alerts"
     key: "nativelink-record-release"
     command: "bash .buildkite/steps/nativelink-release.sh record-release"
     artifact_paths:

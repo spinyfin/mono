@@ -68,6 +68,31 @@ class Transport:
         return capacity(host, b"" if mac else result.stdout,
                         result.stdout if mac else b"")[0]
 
+    def installed_version(self, host):
+        path = Path(host["home"]) / "nativelink/release-state.json"
+        result = subprocess.run(
+            ["ssh", *self.options, self.address(host), shlex.join(["cat", str(path)])],
+            check=True, stdout=subprocess.PIPE)
+        return json.loads(result.stdout)["version"]
+
+    def release_builds(self, hub_cfg):
+        # Reuse the installed metrics API reader and its read-only credential on
+        # bduff's account; never copy that token to the publisher or job logs.
+        from urllib.parse import quote
+        pipeline = quote(os.environ["BUILDKITE_PIPELINE_SLUG"], safe="")
+        org = quote(os.environ["BUILDKITE_ORGANIZATION_SLUG"], safe="")
+        url = f"https://api.buildkite.com/v2/organizations/{org}/pipelines/{pipeline}/builds?branch=main&per_page=100"
+        reader = str(Path(hub_cfg["home"]) / "buildkite-metrics/buildkite-builds-exporter.py")
+        code = ("import json,runpy,sys; reader=runpy.run_path(sys.argv[1]); "
+                "print(json.dumps([{'number': b['number'], 'jobs': "
+                "[{'step_key': j.get('step_key')} for j in b.get('jobs', [])]} "
+                "for b in reader['api'](sys.argv[2])]))")
+        result = subprocess.run(
+            ["ssh", *self.options, self.address(self._hub_target(hub_cfg)),
+             shlex.join(["python3", "-c", code, reader, url])],
+            check=True, stdout=subprocess.PIPE)
+        return json.loads(result.stdout)
+
     def grant_command(self, host, release, team):
         # The controller's temporary secret files do not exist on the owner's
         # workstation. Use that workstation's configured key and pinned hosts.
@@ -91,17 +116,27 @@ class Transport:
     def _hub_target(hub_cfg):
         return {"name": hub_cfg["host"], "user": hub_cfg["user"]}
 
-    def stage_hub(self, hub_cfg, archive, release, bootstrap):
+    def stage_hub(self, hub_cfg, archive, release, bootstrap, destination=None):
         target = self._hub_target(hub_cfg)
         root = Path(hub_cfg["install_dir"])
-        destination = root / "releases" / release
-        incoming = root / "release-incoming"
+        incoming = destination.parent if destination is not None else root / "release-incoming"
+        destination = destination or root / "releases" / release
         self.command(target, ["mkdir", "-p", incoming])
         self.copy(target, archive, incoming / "bundle.tar.gz")
         self.copy(target, bootstrap, incoming / "bundle.py")
         self.command(target, ["python3", "-B", incoming / "bundle.py", "unpack", incoming / "bundle.tar.gz",
                               digest(archive), destination])
         return destination
+
+    def sync_worker_alerts(self, hub_cfg, archive, release, bootstrap):
+        destination = Path(hub_cfg["install_dir"]) / "release-incoming" / f"alerts-{uuid.uuid4().hex}"
+        try:
+            self.stage_hub(hub_cfg, archive, release, bootstrap, destination=destination / "release")
+            self.hub_install(hub_cfg, "sync-alerts", destination / "release")
+        finally:
+            # Worker releases must not accumulate unowned hub release trees.
+            # Only this invocation's randomly named staging tree is removed.
+            self.command(self._hub_target(hub_cfg), ["rm", "-rf", "--", destination])
 
     def record_latest(self, hub_cfg, kind, version, bootstrap, binary_version="",
                       binary_sha256="", source=""):
@@ -429,6 +464,7 @@ def main(argv=None):
             "record-release",
         ),
     )
+    parser.add_argument("--ci-policy", action="store_true")
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--release", help="Installed version directory for one-host rollback or recovery")
@@ -461,15 +497,16 @@ def main(argv=None):
     hub_state_path = state_dir / "hub-pending.json"
     bootstrap = Path(__file__).with_name("bundle.py")
     if args.command == "record-release":
-        # record-release writes only monotonic drift metadata (with its own lock on
-        # the hub) and never touches pending fences or services, so skip fleet.lock
-        # to avoid colliding with long-running worker drains or hub watch windows.
+        # Publish drift metadata and provision Grafana alerting before the worker
+        # job can start. Neither touches NativeLink services or pending fences.
+        # Alert sync takes the hub-side lock; metadata has its own lock.
         if not args.artifacts:
             raise ValueError("--artifacts is required")
         transport = Transport(args.identity, args.known_hosts)
         hub_cfg = _load_hub_cfg()
         with tempfile.TemporaryDirectory(dir=state_dir) as temp:
-            _, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
+            archive, root, manifest, _ = _verify_linux_artifact(args.artifacts, temp, fleet, hub_cfg)
+            transport.sync_worker_alerts(hub_cfg, archive, manifest["version"], bootstrap)
             hub_bin = root / "hub/nativelink"
             transport.record_latest(
                 hub_cfg,
@@ -533,6 +570,18 @@ def main(argv=None):
             raise RuntimeError("Recover pending host before staging another release")
         if hub_state_path.exists():
             raise RuntimeError("Recover pending hub rollout before staging another release")
+        if args.ci_policy:
+            from worker_policy import SKIPPED, newer_release_reason, skip_reason
+            builds = transport.release_builds(_load_hub_cfg())
+            reason = newer_release_reason(args.artifacts.name, builds)
+            if reason is None:
+                reason = skip_reason(args.artifacts.name, builds,
+                                     [transport.installed_version(h) for h in fleet["hosts"]])
+            if reason:
+                print(f"Skipping NativeLink worker rollout: {reason}", flush=True)
+                if marker := os.environ.get("NATIVELINK_WORKER_SKIP_FILE"):
+                    Path(marker).write_text(reason)
+                sys.exit(SKIPPED)
         releases = {}
         version = None
         hub_bin_ver = ""

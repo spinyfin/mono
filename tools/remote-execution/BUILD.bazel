@@ -72,6 +72,7 @@ sh_test(
         "tests/local_network_test.py",
         "tests/log_rotation_test.py",
         "tests/release_test.py",
+        "tests/worker_policy_test.py",
         ":release_files",
         "//.buildkite:pipeline_ymls",
         "//.buildkite/steps:nativelink-release.sh",
