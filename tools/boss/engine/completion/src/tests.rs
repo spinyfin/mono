@@ -511,7 +511,7 @@ pub struct RecordingProbeQueuer {
     /// default (`Settled`): every nudge arrived.
     #[builder(default)]
     pub delivery: std::sync::Mutex<Option<NudgeDelivery>>,
-    #[builder(default)]
+    #[builder(skip)]
     flags: RecordingProbeFlags,
 }
 
