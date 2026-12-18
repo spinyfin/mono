@@ -52,6 +52,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
     };
     let blocked_action = super::prepush_blocked_action(run_done_seam_enabled);
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
+    let read_log = super::ci_log::ci_log_advice();
     format!(
         "\n{HEADING} (Bazel workspace with Buildkite CI)\n\
          \n\
@@ -65,7 +66,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build.\n\
          2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. {CI_WAIT}\n\
-         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
+         3. If a check fails, {read_log}, fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
          4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in your final response and in the PR's evidence section (the observed base reproduction or passing rerun), never as a CI status line.\n\
          \n\
          If a CI check actually fails and the failure is attributable to your change but you cannot fix it, do NOT keep pushing and waiting in circles, and do NOT leave red code in the PR. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\
@@ -94,6 +95,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
     };
     let blocked_action = super::prepush_blocked_action(run_done_seam_enabled);
     let background_wait = crate::prompt_fragments::background_wait_declaration(boss);
+    let read_log = super::ci_log::ci_log_advice();
     format!(
         "\n{COMBINED_HEADING} (Bazel workspace with Buildkite CI)\n\
          \n\
@@ -107,7 +109,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build or a pre-push `checkleft run`.\n\
          2. Then monitor the PR's CI the way you would a local build. The run does not end at the push. {CI_WAIT}\n\
-         3. If a check fails, read the failing job's log (`bk job log` for a Buildkite job, or `gh run view --log-failed`), treat CI's checkleft results like local lint output, fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
+         3. If a check fails, {read_log}, treat CI's checkleft results like local lint output, fix the cause in this session, rebase on the freshly fetched base as before, push again with `{cube} pr update`, {CI_RECHECK} Repeat until CI is green.\n\
          4. Do not declare the run finished while CI is red or still running, except when a still-red target is shown with evidence to be pre-existing or environmental, in which case say so in your final response and in the PR's evidence section (the observed base reproduction or passing rerun), never as a CI status line.\n\
          \n\
          If a CI check actually fails and the failure is attributable to your change but you cannot fix it, do NOT keep pushing and waiting in circles, and do NOT leave red code in the PR. {blocked_action}. Escalating a blocker is correct; pushing a known-broken branch you caused is not.\n\

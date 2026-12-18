@@ -127,6 +127,13 @@ description; an intentionally empty one is stored as `""`, not
 null. Only fall back to `gh pr view --json body` if you must
 confirm the null case is not a fetch failure rather than a
 new-PR flow.
+- `"$BOSS_BIN" ci log --pr <N>` — the first step when CI is red on your
+own PR: the engine reads the failing job's log with its own
+Buildkite access and returns a bounded excerpt, narrowed to the
+failed targets where it can tell (`--job <id>` picks another
+failing job). Unlike the two above, this is a live read. If it
+refuses or cannot read the log, use `bk job log` or
+`gh run view --log-failed`.
 
 If a `"$BOSS_BIN"` command fails to run at all — not found, or it exits
 non-zero without answering — that is a finding, not noise. Say so

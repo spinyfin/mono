@@ -935,7 +935,7 @@ R::PlanProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, Progres
 R::ProbeRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
-R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::ReadCiJobLog { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Deny),
 R::ReapRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::RecheckPrChecks { .. } | R::RecheckWorkerLiveness { .. } => {
     ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)

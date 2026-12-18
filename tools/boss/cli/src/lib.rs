@@ -95,6 +95,7 @@ pub(crate) use serde::Serialize;
 
 mod attach;
 mod buildkite_release;
+mod ci;
 mod context;
 mod pr;
 mod propose;
@@ -401,6 +402,10 @@ pub(crate) async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Commands::Pr { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;
             pr::run_pr_command(command, &ctx).await
+        }
+        Commands::Ci { command } => {
+            let ctx = RunContext::from_flags(&cli.global)?;
+            ci::run_ci_command(command, &ctx).await
         }
         Commands::Handoff { command } => {
             let ctx = RunContext::from_flags(&cli.global)?;

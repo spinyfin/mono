@@ -8,6 +8,11 @@ macro_rules! remaining_requests {
             $($first)*
             /// `bossctl ci log`. Replies with [`crate::CiJobLogExcerpt`].
             ReadCiJobLog {
+                /// The calling worker's run id (`boss ci log`), confining the
+                /// read to that run's own PR. `None` from non-worker callers.
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                run_id: Option<String>,
+                /// A PR reference; workers may also pass a bare number.
                 pr: String,
                 #[serde(default, skip_serializing_if = "Option::is_none")]
                 job: Option<String>,

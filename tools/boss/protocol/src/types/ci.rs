@@ -942,7 +942,7 @@ pub struct CiJobFailureClassification {
 }
 
 /// Bounded failing-job log excerpt plus metadata returned by `ReadCiJobLog`
-/// (`bossctl ci log`). Includes job identity, host, classification, parsed
+/// (`bossctl ci log`, `boss ci log`). Includes job identity, host, classification, parsed
 /// failing targets, and a tail of the cleaned provider log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
@@ -971,6 +971,70 @@ pub struct CiJobLogExcerpt {
     pub log_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
+}
+
+impl CiJobLogExcerpt {
+    /// The human-readable rendering shared by `bossctl ci log` and `boss ci log`.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("PR: {}\n", self.pr_url));
+        if let Some(sha) = self.head_sha.as_deref() {
+            out.push_str(&format!("Head: {sha}\n"));
+        }
+        out.push_str(&format!(
+            "Job: {} ({}, {})\n",
+            self.job_name, self.conclusion, self.provider
+        ));
+        if let Some(job_id) = self.job_id.as_deref() {
+            out.push_str(&format!("Job ID: {job_id}\n"));
+        }
+        if let Some(build_id) = self.build_id.as_deref() {
+            out.push_str(&format!("Build: {build_id}\n"));
+        }
+        out.push_str(&format!("URL: {}\n", self.url));
+        if self.agent.is_some() || self.os.is_some() {
+            out.push_str(&format!(
+                "Host: {} (OS: {})\n",
+                self.agent.as_deref().unwrap_or("unknown"),
+                self.os.as_deref().unwrap_or("unknown")
+            ));
+        }
+        let cls = &self.classification;
+        let sig = cls
+            .signal_label
+            .as_deref()
+            .or(cls.matched_signature.as_deref())
+            .unwrap_or("none");
+        out.push_str(&format!(
+            "Classification: {} ({sig}, source={})\n",
+            cls.verdict, cls.source
+        ));
+        if let Some(ev) = cls.evidence.as_deref() {
+            out.push_str(&format!("Evidence: {ev}\n"));
+        }
+        if !self.targets.is_empty() {
+            out.push_str("\nFailed targets:\n");
+            for target in &self.targets {
+                out.push_str(&format!("- {} [{}]\n", target.label, target.status));
+                if let Some(error) = target.error.as_deref() {
+                    for line in error.lines() {
+                        out.push_str(&format!("    {line}\n"));
+                    }
+                }
+            }
+        }
+        if let Some(tail) = self.log_tail.as_deref() {
+            out.push_str("\nLog excerpt:\n");
+            out.push_str(tail);
+            if !tail.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if self.available_jobs.len() > 1 {
+            out.push_str(&format!("\nOther failing jobs: {}\n", self.available_jobs.join(", ")));
+        }
+        out.trim_end().to_owned()
+    }
 }
 
 /// Receipt returned by `RetryCiJob` (`bossctl ci retry`) after triggering a

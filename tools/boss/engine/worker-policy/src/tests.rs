@@ -746,6 +746,22 @@ fn worker_context_result_carries_no_runtime_half_fields() {
     assert_nothing_leaked(&sanitize_event_for_worker(event));
 }
 
+/// `boss ci log` is reachable by workers (the handler confines it to their own
+/// PR); retrying CI stays coordinator-only.
+#[test]
+fn workers_may_read_ci_logs_but_not_retry_ci_jobs() {
+    assert_allowed(FrontendRequest::ReadCiJobLog {
+        run_id: Some("exec_1".into()),
+        pr: "1".into(),
+        job: None,
+    });
+    assert_denied(FrontendRequest::RetryCiJob {
+        pr: "o/r#1".into(),
+        job: String::new(),
+        reason: "flaky".into(),
+    });
+}
+
 /// `boss pr status` / `boss pr body` carry no `WorkExecution`/`WorkRun`
 /// rows either — same reasoning as `worker_context_result_carries_no_runtime_half_fields`.
 #[test]
