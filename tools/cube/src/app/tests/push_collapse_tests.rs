@@ -559,14 +559,20 @@ fn workspace_push_refuses_a_remote_ahead_of_local_even_on_retry() {
     let _checkleft = CheckleftEnvGuard::with_gate_disabled();
     let (repo, runner) = untracked_published_branch();
     let local = commit_id(&repo, "boss/exec_x");
-    repo.jj(&repo.root, &["new", "boss/exec_x", "-m", "remote follow-up"]);
-    repo.write("remote.txt", "remote work\n");
-    repo.jj(&repo.root, &["bookmark", "set", "boss/exec_x", "-r", "@"]);
-    repo.jj(&repo.root, &["bookmark", "track", "boss/exec_x@github"]);
-    repo.jj(&repo.root, &["git", "push", "-b", "boss/exec_x", "--remote", "github"]);
-    repo.jj(&repo.root, &["bookmark", "untrack", "boss/exec_x@github"]);
+    // Publish from a second workspace, leaving this workspace at the older
+    // revision without editing an immutable published ancestor.
+    let publisher = repo._dir.path().join("publisher");
+    repo.jj(
+        &repo.root,
+        &["workspace", "add", "-r", "boss/exec_x", publisher.to_str().unwrap()],
+    );
+    repo.jj(&publisher, &["describe", "-m", "remote follow-up"]);
+    std::fs::write(publisher.join("remote.txt"), "remote work\n").unwrap();
+    repo.jj(&publisher, &["bookmark", "set", "boss/exec_x", "-r", "@"]);
+    repo.jj(&publisher, &["bookmark", "track", "boss/exec_x@github"]);
+    repo.jj(&publisher, &["git", "push", "-b", "boss/exec_x", "--remote", "github"]);
+    repo.jj(&publisher, &["bookmark", "untrack", "boss/exec_x@github"]);
     let published = commit_id(&repo, "boss/exec_x@github");
-    repo.jj(&repo.root, &["edit", &local]);
 
     for _ in 0..2 {
         let error = workspace_push_at(repo.root.clone(), None, &runner, Some("boss/exec_x".into()), Some(9))
