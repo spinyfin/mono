@@ -420,6 +420,37 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
     })
 }
 
+/// Repairs ran and none accounts for `head`: say which record is missing in
+/// the sentence stored with the ended request, so the owner (and whoever
+/// reads the row later) can tell an outside edit from a repair whose record
+/// is incomplete. The request ends either way; failing to read the record
+/// only leaves the sentence as it was.
+fn name_missing_repair_evidence(db: &WorkDb, intent: &MergeIntent, head: &str, end: &mut MergeIntentEnd) {
+    match db.merge_intent_repair_evidence_gap(intent, head) {
+        Ok(Some(gap)) => {
+            tracing::warn!(
+                work_item_id = %intent.work_item_id,
+                pr_url = %intent.pr_url,
+                approved_head = intent.approved_head_sha.as_deref().unwrap_or_default(),
+                head,
+                missing = gap.code(),
+                "merge intent: no automatic fix accounts for the PR head",
+            );
+            if let Some(detail) = end.detail.as_mut() {
+                detail.push(' ');
+                detail.push_str(&gap.sentence(head));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::warn!(
+            work_item_id = %intent.work_item_id,
+            pr_url = %intent.pr_url,
+            ?err,
+            "merge intent: could not read which repair record is missing",
+        ),
+    }
+}
+
 /// What settling a request did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settled {
@@ -995,6 +1026,11 @@ async fn settle_with_delta_options(
                 end.detail = Some(format!(
                     "Merge request ended: the automatic review asked for changes after the merge was requested. The revision that ended this request was “{name}”. Review the result, then merge again."
                 ));
+            }
+            if end.reason == MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION
+                && let Some(head) = current_head.as_deref()
+            {
+                name_missing_repair_evidence(db, &intent, head, &mut end);
             }
             end_request(db, &intent, end, parked_trunk.as_ref())
         }

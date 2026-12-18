@@ -9,6 +9,7 @@ pub(crate) mod merge_intent_audit;
 pub(crate) mod merge_intent_board;
 pub(crate) mod merge_intent_continuation;
 pub mod merge_intent_decision;
+pub(crate) mod merge_intent_repair_evidence;
 pub(crate) mod merge_popover;
 pub mod merge_request_ended;
 pub(crate) mod merge_retry;
@@ -23,6 +24,7 @@ pub use merge_intent::{
 pub use merge_intent_continuation::{
     MergeIntentDeltaFindingsWait, MergeIntentDeltaReviewStatus, MergeIntentReviewFixContext,
 };
+pub use merge_intent_repair_evidence::MergeIntentRepairEvidenceGap;
 
 #[cfg(test)]
 mod merge_intent_board_tests;

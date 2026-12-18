@@ -501,6 +501,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
+                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::DECLARED_INCOMPLETE_DECISIONS_FLAG
                 && let Err(err) = server_state
                     .work_db
@@ -870,6 +876,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_end_reconciliation(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::MERGE_INTENT_DURABLE_REPAIR_EVIDENCE_FLAG
+                && let Err(err) = server_state.work_db.set_merge_intent_durable_repair_evidence(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

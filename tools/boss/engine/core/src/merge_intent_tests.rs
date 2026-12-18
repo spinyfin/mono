@@ -2040,53 +2040,8 @@ fn ci_attempt(f: &Fixture, before: &str) -> String {
 
 const OUTSIDE: &str = "ddddddd4444444444444444444444444444444dd";
 
-#[tokio::test]
-async fn a_failed_attempt_does_not_account_for_an_outside_push() {
-    let f = fixture(APPROVED);
-    let requested = f.request_accepted(APPROVED);
-    f.attempt_ended();
-    let attempt = conflict_attempt(&f, APPROVED, "base");
-    f.db.mark_conflict_resolution_failed(&attempt, "worker_gave_up")
-        .unwrap();
-    f.db.clear_chore_blocked_merge_conflict(&f.candidate.work_item_id, PR)
-        .unwrap();
-    // Someone outside the engine pushes; the review of that head is clean.
-    f.probe(OUTSIDE, "success");
-    f.settle().await;
-
-    assert!(f.github.merges().is_empty(), "the approval was for different content");
-    let shown = f.on_card().unwrap();
-    assert_eq!(shown.id, requested.id);
-    assert_eq!(shown.status, MERGE_INTENT_NEEDS_REVIEW);
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
-    );
-}
-
-#[tokio::test]
-async fn a_repair_receipt_does_not_authorize_an_unrelated_push() {
-    let f = fixture(APPROVED);
-    f.request_accepted(APPROVED);
-    f.attempt_ended();
-    let attempt = conflict_attempt(&f, APPROVED, "base");
-    f.db.mark_conflict_resolution_succeeded(&attempt, Some(FIXED)).unwrap();
-    f.probe(OUTSIDE, "success");
-    f.settle().await;
-
-    assert!(f.github.merges().is_empty());
-    let shown = f.on_card().unwrap();
-    assert_eq!(
-        shown.reason.as_deref(),
-        Some(MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION)
-    );
-    assert!(
-        shown
-            .detail
-            .unwrap()
-            .contains("beyond what the automatic fixes account for")
-    );
-}
+#[path = "merge_intent_repair_evidence_tests.rs"]
+mod repair_evidence_tests;
 
 #[tokio::test]
 async fn semantic_review_judges_the_whole_patch_after_cycle_cap_and_noop_skips() {
