@@ -235,6 +235,75 @@ fn an_open_inspection_request_keeps_the_archives_but_not_the_tip() {
     assert_eq!(cleanups[0].scope, PreservedScope::Tip);
 }
 
+/// A chore closed `closed_days` ago whose execution has a tip and an open
+/// inspection item.
+fn closed_inspection(db: &WorkDb, product_id: &str, closed_days: i64) -> String {
+    use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND;
+    let chore = create_test_chore_manual(db, product_id.to_owned(), format!("closed {closed_days} days"));
+    let tip = preserved_execution(db, &chore.id, 100 * DAY);
+    sql(
+        db,
+        "UPDATE tasks SET status = 'done', completed_at = CAST(unixepoch('now') - ?2 AS TEXT) WHERE id = ?1",
+        params![chore.id, closed_days * DAY],
+    );
+    db.upsert_execution_attention(&tip, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")
+        .unwrap();
+    tip
+}
+
+fn listed_with_archive_retention(db: &WorkDb) -> Vec<(String, PreservedScope)> {
+    db.list_closed_chain_preserved_after(CLOSED_CHAIN_RETENTION_SECS, 10, &[], None, Some(ARCHIVE_RETENTION_SECS))
+        .unwrap()
+        .into_iter()
+        .map(|cleanup| (cleanup.execution.id, cleanup.scope))
+        .collect()
+}
+
+#[test]
+fn archive_retention_outlives_an_inspection_item_only_for_closed_work() {
+    let db = WorkDb::open(temp_db_path("archive-retention")).unwrap();
+    let product = create_test_product(&db);
+    let expired = closed_inspection(&db, &product.id, 31);
+    let recent = closed_inspection(&db, &product.id, 20);
+    let open = create_test_chore_manual(&db, product.id.clone(), "open");
+    let _kept = preserved_execution(&db, &open.id, 100 * DAY);
+
+    let mut expected = vec![
+        (expired.clone(), PreservedScope::TipAndArchives),
+        (recent.clone(), PreservedScope::Tip),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(listed_with_archive_retention(&db), expected);
+
+    // Once the recent one's tip is gone, its archives wait out the period.
+    db.finish_preserved_cleanup(&recent, PreservedScope::Tip, &[]).unwrap();
+    db.mark_preserved_archives_pending(&recent).unwrap();
+    assert_eq!(
+        listed_with_archive_retention(&db),
+        vec![(expired, PreservedScope::TipAndArchives)]
+    );
+}
+
+#[test]
+fn an_open_revision_keeps_its_archives_under_a_closed_root() {
+    let db = WorkDb::open(temp_db_path("archive-retention-revision")).unwrap();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id.clone(), "root");
+    let revision = create_test_chore_manual(&db, product.id, "revision");
+    sql(
+        &db,
+        "UPDATE tasks SET kind = 'revision', parent_task_id = ?2 WHERE id = ?1",
+        params![revision.id, root.id],
+    );
+    let tip = preserved_execution(&db, &revision.id, 100 * DAY);
+    sql(
+        &db,
+        "UPDATE tasks SET status = 'done', completed_at = CAST(unixepoch('now') - ?2 AS TEXT) WHERE id = ?1",
+        params![root.id, 31 * DAY],
+    );
+    assert_eq!(listed_with_archive_retention(&db), vec![(tip, PreservedScope::Tip)]);
+}
+
 #[test]
 fn finishing_a_cleanup_clears_the_tip_and_resolves_only_the_named_attention() {
     use boss_engine_storage_values::attention_kinds::{

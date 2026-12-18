@@ -20,7 +20,7 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetConflictRules { run_id } = req else {
+    let FrontendRequest::GetConflictRules { run_id, .. } = req else {
         unreachable!()
     };
 
@@ -34,7 +34,10 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendReques
         return send_rejection(&sink, &request_id, error);
     }
 
-    let rules = boss_engine_runtime::conflict_ladder::conflict_rules_view(&work_db);
+    let mut rules = boss_engine_runtime::conflict_ladder::conflict_rules_view(&work_db);
+    rules.forget_leftover_bookmarks = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::EXPIRED_BOOKMARK_CLEANUP_FLAG);
     let repair_divergence = server_state.feature_flags.is_enabled("conflict_divergence_repair");
     send_response(
         &sink,

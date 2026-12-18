@@ -49,7 +49,7 @@ async fn stale_closed_chain_cleanup_keeps_archives_during_migration_and_inspecti
             // after the sweep read but before it forgets.
             f.db.finish_legacy_store_cleanup("local", &repo, &report).unwrap();
         }
-        let forgotten = crate::preserved_cleanup_sweep::forget_one(&f.db, &f.coordinator, &cleanup)
+        let forgotten = crate::preserved_cleanup_sweep::forget_one(&f.db, &f.coordinator, &cleanup, None)
             .await
             .unwrap();
         assert_eq!(forgotten, 1, "only Tip was sent to the real coordinator");

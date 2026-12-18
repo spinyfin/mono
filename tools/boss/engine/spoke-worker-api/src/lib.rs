@@ -1007,7 +1007,7 @@ impl Gateway {
         let claimed = match &request {
             FrontendRequest::GetWorkerContext { run_id }
             | FrontendRequest::GetPrBody { run_id }
-            | FrontendRequest::GetConflictRules { run_id }
+            | FrontendRequest::GetConflictRules { run_id, .. }
             | FrontendRequest::GetPrChecks { run_id, .. }
             | FrontendRequest::GetPrStatus { run_id, .. }
             | FrontendRequest::SubmitProposal { run_id, .. }
@@ -1117,14 +1117,10 @@ impl Gateway {
                 self.read(&run, v1::WorkerMethod::RunContext, false, None, stamp).await
             }
             FrontendRequest::GetPrBody { .. } => self.read(&run, v1::WorkerMethod::PrBody, false, None, stamp).await,
-            FrontendRequest::GetConflictRules { .. } => {
-                // Cached per run like RunContext/PrBody: conflict-recipes.toml is
-                // human-edited host config that rarely changes within a single
-                // worker run, and `self.read(..., true, ...)` bypasses the cache
-                // without falling back to it when the hub is unreachable.
-                // Run-scoped caching keeps repeated reads fast and resilient to
-                // transient hub disconnects.
-                self.read(&run, v1::WorkerMethod::ConflictRules, false, None, stamp)
+            FrontendRequest::GetConflictRules { refresh, .. } => {
+                // Recipes may be cached, but deletion permission must come from
+                // a fresh hub observation and fail closed when it is unavailable.
+                self.read(&run, v1::WorkerMethod::ConflictRules, refresh, None, stamp)
                     .await
             }
             FrontendRequest::GetPrStatus { refresh, .. } => {
