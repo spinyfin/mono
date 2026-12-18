@@ -160,7 +160,7 @@ impl SalvageSource {
     pub(super) fn registration(store_path: &Path, workspace_id: &str) -> Self {
         Self {
             cwd: store_path.to_path_buf(),
-            head: format!("{workspace_id}@"),
+            head: format!("\"{}\"@", escape_revset_string(workspace_id)),
             global_args: &["--ignore-working-copy"],
         }
     }
@@ -342,11 +342,12 @@ pub(super) fn salvage_unpublished(
     parsed.reverse();
 
     let repo_dir = salvage_dir(database_path)?.join(&record.repo);
-    let dir = repo_dir.join(format!("{}-{now_epoch_s}", record.workspace_id));
+    let safe_id = sanitize_salvage_component(&record.workspace_id);
+    let dir = repo_dir.join(format!("{safe_id}-{now_epoch_s}"));
     // Build under a `.partial` name and rename into place only once the
     // manifest is written, so a mid-flight failure never leaves a directory
     // that listing and salvage GC both ignore.
-    let partial = repo_dir.join(format!("{}-{now_epoch_s}{SALVAGE_PARTIAL_SUFFIX}", record.workspace_id));
+    let partial = repo_dir.join(format!("{safe_id}-{now_epoch_s}{SALVAGE_PARTIAL_SUFFIX}"));
     let _ = std::fs::remove_dir_all(&partial);
     match write_salvage_record(
         runner,
@@ -372,6 +373,23 @@ pub(super) fn salvage_unpublished(
     })?;
 
     Ok(Some(dir))
+}
+
+/// Sanitize a workspace id into a single safe directory-name component while
+/// leaving ordinary pool ids unchanged. The raw id is preserved inside
+/// `manifest.json`.
+fn sanitize_salvage_component(workspace_id: &str) -> String {
+    let mut out = String::with_capacity(workspace_id.len());
+    for ch in workspace_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else if ch == '.' && !out.is_empty() && !out.ends_with('.') {
+            out.push('.');
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() { "workspace".to_string() } else { out }
 }
 
 /// Write the patches, commit index and manifest for `parsed` into `dir`.

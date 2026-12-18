@@ -502,7 +502,14 @@ fn forget_registration(workspace_root: &Path, source: &Path, workspace_id: &str)
     ExpectedCommand::ok(
         workspace_root.to_path_buf(),
         "jj",
-        &["-R", &source.display().to_string(), "workspace", "forget", workspace_id],
+        &[
+            "--ignore-working-copy",
+            "-R",
+            &source.display().to_string(),
+            "workspace",
+            "forget",
+            workspace_id,
+        ],
         "",
     )
 }
