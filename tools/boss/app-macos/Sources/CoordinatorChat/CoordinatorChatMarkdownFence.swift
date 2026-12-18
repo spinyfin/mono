@@ -1,7 +1,8 @@
-/// Shared CommonMark-ish fence detection for the coordinator chat panel.
+/// Shared CommonMark-ish fence detection.
 ///
-/// The streaming markdown splitter and the work-item linkifier must agree on
-/// where a fenced code block starts and ends. One helper keeps indentation
+/// The coordinator chat's streaming markdown splitter and work-item linkifier,
+/// and date localization of unrendered Markdown, must agree on where a fenced
+/// code block starts and ends. One helper keeps indentation
 /// limits, `~~~` info strings, and closing-fence length in lockstep.
 enum CoordinatorChatMarkdownFence {
     /// One container prefix to strip from each fenced content line, in the

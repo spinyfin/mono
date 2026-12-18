@@ -1005,7 +1005,8 @@ struct WorkItemBriefEditor: View {
                     commentsEnabled: false,
                     collapsedByDefaultHeadings: preparedDocument?.key.collapsedHeadings ?? collapsedHeadings,
                     compact: true,
-                    preparedDocument: preparedDocument
+                    preparedDocument: preparedDocument,
+                    localizesDates: true
                 )
                 .id(documentID)
                 .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)

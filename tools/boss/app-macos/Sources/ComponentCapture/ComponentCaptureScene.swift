@@ -104,6 +104,7 @@ enum ComponentCaptureRegistry {
         OperatorQuestionKindsComponentScene.scene,
         CoordinatorChatGrowingRowsComponentScene.scene,
         NavigatorBriefComponentScene.scene,
+        NavigatorDescriptionDatesComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

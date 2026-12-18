@@ -144,12 +144,14 @@ private enum MarkdownCodeRanges {
             let line = lineStart..<lineEnd
             defer { lineStart = lineEnd }
 
-            var body = text[line].drop { $0 == " " || $0 == "\t" || $0 == ">" }
+            let body = text[line].drop { $0 == " " || $0 == "\t" || $0 == ">" }
             let isBlank = body.allSatisfy(\.isWhitespace)
 
+            // Fence detection takes a line without its terminator.
+            let content = text[line].prefix { !$0.isNewline }
+
             if let open = fence {
-                let run = body.prefix { $0 == open.character }.count
-                if run >= open.count, body.dropFirst(run).allSatisfy(\.isWhitespace) {
+                if CoordinatorChatMarkdownFence.isClosing(content, char: open.character, minLength: open.count) {
                     code.append(open.start..<lineEnd)
                     fence = nil
                     canStartIndentedBlock = true
@@ -179,23 +181,18 @@ private enum MarkdownCodeRanges {
             }
 
             let listMarker = body.range(of: #"^(?:[-*+]|\d{1,9}[.)])\s+"#, options: .regularExpression)
-            if let listMarker {
+            if listMarker != nil {
                 endParagraph()
                 inList = true
-                body = body[listMarker.upperBound...]
             } else if indent == 0, canStartIndentedBlock {
                 inList = false
             }
             canStartIndentedBlock = false
 
-            if let first = body.first, first == "`" || first == "~" {
-                let run = body.prefix { $0 == first }.count
-                // A backtick fence's info string cannot itself hold a backtick.
-                if run >= 3, first == "~" || !body.dropFirst(run).contains("`") {
-                    endParagraph()
-                    fence = (first, run, lineStart)
-                    continue
-                }
+            if let opening = CoordinatorChatMarkdownFence.opening(content) {
+                endParagraph()
+                fence = (opening.char, opening.length, lineStart)
+                continue
             }
             paragraph = (paragraph?.lowerBound ?? lineStart)..<lineEnd
         }
