@@ -20,7 +20,7 @@ pub(super) async fn handle_get_conflict_rules(ctx: Dispatch, req: FrontendReques
         peer_pid,
         ..
     } = ctx;
-    let FrontendRequest::GetConflictRules { run_id } = req else {
+    let FrontendRequest::GetConflictRules { run_id, .. } = req else {
         unreachable!()
     };
 

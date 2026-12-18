@@ -141,6 +141,7 @@ impl Jj {
             .args(jj_compat::arguments(self.version, &args))
             .current_dir(&self.workspace)
             .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|err| format!("could not run jj {args:?}: {err}"))?;
@@ -687,12 +688,17 @@ async fn fetch_registry(ctx: &RunContext, destination: &str) -> Result<(Resolver
     let run_id = crate::pr::require_run_id().map_err(|err| err.to_string())?;
     let mut client = connect_for_work(ctx).await.map_err(|err| err.to_string())?;
     let response = client
-        .send_request(&FrontendRequest::GetConflictRules { run_id })
+        .send_request(&FrontendRequest::GetConflictRules { run_id, refresh: true })
         .await
-        .map_err(|err| err.to_string())?;
-    let prune = matches!(&response, FrontendEvent::ConflictRulesResult { rules, .. } if rules.forget_leftover_bookmarks);
-    let (registry, repair_divergence) = registry_from_response(destination, response)?;
+        .map_err(|err| err.to_string());
+    let prune = pruning_allowed(&response);
+    let (registry, repair_divergence) = registry_from_response(destination, response?)?;
     Ok((registry, repair_divergence, prune))
+}
+
+/// Only a successful, fresh response may authorize deleting leftover bookmarks.
+fn pruning_allowed(response: &Result<FrontendEvent, String>) -> bool {
+    matches!(response, Ok(FrontendEvent::ConflictRulesResult { rules, .. }) if rules.forget_leftover_bookmarks)
 }
 
 fn registry_from_response(destination: &str, response: FrontendEvent) -> Result<(ResolverRegistry, bool), String> {

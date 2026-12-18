@@ -923,6 +923,25 @@ mod preserved_cleanup_sweep {
     }
 
     #[tokio::test]
+    async fn expired_archives_already_gone_still_resolve_inspection() {
+        let mut f = fixture();
+        f.backoff.archive_retention = true;
+        let closed = f.chore("Closed with archives already removed");
+        let id = f.preserved(&closed, "old.txt").await;
+        f.db.upsert_execution_attention(&id, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND, "Inspect", "body")
+            .unwrap();
+        f.close_chain(&closed, 20 * DAY);
+        assert_eq!(f.pass().await.closed_chain, 1);
+        assert_eq!(f.db.list_attention_items(&id).unwrap()[0].status, "open");
+        f.close_chain(&closed, 31 * DAY);
+        let report = f.pass().await;
+        assert_eq!(report.closed_chain, 1);
+        assert_eq!(report.references_forgotten, 0);
+        assert_eq!(f.db.list_attention_items(&id).unwrap()[0].status, "resolved");
+        assert_eq!(f.pass().await, CleanupReport::default());
+    }
+
+    #[tokio::test]
     async fn an_unreachable_store_keeps_the_tip_and_is_not_retried_every_pass() {
         let mut f = fixture();
         let closed = f.chore("Store on a host that is gone");

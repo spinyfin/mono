@@ -857,7 +857,7 @@ pub(crate) async fn run_engine_conflicts_command(
             let run_id = crate::pr::require_run_id()?;
             let mut client = connect_for_work(ctx).await?;
             let response = client
-                .send_request(&FrontendRequest::GetConflictRules { run_id })
+                .send_request(&FrontendRequest::GetConflictRules { run_id, refresh: false })
                 .await
                 .map_err(|err| {
                     CliError::engine_unavailable(format!(

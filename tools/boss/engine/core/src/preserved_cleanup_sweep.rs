@@ -199,7 +199,7 @@ pub(crate) async fn forget_one(
         resolved.push(PRESERVED_WORK_ARCHIVED_ATTENTION_KIND);
         // Retention expired: an inspection item naming these archives has
         // nothing left to inspect.
-        if archive_retention_secs.is_some() && forgotten.iter().any(|name| name.starts_with("preserved-archive/")) {
+        if archive_retention_secs.is_some() {
             resolved.push(PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND);
         }
     } else if archive_retention_secs.is_some() {

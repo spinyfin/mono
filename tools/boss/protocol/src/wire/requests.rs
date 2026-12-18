@@ -745,6 +745,9 @@ remaining_requests! {
     /// Attribution matches [`Self::GetPrBody`]. Replies with [`FrontendEvent::ConflictRulesResult`].
     GetConflictRules {
         run_id: String,
+        /// Bypass spoke caches; required before acting on deletion permission.
+        #[serde(default)]
+        refresh: bool,
     },
 
     GetCoordinatorConversation(crate::CoordinatorConversationRequest),

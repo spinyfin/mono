@@ -463,6 +463,7 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
     assert!(gateway.apply(&mismatched).is_err());
 
     let expected = ConflictRulesView {
+        forget_leftover_bookmarks: true,
         recipes: vec![ConflictRecipeView {
             name: "cargo_lock".into(),
             glob: "**/Cargo.lock".into(),
@@ -504,6 +505,78 @@ async fn conflict_rules_round_trip_caches_reply_and_rejects_mismatched_event() {
     assert!(freshness.contains("cached") && freshness.contains("5678"));
     let cached_rules: ConflictRulesView = serde_json::from_value(success(cached)).unwrap();
     assert_eq!(cached_rules, expected);
+
+    // A cached enabled reply cannot authorize the next sweep after the hub
+    // disables cleanup. Refresh must reach the hub, even with a warm cache.
+    let refresh = || boss_protocol::FrontendRequest::GetConflictRules {
+        run_id: execution.execution_id.clone(),
+        refresh: true,
+    };
+    let observation = stamp().unwrap();
+    let fresh = gateway.handle(&execution, refresh(), &observation);
+    tokio::pin!(fresh);
+    let previous: std::collections::BTreeSet<_> = records(&gateway)
+        .into_iter()
+        .filter_map(|r| match r.body {
+            Some(record::Body::Request(r)) => Some(r.request_id),
+            _ => None,
+        })
+        .collect();
+    let request = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                result = &mut fresh => panic!("refresh used cached permission: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if let Some(request) = records(&gateway).into_iter().find_map(|r| match r.body {
+                Some(record::Body::Request(r)) if !previous.contains(&r.request_id) => Some(r),
+                _ => None,
+            }) {
+                break request;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(request.refresh);
+    let mut disabled = expected.clone();
+    disabled.forget_leftover_bookmarks = false;
+    gateway
+        .apply(&command(
+            &identity(&execution),
+            command::Body::WorkerReply(v1::WorkerReply {
+                request_id: request.request_id,
+                code: v1::ResultCode::Ok as i32,
+                result_json: serde_json::to_vec(&FrontendEvent::ConflictRulesResult { rules: disabled }).unwrap(),
+                revision: "hub-disabled".into(),
+                observed_unix_ms: 6789,
+                reason: String::new(),
+            }),
+        ))
+        .unwrap();
+    let FrontendEvent::WorkerGatewayResult { value, .. } = fresh.await.unwrap() else {
+        panic!("expected hub reply")
+    };
+    assert_eq!(value["result"]["rules"]["forget_leftover_bookmarks"], false);
+
+    // Restore the enabled cached observation to model a disconnect immediately
+    // after an enabled read. A missing hub must never return that permission.
+    let run = identity(&execution);
+    let key = format!("worker-cache:{}", v1::WorkerMethod::ConflictRules as i32);
+    {
+        let mut journal = gateway.journal.lock().unwrap();
+        let old = journal.source(&run, &key).unwrap().unwrap();
+        let mut cached: crate::Cached = serde_json::from_slice(&old).unwrap();
+        cached.event = FrontendEvent::ConflictRulesResult { rules: expected };
+        journal
+            .commit_source(&run, &key, Some(&old), &serde_json::to_vec(&cached).unwrap(), vec![])
+            .unwrap();
+    }
+    let error = gateway
+        .handle(&execution, refresh(), &stamp().unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("hub_unavailable"), "{error}");
 
     task.abort();
     let _ = task.await;

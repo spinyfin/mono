@@ -649,3 +649,81 @@ async fn only_day_old_leftover_bookmarks_are_forgotten() {
     forget_leftovers(&repo.workspace).await.unwrap();
     assert_eq!(temporary_bookmarks(&repo), [fresh]);
 }
+
+#[test]
+fn leftover_pruning_requires_an_explicit_successful_permission() {
+    let absent: boss_protocol::ConflictRulesView = serde_json::from_str(r#"{"recipes":[],"keep_both":[]}"#).unwrap();
+    assert!(!pruning_allowed(&Ok(FrontendEvent::ConflictRulesResult {
+        rules: absent
+    })));
+    assert!(!pruning_allowed(&Err("hub unavailable".into())));
+    assert!(!pruning_allowed(&Ok(FrontendEvent::WorkError {
+        message: "hub unavailable".into()
+    })));
+    for enabled in [true, false] {
+        assert_eq!(
+            pruning_allowed(&Ok(FrontendEvent::ConflictRulesResult {
+                rules: boss_protocol::ConflictRulesView {
+                    forget_leftover_bookmarks: enabled,
+                    ..Default::default()
+                }
+            })),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_bookmark_creation_kills_the_child_before_it_can_mutate() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Rebased::new(&[&[(CODE, "branch\n")]], &[(LOCK, "upstream\n")]);
+    let mut jj = Jj::locate(&repo.workspace).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("delayed-jj");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    let real = std::fs::canonicalize(&jj.binary).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}.tmp'\nmv '{}.tmp' '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+            started.display(),
+            started.display(),
+            started.display(),
+            release.display(),
+            real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    jj.binary = script.into_os_string();
+    let mut creation = Box::pin(jj.run(&["bookmark", "set", &jj.tip, "-r", "@"]));
+    while !started.exists() {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut creation)
+                .await
+                .is_err()
+        );
+    }
+    let pid = std::fs::read_to_string(&started).unwrap();
+    drop(creation);
+    // The child cannot reach jj until released. Wait for this specific child
+    // to disappear, rather than racing a fixed delay against its mutation.
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+        while std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Release a surviving child even if the assertion fails.
+    std::fs::write(&release, "go").unwrap();
+    assert!(stopped.is_ok(), "cancelled bookmark creator was left running");
+    assert!(temporary_bookmarks(&repo).is_empty());
+}
