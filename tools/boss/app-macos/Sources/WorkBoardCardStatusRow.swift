@@ -459,7 +459,7 @@ struct WorkCardMergeNextStep: View {
             }
         }
         .onDisappear { dismissUnansweredConfirmation() }
-        .onChange(of: status.mergeAction) { _, action in
+        .onChange(of: Self.offeredButton(status: status, handlers: handlers)?.action) { _, action in
             if action != .requestMerge { dismissUnansweredConfirmation() }
         }
     }
