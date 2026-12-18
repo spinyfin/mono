@@ -4,6 +4,44 @@ The Buildkite exporter sources and manual installation instructions live in [`..
 
 These four dashboards are the repo source of truth published onto headcrash: NativeLink Overview (`nativelink-overview.json`), NativeLink Workers (`nativelink-workers.json`), Buildkite Pipelines (`buildkite-pipelines.json`), and Mac fseventsd (`mac-fseventsd.json`). The overview includes Hub health and Cache eviction rows, Hub restart / OOM-kill annotations, a Queue time panel (p50/p90/p99/mean and oldest queued action), and workers host-resource queries that aggregate `by (instance, platform)` (fleet panels) or `by (instance)` (hub panels) so other target labels do not split series. Dashboard UIDs, queries, panel IDs and positions are preserved. Dashboard-level `id` and `version` are omitted, object keys are sorted, and each panel has an explicit datasource. Text and row panels use Grafana's built-in datasource; metric panels retain the host's Prometheus UID `PBFA97CFB590B2093`.
 
+## Capturing screenshots
+
+To see a dashboard change before it is published, render it locally:
+
+```sh
+bazel run --remote_download_outputs=toplevel //tools/remote-execution/grafana:capture -- \
+  --dashboard nativelink-overview --panel "Queue time" --attach
+```
+
+The target starts Prometheus, Grafana and headless Chrome on loopback, loads synthetic data generated from the dashboard's own queries, writes PNGs, prints their paths and shuts everything down. All three programs are pinned, hashed Bazel downloads (`MODULE.bazel`); nothing is installed on the host and no live host is contacted. It runs on Apple silicon Macs only, and is tagged `manual` so wildcard builds skip it.
+
+The numbers in a capture are invented. Use it to check layout, legends, units, thresholds and whether queries evaluate, not to report how the fleet is doing. Metric names, labels and value ranges are inferred from the queries, so a capture cannot show that a metric or label exists on the real hosts.
+
+| Flag                    | Effect                                                                                                                                                                                                             |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--dashboard NAME`      | A file in `dashboards/` (without `.json`), or the path of any dashboard JSON. Required.                                                                                                                            |
+| `--panel WHICH`         | A panel id, title, unique part of a title, or a row title (every panel in the row). Repeatable. Without it the whole dashboard is captured. An unmatched name lists the panels. A repeated panel renders one host. |
+| `--out-dir DIR`         | Where the PNGs go. The default is a new temporary directory.                                                                                                                                                       |
+| `--var NAME=VALUE`      | Set a dashboard variable. Repeatable.                                                                                                                                                                              |
+| `--range 6h`            | Show this time range instead of the dashboard's.                                                                                                                                                                   |
+| `--width`, `--theme`    | Width in pixels (default 1600) and `dark` or `light`.                                                                                                                                                              |
+| `--fixtures FILE`       | Override the synthetic data, see below.                                                                                                                                                                            |
+| `--attach`, `--caption` | Attach each PNG with `boss attach`, using `$BOSS_BIN`. The caption is the dashboard title, or `--caption`, followed by the panel title.                                                                            |
+
+The command warns about panels whose queries return nothing and exits non-zero if a query fails. To force a state, such as a red stat or a label value a query matches on, pass `--fixtures`:
+
+```json
+{
+  "labels": { "platform": ["linux"] },
+  "metrics": {
+    "nativelink_hub_up": { "value": 0 },
+    "node_vmstat_oom_kill": { "rate": 0.01, "labels": { "instance": ["headcrash"] } }
+  }
+}
+```
+
+`labels` replaces the values a label takes on every metric. Under `metrics`, `labels` does the same for one metric, `value` holds a gauge constant and `rate` sets how fast a counter rises per second.
+
 ## Publishing
 
 The mono Buildkite pipeline selects publication after its build, test and check steps succeed on a webhook `main` build. It uploads `pipeline.yml` with `--apply-if-changed --git-diff-base=HEAD^`, comparing the merged commit to its first parent. Changes under this directory or `tools/remote-execution/prometheus/` enqueue the publisher (`publish.sh` publishes both the Grafana dashboards and [the Prometheus config](../prometheus/README.md)). A missed publication is retried with `NATIVELINK_GRAFANA_PUBLISH=1`, which does not wait for those steps and does not start a Boss release (see Editing and rollback). The dedicated `nativelink-grafana` queue runs on headcrash; publications are serialized. Before writing, the publisher fetches `main` and rejects a stale checkout whose Grafana or Prometheus sources differ from current main. Retry the latest main build after a stale-build failure. See [Buildkite change filtering](https://buildkite.com/docs/pipelines/configure/dynamic-pipelines/if-changed).
@@ -53,7 +91,7 @@ bin/checkleft fix
 
 The `--normalize` target name must be one of `nativelink-overview.json`, `nativelink-workers.json`, `buildkite-pipelines.json`, or `mac-fseventsd.json`. `validate.py --normalize` strips dashboard-level `id`/`version`/`iteration` and `pluginVersion`, adds the built-in `-- Grafana --` datasource to any `row` or `text` panels that omit one, drops target datasources that duplicate the panel datasource, removes empty Grafana-export noise, sorts keys recursively, validates the dashboard, and writes the target file in this directory; `bin/checkleft fix` applies the repo's JSON formatting (`oxfmt`) so `bin/checkleft run` passes. Do not edit files on headcrash.
 
-Run `bazel build --remote_download_outputs=minimal //tools/remote-execution/grafana:grafana_test`, `bazel test --remote_download_outputs=minimal //tools/remote-execution/grafana:grafana_test`, and `bin/checkleft run`. Validation parses all four committed dashboards, fails if any still contains `id`, `version` or `iteration` or differs from its normalised form, checks unique panel IDs (including collapsed rows), grid bounds/non-overlap and datasources, and enforces publication scope. Tests also exercise repeated publishing, failure/retry behavior, preservation of unrelated files and CI guards without touching a live host.
+Screenshot the changed panels with [the capture target](#capturing-screenshots). Run `bazel build --remote_download_outputs=minimal //tools/remote-execution/grafana:grafana_test`, `bazel test --remote_download_outputs=minimal //tools/remote-execution/grafana:grafana_test`, and `bin/checkleft run`. Validation parses all four committed dashboards, fails if any still contains `id`, `version` or `iteration` or differs from its normalised form, checks unique panel IDs (including collapsed rows), grid bounds/non-overlap and datasources, and enforces publication scope. Tests also exercise repeated publishing, failure/retry behavior, preservation of unrelated files and CI guards without touching a live host.
 
 Commit, open a PR, and merge to `main`; Buildkite publishes after `bazel-build-test`, `mac-app-build` and `checks` succeed on a webhook `main` build. If that build is cancelled, skipped, or fails before publication, create a catch-up `main` build that does not start a Boss release and does not wait for those three verification steps:
 

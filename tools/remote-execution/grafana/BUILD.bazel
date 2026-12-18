@@ -1,3 +1,6 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(
@@ -46,4 +49,47 @@ sh_test(
         "validate.py",
         "//tools/remote-execution:root_fs.py",
     ],
+)
+
+py_library(
+    name = "capture_fixtures",
+    srcs = ["capture_fixtures.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "capture_fixtures_test",
+    size = "small",
+    srcs = ["capture_fixtures_test.py"],
+    deps = [":capture_fixtures"],
+)
+
+# Screenshots dashboards against synthetic data; see README.md. Manual so that
+# wildcard builds do not download Grafana and Chrome.
+py_binary(
+    name = "capture",
+    srcs = [
+        "capture.py",
+        "capture_browser.py",
+    ],
+    data = [
+        "@chrome_headless_shell_mac_arm64//:chrome-headless-shell",
+        "@chrome_headless_shell_mac_arm64//:dist",
+        "@grafana_darwin_arm64//:bin/grafana",
+        "@grafana_darwin_arm64//:homepath",
+        "@promtool_darwin_arm64//:prometheus",
+        "@promtool_darwin_arm64//:promtool",
+    ],
+    env = {
+        "CHROME_BIN": "$(rootpath @chrome_headless_shell_mac_arm64//:chrome-headless-shell)",
+        "GRAFANA_BIN": "$(rootpath @grafana_darwin_arm64//:bin/grafana)",
+        "PROMETHEUS_BIN": "$(rootpath @promtool_darwin_arm64//:prometheus)",
+        "PROMTOOL_BIN": "$(rootpath @promtool_darwin_arm64//:promtool)",
+    },
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:arm64",
+        "@platforms//os:macos",
+    ],
+    deps = [":capture_fixtures"],
 )
