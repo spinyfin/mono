@@ -96,11 +96,9 @@ APP_DEPS = [
     "//tools/boss/engine/utility-usage",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
-    "//tools/boss/engine/work-item-history",
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
     "//tools/boss/github",
-    "//tools/boss/http_retry",
     "//tools/boss/credential-store",
     "//tools/boss/log-files",
     "//tools/boss/protocol",
@@ -161,8 +159,6 @@ rust_test(
     compile_data = [
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
-        "//tools/boss/engine/usage-report:token_usage_seed_sql",
-        "//tools/boss/engine/work-db:experiment_comparison_seed",
     ],
     crate = ":app",
     data = [
@@ -184,8 +180,6 @@ rust_test(
     },
     experimental_enable_sharding = True,
     rustc_env = {
-        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
-        "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
         "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
         "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
     },

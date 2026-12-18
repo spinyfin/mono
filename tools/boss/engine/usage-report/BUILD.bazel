@@ -8,7 +8,6 @@ filegroup(
     name = "token_usage_seed_sql",
     srcs = ["fixtures/token-usage-seed.sql"],
     visibility = [
-        "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
