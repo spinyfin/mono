@@ -51,19 +51,29 @@ pub(super) struct ConditionSinceTracker {
     first_seen: StdMutex<HashMap<(ConditionKind, ConditionScope), i64>>,
 }
 
+fn is_fleet_review_kind(kind: ConditionKind) -> bool {
+    matches!(
+        kind,
+        ConditionKind::InfrastructureUnreachable | ConditionKind::CiStalled | ConditionKind::MergeDetectionStalled
+    )
+}
+
+fn resolved_since(kind: ConditionKind, prior: Option<i64>, observed: i64) -> i64 {
+    match prior {
+        Some(prior) if !matches!(kind, ConditionKind::CiStalled | ConditionKind::MergeDetectionStalled) => {
+            prior.min(observed)
+        }
+        Some(_) => observed,
+        None => observed,
+    }
+}
+
 impl ConditionSinceTracker {
     pub(super) fn clear_display_conditions(&self) {
         self.first_seen
             .lock()
             .expect("condition since tracker poisoned")
-            .retain(|(kind, _), _| {
-                matches!(
-                    kind,
-                    ConditionKind::InfrastructureUnreachable
-                        | ConditionKind::CiStalled
-                        | ConditionKind::MergeDetectionStalled
-                )
-            });
+            .retain(|(kind, _), _| is_fleet_review_kind(*kind));
     }
 
     fn resolve_and_prune(&self, conditions: &mut [EngineCondition]) {
@@ -71,23 +81,40 @@ impl ConditionSinceTracker {
         let mut active_keys = HashMap::with_capacity(conditions.len());
         for cond in conditions.iter_mut() {
             let key = (cond.kind, cond.scope.clone());
-            let since = match map.get(&key).copied() {
-                Some(prior)
-                    if !matches!(
-                        cond.kind,
-                        ConditionKind::CiStalled | ConditionKind::MergeDetectionStalled
-                    ) =>
-                {
-                    prior.min(cond.since_epoch_s)
-                }
-                Some(_) => cond.since_epoch_s,
-                None => cond.since_epoch_s,
-            };
+            let since = resolved_since(cond.kind, map.get(&key).copied(), cond.since_epoch_s);
             cond.since_epoch_s = since;
             cond.last_seen_epoch_s = cond.last_seen_epoch_s.max(since);
             active_keys.insert(key, since);
         }
         *map = active_keys;
+    }
+
+    /// Update and prune only fleet-review keys so a 15s episode sweep cannot
+    /// re-insert display `since_epoch_s` entries after [`Self::clear_display_conditions`],
+    /// and cannot drop display keys while the presentation feed is on.
+    fn resolve_and_prune_fleet(&self, conditions: &mut [EngineCondition]) {
+        let mut map = self.first_seen.lock().expect("condition since tracker poisoned");
+        let mut active_keys = HashMap::with_capacity(conditions.len());
+        for cond in conditions.iter_mut() {
+            debug_assert!(is_fleet_review_kind(cond.kind));
+            let key = (cond.kind, cond.scope.clone());
+            let since = resolved_since(cond.kind, map.get(&key).copied(), cond.since_epoch_s);
+            cond.since_epoch_s = since;
+            cond.last_seen_epoch_s = cond.last_seen_epoch_s.max(since);
+            active_keys.insert(key, since);
+        }
+        map.retain(|(kind, _), _| !is_fleet_review_kind(*kind));
+        map.extend(active_keys);
+    }
+
+    #[cfg(test)]
+    fn tracked_kinds(&self) -> Vec<ConditionKind> {
+        self.first_seen
+            .lock()
+            .expect("condition since tracker poisoned")
+            .keys()
+            .map(|(kind, _)| *kind)
+            .collect()
     }
 }
 
@@ -114,7 +141,7 @@ pub(super) fn conditions_feed_enabled(server_state: &ServerState) -> bool {
 }
 
 pub(super) fn record_fleet_episodes(server_state: &ServerState) -> anyhow::Result<()> {
-    let conditions = build_registry_conditions(server_state)?;
+    let conditions = build_fleet_registry_conditions(server_state)?;
     boss_engine_runtime::fleet_condition_sweep::run_pass(
         &server_state.work_db,
         &conditions,
@@ -153,15 +180,35 @@ pub(super) fn build_current_conditions_with_post_start(
 
 /// The registry remains available to passive history while the presentation feed is off.
 /// A failed fleet read is an error, not evidence that an episode has cleared.
+#[cfg(test)]
 pub(super) fn build_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
+    if !conditions_feed_enabled(server_state) {
+        return build_fleet_registry_conditions(server_state);
+    }
     let post_start = server_state.work_db.active_post_start_failure_streaks()?;
     build_registry_conditions_with_post_start(server_state, &post_start)
+}
+
+/// Fleet-review kinds only: network outages, CI stall, and merge-detection stall.
+/// Skips display tables (quota, CLI refusals, spawn streaks, …) so the 15s
+/// episode sweep neither queries them nor writes their keys into the since tracker.
+fn build_fleet_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
+    let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
+    let mut conditions = collect_fleet_conditions(server_state, now_epoch_s)?;
+    conditions.sort_by_key(|condition| condition_priority(condition.kind));
+    server_state
+        .condition_since_tracker
+        .resolve_and_prune_fleet(&mut conditions);
+    Ok(conditions)
 }
 
 fn build_registry_conditions_with_post_start(
     server_state: &ServerState,
     post_start: &[SpawnFailureStreak],
 ) -> anyhow::Result<Vec<EngineCondition>> {
+    if !conditions_feed_enabled(server_state) {
+        return build_fleet_registry_conditions(server_state);
+    }
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let availability = match server_state.work_db.driver_availability() {
         Ok(avail) => Some(avail),
@@ -203,16 +250,10 @@ fn build_registry_conditions_with_post_start(
             BTreeMap::new()
         }
     };
-    let ci_stall = server_state
-        .feature_flags
-        .is_enabled(CI_STALL_DETECTION_FLAG)
-        .then(|| server_state.ci_stall.borrow().clone())
-        .flatten();
     let bedrock_throttle = server_state
         .feature_flags
         .is_enabled(BEDROCK_THROTTLE_TELEMETRY_FLAG)
         .then(|| server_state.bedrock_throttle.snapshot(now_epoch_s.saturating_mul(1000)));
-    let network_signals = server_state.work_db.progression_network_signals()?;
     let mut conditions = aggregate_conditions(
         ConditionInputs {
             claude_credit_aware: server_state
@@ -230,13 +271,28 @@ fn build_registry_conditions_with_post_start(
             quota_snapshot: &quota_snapshot,
             spawn_streaks: &spawn_streaks,
             active_ci_infra: &active_ci_infra,
-            ci_stall: ci_stall.as_ref(),
+            ci_stall: None,
             bedrock_throttle: bedrock_throttle.as_ref(),
         },
         &ConditionSinceTracker::default(),
         now_epoch_s,
     );
-    for signal in network_signals
+    conditions.extend(collect_fleet_conditions(server_state, now_epoch_s)?);
+    conditions.sort_by_key(|condition| condition_priority(condition.kind));
+    server_state.condition_since_tracker.resolve_and_prune(&mut conditions);
+    Ok(conditions)
+}
+
+fn collect_fleet_conditions(server_state: &ServerState, now_epoch_s: i64) -> anyhow::Result<Vec<EngineCondition>> {
+    let mut conditions = Vec::new();
+    if server_state.feature_flags.is_enabled(CI_STALL_DETECTION_FLAG)
+        && let Some(stall) = server_state.ci_stall.borrow().clone()
+    {
+        conditions.push(ci_stalled_condition(&stall));
+    }
+    for signal in server_state
+        .work_db
+        .progression_network_signals()?
         .into_iter()
         .filter(|signal| signal.kind == boss_work_db::NetworkSignalKind::EndpointOutage && signal.waiting_items > 0)
     {
@@ -284,9 +340,51 @@ fn build_registry_conditions_with_post_start(
                 .build(),
         );
     }
-    conditions.sort_by_key(|condition| condition_priority(condition.kind));
-    server_state.condition_since_tracker.resolve_and_prune(&mut conditions);
     Ok(conditions)
+}
+
+fn ci_stalled_condition(stall: &CiStallState) -> EngineCondition {
+    let prs: Vec<String> = stall
+        .waiting_pr_urls
+        .iter()
+        .map(|url| boss_github::pr_url::compact_pr_label(url).unwrap_or_else(|| url.trim().to_owned()))
+        .collect();
+    let pr_list = if prs.is_empty() {
+        String::new()
+    } else if prs.len() <= 4 {
+        format!(" ({})", prs.join(", "))
+    } else {
+        format!(" ({}, +{} more)", prs[..4].join(", "), prs.len() - 4)
+    };
+    let retry_suffix = if stall.auto_retried_prs > 0 {
+        format!(
+            "; {} waiting PR(s) already had automatic infra retries",
+            stall.auto_retried_prs
+        )
+    } else {
+        String::new()
+    };
+    let since_iso = boss_engine_utils::iso8601::format_epoch_iso8601(stall.since_epoch_s);
+    let evidence = format!(
+        "{} open PR(s) waiting on required CI checks with no check or job state change since {since_iso}{pr_list}{retry_suffix}",
+        stall.waiting_prs,
+    );
+    EngineCondition::builder()
+        .kind(ConditionKind::CiStalled)
+        .fleet_evidence(boss_protocol::FleetConditionEvidence::CiStalled {
+            waiting_pr_urls: stall.waiting_pr_urls.clone(),
+            auto_retried_prs: stall.auto_retried_prs,
+        })
+        .scope(ConditionScope::Queue("ci".to_owned()))
+        .since_epoch_s(stall.since_epoch_s)
+        .last_seen_epoch_s(stall.last_seen_epoch_s.max(stall.since_epoch_s))
+        .evidence(evidence)
+        .recommended_handling(
+            "CI checks across multiple open PRs have not changed state past the stall threshold. \
+             Inspect CI provider/runner status and queued jobs; do not open code-fix revisions \
+             for stalled pending checks. Condition clears automatically when any check moves.",
+        )
+        .build()
 }
 
 pub(super) async fn handle_get_conditions(ctx: Dispatch, req: FrontendRequest) {
@@ -742,49 +840,7 @@ pub(super) fn aggregate_conditions(
 
     // 5. Fleet-wide CI stall (required checks pending on >= 3 open PRs with no movement).
     if let Some(stall) = inputs.ci_stall {
-        let prs: Vec<String> = stall
-            .waiting_pr_urls
-            .iter()
-            .map(|url| boss_github::pr_url::compact_pr_label(url).unwrap_or_else(|| url.trim().to_owned()))
-            .collect();
-        let pr_list = if prs.is_empty() {
-            String::new()
-        } else if prs.len() <= 4 {
-            format!(" ({})", prs.join(", "))
-        } else {
-            format!(" ({}, +{} more)", prs[..4].join(", "), prs.len() - 4)
-        };
-        let retry_suffix = if stall.auto_retried_prs > 0 {
-            format!(
-                "; {} waiting PR(s) already had automatic infra retries",
-                stall.auto_retried_prs
-            )
-        } else {
-            String::new()
-        };
-        let since_iso = boss_engine_utils::iso8601::format_epoch_iso8601(stall.since_epoch_s);
-        let evidence = format!(
-            "{} open PR(s) waiting on required CI checks with no check or job state change since {since_iso}{pr_list}{retry_suffix}",
-            stall.waiting_prs,
-        );
-        conditions.push(
-            EngineCondition::builder()
-                .kind(ConditionKind::CiStalled)
-                .fleet_evidence(boss_protocol::FleetConditionEvidence::CiStalled {
-                    waiting_pr_urls: stall.waiting_pr_urls.clone(),
-                    auto_retried_prs: stall.auto_retried_prs,
-                })
-                .scope(ConditionScope::Queue("ci".to_owned()))
-                .since_epoch_s(stall.since_epoch_s)
-                .last_seen_epoch_s(stall.last_seen_epoch_s.max(stall.since_epoch_s))
-                .evidence(evidence)
-                .recommended_handling(
-                    "CI checks across multiple open PRs have not changed state past the stall threshold. \
-                     Inspect CI provider/runner status and queued jobs; do not open code-fix revisions \
-                     for stalled pending checks. Condition clears automatically when any check moves.",
-                )
-                .build(),
-        );
+        conditions.push(ci_stalled_condition(stall));
     }
 
     // 6. Sustained Bedrock HTTP 429 retries. The throttle sweep feeds storm
