@@ -36,11 +36,11 @@ pub(super) struct NativeRecords {
 #[derive(Clone)]
 pub(super) struct PendingPrompt {
     key: String,
-    /// Kiro wrote it with no text right after a turn that ended in error.
+    /// Kiro wrote it empty or hook-refused after a turn that ended in error.
     orphaned_by_error: bool,
 }
 
-/// Acknowledged empty prompts Kiro left behind after a throttled turn.
+/// Acknowledged empty or hook-refused prompts left after an error turn.
 pub(super) const ORPHANED_PROMPTS: &str = "throttle-orphaned-prompts.json";
 
 pub(super) fn orphaned_prompt_acks(run: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -67,7 +67,7 @@ fn is_blank_prompt(content: &serde_json::Value) -> bool {
 }
 
 impl NativeRecords {
-    /// Key of an un-started empty prompt Kiro wrote after an error turn_end.
+    /// Key of an unstarted empty or hook-refused prompt after an error turn_end.
     /// Such a record never acquires a turn_start and no hook admitted it.
     pub fn orphaned_prompt(&self) -> Option<&str> {
         self.pending_prompt
@@ -79,6 +79,11 @@ impl NativeRecords {
     fn apply_orphaned_prompt_acks(&mut self, acks: &BTreeSet<String>) {
         if self.orphaned_prompt().is_some_and(|key| acks.contains(key)) {
             self.pending_user = false;
+            if self.admission.pending_refused_prompt {
+                self.admission.pending_prompt = false;
+                self.admission.pending_unstarted_prompt = false;
+                self.admission.pending_refused_prompt = false;
+            }
         }
     }
 
@@ -144,7 +149,8 @@ impl NativeRecords {
                         Some("user") => {
                             let orphaned_by_error = self.ledger.active.is_none()
                                 && self.last_stop_reason.as_deref() == Some("error")
-                                && is_blank_prompt(&payload["content"]);
+                                && ((is_blank_prompt(&payload["content"]) && !self.admission.pending_unstarted_prompt)
+                                    || self.admission.pending_refused_prompt);
                             self.pending_user = true;
                             self.pending_prompt = Some(PendingPrompt {
                                 key: key.clone(),
@@ -161,6 +167,9 @@ impl NativeRecords {
                         }
                         _ => {}
                     }
+                    // Apply at the acknowledged row during replay, before later input
+                    // is observed, so a fresh cache has the same admission state.
+                    self.apply_orphaned_prompt_acks(&acks);
                     self.seen.push_back(key);
                     if self.seen.len() > 512 {
                         self.seen.pop_front();
