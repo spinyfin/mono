@@ -54,8 +54,8 @@ use crate::app::reconcile::{
     reconcile_free_workspace_health, reconcile_missing_workspaces, reconcile_missing_workspaces_in_repo,
 };
 use crate::app::reset::{
-    PRESERVED_UNPUSHED_RELEASE_REASON, PreservedWorkingCopy, ReleaseResetOutcome, reset_workspace_guarded,
-    reset_workspace_on_release,
+    PRESERVED_UNPUSHED_RELEASE_REASON, PreservedWorkingCopy, ReleaseResetError, ReleaseResetOutcome,
+    reset_workspace_guarded, reset_workspace_on_release,
 };
 use crate::app::salvage::list_salvage_records;
 use crate::app::stuck_prune::prune_stuck_workspaces;
@@ -1826,7 +1826,8 @@ pub(super) fn run_workspace_with_process_table(
             // wedge every other lease/release for the repo. A failed or
             // timed-out reset degrades to "release the lease anyway, mark the
             // workspace dirty" instead of blocking the release.
-            let mut reset_error: Option<CubeError> = None;
+            let mut reset_error: Option<ReleaseResetError> = None;
+            let mut used_cached_upstream = false;
             // Set when the release-time reuse guard refused the destructive
             // reset because `@` still holds work that exists on no remote.
             let mut preserved: Option<PreservedWorkingCopy> = None;
@@ -1850,6 +1851,9 @@ pub(super) fn run_workspace_with_process_table(
                     force_reset,
                 ) {
                     Ok(ReleaseResetOutcome::Reset) => {}
+                    Ok(ReleaseResetOutcome::ResetCachedUpstream) => {
+                        used_cached_upstream = true;
+                    }
                     Ok(ReleaseResetOutcome::PreservedUnpushedWork(kept)) => {
                         eprintln!(
                             "cube: release of {} preserved the working copy: `@` ({}) holds work that \
@@ -1862,10 +1866,12 @@ pub(super) fn run_workspace_with_process_table(
                     }
                     Err(e) => {
                         eprintln!(
-                            "warning: workspace reset on release of {} failed: {e}; releasing the \
+                            "warning: workspace reset on release of {} failed at {}: {}; releasing the \
                              lease anyway and marking the workspace dirty so the next lease \
                              re-resets it before handing it out",
                             workspace.workspace_id,
+                            e.reason.step.as_str(),
+                            e.source,
                         );
                         reset_error = Some(e);
                     }
@@ -1876,15 +1882,22 @@ pub(super) fn run_workspace_with_process_table(
 
             // Take the lock only for the registry state transition.
             let _lock = RepoLock::acquire(&repo_lock_path(&workspace.repo, database_path)?)?;
-            // A preserved working copy is the reason the workspace is being
-            // freed dirty; record it in `last_release_reason` (overriding the
-            // caller's annotation only when the caller gave none) so
-            // `cube workspace list` explains the dirty row.
-            let effective_reason = reason.clone().or_else(|| {
-                preserved
-                    .as_ref()
-                    .map(|_| PRESERVED_UNPUSHED_RELEASE_REASON.to_string())
-            });
+            // A preserved working copy (or a failed reset) is the reason the
+            // workspace is being freed dirty; record it in `last_release_reason`
+            // (overriding the caller's annotation only when the caller gave
+            // none) so `cube workspace list` explains the dirty row.
+            let effective_reason = reason
+                .clone()
+                .or_else(|| {
+                    preserved
+                        .as_ref()
+                        .map(|_| PRESERVED_UNPUSHED_RELEASE_REASON.to_string())
+                })
+                .or_else(|| {
+                    reset_error
+                        .as_ref()
+                        .map(|e| format!("reset_failed:{}", e.reason.step.as_str()))
+                });
             let released = store
                 .release_workspace(&lease, effective_reason.as_deref())?
                 .ok_or_else(|| CubeError::LeaseNotFound(lease.clone()))?;
@@ -1900,7 +1913,7 @@ pub(super) fn run_workspace_with_process_table(
             }
             drop(_lock);
 
-            if !keep_dirty && reset_error.is_none() && preserved.is_none() {
+            if !keep_dirty && reset_error.is_none() && preserved.is_none() && !used_cached_upstream {
                 crate::app::release_bookmark_gc::trigger(database_path, &released.repo);
             }
 
@@ -1918,8 +1931,10 @@ pub(super) fn run_workspace_with_process_table(
                 preserved_unpushed = preserved.is_some(),
                 preserved_head_change_id = preserved.as_ref().map(|p| p.head_change_id.as_str()),
                 preserved_unpushed_commits = preserved.as_ref().map(|p| p.unpushed_summary.as_str()),
+                reset_used_cached_upstream = used_cached_upstream.then_some(true),
                 reset_failed = reset_error.is_some(),
-                reset_error = reset_error.as_ref().map(|e| e.to_string()),
+                reset_error = reset_error.as_ref().map(|e| e.source.to_string()),
+                reset_failure = reset_error.as_ref().map(|e| &e.reason),
             );
 
             let mut message = if keep_dirty {
@@ -1929,8 +1944,13 @@ pub(super) fn run_workspace_with_process_table(
                     "Released {} (working copy preserved: unpushed work).",
                     released.workspace_id
                 )
-            } else if reset_error.is_some() {
-                format!("Released {} (reset failed; marked dirty).", released.workspace_id)
+            } else if let Some(err) = &reset_error {
+                format!(
+                    "Released {} (reset failed at {}: {}; marked dirty).",
+                    released.workspace_id,
+                    err.reason.step.as_str(),
+                    err.reason.summary(),
+                )
             } else {
                 format!("Released {}.", released.workspace_id)
             };
@@ -1949,6 +1969,7 @@ pub(super) fn run_workspace_with_process_table(
                 json!({
                     "workspace": released,
                     "reset_failed": reset_error.is_some(),
+                    "reset_failure": reset_error.as_ref().map(|e| &e.reason),
                     "preserved_unpushed_work": preserved.is_some(),
                     "preserved_head_change_id": preserved.as_ref().map(|p| p.head_change_id.clone()),
                     "preserved_unpushed_commits": preserved.as_ref().map(|p| p.unpushed_summary.clone()),

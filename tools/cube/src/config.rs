@@ -217,6 +217,26 @@ pub const DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS: u64 = 48;
 /// first recorded failure and clears on the next successful probe.
 pub const DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS: u64 = 6;
 
+/// Default maximum wait for the per-shared-store Git remote-transport lock
+/// (`cube-git-transport.lock`).
+///
+/// Sized from 8,962 successful `lease.released` resets in Dec 2026: `reset_ms`
+/// measured 6.91s at p50, 20.51s at p90, 27.62s at p95, and 47.81s at p99,
+/// while a single contended `jj git push` attempt is bounded at 300s. 300s
+/// gives >6x margin over p99 fetch duration and covers waiting behind one full
+/// push attempt without letting a wedged holder block waiters forever.
+pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS: u64 = 300;
+
+/// Base backoff in milliseconds before retrying a transient `jj` network
+/// command (`2s` before attempt 1, `6s` before attempt 2 -> `8s` total span).
+///
+/// Sized from 41 DNS/SSH blip episodes measured in Dec 2026: short blips
+/// clustered at 1–8s (median 9–10s), whereas zero backoff burned all three
+/// attempts inside the same wall-clock second (`<100ms`). Set to `0` via
+/// `[pool] network-retry-backoff-ms = 0` or `CUBE_NETWORK_RETRY_BACKOFF_MS=0`
+/// to restore immediate retries.
+pub const DEFAULT_NETWORK_RETRY_BACKOFF_MS: u64 = 2_000;
+
 /// Directory names, relative to a workspace root, treated as regenerable
 /// build output and reclaimed by compaction.
 ///
@@ -329,6 +349,28 @@ pub struct PoolConfig {
     /// disables host-directory discovery.
     #[serde(rename = "bazel-output-roots")]
     pub bazel_output_roots: Option<Vec<PathBuf>>,
+    /// Kill switch for serializing `cube`-spawned Git remote-transport
+    /// operations (`jj git fetch`, `git fetch`, `jj git push`) per shared
+    /// repository store so concurrent fetches and pushes do not collide on
+    /// Git's remote-tracking ref compare-and-swap transaction. On unless set
+    /// to `false` (or `CUBE_SERIALIZE_GIT_TRANSPORT=0`).
+    #[serde(rename = "serialize-git-transport")]
+    pub serialize_git_transport: Option<bool>,
+    /// Maximum seconds to wait for the shared-store Git transport lock when no
+    /// tighter caller deadline applies. See [`DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS`].
+    #[serde(rename = "git-transport-lock-wait-secs")]
+    pub git_transport_lock_wait_secs: Option<u64>,
+    /// Base backoff in milliseconds between transient network retries (`0`
+    /// disables backoff). See [`DEFAULT_NETWORK_RETRY_BACKOFF_MS`].
+    #[serde(rename = "network-retry-backoff-ms")]
+    pub network_retry_backoff_ms: Option<u64>,
+    /// Kill switch for falling back to the shared store's already-fetched
+    /// `<main>@<upstream>` during `cube workspace release` when `jj git fetch`
+    /// fails transiently AND `@` is already disposable (`--force-reset`) or
+    /// locally proven reusable. On unless set to `false` (or
+    /// `CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK=0`).
+    #[serde(rename = "release-cached-upstream-fallback")]
+    pub release_cached_upstream_fallback: Option<bool>,
 }
 
 impl PoolConfig {
@@ -377,7 +419,7 @@ impl PoolConfig {
     /// `CUBE_POOL_LEASE_PROBE_BACKOFF` (`0`/`false`/`off` or `1`/`true`/`on`)
     /// wins over the config file.
     pub fn lease_probe_backoff(&self) -> bool {
-        let from_env = std::env::var("CUBE_POOL_LEASE_PROBE_BACKOFF").ok();
+        let from_env = config_env_var("CUBE_POOL_LEASE_PROBE_BACKOFF");
         resolve_switch(from_env.as_deref(), self.lease_probe_backoff, true)
     }
 
@@ -386,7 +428,7 @@ impl PoolConfig {
     /// fixed `workspace_id` order. `CUBE_POOL_LEASE_MRU_ORDERING`
     /// (`0`/`false`/`off` or `1`/`true`/`on`) wins over the config file.
     pub fn lease_mru_ordering(&self) -> bool {
-        let from_env = std::env::var("CUBE_POOL_LEASE_MRU_ORDERING").ok();
+        let from_env = config_env_var("CUBE_POOL_LEASE_MRU_ORDERING");
         resolve_switch(from_env.as_deref(), self.lease_mru_ordering, true)
     }
 
@@ -425,6 +467,41 @@ impl PoolConfig {
         self.bazel_output_roots.clone()
     }
 
+    /// Whether cube serializes Git remote-transport operations (`fetch` and
+    /// `push`) per shared repository store. `CUBE_SERIALIZE_GIT_TRANSPORT`
+    /// overrides `cube.toml`.
+    pub fn serialize_git_transport(&self) -> bool {
+        let from_env = config_env_var("CUBE_SERIALIZE_GIT_TRANSPORT").and_then(|value| parse_switch(&value));
+        from_env.or(self.serialize_git_transport).unwrap_or(true)
+    }
+
+    /// Maximum wait for the per-shared-store Git transport lock when the
+    /// caller supplies no tighter wall-clock deadline.
+    pub fn git_transport_lock_wait(&self) -> std::time::Duration {
+        let secs = env_u64("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS")
+            .or(self.git_transport_lock_wait_secs)
+            .unwrap_or(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS)
+            .max(1);
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// Base backoff delay between transient network retries (`Duration::ZERO`
+    /// disables backoff). `CUBE_NETWORK_RETRY_BACKOFF_MS` overrides `cube.toml`.
+    pub fn network_retry_backoff_base(&self) -> std::time::Duration {
+        let ms = env_u64("CUBE_NETWORK_RETRY_BACKOFF_MS")
+            .or(self.network_retry_backoff_ms)
+            .unwrap_or(DEFAULT_NETWORK_RETRY_BACKOFF_MS);
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Whether `cube workspace release` may complete a reset against cached
+    /// `<main>@<upstream>` when `jj git fetch` fails transiently AND `@` is
+    /// already disposable (`--force-reset`) or locally proven reusable.
+    /// `CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK` overrides `cube.toml`.
+    pub fn release_cached_upstream_fallback(&self) -> bool {
+        let from_env = config_env_var("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK").and_then(|value| parse_switch(&value));
+        from_env.or(self.release_cached_upstream_fallback).unwrap_or(true)
+    }
     /// The free-workspace high-water mark for `repo`: its own override, else
     /// the configured default, else [`DEFAULT_MAX_FREE_WORKSPACES`].
     ///
@@ -502,7 +579,57 @@ fn resolve_switch(from_env: Option<&str>, configured: Option<bool>, default: boo
 }
 
 fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok().and_then(|v| v.parse::<u64>().ok())
+    config_env_var(key).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn config_env_var(key: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_CONFIG_ENV.with(|cell| cell.borrow().get(key).cloned()) {
+        return override_val;
+    }
+    std::env::var(key).ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG_ENV: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Thread-scoped config environment override for tests, avoiding process-wide
+/// `std::env::set_var` races across concurrent test threads.
+#[cfg(test)]
+pub(crate) struct ScopedTestConfigEnv {
+    key: String,
+    prior: Option<Option<String>>,
+}
+
+#[cfg(test)]
+impl ScopedTestConfigEnv {
+    pub(crate) fn set(key: &str, value: &str) -> Self {
+        let prior = TEST_CONFIG_ENV.with(|cell| cell.borrow_mut().insert(key.to_string(), Some(value.to_string())));
+        Self {
+            key: key.to_string(),
+            prior,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestConfigEnv {
+    fn drop(&mut self) {
+        TEST_CONFIG_ENV.with(|cell| {
+            let mut map = cell.borrow_mut();
+            match self.prior.take() {
+                Some(prev) => {
+                    map.insert(self.key.clone(), prev);
+                }
+                None => {
+                    map.remove(&self.key);
+                }
+            }
+        });
+    }
 }
 
 /// Runtime switches for the bookmark sweep.
@@ -616,6 +743,47 @@ mod tests {
     }
 
     #[test]
+    fn transport_and_release_reset_switches_parse_and_default_on() {
+        let defaults = PoolConfig::default();
+        assert!(defaults.serialize_git_transport());
+        assert_eq!(
+            defaults.git_transport_lock_wait(),
+            std::time::Duration::from_secs(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS),
+        );
+        assert_eq!(
+            defaults.network_retry_backoff_base(),
+            std::time::Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS),
+        );
+        assert!(defaults.release_cached_upstream_fallback());
+
+        let cfg: CubeConfig = toml::from_str(
+            "[pool]\n\
+             serialize-git-transport = false\n\
+             git-transport-lock-wait-secs = 45\n\
+             network-retry-backoff-ms = 0\n\
+             release-cached-upstream-fallback = false\n",
+        )
+        .expect("parse");
+        assert!(!cfg.pool.serialize_git_transport());
+        assert_eq!(cfg.pool.git_transport_lock_wait(), std::time::Duration::from_secs(45));
+        assert_eq!(cfg.pool.network_retry_backoff_base(), std::time::Duration::ZERO);
+        assert!(!cfg.pool.release_cached_upstream_fallback());
+
+        let _env_s = ScopedTestConfigEnv::set("CUBE_SERIALIZE_GIT_TRANSPORT", "1");
+        let _env_w = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "90");
+        let _env_b = ScopedTestConfigEnv::set("CUBE_NETWORK_RETRY_BACKOFF_MS", "500");
+        let _env_f = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "true");
+        assert!(cfg.pool.serialize_git_transport());
+        assert_eq!(cfg.pool.git_transport_lock_wait(), std::time::Duration::from_secs(90));
+        assert_eq!(
+            cfg.pool.network_retry_backoff_base(),
+            std::time::Duration::from_millis(500)
+        );
+        assert!(cfg.pool.release_cached_upstream_fallback());
+    }
+
+    #[test]
+>>>>>>> Conflict 3 of 3 ends
     fn default_config_has_no_resolvers() {
         let cfg = CubeConfig::default();
         assert!(cfg.repo_resolvers.is_empty());

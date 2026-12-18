@@ -219,3 +219,17 @@ This keeps the original store in a timestamped sibling directory, purges the
 old workspaces, and clones from the recorded origin. Repo settings, the declared
 oldest jj version, and setup inputs are retained. See
 [store recovery](docs/store-gc-recovery.md#replacing-a-damaged-store) for details.
+
+## Shared-store transport serialization and release reset controls
+
+All workspaces of a repository share one underlying `.git` directory. Cube serializes its remote-transport subprocesses (`jj git fetch`, `git fetch`, and `jj git push`) per shared store with `cube-git-transport.lock` so non-coalesced fetches and branch pushes do not race Git's remote-tracking ref compare-and-swap updates, applies bounded retry backoff (`2s`, `6s`) on transient DNS/SSH failures, and lets `cube workspace release` complete a clean reset onto the store's cached `<main>@<upstream>` during a transient network outage when `--force-reset` is set or local store state already proves `@` holds no unpushed work. Any reset step that fails marks the workspace dirty and records structured `reset_failure` details (`step`, `command`, `outcome`, `exit_code`, `timed_out`, `timeout_secs`, `stderr_excerpt`) on the `lease.released` audit event and JSON output.
+
+Runtime switches under `[pool]` in `cube.toml` (and matching environment overrides):
+
+```toml
+[pool]
+serialize-git-transport = true            # CUBE_SERIALIZE_GIT_TRANSPORT=0 disables
+git-transport-lock-wait-secs = 300        # CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS
+network-retry-backoff-ms = 2000           # CUBE_NETWORK_RETRY_BACKOFF_MS=0 disables backoff
+release-cached-upstream-fallback = true   # CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK=0 disables
+```
