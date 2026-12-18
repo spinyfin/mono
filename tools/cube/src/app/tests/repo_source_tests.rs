@@ -244,6 +244,7 @@ fn empty_source_directory_is_reported_and_expired_leases_can_be_removed() {
     let (tempdir, database_path) = with_database_path();
     let source = seed_ghost_repo(tempdir.path(), &database_path);
     std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(tempdir.path().join("workspaces/ghost-agent-001")).unwrap();
     lease_ghost_workspace(&database_path, "stale-lease", now() - 60);
 
     let err = run(&["cube", "repo", "gc", GHOST], &database_path).unwrap_err();
@@ -269,6 +270,7 @@ fn present_but_damaged_jj_directory_remains_an_upkeep_failure() {
     let store = Store::open_at(&database_path).unwrap();
     store.set_pool_metadata_i(&store_gc_failures_key(GHOST), 3).unwrap();
     store.set_pool_metadata_i(&store_gc_outcome_key(GHOST), 2).unwrap();
+    std::fs::create_dir_all(tempdir.path().join("workspaces/ghost-agent-001")).unwrap();
     lease_ghost_workspace(&database_path, "stale-lease", now() - 60);
 
     let listed = run(&["cube", "workspace", "list"], &database_path).unwrap();
