@@ -24,10 +24,13 @@
 /// epoch outside chrono's supported range (roughly ±262,000 years),
 /// which no real system/DB timestamp can reach.
 pub fn format_epoch_iso8601(epoch_secs: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_secs, 0)
-        .expect("epoch within chrono's supported range")
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    try_format_epoch_iso8601(epoch_secs).expect("epoch within chrono's supported range")
+}
+
+/// [`format_epoch_iso8601`] for an epoch read from untrusted or stored data:
+/// `None` when it is outside chrono's supported range.
+pub fn try_format_epoch_iso8601(epoch_secs: i64) -> Option<String> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_secs, 0).map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// Relative elapsed phrase for a past epoch relative to `now_secs`

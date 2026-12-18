@@ -14,6 +14,7 @@ rust_library(
     deps = [
         "//tools/boss/engine/cost-report",
         "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -29,6 +30,7 @@ rust_test(
     deps = [
         "//tools/boss/engine/cost-report",
         "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/utils",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

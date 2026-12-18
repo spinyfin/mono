@@ -309,11 +309,12 @@ struct NavigatorFallbackDetail: View {
             }
             if let ask = context.ask, ask.id != context.root.id {
                 Text("Current ask: \(ask.name)").font(.headline)
-                Text(ask.description).textSelection(.enabled).lineLimit(6)
+                EngineText(ask.description).textSelection(.enabled).lineLimit(6)
             }
             MarkdownDocumentChrome(
                 title: "Original brief",
                 source: context.root.description,
+                artifact: .workItem(id: context.root.id),
                 commentsEnabled: false,
                 collapsedByDefaultHeadings: RevisionBriefCollapsibleHeadings.collapsedByDefault(
                     in: context.root.description

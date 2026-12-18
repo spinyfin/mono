@@ -1001,6 +1001,7 @@ struct WorkItemBriefEditor: View {
                 MarkdownDocumentChrome(
                     title: title,
                     source: preparedDocument?.key.source ?? draft,
+                    artifact: .workItem(id: documentID),
                     commentsEnabled: false,
                     collapsedByDefaultHeadings: preparedDocument?.key.collapsedHeadings ?? collapsedHeadings,
                     compact: true,

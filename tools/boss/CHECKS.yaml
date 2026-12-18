@@ -167,6 +167,9 @@ checks:
     check: text/forbidden-pattern
     include:
       - "engine/**/*.rs"
+    # The canonical RFC 3339 formatter itself.
+    exclude:
+      - "engine/utils/src/iso8601.rs"
     policy:
       severity: error
       changed_lines_only: true
@@ -177,4 +180,17 @@ checks:
         - name: preformatted-utc-clock
           pattern: '%[HIMRTS][^"]*\bUTC\b'
           message: "Do not bake a UTC clock time into display text. Send a structured timestamp for the app to format; in free-form or persisted prose, write an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601)."
+          severity: error
+        # `%Z`, or a literal `Z` closing a clock. SQLite's `%fZ` column
+        # stamps and the numeric `%z` offset do not match.
+        - name: hand-written-zone-suffix
+          pattern: '%Z|(%H:%M(:%S(%\.?[369]?f)?)?|%T)Z'
+          message: "Do not hand-write a zoned timestamp format. Use boss_engine_utils::iso8601::format_epoch_iso8601 (or try_format_epoch_iso8601) and let the app localize display text."
+          severity: error
+        # `... epoch {x}` inside a string. A marker's audit stamp
+        # (`{MARKER} epoch {now}:`, `[engine-x] epoch {now}:`) is allowed
+        # because the app localizes it.
+        - name: raw-epoch-in-prose
+          pattern: '"([^"]*([^}\]"A-Za-z0-9_ ]|[^}\]"] ))?epoch \{'
+          message: "Do not show epoch seconds in prose. Emit an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601) and let the app localize it."
           severity: error

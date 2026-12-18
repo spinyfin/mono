@@ -649,6 +649,34 @@ final class NavigatorActivityTests: XCTestCase {
         return task
     }
 
+    func testBriefViewsLocalizeEngineInstantsInDescriptions() {
+        var root = NavigatorTestFixture.task()
+        root.description = "## Recorded answer (2026-12-19T06:51:17Z)\n\nProceed."
+        let model = NavigatorTestFixture.model([root])
+        model.selectWorkCard("root")
+        model.setWorkViewMode(.navigator)
+
+        let views: [(String, AnyView)] = [
+            ("brief preview", AnyView(WorkNavigatorBrief(context: context(model)))),
+            ("fallback original brief",
+             AnyView(NavigatorFallbackDetail(slot: .activity, context: context(model)))),
+        ]
+        for (name, view) in views {
+            let probe = MarkdownChunkAppearProbe()
+            let hosting = NSHostingView(rootView: view.environment(\.markdownChunkAppearProbe, probe))
+            hosting.frame = NSRect(x: 0, y: 0, width: 760, height: 640)
+            let window = NSWindow(contentRect: hosting.frame, styleMask: [], backing: .buffered, defer: false)
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            let deadline = Date().addingTimeInterval(10)
+            while probe.appearedDateHelp.isEmpty, Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertTrue(probe.appearedDateHelp.contains { !$0.isEmpty }, name)
+            window.contentView = nil
+        }
+    }
+
     private func context(_ model: ChatViewModel) -> NavigatorDetailContext {
         NavigatorDetailContext(
             model: model,
