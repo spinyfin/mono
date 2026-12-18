@@ -19,6 +19,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
@@ -88,6 +89,7 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",

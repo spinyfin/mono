@@ -678,6 +678,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-coordinator-usage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-cost-report",
+ "boss-engine-coordinator-chat",
+ "boss-engine-settings",
+ "boss-engine-utils",
+ "boss-protocol",
+ "boss-run-cost-capture",
+ "boss-transcript-tail",
+ "boss-usage-report",
+ "boss-work-db",
+ "chrono",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "boss-cost-pricing"
 version = "0.1.0"
 dependencies = [
@@ -1542,6 +1566,7 @@ dependencies = [
  "boss-command-runner",
  "boss-comment-anchor",
  "boss-conflict-diagnosis",
+ "boss-coordinator-usage",
  "boss-cost-pricing",
  "boss-cost-report",
  "boss-design-doc-fetcher",
@@ -1611,6 +1636,7 @@ dependencies = [
  "boss-protocol-spoke",
  "boss-review-guide",
  "boss-review-guide-workspace",
+ "boss-run-cost-capture",
  "boss-spoke-hub",
  "boss-ssh-transport",
  "boss-task-scope",
@@ -2299,6 +2325,27 @@ dependencies = [
  "boss-protocol",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "boss-run-cost-capture"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-cost-report",
+ "boss-engine-codex-rollout",
+ "boss-engine-driver",
+ "boss-engine-storage-values",
+ "boss-engine-utils",
+ "boss-protocol",
+ "boss-transcript-tail",
+ "boss-usage-report",
+ "chrono",
+ "serde_json",
+ "shlex 1.3.0",
+ "tempfile",
  "tokio",
  "tracing",
 ]

@@ -10,7 +10,7 @@
 //! Transcripts are read incrementally with the same [`TranscriptTail`] the run
 //! cost capture uses, in its lenient mode: a malformed line is skipped and
 //! counted instead of abandoning the file. The Claude message decoding and the
-//! subagent discovery are shared with [`crate::run_cost`]; only the hourly
+//! subagent discovery are shared with [`boss_run_cost_capture`]; only the hourly
 //! bucketing and the [`CoordinatorUsageSource`] seam live here.
 //!
 //! An incomplete read (a skipped line, an unreadable file) never discards
@@ -33,20 +33,22 @@ use boss_protocol::DRIVER_SLUG_CLAUDE;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::coordinator_handoff::transcript_projects_dir_in_config;
-use crate::run_cost::{
+use boss_engine_utils::claude_projects_dir;
+use boss_protocol::{BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND};
+use boss_run_cost_capture::{
     ClaudeRecord, MessageUsage, claude_compact_boundary_uuid, claude_main_call, decode_claude_record,
     enumerate_subagent_transcripts, merge_claude_chunk,
 };
-use crate::transcript_tail::TranscriptTail;
-use crate::work::bg_coordinator::BgResolvedGatekeeperEvent;
-use crate::work::{
+use boss_transcript_tail::TranscriptTail;
+use boss_work_db::bg_coordinator::BgResolvedGatekeeperEvent;
+use boss_work_db::{
     COORDINATOR_UNREADABLE_SPAWN_PREFIX, CoordinatorSessionSnapshot, CoordinatorTmuxRecord, CoordinatorUsageSlice,
     WorkDb,
 };
-use boss_protocol::{BG_COORDINATOR_USAGE_KIND, COORDINATOR_USAGE_KIND};
 
-pub(crate) mod acp;
+#[path = "coordinator_usage/acp.rs"]
+pub mod acp;
+#[path = "coordinator_usage/codex.rs"]
 mod codex;
 
 /// Source identifier persisted on slices captured from Claude Code transcripts.
@@ -80,6 +82,10 @@ pub struct CoordinatorUsageContext {
     /// When set, the same transcript pass also captures that directory as
     /// `"bg_coordinator"`.
     pub bg_working_directory: Option<PathBuf>,
+    /// Background coordinator chat generations directory
+    /// (`<state_root>/bg-coordinator-chat`), injected by callers so ACP journal
+    /// capture does not import background-coordinator layout helpers.
+    pub bg_generations_dir: Option<PathBuf>,
     /// Active durable background coordinator record, mapped into the same
     /// live-session shape the interactive capture uses.
     pub bg_live_record: Option<CoordinatorTmuxRecord>,
@@ -276,7 +282,7 @@ impl CoordinatorUsageRecorder {
                 .or(context.bg_retired_record.as_ref())
                 .map(|r| r.spawn_token.clone());
             let caller_tokens = context.bg_session_spawn_tokens.clone();
-            let loaded = crate::work::db_diagnostics::spawn_blocking(move || -> Result<_> {
+            let loaded = boss_work_db::db_diagnostics::spawn_blocking(move || -> Result<_> {
                 let mut session_tokens = db.bg_coordinator_session_spawn_tokens()?;
                 for (session_id, token) in caller_tokens {
                     session_tokens.entry(session_id).or_insert(token);
@@ -389,7 +395,7 @@ impl CoordinatorUsageRecorder {
         let snapshots = collection.snapshots;
         let tokens_for_db = tokens_to_clear.clone();
         let actions_for_db = lane_actions.clone();
-        let outcome = crate::work::db_diagnostics::spawn_blocking(move || {
+        let outcome = boss_work_db::db_diagnostics::spawn_blocking(move || {
             let mut slices_written = 0usize;
             let mut persisted = Vec::with_capacity(snapshots.len());
             let mut first_error = None;
@@ -778,7 +784,7 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     context
                         .live_record
                         .as_ref()
-                        .filter(|r| r.driver == crate::work::CoordinatorDriver::Claude),
+                        .filter(|r| r.driver == boss_work_db::CoordinatorDriver::Claude),
                     true,
                     context,
                 )
@@ -814,9 +820,9 @@ impl CoordinatorUsageSource for ClaudeTranscriptCoordinatorUsageSource {
                     (None, Some(record)) => (Some(record), false),
                     (None, None) => (None, false),
                 };
-            let owned_launch = match bg_record {
-                Some(record) => acp::owns_launch(bg_dir, record).await,
-                None => false,
+            let owned_launch = match (context.bg_generations_dir.as_deref(), bg_record) {
+                (Some(generations_dir), Some(record)) => acp::owns_launch(generations_dir, record).await,
+                _ => false,
             };
             let mut bg = self
                 .collect_lane(
@@ -898,7 +904,7 @@ impl ClaudeTranscriptCoordinatorUsageSource {
             return collection;
         };
 
-        let projects_dir = transcript_projects_dir_in_config(&config_dir, working_directory);
+        let projects_dir = claude_projects_dir(&config_dir, working_directory);
         let session_files = match list_session_transcripts(&projects_dir).await {
             Ok(files) => files,
             Err(ListSessionsError::NotFound) => {
@@ -1774,7 +1780,7 @@ mod tests {
     pub(super) fn setup_projects_dir(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
         let working_dir = dir.path().join("boss-session");
         let claude_config = dir.path().join("claude-config");
-        let projects_dir = transcript_projects_dir_in_config(&claude_config, &working_dir);
+        let projects_dir = claude_projects_dir(&claude_config, &working_dir);
         std::fs::create_dir_all(&working_dir).unwrap();
         std::fs::create_dir_all(&projects_dir).unwrap();
         (working_dir, claude_config, projects_dir)
@@ -1782,7 +1788,7 @@ mod tests {
 
     #[tokio::test]
     async fn captures_parent_and_subagents_per_hour_and_model_without_double_counting() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
 
@@ -1882,9 +1888,9 @@ mod tests {
             .into_iter()
             .next()
             .map(|p| p.id)
-            .unwrap_or_else(|| crate::test_support::create_product(db));
-        let task = crate::test_support::create_active_chore(db, &product, &format!("gk-task-{id}"));
-        let exec = crate::test_support::create_execution_started_now(db, &task);
+            .unwrap_or_else(|| boss_work_db::test_support::create_product(db));
+        let task = boss_work_db::test_support::create_active_chore(db, &product, &format!("gk-task-{id}"));
+        let exec = boss_work_db::test_support::create_execution_started_now(db, &task);
         db.connect()
             .unwrap()
             .execute(
@@ -1900,11 +1906,11 @@ mod tests {
 
     #[tokio::test]
     async fn captures_background_coordinator_transcripts_as_a_distinct_kind() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         let bg_working_dir = dir.path().join("bg-coordinator");
-        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        let bg_projects_dir = claude_projects_dir(&claude_config, &bg_working_dir);
         std::fs::create_dir_all(&bg_working_dir).unwrap();
         std::fs::create_dir_all(&bg_projects_dir).unwrap();
 
@@ -2066,11 +2072,11 @@ mod tests {
 
     #[tokio::test]
     async fn background_resolved_count_preserves_unknown_vs_zero_and_runs_without_interactive_dir() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let claude_config = dir.path().join("claude-config");
         let bg_working_dir = dir.path().join("bg-coordinator");
-        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        let bg_projects_dir = claude_projects_dir(&claude_config, &bg_working_dir);
         std::fs::create_dir_all(&bg_working_dir).unwrap();
         std::fs::create_dir_all(&bg_projects_dir).unwrap();
 
@@ -2138,11 +2144,11 @@ mod tests {
 
     #[tokio::test]
     async fn first_sync_after_bg_retirement_preserves_token_attribution_and_marks_completed() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let claude_config = dir.path().join("claude-config");
         let bg_working_dir = dir.path().join("bg-coordinator");
-        let bg_projects_dir = transcript_projects_dir_in_config(&claude_config, &bg_working_dir);
+        let bg_projects_dir = claude_projects_dir(&claude_config, &bg_working_dir);
         std::fs::create_dir_all(&bg_working_dir).unwrap();
         std::fs::create_dir_all(&bg_projects_dir).unwrap();
 
@@ -2220,7 +2226,7 @@ mod tests {
 
     #[tokio::test]
     async fn rereading_after_engine_restart_does_not_double_count() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
 
@@ -2257,7 +2263,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_survives_coordinator_restart_handoff_and_transcript_deletion() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
 
@@ -2309,7 +2315,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_or_missing_transcript_records_unknown_never_zero() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let working_dir = dir.path().join("boss-session");
         let claude_config = dir.path().join("claude-config");
@@ -2337,7 +2343,7 @@ mod tests {
         );
 
         // Corrupt JSON transcript -> records unknown with parse reason, retires placeholder.
-        let projects_dir = transcript_projects_dir_in_config(&claude_config, &working_dir);
+        let projects_dir = claude_projects_dir(&claude_config, &working_dir);
         std::fs::create_dir_all(&projects_dir).unwrap();
         std::fs::write(projects_dir.join("sess-corrupt.jsonl"), "not valid json\n").unwrap();
         recorder.sync(&db, &ctx).await.unwrap();
@@ -2377,7 +2383,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_corrupt_line_is_skipped_and_never_discards_good_lines_or_stored_usage() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         let path = projects_dir.join("sess-gap.jsonl");
@@ -2416,7 +2422,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_removed_subagent_file_keeps_known_totals_and_marks_the_session_incomplete() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         std::fs::write(
@@ -2452,7 +2458,7 @@ mod tests {
     async fn an_unreadable_parent_transcript_keeps_stored_usage() {
         use std::os::unix::fs::PermissionsExt;
 
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         let path = projects_dir.join("sess-perm.jsonl");
@@ -2479,7 +2485,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_write_is_retried_on_the_next_sync_not_stranded() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         std::fs::write(
@@ -2527,7 +2533,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_outgoing_session_is_not_tagged_with_the_new_launch() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = TempDir::new().unwrap();
         let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
         std::fs::write(
@@ -2603,7 +2609,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_source_interface_feeds_same_storage_and_cost_queries() {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let recorder = CoordinatorUsageRecorder::new(Arc::new(StubAcpSource));
         assert_eq!(recorder.source_name(), "acp_usage_update");
         let ctx = CoordinatorUsageContext::builder()

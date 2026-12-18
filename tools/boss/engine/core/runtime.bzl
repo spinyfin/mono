@@ -54,19 +54,24 @@ TEST_DEPS = [
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
 ]
 
-# progression-network-gate is visible only to core. Keep its direct test
-# wiring here rather than in the shared lists app_test loads: app reaches the
-# gate through runtime_test_support's re-export, so it needs no direct dep.
+# progression-network-gate and coordinator-usage are visible only to core. Keep
+# their direct test wiring here rather than in the shared lists app_test loads:
+# app reaches them through runtime_test_support's re-exports, so it needs no
+# direct dep.
 CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/coordinator-usage": "boss_coordinator_usage_production",
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support": "boss_coordinator_usage",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/coordinator-usage",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
@@ -82,10 +87,17 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
+                # Compiled in place by //tools/boss/engine/run-cost-capture and
+                # //tools/boss/engine/core:run_cost_persistence_test.
+                "src/run_cost.rs",
+                "src/run_cost/**/*.rs",
+                # Compiled in place by //tools/boss/engine/coordinator-usage.
+                "src/coordinator_usage.rs",
+                "src/coordinator_usage/**/*.rs",
+                "src/coordinator_usage_context_tests.rs",
             ],
         ),
         compile_data = native.glob([
-            "src/run_cost/testdata/*.jsonl",
             "src/bg_coordinator/testdata/*.jsonl",
             "src/coordinator_tmux/fixtures/*.json",
         ]) + [
@@ -189,6 +201,7 @@ def runtime_libraries():
             "//tools/boss/engine/cost-pricing",
             "//tools/boss/engine/cost-report",
             "//tools/boss/engine/coordinator-chat",
+            "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",
             "//tools/boss/engine/design-doc-fetcher",
             "//tools/boss/engine/design-docs",
@@ -225,6 +238,7 @@ def runtime_libraries():
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
             "//tools/boss/engine/review-guide-workspace",
+            "//tools/boss/engine/run-cost-capture",
             "//tools/boss/engine/spoke-hub",
             "//tools/boss/engine/ssh-transport",
             "//tools/boss/engine/stdout-progress",

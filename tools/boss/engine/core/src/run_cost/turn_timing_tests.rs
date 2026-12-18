@@ -6,9 +6,10 @@ use boss_usage_report::{UsageRowsQuery, build_usage_rows_report, duration};
 use rusqlite::params;
 use serde_json::json;
 
-use super::*;
-use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
-use crate::work::{
+use boss_engine_runtime::run_cost::{RunCostCapture, SubagentSource};
+use boss_run_cost_capture::active_time;
+use boss_work_db::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+use boss_work_db::{
     FinishExecutionRunInput, HostClockSampleTrigger, OpenEngineHostSession, PersistHostTimingStep, TurnDurationSource,
     TurnTimingProvider, TurnTimingStatus, WorkDb,
 };
@@ -61,7 +62,7 @@ fn set_host_timing_since(db: &WorkDb, epoch_s: i64) {
     conn.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![crate::work::HOST_TIMING_SINCE_METADATA_KEY, epoch_s.to_string()],
+        params![boss_work_db::HOST_TIMING_SINCE_METADATA_KEY, epoch_s.to_string()],
     )
     .unwrap();
 }

@@ -2,29 +2,23 @@
 //! Result increments include subagents and internal calls. They are computed
 //! before journalling, so replay never depends on earlier journal records.
 use super::*;
-use crate::work::bg_coordinator::BgCoordinatorRecord;
 use boss_engine_coordinator_chat::{Direction, WireRecord, reducer::is_compaction_tool_call};
+use boss_work_db::bg_coordinator::BgCoordinatorRecord;
 
 const OWNER_FILE: &str = "usage-owner.json";
 const SOURCE: &str = "acp_model_usage";
 const USAGE_META: &str = "dev.spinyfin.boss/modelUsage";
 
-pub(crate) fn write_owner(directory: &Path, record: &BgCoordinatorRecord) -> Result<()> {
+pub fn write_owner(directory: &Path, record: &BgCoordinatorRecord) -> Result<()> {
     std::fs::write(directory.join(OWNER_FILE), serde_json::to_vec(record)?)?;
     Ok(())
 }
 
-pub(super) async fn owns_launch(directory: &Path, record: &CoordinatorTmuxRecord) -> bool {
-    let Some(root) = directory.parent() else {
-        return false;
-    };
+pub(super) async fn owns_launch(generations_dir: &Path, record: &CoordinatorTmuxRecord) -> bool {
     let Some(generation) = &record.chat_generation_id else {
         return false;
     };
-    let path = crate::bg_coordinator::environment::Paths::under(root)
-        .generations
-        .join(generation)
-        .join(OWNER_FILE);
+    let path = generations_dir.join(generation).join(OWNER_FILE);
     let Ok(bytes) = tokio::fs::read(path).await else {
         return false;
     };
@@ -32,12 +26,8 @@ pub(super) async fn owns_launch(directory: &Path, record: &CoordinatorTmuxRecord
 }
 
 /// Capture after host teardown, before generation retention can remove evidence.
-pub(crate) async fn persist_retired(
-    db: &WorkDb,
-    paths: &crate::bg_coordinator::environment::Paths,
-    owner: &BgCoordinatorRecord,
-) -> Result<()> {
-    let dir = paths.generations.join(&owner.generation_id);
+pub async fn persist_retired(db: &WorkDb, generations_dir: &Path, owner: &BgCoordinatorRecord) -> Result<()> {
+    let dir = generations_dir.join(&owner.generation_id);
     if !dir.join(OWNER_FILE).is_file() {
         return Ok(()); // An adopted, pre-journal-accounting generation.
     }
@@ -72,10 +62,9 @@ impl JournalSource {
 
     pub async fn collect(&self, context: &CoordinatorUsageContext) -> Collection {
         let mut result = Collection::default();
-        let Some(root) = context.bg_working_directory.as_ref().and_then(|p| p.parent()) else {
+        let Some(generations) = context.bg_generations_dir.as_ref() else {
             return result;
         };
-        let generations = crate::bg_coordinator::environment::Paths::under(root).generations;
         let Ok(mut dirs) = tokio::fs::read_dir(generations).await else {
             return result;
         };
@@ -437,4 +426,5 @@ impl Capture {
 }
 
 #[cfg(test)]
+#[path = "acp/tests.rs"]
 mod tests;

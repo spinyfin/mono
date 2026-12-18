@@ -12,8 +12,10 @@ rust_library(
     visibility = [
         "//tools/boss/engine/bedrock-throttle:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
     ],
     deps = all_crate_deps(

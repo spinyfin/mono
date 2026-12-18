@@ -1,0 +1,63 @@
+load("@mono_crates_rs//boss-run-cost-capture:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//tools/boss/engine/codex-rollout",
+    "//tools/boss/engine/cost-report",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/transcript-tail",
+    "//tools/boss/engine/utils",
+    "//tools/boss/protocol",
+]
+
+# Owns provider transcript parsing and incremental run-cost tail capture.
+# Compiles the existing source paths in place without depending on `work-db`.
+rust_library(
+    name = "run-cost-capture",
+    srcs = [
+        "src/lib.rs",
+        "//tools/boss/engine/core:run_cost_capture_srcs",
+    ],
+    crate_name = "boss_run_cost_capture",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/coordinator-usage:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
+    deps = DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "run-cost-capture_test",
+    size = "small",
+    srcs = [
+        "src/lib.rs",
+        "//tools/boss/engine/core:run_cost_capture_srcs",
+        "//tools/boss/engine/core:run_cost_capture_test_srcs",
+    ],
+    compile_data = [
+        "//tools/boss/engine/core:run_cost_testdata",
+        "//tools/boss/engine/driver:agy_claude_opus_capture",
+        "//tools/boss/engine/driver:agy_claude_sonnet_capture",
+    ],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",
+        "AGY_CLAUDE_SONNET_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_sonnet_capture)",
+    },
+    deps = DEPS + [
+        "//tools/boss/engine/usage-report",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

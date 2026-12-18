@@ -28,7 +28,7 @@ async fn missing_subagent_same_recorder_and_later_hour_appends() {
 }
 
 async fn missing_subagent_appends(restart: bool) {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let parent = projects.join("session.jsonl");
@@ -74,7 +74,7 @@ async fn missing_subagent_appends(restart: bool) {
 #[tokio::test]
 async fn user_only_fallback_retires_when_usage_arrives() {
     for later_hour in [false, true] {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let dir = tempfile::TempDir::new().unwrap();
         let (working, config, projects) = setup_projects_dir(&dir);
         let parent = projects.join("session.jsonl");
@@ -103,7 +103,7 @@ async fn user_only_fallback_retires_when_usage_arrives() {
 
 #[tokio::test]
 async fn recreated_spawn_placeholder_retires_without_transcript_append() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let parent = projects.join("session.jsonl");
@@ -134,7 +134,7 @@ async fn recreated_spawn_placeholder_retires_without_transcript_append() {
 async fn unreadable_parent_then_readable_again_keeps_counts_and_clears_gap() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let parent = projects.join("sess-transient.jsonl");
@@ -177,7 +177,7 @@ async fn unreadable_parent_then_readable_again_keeps_counts_and_clears_gap() {
 
 #[tokio::test]
 async fn handoff_preserves_outgoing_session_launched_model_and_spawn_token() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let outgoing = projects.join("sess-old.jsonl");
@@ -224,7 +224,7 @@ async fn handoff_preserves_outgoing_session_launched_model_and_spawn_token() {
 
 #[tokio::test]
 async fn prunes_facts_and_capture_state_for_completed_unlisted_sessions_while_keeping_slices() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let old_path = projects.join("sess-pruned.jsonl");
@@ -281,7 +281,7 @@ async fn prunes_facts_and_capture_state_for_completed_unlisted_sessions_while_ke
 
 #[tokio::test]
 async fn non_usage_transcript_lines_do_not_trigger_db_writes() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let parent = projects.join("sess-quiet.jsonl");
@@ -309,7 +309,7 @@ async fn non_usage_transcript_lines_do_not_trigger_db_writes() {
 
 #[tokio::test]
 async fn gapped_streaming_chunks_and_closing_duration_stay_in_original_hour() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working, config, projects) = setup_projects_dir(&dir);
     let parent = projects.join("session.jsonl");
@@ -358,7 +358,7 @@ async fn gapped_streaming_chunks_and_closing_duration_stay_in_original_hour() {
 
 #[test]
 fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
-    let (_dir, db) = crate::test_support::open_db();
+    let (_dir, db) = boss_work_db::test_support::open_db();
     db.upsert_coordinator_session_usage(
         &CoordinatorSessionSnapshot::builder()
             .session_id("inferred")
@@ -392,7 +392,7 @@ fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
                     .bucket_start_epoch_s(3_600)
                     .first_event_at(3_610)
                     .last_event_at(3_900)
-                    .model(crate::run_cost::SYNTHETIC_MODEL)
+                    .model(boss_run_cost_capture::SYNTHETIC_MODEL)
                     .input_tokens(5)
                     .output_tokens(0)
                     .cache_creation_tokens(0)
@@ -410,11 +410,11 @@ fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
     assert_eq!(by_session("inferred").execution_model.as_deref(), Some("opus"));
     assert_eq!(
         by_session("synth").model.as_deref(),
-        Some(crate::run_cost::SYNTHETIC_MODEL)
+        Some(boss_run_cost_capture::SYNTHETIC_MODEL)
     );
     assert_eq!(by_session("synth").execution_model.as_deref(), Some("sonnet"));
 
-    let top = crate::cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
+    let top = boss_cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
     let detail = |suffix: &str, code: &str| {
         top.rows
             .iter()
@@ -431,13 +431,13 @@ fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
 
 #[tokio::test]
 async fn historical_usage_slices_are_never_relabeled_when_configured_settings_change() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = tempfile::TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = super::tests::setup_projects_dir(&dir);
 
-    let settings = crate::settings::SettingsStore::new(dir.path().join("settings.toml"));
+    let settings = boss_engine_settings::SettingsStore::new(dir.path().join("settings.toml"));
     settings
-        .set_string(crate::settings::COORDINATOR_MODEL_SETTING, "opus")
+        .set_string(boss_engine_settings::COORDINATOR_MODEL_SETTING, "opus")
         .unwrap();
 
     // First generation runs on opus and writes transcript usage.
@@ -462,7 +462,7 @@ async fn historical_usage_slices_are_never_relabeled_when_configured_settings_ch
 
     // User changes configured settings to sonnet and a new generation starts on sonnet.
     settings
-        .set_string(crate::settings::COORDINATOR_MODEL_SETTING, "sonnet")
+        .set_string(boss_engine_settings::COORDINATOR_MODEL_SETTING, "sonnet")
         .unwrap();
     let sess2_path = projects_dir.join("sess-sonnet.jsonl");
     std::fs::write(

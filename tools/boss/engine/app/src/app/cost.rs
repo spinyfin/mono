@@ -35,7 +35,9 @@ impl ServerState {
     /// cost reads and supervisor ticks remain resilient.
     pub(crate) async fn sync_coordinator_usage_best_effort(&self, min_interval: Option<Duration>) {
         let working_directory = self.resolved_coordinator_session_directory().ok();
-        let bg_working_directory = self.bg_coordinator_working_directory();
+        let bg_paths = self.bg_coordinator_paths();
+        let bg_working_directory = bg_paths.as_ref().map(|paths| paths.directory.clone());
+        let bg_generations_dir = bg_paths.as_ref().map(|paths| paths.generations.clone());
         if working_directory.is_none() && bg_working_directory.is_none() {
             return;
         }
@@ -67,6 +69,7 @@ impl ServerState {
             .maybe_working_directory(working_directory)
             .maybe_live_record(live_record)
             .maybe_bg_working_directory(bg_working_directory)
+            .maybe_bg_generations_dir(bg_generations_dir)
             .maybe_bg_live_record(bg_live_record)
             .maybe_bg_retired_record(bg_retired_record)
             .now_epoch_s(boss_engine_utils::epoch_time::now_epoch_secs())
@@ -93,7 +96,7 @@ impl ServerState {
         }
     }
 
-    fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
+    fn bg_coordinator_paths(&self) -> Option<boss_engine_runtime::bg_coordinator::environment::Paths> {
         if let Some(paths) = self
             .background
             .bg_coordinator
@@ -102,14 +105,19 @@ impl ServerState {
             .paths
             .as_ref()
         {
-            return Some(paths.directory.clone());
+            return Some(paths.clone());
         }
         let socket = self
             .coordinator
             .fixture
             .as_ref()
             .map(|fixture| fixture.socket_path.as_path());
-        self.resolve_bg_coordinator_paths(socket).map(|paths| paths.directory)
+        self.resolve_bg_coordinator_paths(socket)
+    }
+
+    #[cfg(test)]
+    fn bg_coordinator_working_directory(&self) -> Option<std::path::PathBuf> {
+        self.bg_coordinator_paths().map(|paths| paths.directory)
     }
 }
 

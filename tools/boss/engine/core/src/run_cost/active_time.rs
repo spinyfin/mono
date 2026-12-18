@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::work::{RunTurnTimingRecord, TurnDurationSource, TurnTimingProvider, TurnTimingStatus};
+use boss_engine_storage_values::turn_timing::{
+    RunTurnTimingRecord, TurnDurationSource, TurnTimingProvider, TurnTimingStatus,
+};
 
 use super::{ClaudeRecord, decode_claude_record, nonnegative_i64};
 
@@ -114,7 +116,7 @@ struct CurrentTurns {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ActiveTime {
+pub struct ActiveTime {
     turns: BTreeMap<String, Turn>,
     current: CurrentTurns,
     anonymous_turns: Vec<AnonymousTurn>,
@@ -122,7 +124,7 @@ pub(super) struct ActiveTime {
 }
 
 impl ActiveTime {
-    pub(super) fn ingest(&mut self, value: &Value) {
+    pub fn ingest(&mut self, value: &Value) {
         if let Some(ts) = timestamp_ms(value) {
             self.last_timestamp_ms = Some(self.last_timestamp_ms.map_or(ts, |prev| prev.max(ts)));
         }
@@ -381,7 +383,7 @@ impl ActiveTime {
         }
     }
 
-    pub(super) fn settlement(&self) -> TurnSettlement {
+    pub fn settlement(&self) -> TurnSettlement {
         // An older truncated turn cannot still be running after the driver
         // has started a newer one. Only inspect the current turn per driver.
         let current_turns = self
@@ -410,8 +412,7 @@ impl ActiveTime {
         TurnSettlement::Settled
     }
 
-    #[cfg(test)]
-    pub(super) fn has_open_turn(&self) -> bool {
+    pub fn has_open_turn(&self) -> bool {
         matches!(self.settlement(), TurnSettlement::Open { .. })
     }
 
@@ -437,7 +438,7 @@ impl ActiveTime {
     /// `end_wall_unix_ms`); missing timestamps remain `None` and are never
     /// invented from `duration_ms`. Antigravity turns (`provider == None`) are
     /// skipped because native drivers do not report active turn durations.
-    pub(super) fn turn_timing_records(&self, transcript_scope: &str, force_nested: bool) -> Vec<RunTurnTimingRecord> {
+    pub fn turn_timing_records(&self, transcript_scope: &str, force_nested: bool) -> Vec<RunTurnTimingRecord> {
         let mut out = Vec::with_capacity(self.turns.len() + self.anonymous_turns.len());
         for (turn_id, turn) in &self.turns {
             let Some(provider) = turn.provider else {

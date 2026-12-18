@@ -1,0 +1,29 @@
+[package]
+name = "boss-coordinator-usage"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
+boss-engine-coordinator-chat = { path = "../coordinator-chat" }
+boss-engine-utils = { path = "../utils" }
+boss-protocol = { path = "../../protocol" }
+boss-run-cost-capture = { path = "../run-cost-capture" }
+boss-transcript-tail = { path = "../transcript-tail" }
+boss-work-db = { path = "../work-db" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["fs", "rt", "sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-cost-report = { path = "../cost-report" }
+boss-engine-settings = { path = "../settings" }
+boss-usage-report = { path = "../usage-report" }
+boss-work-db = { path = "../work-db", features = ["test-support"] }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

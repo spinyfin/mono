@@ -63,7 +63,7 @@ fn append_line(path: &Path, line: &str) {
 
 #[tokio::test]
 async fn a_compacted_session_reports_peak_context_compactions_and_inbound_turns_per_hour() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-ctx.jsonl"), SESSION).unwrap();
@@ -102,7 +102,7 @@ async fn a_compacted_session_reports_peak_context_compactions_and_inbound_turns_
 
 #[tokio::test]
 async fn rereading_after_a_restart_and_appending_keeps_the_figures_exact() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     let transcript = projects_dir.join("sess-ctx.jsonl");
@@ -140,7 +140,7 @@ async fn rereading_after_a_restart_and_appending_keeps_the_figures_exact() {
 
 #[tokio::test]
 async fn a_subagent_never_changes_the_coordinators_peak_compactions_or_inbound_turns() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-ctx.jsonl"), SESSION).unwrap();
@@ -191,7 +191,7 @@ async fn a_subagent_never_changes_the_coordinators_peak_compactions_or_inbound_t
 
 #[tokio::test]
 async fn a_call_whose_prompt_size_is_missing_makes_the_peak_unknown_not_smaller() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     // The second call omits `cache_read_input_tokens`, so its prompt size is
@@ -222,7 +222,7 @@ async fn the_figures_match_the_worker_definitions_on_the_same_recorded_transcrip
     // The coordinator capture and worker runs read calls through one rule. The
     // recorded worker transcript has a synthetic record, a sidechain record and
     // two compactions; its peak is the largest top-level prompt.
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-parity.jsonl"), COMPACTED_WORKER_RUN).unwrap();
@@ -242,7 +242,7 @@ async fn the_figures_match_the_worker_definitions_on_the_same_recorded_transcrip
 
 #[tokio::test]
 async fn experiment_arms_are_recorded_once_when_a_session_is_first_captured() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     let transcript = projects_dir.join("sess-arms.jsonl");
@@ -283,7 +283,7 @@ async fn experiment_arms_are_recorded_once_when_a_session_is_first_captured() {
 
 #[tokio::test]
 async fn a_session_captured_without_launch_arms_stays_not_recorded() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-none.jsonl"), SESSION).unwrap();
@@ -310,7 +310,7 @@ async fn a_session_captured_without_launch_arms_stays_not_recorded() {
 
 #[tokio::test]
 async fn a_historical_transcript_with_no_launch_evidence_stays_not_recorded() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-hist.jsonl"), SESSION).unwrap();
@@ -346,7 +346,7 @@ async fn a_historical_transcript_with_no_launch_evidence_stays_not_recorded() {
 
 #[tokio::test]
 async fn a_flag_flip_before_first_capture_still_records_the_launch_arms() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     std::fs::write(projects_dir.join("sess-launch.jsonl"), SESSION).unwrap();
@@ -372,7 +372,7 @@ async fn a_flag_flip_before_first_capture_still_records_the_launch_arms() {
 
 #[tokio::test]
 async fn observed_context_tracks_latest_main_call_ignoring_sidechain_and_reflecting_compaction_drop() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let dir = TempDir::new().unwrap();
     let (working_dir, claude_config, projects_dir) = setup_projects_dir(&dir);
     let transcript = projects_dir.join("sess-latest.jsonl");
@@ -416,7 +416,7 @@ async fn observed_context_tracks_latest_main_call_ignoring_sidechain_and_reflect
 
 #[test]
 fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
-    let (_dir, db) = crate::test_support::open_db();
+    let (_dir, db) = boss_work_db::test_support::open_db();
     db.upsert_coordinator_session_usage(
         &CoordinatorSessionSnapshot::builder()
             .session_id("inferred")
@@ -450,7 +450,7 @@ fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
                     .bucket_start_epoch_s(3_600)
                     .first_event_at(3_610)
                     .last_event_at(3_900)
-                    .model(crate::run_cost::SYNTHETIC_MODEL)
+                    .model(boss_run_cost_capture::SYNTHETIC_MODEL)
                     .input_tokens(5)
                     .output_tokens(0)
                     .cache_creation_tokens(0)
@@ -468,11 +468,11 @@ fn coordinator_cost_records_carry_launched_model_into_top_run_caveats() {
     assert_eq!(by_session("inferred").execution_model.as_deref(), Some("opus"));
     assert_eq!(
         by_session("synth").model.as_deref(),
-        Some(crate::run_cost::SYNTHETIC_MODEL)
+        Some(boss_run_cost_capture::SYNTHETIC_MODEL)
     );
     assert_eq!(by_session("synth").execution_model.as_deref(), Some("sonnet"));
 
-    let top = crate::cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
+    let top = boss_cost_report::build_top_cost_report(0, i64::MAX, 10, &records, false, 0);
     let detail = |suffix: &str, code: &str| {
         top.rows
             .iter()

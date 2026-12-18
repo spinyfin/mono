@@ -13,6 +13,7 @@ rust_library(
         "//tools/boss/engine/coordinator-chat:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/transcript-markdown:__pkg__",
     ],
     deps = all_crate_deps(
