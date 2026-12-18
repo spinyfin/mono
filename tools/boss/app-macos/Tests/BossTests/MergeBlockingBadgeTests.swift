@@ -224,6 +224,11 @@ final class MergeBlockingBadgeTests: XCTestCase {
             "next_actor": "boss",
         ])
         task.ciRequiredState = "fail"
+        task.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: repairing checks",
+            "detail": "Boss is repairing the failing checks. Your merge request stands.",
+            "tone": "pending"
+        ])
         let snapshot = WorkCardSnapshot.build(task: task, context: WorkCardSnapshotContext(column: .review))
         let merge = try XCTUnwrap(snapshot.statuses.first { $0.id == .merge })
         XCTAssertEqual(merge.summary, "Merge: repairing checks")

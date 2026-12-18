@@ -36,6 +36,11 @@ final class WorkCardTooltipTests: XCTestCase {
         var item = makeTask(id: "merge-queued-help")
         item.prURL = "https://github.com/spinyfin/mono/pull/999"
         item.mergeQueueState = "queued"
+        item.mergePopoverStatus = WorkMergePopoverStatus.parse([
+            "summary": "Merge: in queue",
+            "detail": "Waiting for required checks.",
+            "tone": "progress"
+        ])
         item.mergeQueueDetail = #"{"position":2,"state":"QUEUED","enqueued_at":"\#(enqueuedAt)","section_order":2}"#
         let merge = cardStatus(item, .merge, context: .init(column: .review))
         XCTAssertEqual(merge.timestampTooltip, "Queued: \(abs)")
