@@ -465,3 +465,23 @@ fn agy_spawn_without_credit_preference_stays_subscription_only_after_reenable() 
         assert_held(&db, driver, false);
     }
 }
+
+#[test]
+fn older_negative_launch_context_does_not_inherit_current_credit_sample() {
+    for driver in ["claude", "codex"] {
+        let (_dir, db) = crate::test_support::open_db();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        db.record_quota_snapshot(&weekly_snapshot(driver, now, true), now)
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO metadata(key,value) VALUES (?1,'false')",
+                [format!("usage_execution_credits:older-run:{driver}")],
+            )
+            .unwrap();
+        db.record_driver_exhaustion(driver, "older-run", &weekly_refusal(now), now)
+            .unwrap();
+        assert_held(&db, driver, false);
+    }
+}

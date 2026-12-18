@@ -82,7 +82,7 @@ pub(crate) fn remember_execution(conn: &Connection, execution: &str, driver: &st
     Ok(())
 }
 
-pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str, now: i64) -> Result<bool> {
+pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str) -> Result<bool> {
     if !supported(driver) {
         return Ok(false);
     }
@@ -109,10 +109,9 @@ pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: 
             .optional()?;
         return match baseline {
             Some(baseline) => Ok(generation(conn, driver)? > baseline),
-            // Contexts persisted before generation tracking still require fresh,
-            // enabled evidence. Antigravity's spawn preference is fixed.
-            None if crate::agy_credits::is_agy(driver) => Ok(false),
-            None => available(conn, driver, now),
+            // An older negative context has no baseline proving that credits
+            // became usable after launch. A current sample cannot prove that.
+            None => Ok(false),
         };
     }
     // Credits may become available during a run. Also conservatively cover
