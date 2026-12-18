@@ -685,14 +685,15 @@ def main(argv=None):
             fleet_ready(
                 scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral
             )
-            _record_latest_best_effort(
-                transport,
-                version,
-                bootstrap,
-                binary_version=hub_bin_ver,
-                binary_sha256=hub_bin_sha,
-                source="workers",
-            )
+            if args.mode == "binary":
+                _record_latest_best_effort(
+                    transport,
+                    version,
+                    bootstrap,
+                    binary_version=hub_bin_ver,
+                    binary_sha256=hub_bin_sha,
+                    source="workers",
+                )
             for host in hosts:
                 archive = args.artifacts / f"{host['platform']}.tar.gz"
                 staged = transport.stage(
