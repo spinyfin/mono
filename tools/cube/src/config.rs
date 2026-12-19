@@ -189,8 +189,6 @@ pub const DEFAULT_MIN_FREE_PERCENT: u64 = 2;
 /// workspaces. A margin well below that would stop cleanup while the next
 /// build is already refilling the volume; one well above it would cold-start
 /// several warm workspaces to buy headroom that one build spends in minutes.
-/// Margin above the free-space floor that workspace cleanup stops at. See
-/// [`DEFAULT_CLEANUP_HEADROOM_BYTES`].
 pub const DEFAULT_CLEANUP_HEADROOM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Hours a free workspace may stay dirty, conflicted, or quarantined before
@@ -223,12 +221,15 @@ pub const DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS: u64 = 6;
 /// free workspaces' `.jj/working_copy/checkout` to the shared store's current
 /// operation head.
 ///
-/// Sized off `mono`'s measured operation rate across 186 active hours
-/// (median 328 ops/hr, p90 1,132 ops/hr, peak 2,606 ops/hr) and op-log walk
-/// throughput (~3,900–4,200 ops/s, where a 3s lease health probe starts timing
-/// out around ~11,500 operations of lag — observed at 6.2h idle under peak
-/// traffic). Thirty minutes caps routine lag at ~1,300 operations even during
-/// the worst observed 1-hour burst (~4.5–9x margin below the 3s probe bound).
+/// Sized off *estimates* from `mono`'s operation rate across 186 active hours
+/// (median 328 ops/hr, p90 1,132 ops/hr, peak 2,606 ops/hr) and implied op-log
+/// walk throughput (~3,900–4,200 ops/s). Those rates are not a wall-clock
+/// measurement of catching up a real stale workspace: a 16,800-op linear
+/// catch-up in the scale fixture took ~11ms, while the same workspace after
+/// `jj op abandon` (diverged / rewritten ops) took ~1.6s. Probe timeouts are
+/// driven more by diverged or abandoned operations than by linear distance
+/// behind head. Thirty minutes still keeps routine idle workspaces from
+/// sitting untouched for hours between passes.
 pub const DEFAULT_CATCHUP_INTERVAL_SECS: u64 = 30 * 60;
 
 /// Minimum time, in seconds, a free workspace must sit without lease activity
@@ -666,6 +667,9 @@ mod tests {
 
     #[test]
     fn idle_catchup_and_probe_backoff_switches_couple_cleanly() {
+        let _env = crate::app::tests::support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let defaults = CubeConfig::default();
         assert!(defaults.pool.catchup_idle_workspaces());
         assert!(defaults.pool.probe_timeout_backoff());

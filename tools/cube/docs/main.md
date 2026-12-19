@@ -779,6 +779,14 @@ probe-backoff-initial-secs = 600 # initial backoff after a pre-lease probe timeo
 max-free-workspaces = 6
 ```
 
+Idle catch-up (`cube periodic-catchup`) advances free workspaces whose
+`.jj/working_copy/checkout` has fallen behind the shared store's operation
+head. Dirty, conflicted and quarantined free workspaces are excluded: they
+hold recoverable work that a recovery lease (`--allow-dirty`) must still be
+able to claim, and `jj workspace update-stale` would rewrite their working
+copy. Cached-dirty rows are still probed by the lease scan's rotating
+revalidation window; catch-up does not try to make those probes cheaper.
+
 Leases held by a worker that no longer exists are honoured like any other: an
 orphan-held workspace is `leased`, so it is invisible to both passes and its
 disk stays held. That is deliberate — cube does not adjudicate liveness — and

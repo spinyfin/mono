@@ -18,7 +18,7 @@ use crate::app::salvage;
 /// test that spawns a binary by bare name and needs PATH intact.
 /// `env::set_var` is not thread-safe and PATH is process-global, so a test
 /// that reads it must hold this lock too, not just the ones that write it.
-pub(super) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// How long a test waits to take the jj maintenance gate exclusively.
 ///
@@ -464,6 +464,14 @@ impl FakeRunner {
             fail_unexpected: true,
             ..Self::new(Vec::new())
         }
+    }
+
+    /// After scripted expectations are exhausted, further commands fail
+    /// instead of panicking. Used when a lease continues into provision
+    /// after the health-scan cases under test.
+    pub(super) fn failing_unexpected(mut self) -> Self {
+        self.fail_unexpected = true;
+        self
     }
 
     /// The detached spawns requested so far, in call order.
