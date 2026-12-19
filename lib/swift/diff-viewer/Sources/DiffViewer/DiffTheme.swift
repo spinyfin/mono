@@ -19,11 +19,11 @@ public struct DiffTheme: Sendable, Equatable {
     public var deletionGutter: NSColor
     public var deletionWord: NSColor
     public var deletionText: NSColor
-    /// Moved lines on both sides. Quieter than added and removed, and the same
-    /// family in both appearances so colour is not the only distinction.
+    /// Moved lines on both sides. Quieter than added and removed. Colour is not
+    /// the only distinction: every moved line also keeps its `+`/`−` sign and a
+    /// gutter marker.
     public var moveBackground: NSColor
     public var moveGutter: NSColor
-    public var moveWord: NSColor
     public var moveText: NSColor
     /// Where one side of a side-by-side row has no line.
     public var fillerBackground: NSColor
@@ -67,7 +67,6 @@ public struct DiffTheme: Sendable, Equatable {
             deletionText: color(0xCF222E, 0xF85149),
             moveBackground: color(0xF6F0FF, 0x221A33),
             moveGutter: color(0xE8DCFF, 0x3A2A55),
-            moveWord: color(0xD4C4FF, 0x4C3A70),
             moveText: color(0x6E40C9, 0xC4B5FD),
             fillerBackground: color(0xEFF2F5, 0x1B2028),
             selectionBackground: color(0xB3D7FF, 0x3A5F8A),

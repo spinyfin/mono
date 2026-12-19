@@ -73,6 +73,7 @@ extension DiffLayout {
             if counts[index].moved > 0 { change += ", \(counts[index].moved) moved" }
             parts.append(change)
         }
+        if let label = mostlyMoved(ofFile: index)?.label { parts.append(label) }
         if let note = headerNote(ofFile: index) { parts.append(note) }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
         return parts.joined(separator: ", ")

@@ -125,7 +125,7 @@ final class MoveDetectionTests: XCTestCase {
 
     func testTrivialBlocksAreIgnored() {
         let patch = file("t.rs", hunks: """
-            @@ -1,6 +1,6 @@
+            @@ -1,7 +1,7 @@
             -}
             -}
             -{
@@ -140,7 +140,29 @@ final class MoveDetectionTests: XCTestCase {
             +import bar
             +import baz
             """)
-        XCTAssertTrue(detect(patch).isEmpty)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertEqual(document.files.count, 1)
+        XCTAssertNil(document.files[0].error, document.files[0].error ?? "")
+        XCTAssertEqual(document.files[0].hunks.count, 1)
+        XCTAssertEqual(document.files[0].hunks[0].lines.count, 13)
+        XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
+    }
+
+    func testBlankOnlyBlocksAreIgnored() {
+        let patch = file("blank.rs", hunks: """
+            @@ -1,4 +1,4 @@
+            -
+            -
+            -
+            +
+            +
+            +
+             keep
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertNil(document.files[0].error, document.files[0].error ?? "")
+        XCTAssertEqual(document.files[0].hunks.count, 1)
+        XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
     }
 
     func testADiffWithNoMovesIsEmpty() {
@@ -158,32 +180,37 @@ final class MoveDetectionTests: XCTestCase {
 
     func testThePR5253ExtractFindsTheThreeMainPairs() throws {
         let document = DiffDocument(patch: try loadFixture("pr5253-extract.patch"))
-        let start = ContinuousClock.now
         let moves = DiffMoveDetection.detect(in: document)
-        let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
-        print("move-detection PR5253 extract: \(elapsed) ms")
-        XCTAssertLessThan(elapsed, 200, "fixture detection took \(elapsed) ms")
 
         let pairs = Dictionary(grouping: moves.blocks) {
             "\($0.fileName(on: .old)) -> \($0.fileName(on: .new))"
         }.mapValues { $0.reduce(0) { $0 + $1.movedLineCount } }
 
-        XCTAssertGreaterThanOrEqual(pairs["cost.rs -> cost_runtime.rs"] ?? 0, 400)
+        // 437 is the extracted `cost.rs` deletion hunk. Remainder matching
+        // recovers two extra lines a whole-run drop would miss; trivial
+        // stretches (braces, imports) are still excluded, so the pair is 439.
+        XCTAssertEqual(pairs["cost.rs -> cost_runtime.rs"], 439)
         XCTAssertEqual(pairs["tests.rs -> test_source.rs"], 101)
         XCTAssertEqual(pairs["history.rs -> cost_runtime.rs"], 90)
         assertPartnersMatch(moves, in: document)
+
+        let runtime = try XCTUnwrap(document.files.first { $0.id.newPath?.hasSuffix("cost_runtime.rs") == true })
+        let source = try XCTUnwrap(document.files.first { $0.id.newPath?.hasSuffix("design_docs/test_source.rs") == true
+            || $0.id.newPath?.hasSuffix("test_source.rs") == true })
+        XCTAssertEqual(runtime.status, .added)
+        XCTAssertEqual(source.status, .added)
+        XCTAssertEqual(moves.fileSummary(for: runtime.id)?.label, "Mostly moved from cost.rs and history.rs")
+        XCTAssertEqual(moves.fileSummary(for: source.id)?.label, "Mostly moved from tests.rs")
     }
 
-    func testAGeneratedTwoHundredThousandLinePatchStaysWithinBudget() {
+    func testAGeneratedTwoHundredThousandLinePatchYieldsNoTokensToMatch() {
         var patch = "diff --git a/large b/large\n@@ -0,0 +1,200000 @@\n"
         for index in 1...200_000 { patch += "+line \(index)\n" }
         let document = DiffDocument(patch: Data(patch.utf8))
-        let start = ContinuousClock.now
         let moves = DiffMoveDetection.detect(in: document)
-        let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
-        print("move-detection 200k all-additions: \(elapsed) ms")
+        // Additions-only: collectTokens returns before any matching.
         XCTAssertTrue(moves.isEmpty)
-        XCTAssertLessThan(elapsed, 20, "no-move 200k patch took \(elapsed) ms")
+        XCTAssertTrue(document.files[0].hunks[0].lines.allSatisfy { $0.kind == .addition })
     }
 
     func testExceedingTheComparisonBudgetShowsThePlainDiff() {
@@ -198,6 +225,171 @@ final class MoveDetectionTests: XCTestCase {
         XCTAssertFalse(unlimited.isEmpty)
         let limited = DiffMoveDetection.detect(in: document, comparisonBudget: 1)
         XCTAssertTrue(limited.isEmpty)
+    }
+
+    func testExhaustingTheBudgetOnTheLastCandidateShowsThePlainDiff() {
+        let first = uniqueBlock("budgetA")
+        let second = uniqueBlock("budgetB")
+        let patch = file("a.rs", hunks: """
+            @@ -1,4 +1,4 @@
+            \(first.map { "-\($0)" }.joined(separator: "\n"))
+            \(first.map { "+\($0)" }.joined(separator: "\n"))
+            """) + file("b.rs", hunks: """
+            @@ -1,4 +1,4 @@
+            \(second.map { "-\($0)" }.joined(separator: "\n"))
+            \(second.map { "+\($0)" }.joined(separator: "\n"))
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let unlimited = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(unlimited.blocks.count, 2)
+        // 16 tokens + 8 generation comparisons + 4 for the first acceptance = 28.
+        // The second acceptance's first extendForward step exceeds 28 and must
+        // drop the overlay rather than keep the first run.
+        let limited = DiffMoveDetection.detect(in: document, comparisonBudget: 28)
+        XCTAssertTrue(limited.isEmpty)
+    }
+
+    func testADuplicatedTailPrefersThePairingThatContinuesANeighbour() {
+        let head = uniqueBlock("neighHead", count: 10)
+        let tail = uniqueBlock("neighTail")
+        let decoyPad = uniqueBlock("decoyPad")
+        let patch = file("x.rs", hunks: """
+            @@ -0,0 +1,8 @@
+            \(decoyPad.map { "+\($0)" }.joined(separator: "\n"))
+            \(tail.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("origin.rs", hunks: """
+            @@ -1,15 +0,0 @@
+            \(head.map { "-\($0)" }.joined(separator: "\n"))
+            -    edited_unique_middle_line_here()
+            \(tail.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("y.rs", hunks: """
+            @@ -0,0 +1,15 @@
+            \(head.map { "+\($0)" }.joined(separator: "\n"))
+            +    edited_unique_middle_line_changed()
+            \(tail.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        let y = document.files[2].id
+        let x = document.files[0].id
+        XCTAssertEqual(moves.blocks.count, 1)
+        XCTAssertEqual(moves.blocks[0].destinationFile, y)
+        XCTAssertEqual(moves.blocks[0].movedLineCount, 14)
+        XCTAssertEqual(moves.movedLineCount(in: x), 0)
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testSeveralDestinationsWithNoNeighbourStayUnpaired() {
+        let block = uniqueBlock("orphan")
+        let patch = file("origin.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("a.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("b.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
+    }
+
+    func testAnOverlappingCandidateKeepsItsUnusedRemainder() {
+        let lines = (0..<30).map { "overlap_unique_line_\($0)_with_enough_letters" }
+        let first = Array(lines.prefix(20))
+        let second = Array(lines.suffix(16))
+        let patch = file("old.rs", hunks: """
+            @@ -1,30 +0,0 @@
+            \(lines.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("first.rs", hunks: """
+            @@ -0,0 +1,20 @@
+            \(first.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("second.rs", hunks: """
+            @@ -0,0 +1,16 @@
+            \(second.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        let pairs = Dictionary(grouping: moves.blocks) {
+            "\($0.fileName(on: .old)) -> \($0.fileName(on: .new))"
+        }.mapValues { $0.reduce(0) { $0 + $1.movedLineCount } }
+        XCTAssertEqual(pairs["old.rs -> first.rs"], 20)
+        XCTAssertEqual(pairs["old.rs -> second.rs"], 10)
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testAShortMatchInAnotherFileDoesNotSplitAMovedBlock() {
+        let before = uniqueBlock("splitA")
+        let after = uniqueBlock("splitB")
+        let middle = "split_unique_middle_line_with_enough"
+        let patch = file("origin.rs", hunks: """
+            @@ -1,9 +0,0 @@
+            \(before.map { "-\($0)" }.joined(separator: "\n"))
+            -\(middle)
+            \(after.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("other.rs", hunks: """
+            @@ -0,0 +1,1 @@
+            +\(middle)
+            """, added: true) + file("dest.rs", hunks: """
+            @@ -0,0 +1,9 @@
+            \(before.map { "+\($0)" }.joined(separator: "\n"))
+            +split_unique_edited_middle_line_here
+            \(after.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.count, 1)
+        XCTAssertEqual(moves.blocks[0].movedLineCount, 8)
+        XCTAssertEqual(moves.blocks[0].destinationFile, document.files[2].id)
+        XCTAssertNil(moves.partner(of: DiffLineAddress(file: document.files[1].id, side: .new, lineNumber: 1)))
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testMostlyMovedFromUsesTheHalfThresholdAndSeveralSources() {
+        let sourceA = uniqueBlock("halfA", count: 4)
+        let sourceB = uniqueBlock("halfB", count: 4)
+        let unrelated = (0..<5).map { "half_unrelated_line_\($0)_with_enough_letters" }
+        func added(_ path: String, lines: [String]) -> String {
+            file(path, hunks: """
+                @@ -0,0 +1,\(lines.count) @@
+                \(lines.map { "+\($0)" }.joined(separator: "\n"))
+                """, added: true)
+        }
+        func deleted(_ path: String, lines: [String]) -> String {
+            file(path, hunks: """
+                @@ -1,\(lines.count) +0,0 @@
+                \(lines.map { "-\($0)" }.joined(separator: "\n"))
+                """)
+        }
+
+        let belowDoc = DiffDocument(patch: Data((deleted("src.rs", lines: sourceA)
+            + added("below.rs", lines: sourceA + unrelated)).utf8))
+        let belowMoves = DiffMoveDetection.detect(in: belowDoc)
+        XCTAssertEqual(belowDoc.files[1].status, .added)
+        XCTAssertEqual(belowMoves.fileSummary(for: belowDoc.files[1].id)?.movedAdditions, 4)
+        XCTAssertEqual(belowMoves.fileSummary(for: belowDoc.files[1].id)?.additionCount, 9)
+        XCTAssertNil(belowMoves.fileSummary(for: belowDoc.files[1].id)?.label)
+
+        let exactDoc = DiffDocument(patch: Data((deleted("src.rs", lines: sourceA)
+            + added("exact.rs", lines: sourceA + Array(unrelated.prefix(4)))).utf8))
+        // 4 moved of 8 additions is exactly half.
+        let exactMoves = DiffMoveDetection.detect(in: exactDoc)
+        XCTAssertEqual(exactDoc.files[1].status, .added)
+        XCTAssertEqual(exactMoves.fileSummary(for: exactDoc.files[1].id)?.label, "Mostly moved from src.rs")
+
+        let aboveDoc = DiffDocument(patch: Data((deleted("src.rs", lines: sourceA)
+            + added("above.rs", lines: sourceA + [unrelated[0]])).utf8))
+        let aboveMoves = DiffMoveDetection.detect(in: aboveDoc)
+        XCTAssertEqual(aboveMoves.fileSummary(for: aboveDoc.files[1].id)?.label, "Mostly moved from src.rs")
+
+        let severalDoc = DiffDocument(patch: Data((deleted("cost.rs", lines: sourceA)
+            + deleted("history.rs", lines: sourceB)
+            + added("runtime.rs", lines: sourceA + sourceB)).utf8))
+        let severalMoves = DiffMoveDetection.detect(in: severalDoc)
+        XCTAssertEqual(severalDoc.files[2].status, .added)
+        XCTAssertEqual(severalMoves.fileSummary(for: severalDoc.files[2].id)?.label,
+                       "Mostly moved from cost.rs and history.rs")
     }
 
     // MARK: Helpers

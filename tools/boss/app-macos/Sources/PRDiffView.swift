@@ -167,15 +167,33 @@ struct PRDiffContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(files) { file in
-                        Button { select(file) } label: {
-                            fileRow(file)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .background(file.path == selected.path ? Color.accentColor.opacity(0.14) : .clear)
-                                .contentShape(Rectangle())
+                        HStack(spacing: 8) {
+                            Button { select(file) } label: {
+                                fileRow(file)
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(file.path == selected.path ? Color.accentColor.opacity(0.14) : .clear)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("pr-diff-file:\(file.path)")
+                            .accessibilityAddTraits(file.path == selected.path ? [.isSelected] : [])
+                            #if canImport(DiffViewer)
+                            if let origin = mostlyMovedOrigin(file),
+                               let label = moves.fileSummary(for: PRDiffDocumentAdapter.fileID(file))?.label {
+                                Button {
+                                    selectOrigin(origin, in: files)
+                                } label: {
+                                    Text(label)
+                                        .font(.caption)
+                                        .foregroundStyle(Color(nsColor: DiffTheme.system.moveText))
+                                }
+                                .buttonStyle(.plain)
+                                .help(label)
+                                .padding(.trailing, 12)
+                                .accessibilityIdentifier("pr-diff-moved-from:\(file.path)")
+                            }
+                            #endif
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("pr-diff-file:\(file.path)")
-                        .accessibilityAddTraits(file.path == selected.path ? [.isSelected] : [])
                     }
                 }
             }
@@ -217,6 +235,22 @@ struct PRDiffContent: View {
         #endif
     }
 
+    #if canImport(DiffViewer)
+    private func selectOrigin(_ origin: DiffFileID, in files: [PRDiffFile]) {
+        if let path = PRDiffDocumentAdapter.path(for: origin, in: files) {
+            selectedPath = path
+        }
+        scrollTarget = origin
+    }
+
+    private func mostlyMovedOrigin(_ file: PRDiffFile) -> DiffFileID? {
+        guard nativeViewerEnabled, nativeMovesEnabled, file.status == "added" else { return nil }
+        let summary = moves.fileSummary(for: PRDiffDocumentAdapter.fileID(file))
+        guard summary?.isMostlyMoved == true else { return nil }
+        return summary?.primaryOrigin
+    }
+    #endif
+
     @ViewBuilder
     private func patch(_ file: PRDiffFile, snapshot: PRDiffSnapshot) -> some View {
         #if canImport(DiffViewer)
@@ -240,8 +274,8 @@ struct PRDiffContent: View {
 
     private func fileRow(_ file: PRDiffFile) -> some View {
         HStack(spacing: 8) {
-            Text(file.path).font(.system(.caption, design: .monospaced))
-                .lineLimit(1).truncationMode(.middle).help(file.path)
+            Text(prDiffFileListTitle(file)).font(.system(.caption, design: .monospaced))
+                .lineLimit(1).truncationMode(.middle).help(prDiffFileListTitle(file))
             Spacer(minLength: 8)
             Text(file.status.capitalized).font(.caption).foregroundStyle(.secondary)
             Text("+\(file.additions)").foregroundStyle(.green)
@@ -288,4 +322,11 @@ private struct PRDiffPatch: View {
         if line.hasPrefix("-") { return .red }
         return .primary
     }
+}
+
+func prDiffFileListTitle(_ file: PRDiffFile) -> String {
+    if file.status == "renamed", let previous = file.previousPath, previous != file.path {
+        return "\(previous) → \(file.path)"
+    }
+    return file.path
 }

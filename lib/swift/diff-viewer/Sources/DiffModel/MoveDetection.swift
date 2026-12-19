@@ -34,15 +34,60 @@ public struct DiffMoveBlock: Sendable, Hashable {
     }
 }
 
+/// One origin file that contributed moved additions to a destination file.
+public struct DiffMoveOrigin: Sendable, Hashable {
+    public let file: DiffFileID
+    public let movedLineCount: Int
+}
+
+/// Where an added file's additions came from, when any of them moved.
+public struct DiffMoveFileSummary: Sendable, Hashable {
+    public let file: DiffFileID
+    /// Origins ordered by moved line count, then by name.
+    public let origins: [DiffMoveOrigin]
+    public let movedAdditions: Int
+    public let additionCount: Int
+
+    /// At least half of the destination's added lines reappeared from elsewhere.
+    public var isMostlyMoved: Bool {
+        additionCount > 0 && movedAdditions * 2 >= additionCount
+    }
+
+    /// `Mostly moved from cost.rs`, or `cost.rs and history.rs` when several.
+    public var label: String? {
+        guard isMostlyMoved, !origins.isEmpty else { return nil }
+        let names = origins.map { $0.file.displayName(on: .old) }
+        switch names.count {
+        case 1:
+            return "Mostly moved from \(names[0])"
+        case 2:
+            return "Mostly moved from \(names[0]) and \(names[1])"
+        default:
+            let head = names.dropLast().joined(separator: ", ")
+            return "Mostly moved from \(head) and \(names[names.count - 1])"
+        }
+    }
+
+    public var primaryOrigin: DiffFileID? { origins.first?.file }
+}
+
 /// Overlay of moved lines on a parsed diff. Empty when none were found or
 /// detection ran out of budget.
 public struct DiffMoves: Sendable, Equatable {
-    public static let empty = DiffMoves(partners: [:], reindented: [], blocks: [])
+    public static let empty = DiffMoves(
+        partners: [:], reindented: [], blocks: [],
+        movedLineCounts: [:], blocksByStart: [:], fileSummaries: [:])
 
     /// Each moved line's partner on the other side. Keys and values are 1:1.
     public let partners: [DiffLineAddress: DiffLineAddress]
     public let reindented: Set<DiffLineAddress>
     public let blocks: [DiffMoveBlock]
+    /// Moved additions plus moved deletions in each file, computed off the main thread.
+    public let movedLineCounts: [DiffFileID: Int]
+    /// First line of each side of a block, for painting labels.
+    public let blocksByStart: [DiffLineAddress: DiffMoveBlock]
+    /// Per-destination origin contributions, for "Mostly moved from" labels.
+    public let fileSummaries: [DiffFileID: DiffMoveFileSummary]
 
     public var isEmpty: Bool { partners.isEmpty }
 
@@ -51,12 +96,16 @@ public struct DiffMoves: Sendable, Equatable {
     public func isMoved(_ address: DiffLineAddress) -> Bool { partners[address] != nil }
 
     public func blockStarting(at address: DiffLineAddress) -> DiffMoveBlock? {
-        blocks.first { $0.originStartAddress == address || $0.destinationStartAddress == address }
+        blocksByStart[address]
     }
 
     /// Moved additions plus moved deletions in `file`.
     public func movedLineCount(in file: DiffFileID) -> Int {
-        partners.keys.reduce(0) { $1.file == file ? $0 + 1 : $0 }
+        movedLineCounts[file] ?? 0
+    }
+
+    public func fileSummary(for file: DiffFileID) -> DiffMoveFileSummary? {
+        fileSummaries[file]
     }
 }
 
@@ -246,33 +295,121 @@ public enum DiffMoveDetection {
             }
         }
 
-        candidates.sort {
-            if $0.length != $1.length { return $0.length > $1.length }
-            if $0.delStart != $1.delStart { return $0.delStart < $1.delStart }
-            return $0.addStart < $1.addStart
+        candidates.sort(by: shouldAcceptBefore)
+
+        func unusedStretches(_ run: Run) -> [Run] {
+            var stretches: [Run] = []
+            var offset = 0
+            while offset < run.length {
+                while offset < run.length && (usedDel[run.delStart + offset] || usedAdd[run.addStart + offset]) {
+                    offset += 1
+                }
+                guard offset < run.length else { break }
+                let start = offset
+                while offset < run.length && !usedDel[run.delStart + offset] && !usedAdd[run.addStart + offset] {
+                    offset += 1
+                }
+                let length = offset - start
+                if length > 0 {
+                    stretches.append(Run(delStart: run.delStart + start, addStart: run.addStart + start,
+                                         length: length))
+                }
+            }
+            return stretches
+        }
+
+        func continues(_ later: Run, after earlier: Run) -> Bool {
+            let lastDel = dels[earlier.delStart]
+            let nextDel = dels[later.delStart]
+            let lastAdd = adds[earlier.addStart]
+            let nextAdd = adds[later.addStart]
+            guard lastDel.file == nextDel.file, lastAdd.file == nextAdd.file else { return false }
+            let delEnd = dels[earlier.delStart + earlier.length - 1].lineNumber
+            let addEnd = adds[earlier.addStart + earlier.length - 1].lineNumber
+            let delGap = nextDel.lineNumber - delEnd - 1
+            let addGap = nextAdd.lineNumber - addEnd - 1
+            let slack = max(4, min(earlier.length, later.length))
+            return delGap >= 0 && addGap >= 0 && delGap <= 8 && addGap <= 8 && delGap + addGap <= slack
+        }
+
+        func neighbors(_ left: Run, _ right: Run) -> Bool {
+            continues(left, after: right) || continues(right, after: left)
         }
 
         var accepted: [Run] = []
-        for candidate in candidates {
+        var queue = candidates
+        while !queue.isEmpty {
             if budget.exceeded { return .empty }
-            var overlaps = false
-            for offset in 0..<candidate.length where usedDel[candidate.delStart + offset]
-                || usedAdd[candidate.addStart + offset] {
-                overlaps = true
-                break
+            let candidate = queue.removeFirst()
+            let stretches = unusedStretches(candidate)
+            if stretches.isEmpty { continue }
+            if stretches.count != 1 || stretches[0].length != candidate.length {
+                for stretch in stretches { enqueue(stretch, into: &queue) }
+                continue
             }
-            guard !overlaps else { continue }
-            let length = extendForward(del: candidate.delStart, add: candidate.addStart)
-            guard length == candidate.length else { continue }
+
+            var ties = [candidate]
+            while let next = queue.first, next.length == candidate.length, next.delStart == candidate.delStart {
+                queue.removeFirst()
+                let other = unusedStretches(next)
+                if other.count == 1, other[0].length == next.length {
+                    ties.append(next)
+                } else {
+                    for stretch in other { enqueue(stretch, into: &queue) }
+                }
+            }
+
+            func hasNeighbour(_ run: Run) -> Bool {
+                accepted.contains { neighbors(run, $0) }
+            }
+            let neighbouring = ties.filter(hasNeighbour)
+            let chosen: Run?
+            if !neighbouring.isEmpty {
+                chosen = neighbouring.min { $0.addStart < $1.addStart }
+            } else if Set(ties.map { adds[$0.addStart].file }).count == 1 {
+                chosen = ties.min { $0.addStart < $1.addStart }
+            } else if ties.count == 1 {
+                chosen = ties[0]
+            } else {
+                // Several destinations in different files and no neighbour to
+                // prefer: a wrong pairing is worse than none.
+                chosen = nil
+            }
+            guard let chosen else { continue }
+
+            let length = extendForward(del: chosen.delStart, add: chosen.addStart)
+            if budget.exceeded { return .empty }
+            guard length == chosen.length else { continue }
             for offset in 0..<length {
-                usedDel[candidate.delStart + offset] = true
-                usedAdd[candidate.addStart + offset] = true
+                usedDel[chosen.delStart + offset] = true
+                usedAdd[chosen.addStart + offset] = true
             }
-            accepted.append(candidate)
+            accepted.append(chosen)
         }
+        if budget.exceeded { return .empty }
 
         return assemble(accepted, dels: dels, adds: adds, minimumLines: minimumLines,
                         minimumAlphanumerics: minimumAlphanumerics)
+    }
+
+    private static func shouldAcceptBefore(_ left: Run, _ right: Run) -> Bool {
+        if left.length != right.length { return left.length > right.length }
+        if left.delStart != right.delStart { return left.delStart < right.delStart }
+        return left.addStart < right.addStart
+    }
+
+    private static func enqueue(_ run: Run, into queue: inout [Run]) {
+        var low = 0
+        var high = queue.count
+        while low < high {
+            let mid = (low + high) / 2
+            if shouldAcceptBefore(run, queue[mid]) {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        queue.insert(run, at: low)
     }
 
     /// Groups neighbouring exact runs in the same file pair so a block moved
@@ -293,26 +430,27 @@ public enum DiffMoveDetection {
 
         var groups: [[Run]] = []
         for run in ordered {
-            if var group = groups.last, let last = group.last {
+            var attached = false
+            for index in groups.indices.reversed() {
+                guard let last = groups[index].last else { continue }
                 let lastDel = dels[last.delStart]
                 let nextDel = dels[run.delStart]
                 let lastAdd = adds[last.addStart]
                 let nextAdd = adds[run.addStart]
-                if lastDel.file == nextDel.file, lastAdd.file == nextAdd.file {
-                    let delEnd = dels[last.delStart + last.length - 1].lineNumber
-                    let addEnd = adds[last.addStart + last.length - 1].lineNumber
-                    let delGap = nextDel.lineNumber - delEnd - 1
-                    let addGap = nextAdd.lineNumber - addEnd - 1
-                    let matched = group.reduce(0) { $0 + $1.length }
-                    let slack = max(4, min(matched, run.length))
-                    if delGap >= 0, addGap >= 0, delGap <= 8, addGap <= 8, delGap + addGap <= slack {
-                        group.append(run)
-                        groups[groups.count - 1] = group
-                        continue
-                    }
+                guard lastDel.file == nextDel.file, lastAdd.file == nextAdd.file else { continue }
+                let delEnd = dels[last.delStart + last.length - 1].lineNumber
+                let addEnd = adds[last.addStart + last.length - 1].lineNumber
+                let delGap = nextDel.lineNumber - delEnd - 1
+                let addGap = nextAdd.lineNumber - addEnd - 1
+                let matched = groups[index].reduce(0) { $0 + $1.length }
+                let slack = max(4, min(matched, run.length))
+                if delGap >= 0, addGap >= 0, delGap <= 8, addGap <= 8, delGap + addGap <= slack {
+                    groups[index].append(run)
+                    attached = true
+                    break
                 }
             }
-            groups.append([run])
+            if !attached { groups.append([run]) }
         }
 
         var partners: [DiffLineAddress: DiffLineAddress] = [:]
@@ -348,7 +486,39 @@ public enum DiffMoveDetection {
                 originStart: firstDel.lineNumber, destinationStart: firstAdd.lineNumber,
                 movedLineCount: matched, reindented: anyReindent))
         }
-        return DiffMoves(partners: partners, reindented: reindented, blocks: blocks)
+
+        var movedLineCounts: [DiffFileID: Int] = [:]
+        for address in partners.keys {
+            movedLineCounts[address.file, default: 0] += 1
+        }
+        var blocksByStart: [DiffLineAddress: DiffMoveBlock] = [:]
+        blocksByStart.reserveCapacity(blocks.count * 2)
+        for block in blocks {
+            blocksByStart[block.originStartAddress] = block
+            blocksByStart[block.destinationStartAddress] = block
+        }
+        var additionCount: [DiffFileID: Int] = [:]
+        for token in adds {
+            additionCount[token.id, default: 0] += 1
+        }
+        var originCounts: [DiffFileID: [DiffFileID: Int]] = [:]
+        for (origin, destination) in partners where origin.side == .old && destination.side == .new {
+            originCounts[destination.file, default: [:]][origin.file, default: 0] += 1
+        }
+        var fileSummaries: [DiffFileID: DiffMoveFileSummary] = [:]
+        for (destination, origins) in originCounts {
+            let ordered = origins.sorted {
+                if $0.value != $1.value { return $0.value > $1.value }
+                return $0.key.displayName(on: .old) < $1.key.displayName(on: .old)
+            }.map { DiffMoveOrigin(file: $0.key, movedLineCount: $0.value) }
+            fileSummaries[destination] = DiffMoveFileSummary(
+                file: destination, origins: ordered,
+                movedAdditions: origins.values.reduce(0, +),
+                additionCount: additionCount[destination] ?? 0)
+        }
+        return DiffMoves(partners: partners, reindented: reindented, blocks: blocks,
+                         movedLineCounts: movedLineCounts, blocksByStart: blocksByStart,
+                         fileSummaries: fileSummaries)
     }
 }
 

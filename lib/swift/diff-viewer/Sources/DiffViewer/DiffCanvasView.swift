@@ -25,12 +25,15 @@ package final class DiffCanvasView: NSView {
     var onMouseDown: (() -> Void)?
     var onClickHeader: ((Int) -> Void)?
     var onClickMoveLabel: ((DiffLineAddress) -> Void)?
+    var onClickSourceFile: ((DiffFileID) -> Void)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
     /// Move labels painted in the last draw, in canvas coordinates.
     private var moveLabels: [(frame: CGRect, destination: DiffLineAddress)] = []
     /// Hits from the last draw, so tests can click a label.
     package var moveLabelHits: [(frame: CGRect, destination: DiffLineAddress)] { moveLabels }
+    private var sourceLabels: [(frame: CGRect, source: DiffFileID)] = []
+    package var sourceLabelHits: [(frame: CGRect, source: DiffFileID)] { sourceLabels }
 
     /// Rows painted by the last draw, so tests can bound the work.
     package private(set) var paintedRows = 0
@@ -61,6 +64,7 @@ package final class DiffCanvasView: NSView {
         paintedRows = 0
         // A partial redraw would otherwise drop labels that are still on screen.
         moveLabels.removeAll { $0.frame.intersects(dirtyRect) }
+        sourceLabels.removeAll { $0.frame.intersects(dirtyRect) }
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.setFillColor(theme.background.cgColor)
         context.fill(dirtyRect)
@@ -81,6 +85,7 @@ package final class DiffCanvasView: NSView {
         // One viewport of overscan above and below.
         let keep = visible.insetBy(dx: 0, dy: -visible.height)
         moveLabels.removeAll { !$0.frame.intersects(keep) }
+        sourceLabels.removeAll { !$0.frame.intersects(keep) }
         cache.prune(keeping: (visible.minY - visible.height)...(visible.maxY + visible.height))
         if layoutModel.canvasWidth(textWidth: widest, viewport: visible.width) > bounds.width {
             onWiderContent?(widest)
@@ -92,7 +97,9 @@ package final class DiffCanvasView: NSView {
                        in layout: DiffLayout) -> CGFloat {
         switch layout[position] {
         case .fileHeader:
-            painter.drawFileHeader(file: position.file, in: row)
+            if let hit = painter.drawFileHeader(file: position.file, in: row) {
+                sourceLabels.append((hit.frame, hit.source))
+            }
         case .notice:
             painter.drawNotice(DiffLayout.notice(for: layout.diffFile(at: position.file)), in: row)
         case let .hunkHeader(hunk):
@@ -157,6 +164,10 @@ package final class DiffCanvasView: NSView {
             onClickMoveLabel?(destination)
             return
         }
+        if let source = sourceLabels.first(where: { $0.frame.contains(point) })?.source {
+            onClickSourceFile?(source)
+            return
+        }
         if let file = layoutModel?.headerFile(atOffset: point.y) { onClickHeader?(file) }
     }
 
@@ -166,6 +177,8 @@ package final class DiffCanvasView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         if let destination = moveLabels.first(where: { $0.frame.contains(point) })?.destination {
             onClickMoveLabel?(destination)
+        } else if let source = sourceLabels.first(where: { $0.frame.contains(point) })?.source {
+            onClickSourceFile?(source)
         } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
         } else {
@@ -182,18 +195,25 @@ package final class StickyHeaderView: NSView {
     var layoutModel: DiffLayout?
     package var file: Int?
     var onClick: ((Int) -> Void)?
+    var onClickSourceFile: ((DiffFileID) -> Void)?
     weak var scrollView: NSScrollView?
+    private var sourceHit: (source: DiffFileID, frame: CGRect)?
 
     package override var isFlipped: Bool { true }
 
     package override func draw(_ dirtyRect: NSRect) {
         guard let layoutModel, let file, file < layoutModel.fileCount,
               let context = NSGraphicsContext.current?.cgContext else { return }
-        RowPainter(layout: layoutModel, theme: theme, context: context, visible: bounds)
+        sourceHit = RowPainter(layout: layoutModel, theme: theme, context: context, visible: bounds)
             .drawFileHeader(file: file, in: bounds)
     }
 
     package override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let sourceHit, sourceHit.frame.contains(point) {
+            onClickSourceFile?(sourceHit.source)
+            return
+        }
         if let file { onClick?(file) }
     }
 
