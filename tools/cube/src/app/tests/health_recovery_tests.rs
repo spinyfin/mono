@@ -814,7 +814,7 @@ fn conflicted_bookmarks_in_the_shared_store_are_not_workspace_damage() {
         &status,
     )]);
 
-    let outcome = crate::app::health::check_workspace_health(&runner, Some(&database_path), &workspace)
+    let outcome = crate::app::health::check_workspace_health_within(&runner, Some(&database_path), &workspace, None)
         .expect("a clean tree is healthy");
 
     assert!(
@@ -846,7 +846,8 @@ fn a_dirty_tree_is_dirty_regardless_of_bookmark_conflicts() {
         &status,
     )]);
 
-    let outcome = crate::app::health::check_workspace_health(&runner, Some(&database_path), &workspace).unwrap();
+    let outcome =
+        crate::app::health::check_workspace_health_within(&runner, Some(&database_path), &workspace, None).unwrap();
 
     assert!(
         matches!(outcome, crate::app::health::WorkspaceHealthOutcome::DirtyWorkingCopy),

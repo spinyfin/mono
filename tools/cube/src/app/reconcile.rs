@@ -2,7 +2,7 @@
 //! directory has vanished, and stale health status on free workspaces.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -12,11 +12,17 @@ use crate::lock::RepoLock;
 use crate::metadata::{WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::store::{Store, WorkspaceListFilter};
 
-use crate::app::errors::Result;
-use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health};
+use crate::app::errors::{CubeError, Result};
+use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within};
 use crate::app::jj::workspace_path_exists;
 use crate::app::jj_registrations::{retire_registration_within, retirement_deadline};
-use crate::app::util::repo_lock_path;
+use crate::app::lease_scan::is_probe_backed_off;
+use crate::app::util::{current_epoch_s, repo_lock_path};
+
+/// Per-candidate wall-clock budget for a timed reconcile pass (pool GC).
+/// One hung `jj status` must not consume the whole remaining pass budget.
+/// Matches the lease-time health probe budget.
+pub(super) const RECONCILE_HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(3);
 
 /// Summary of a workspace row touched by the missing-directory reconciler.
 /// Surfaced through `cube workspace list --json` and also fed to per-row
@@ -284,16 +290,27 @@ pub(super) fn reconcile_free_workspace_health(
         }
     };
 
-    let candidates: Vec<WorkspaceRecord> = all
+    let mut candidates: Vec<WorkspaceRecord> = all
         .into_iter()
         .filter(|r| {
             r.state == WorkspaceState::Free
-                && matches!(
+                && (matches!(
                     r.health_status,
                     Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted)
-                )
+                ) || r.probe_failures > 0
+                    || r.probe_backoff_until_epoch_s.is_some())
         })
         .collect();
+
+    // Probe workspaces that are not currently backed off first so a stuck
+    // low-id workspace cannot sit at the front of every pass. Backed-off
+    // entries still run if budget remains.
+    let now_epoch_s = current_epoch_s().unwrap_or(0);
+    candidates.sort_by(|a, b| {
+        is_probe_backed_off(a, now_epoch_s)
+            .cmp(&is_probe_backed_off(b, now_epoch_s))
+            .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+    });
 
     let mut report = ReconcileHealthReport::default();
 
@@ -302,11 +319,14 @@ pub(super) fn reconcile_free_workspace_health(
             eprintln!("cube: health reconcile: time budget exhausted, deferring remaining candidates to next pass");
             break;
         }
-        let prior_health = record
-            .health_status
-            .map(|h| h.as_str())
-            .unwrap_or("unknown")
-            .to_string();
+        let prior_health = match record.health_status {
+            Some(WorkspaceHealth::Dirty) => "dirty",
+            Some(WorkspaceHealth::Conflicted) => "conflicted",
+            _ if record.probe_failures > 0 || record.probe_backoff_until_epoch_s.is_some() => "probe_backoff",
+            Some(other) => other.as_str(),
+            None => "unknown",
+        }
+        .to_string();
 
         if !workspace_path_exists(&record) {
             report.skipped.push(ReconcileHealthEntry {
@@ -319,8 +339,17 @@ pub(super) fn reconcile_free_workspace_health(
             continue;
         }
 
-        let outcome = match check_workspace_health(runner, database_path, &record.workspace_path) {
+        // Timed passes (pool GC) cap each probe so one hung workspace cannot
+        // spend the whole remaining budget. Operator reconcile (`deadline`
+        // none) keeps the unbounded per-command timeout.
+        let probe_deadline = deadline.map(|d| d.min(Instant::now() + RECONCILE_HEALTH_PROBE_BUDGET));
+        let outcome = match check_workspace_health_within(runner, database_path, &record.workspace_path, probe_deadline)
+        {
             Ok(o) => o,
+            Err(CubeError::DeadlineExceeded { .. }) => {
+                eprintln!("cube: health reconcile: time budget exhausted, deferring remaining candidates to next pass");
+                break;
+            }
             Err(e) => {
                 eprintln!(
                     "cube: health reconcile: {}: health check failed: {e}",

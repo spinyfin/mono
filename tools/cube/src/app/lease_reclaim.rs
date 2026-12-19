@@ -609,6 +609,10 @@ pub(super) struct ProvisioningContext<'a> {
     pub(super) effective_free: &'a [WorkspaceRecord],
     pub(super) cached_unhealthy: &'a [WorkspaceRecord],
     pub(super) exclude: &'a [String],
+    /// Free workspaces skipped before probing because recent lease health
+    /// probes timed out or errored and their backoff has not expired.
+    #[builder(default)]
+    pub(super) probe_backed_off: &'a [String],
     pub(super) probes: usize,
     pub(super) scan_truncated: Option<&'static str>,
     /// This lease's own scan entries (`skipped: true` ones carry a reason).
@@ -655,6 +659,8 @@ fn free_workspace_reasons(ctx: &ProvisioningContext<'_>) -> Vec<serde_json::Valu
                 reason.to_string()
             } else if let Some(reason) = scan_probe.clone() {
                 reason
+            } else if ctx.probe_backed_off.iter().any(|b| b == id) {
+                "probe_backoff".to_string()
             } else if ctx.reclaim.is_some_and(|r| r.reclaimed.as_deref() == Some(id)) {
                 "reclaimed_then_lease_setup_failed".to_string()
             } else if unhealthy_ids.contains(&id) {

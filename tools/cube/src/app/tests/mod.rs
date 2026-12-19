@@ -15,6 +15,7 @@ mod health_recovery_tests;
 mod jj_registrations_tests;
 mod jj_tests;
 mod lease_reclaim_tests;
+mod lease_scan_tests;
 mod lease_tests;
 mod list_status_tests;
 mod pr_body_tests;

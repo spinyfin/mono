@@ -594,3 +594,136 @@ fn workspace_lease_reconciles_expired_missing_row_before_claiming() {
         assert_eq!(reconciled.len(), 1);
     }
 }
+
+#[test]
+fn reconcile_caps_each_probe_so_a_slow_backed_off_workspace_does_not_starve_later_candidates() {
+    use std::time::{Duration, Instant};
+
+    use crate::app::reconcile::{RECONCILE_HEALTH_PROBE_BUDGET, reconcile_free_workspace_health};
+    use crate::app::util::pin_clock;
+    use crate::metadata::WorkspaceCandidate;
+    use crate::store::Store;
+
+    let (_tempdir, database_path) = with_database_path();
+    let workspace_root = _tempdir.path().join("workspaces");
+    seed_mono_repo(&workspace_root, &database_path);
+    for id in ["mono-agent-001", "mono-agent-002"] {
+        std::fs::create_dir_all(workspace_root.join(id).join(".jj")).unwrap();
+    }
+    let now = 1_760_500_000;
+    let _clock = pin_clock(now);
+    {
+        let mut store = Store::open_at(&database_path).unwrap();
+        store
+            .sync_workspaces(
+                "mono",
+                &[
+                    WorkspaceCandidate {
+                        workspace_id: "mono-agent-001".to_string(),
+                        workspace_path: workspace_root.join("mono-agent-001"),
+                    },
+                    WorkspaceCandidate {
+                        workspace_id: "mono-agent-002".to_string(),
+                        workspace_path: workspace_root.join("mono-agent-002"),
+                    },
+                ],
+            )
+            .unwrap();
+        store
+            .set_workspace_probe_backoff("mono", "mono-agent-001", 2, Some(now + 3_600))
+            .unwrap();
+        store
+            .set_workspace_probe_backoff("mono", "mono-agent-002", 1, Some(now + 3_600))
+            .unwrap();
+    }
+
+    let runner = FakeRunner::new(vec![
+        ExpectedCommand::ok(
+            workspace_root.join("mono-agent-001"),
+            "jj",
+            &["status", "--no-pager"],
+            jj_status_clean(),
+        )
+        .taking(Duration::from_secs(30)),
+        ExpectedCommand::ok(
+            workspace_root.join("mono-agent-002"),
+            "jj",
+            &["status", "--no-pager"],
+            jj_status_clean(),
+        ),
+    ]);
+
+    let store = Store::open_at(&database_path).unwrap();
+    let report = reconcile_free_workspace_health(
+        &runner,
+        &store,
+        Some(&database_path),
+        None,
+        None,
+        false,
+        Some(Instant::now() + RECONCILE_HEALTH_PROBE_BUDGET + Duration::from_secs(4)),
+    );
+    runner.assert_exhausted();
+
+    let json = serde_json::to_value(&report).unwrap();
+    let promoted: Vec<&str> = json["promoted_to_clean"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["workspace_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        promoted.contains(&"mono-agent-002"),
+        "healthy candidate after the hung workspace must still be promoted: {json}"
+    );
+}
+
+#[test]
+fn reconcile_deadline_exceeded_does_not_record_health_check_error() {
+    use std::time::{Duration, Instant};
+
+    use crate::app::reconcile::reconcile_free_workspace_health;
+    use crate::metadata::{WorkspaceCandidate, WorkspaceHealth};
+    use crate::store::Store;
+
+    let (_tempdir, database_path) = with_database_path();
+    let workspace_root = _tempdir.path().join("workspaces");
+    seed_mono_repo(&workspace_root, &database_path);
+    std::fs::create_dir_all(workspace_root.join("mono-agent-001").join(".jj")).unwrap();
+    {
+        let mut store = Store::open_at(&database_path).unwrap();
+        store
+            .sync_workspaces(
+                "mono",
+                &[WorkspaceCandidate {
+                    workspace_id: "mono-agent-001".to_string(),
+                    workspace_path: workspace_root.join("mono-agent-001"),
+                }],
+            )
+            .unwrap();
+        store
+            .update_workspace_health("mono", "mono-agent-001", WorkspaceHealth::Dirty)
+            .unwrap();
+    }
+
+    let runner = FakeRunner::default();
+    let store = Store::open_at(&database_path).unwrap();
+    let report = reconcile_free_workspace_health(
+        &runner,
+        &store,
+        Some(&database_path),
+        None,
+        None,
+        false,
+        Some(Instant::now() + Duration::from_millis(200)),
+    );
+    runner.assert_exhausted();
+
+    let json = serde_json::to_value(&report).unwrap();
+    let skipped = json["skipped"].as_array().unwrap();
+    assert!(
+        skipped.iter().all(|e| e["skip_reason"] != "health_check_error"),
+        "DeadlineExceeded must stop the pass, not record a skip: {skipped:?}"
+    );
+    assert!(json["promoted_to_clean"].as_array().unwrap().is_empty());
+}

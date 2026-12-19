@@ -242,7 +242,9 @@ impl Store {
                 last_holder,
                 last_task,
                 last_activity_at_epoch_s,
-                lease_generation
+                lease_generation,
+                probe_failures,
+                probe_backoff_until_epoch_s
             FROM workspaces
             WHERE 1=1
             "#,
@@ -318,7 +320,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE repo = ?1
                 ORDER BY workspace_id
@@ -482,7 +486,9 @@ impl Store {
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = ?5,
-                    lease_generation = ?10
+                    lease_generation = ?10,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
                 "#,
                 params![
@@ -520,7 +526,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE repo = ?1 AND workspace_id = ?2
                 "#,
@@ -580,10 +588,109 @@ impl Store {
                         ELSE NULL
                     END,
                     -- A successful health verdict means `jj status` completed.
-                    probe_failed_since_epoch_s = NULL
+                    probe_failed_since_epoch_s = NULL,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?4
                 "#,
                 params![repo, workspace_id, health.as_str(), WorkspaceState::Free.as_str(),],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(())
+    }
+
+    /// Record a lease-time health probe failure (timeout or error) on a free
+    /// workspace, incrementing its consecutive failure count and setting its
+    /// backoff deadline via `backoff_secs_for_count`.
+    ///
+    /// Returns `Ok(Some((probe_failures, backoff_until_epoch_s)))` if the row
+    /// was free and updated, or `Ok(None)` if no matching free row exists.
+    pub fn record_workspace_probe_backoff(
+        &self,
+        repo: &str,
+        workspace_id: &str,
+        now_epoch_s: i64,
+        backoff_secs_for_count: fn(u32) -> i64,
+    ) -> Result<Option<(u32, i64)>, CubeError> {
+        let transaction = self.connection.unchecked_transaction().map_err(CubeError::Storage)?;
+        let current: Option<u32> = transaction
+            .query_row(
+                "SELECT probe_failures FROM workspaces WHERE repo = ?1 AND workspace_id = ?2 AND state = ?3",
+                params![repo, workspace_id, WorkspaceState::Free.as_str()],
+                |row| row.get::<_, i64>(0).map(|v| v.max(0) as u32),
+            )
+            .optional()
+            .map_err(CubeError::Storage)?;
+        let Some(current) = current else {
+            transaction.rollback().map_err(CubeError::Storage)?;
+            return Ok(None);
+        };
+        let next_failures = current.saturating_add(1);
+        let backoff_until = now_epoch_s.saturating_add(backoff_secs_for_count(next_failures));
+        transaction
+            .execute(
+                r#"
+                UPDATE workspaces
+                SET
+                    probe_failures = ?3,
+                    probe_backoff_until_epoch_s = ?4
+                WHERE repo = ?1 AND workspace_id = ?2 AND state = ?5
+                "#,
+                params![
+                    repo,
+                    workspace_id,
+                    i64::from(next_failures),
+                    backoff_until,
+                    WorkspaceState::Free.as_str(),
+                ],
+            )
+            .map_err(CubeError::Storage)?;
+        transaction.commit().map_err(CubeError::Storage)?;
+        Ok(Some((next_failures, backoff_until)))
+    }
+
+    /// Clear recorded probe-failure backoff state on a free workspace (for
+    /// example after a subsequent probe or background reconciliation succeeds).
+    /// Returns `true` if a row was updated.
+    pub fn clear_workspace_probe_backoff(&self, repo: &str, workspace_id: &str) -> Result<bool, CubeError> {
+        let updated = self
+            .connection
+            .execute(
+                r#"
+                UPDATE workspaces
+                SET
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
+                WHERE repo = ?1
+                  AND workspace_id = ?2
+                  AND state = ?3
+                  AND (probe_failures != 0 OR probe_backoff_until_epoch_s IS NOT NULL)
+                "#,
+                params![repo, workspace_id, WorkspaceState::Free.as_str()],
+            )
+            .map_err(CubeError::Storage)?;
+        Ok(updated > 0)
+    }
+
+    /// Directly override a workspace's probe-failure backoff fields in tests.
+    #[cfg(test)]
+    pub fn set_workspace_probe_backoff(
+        &self,
+        repo: &str,
+        workspace_id: &str,
+        probe_failures: u32,
+        probe_backoff_until_epoch_s: Option<i64>,
+    ) -> Result<(), CubeError> {
+        self.connection
+            .execute(
+                "UPDATE workspaces SET probe_failures = ?3, probe_backoff_until_epoch_s = ?4 \
+                 WHERE repo = ?1 AND workspace_id = ?2",
+                params![
+                    repo,
+                    workspace_id,
+                    i64::from(probe_failures),
+                    probe_backoff_until_epoch_s
+                ],
             )
             .map_err(CubeError::Storage)?;
         Ok(())
@@ -703,7 +810,9 @@ impl Store {
                 SET
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
-                    probe_failed_since_epoch_s = NULL
+                    probe_failed_since_epoch_s = NULL,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?3
                 "#,
                 params![repo, workspace_id, WorkspaceState::Free.as_str()],
@@ -787,7 +896,9 @@ impl Store {
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
                     last_activity_at_epoch_s = ?5,
-                    lease_generation = ?10
+                    lease_generation = ?10,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
                 "#,
                 params![
@@ -830,7 +941,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE repo = ?1 AND workspace_id = ?2
                 "#,
@@ -863,7 +976,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE workspace_path = ?1
                 "#,
@@ -895,7 +1010,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE lease_id = ?1
                 "#,
@@ -977,7 +1094,9 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
-                    last_activity_at_epoch_s = ?4
+                    last_activity_at_epoch_s = ?4,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE lease_id = ?1
                 "#,
                 params![lease_id, WorkspaceState::Free.as_str(), reason, now],
@@ -998,6 +1117,8 @@ impl Store {
             health_status: None,
             unhealthy_since_epoch_s: None,
             last_activity_at_epoch_s: Some(now),
+            probe_failures: 0,
+            probe_backoff_until_epoch_s: None,
             ..record
         }))
     }
@@ -1049,7 +1170,9 @@ impl Store {
                     health_status = ?4,
                     unhealthy_since_epoch_s = COALESCE(unhealthy_since_epoch_s, unixepoch()),
                     probe_failed_since_epoch_s = NULL,
-                    last_activity_at_epoch_s = unixepoch()
+                    last_activity_at_epoch_s = unixepoch(),
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE lease_id = ?1
                 "#,
                 params![
@@ -1081,7 +1204,9 @@ impl Store {
                     last_holder,
                     last_task,
                     last_activity_at_epoch_s,
-                    lease_generation
+                    lease_generation,
+                    probe_failures,
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE repo = ?1 AND workspace_id = ?2
                 "#,
@@ -1109,7 +1234,9 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
-                    last_release_reason = 'quarantine-cleared'
+                    last_release_reason = 'quarantine-cleared',
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?1
                   AND workspace_id = ?2
                   AND state = ?3
@@ -1496,7 +1623,9 @@ impl Store {
                     lease_expires_at_epoch_s = NULL,
                     head_commit = NULL,
                     last_release_reason = 'expired',
-                    last_activity_at_epoch_s = ?4
+                    last_activity_at_epoch_s = ?4,
+                    probe_failures = 0,
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?1
                   AND state = ?3
                   AND lease_expires_at_epoch_s IS NOT NULL
@@ -1610,6 +1739,8 @@ impl Store {
                     last_cleaned_at_epoch_s INTEGER,
                     lease_generation INTEGER NOT NULL DEFAULT 0,
                     probe_failed_since_epoch_s INTEGER,
+                    probe_failures INTEGER NOT NULL DEFAULT 0,
+                    probe_backoff_until_epoch_s INTEGER,
                     PRIMARY KEY(repo, workspace_id),
                     FOREIGN KEY(repo) REFERENCES repos(repo) ON DELETE CASCADE
                 );
@@ -1706,6 +1837,16 @@ impl Store {
         try_add_column(
             &self.connection,
             "ALTER TABLE workspaces ADD COLUMN probe_failed_since_epoch_s INTEGER",
+        )?;
+        // Exponential backoff state for free workspaces whose lease health
+        // probe timed out or errored.
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_failures INTEGER NOT NULL DEFAULT 0",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_backoff_until_epoch_s INTEGER",
         )?;
         // Per-repo high-water mark of issued stamps. It outlives workspace
         // rows, so a workspace id re-minted after its row was deleted can never
@@ -1897,6 +2038,8 @@ fn row_to_workspace_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspac
         last_task: row.get(14)?,
         last_activity_at_epoch_s: row.get(15)?,
         lease_generation: row.get(16)?,
+        probe_failures: row.get::<_, i64>(17)?.max(0) as u32,
+        probe_backoff_until_epoch_s: row.get(18)?,
     })
 }
 

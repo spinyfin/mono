@@ -844,6 +844,8 @@ fn record(id: &str, health: Option<WorkspaceHealth>, since: Option<i64>) -> Work
         last_task: None,
         last_activity_at_epoch_s: None,
         lease_generation: 0,
+        probe_failures: 0,
+        probe_backoff_until_epoch_s: None,
     }
 }
 

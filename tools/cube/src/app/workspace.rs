@@ -37,6 +37,10 @@ use crate::app::lease_reclaim::{
     ProvisionPath, ProvisioningContext, ReclaimLimits, ReclaimUndo, ScanProbes, reclaim_unhealthy_workspace_for_lease,
     report_provisioning,
 };
+use crate::app::lease_scan::{
+    advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline, order_effective_free,
+    probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
+};
 use crate::app::process_guard::{
     ProcessSnapshot, SweepPhase, audit_sweep, ensure_no_live_processes_or, inspect_workspace_processes, is_occupied,
     sweep_is_noteworthy, sweep_json, sweep_workspace_processes,
@@ -233,6 +237,34 @@ pub(super) fn advanced_stale_cursor(len: usize, cursor: i64, probed: usize) -> i
     }
     let start = cursor.rem_euclid(len as i64) as usize;
     ((start + probed) % len) as i64
+}
+
+/// Record a lease-time probe failure when the switch is on. Logs and
+/// swallows a registry write error so a stuck DB row cannot fail the lease.
+fn record_lease_probe_failure(store: &Store, repo: &str, workspace_id: &str, now_epoch_s: i64) -> Option<(u32, i64)> {
+    match store.record_workspace_probe_backoff(repo, workspace_id, now_epoch_s, probe_backoff_secs) {
+        Ok(info) => info,
+        Err(db_err) => {
+            eprintln!("warning: cube could not record probe backoff for `{workspace_id}`: {db_err}");
+            None
+        }
+    }
+}
+
+fn maybe_record_lease_probe_failure(
+    store: &Store,
+    repo: &str,
+    workspace_id: &str,
+    now_epoch_s: i64,
+    enabled: bool,
+    err: &CubeError,
+    scan_deadline_clamped: bool,
+) -> Option<(u32, i64)> {
+    if !enabled || probe_error_is_scan_budget_exhaustion(err, scan_deadline_clamped) {
+        None
+    } else {
+        record_lease_probe_failure(store, repo, workspace_id, now_epoch_s)
+    }
 }
 
 pub(super) fn run_workspace(
@@ -635,12 +667,48 @@ pub(super) fn run_workspace_with_process_table(
             let scan_started = Instant::now();
             let scan_deadline = scan_started + LEASE_HEALTH_SCAN_BUDGET;
 
+            let pool_config = config::load_config().unwrap_or_default().pool;
+            let probe_backoff_enabled = pool_config.lease_probe_backoff();
+            let mru_ordering_enabled = pool_config.lease_mru_ordering();
+
             let effective_free = store.list_workspaces_filtered(&WorkspaceListFilter {
                 repo: Some(&repo),
                 effective_state: Some(EffectiveState::Free),
                 exclude_cleanup_marked: true,
                 ..Default::default()
             })?;
+
+            // Free workspaces whose recent lease-time health probe timed out or
+            // errored and whose exponential backoff has not yet expired. Skipped
+            // until backoff expires or background maintenance clears them
+            // (explicit `--prefer` still probes them).
+            let effective_free_backed_off: Vec<String> = if probe_backoff_enabled {
+                effective_free
+                    .iter()
+                    .filter(|w| is_probe_backed_off(w, leased_at_epoch_s))
+                    .map(|w| w.workspace_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let eligible_free_raw: Vec<&WorkspaceRecord> = effective_free
+                .iter()
+                .filter(|w| !probe_backoff_enabled || !is_probe_backed_off(w, leased_at_epoch_s))
+                .collect();
+
+            // Prefer the most recently released healthy workspaces first (their
+            // working copy is current so `jj status` is fast), with a persisted
+            // per-repo rotation cursor breaking ties. Off switch restores the
+            // legacy fixed `workspace_id` scan order.
+            let free_cursor_key = free_health_cursor_key(&repo);
+            let free_cursor = store.get_pool_metadata_i(&free_cursor_key).unwrap_or(None).unwrap_or(0);
+            let ordered_eligible_free: Vec<&WorkspaceRecord> = if mru_ordering_enabled {
+                order_effective_free(&eligible_free_raw, free_cursor)
+            } else {
+                eligible_free_raw
+            };
+            let eligible_free_ids: std::collections::HashSet<&str> =
+                ordered_eligible_free.iter().map(|w| w.workspace_id.as_str()).collect();
 
             // Free workspaces whose cached health in the DB is dirty or
             // conflicted. These are NOT scanned wholesale any more; only the
@@ -679,9 +747,18 @@ pub(super) fn run_workspace_with_process_table(
             // workspace cached dirty indefinitely.
             let cursor_key = stale_health_cursor_key(&repo);
             let cursor = store.get_pool_metadata_i(&cursor_key).unwrap_or(None).unwrap_or(0);
+            // Filter backed-off entries *before* slicing the window so a run
+            // of backed-off rows at the cursor cannot pin rotation on the
+            // same three ids for the whole backoff. The full cached-unhealthy
+            // list is kept for `--prefer`, health_scan totals, and
+            // ProvisioningContext.
+            let revalidate_pool: Vec<&WorkspaceRecord> = cached_unhealthy
+                .iter()
+                .filter(|w| !probe_backoff_enabled || !is_probe_backed_off(w, leased_at_epoch_s))
+                .collect();
             let revalidate_idx =
-                stale_revalidation_window(cached_unhealthy.len(), cursor, STALE_HEALTH_REVALIDATE_PER_LEASE);
-            let revalidate: Vec<&WorkspaceRecord> = revalidate_idx.iter().map(|i| &cached_unhealthy[*i]).collect();
+                stale_revalidation_window(revalidate_pool.len(), cursor, STALE_HEALTH_REVALIDATE_PER_LEASE);
+            let revalidate: Vec<&WorkspaceRecord> = revalidate_idx.iter().map(|i| revalidate_pool[*i]).collect();
             // Which ids belong to the window, so the post-scan cursor advance
             // counts only those — a `--prefer` that happens to name a
             // cached-unhealthy workspace outside the window is an explicit
@@ -690,12 +767,13 @@ pub(super) fn run_workspace_with_process_table(
                 revalidate.iter().map(|w| w.workspace_id.as_str()).collect();
 
             // All free candidates, used only so `--prefer` can name a
-            // cached-unhealthy workspace outside the revalidation window.
+            // cached-unhealthy or backed-off workspace outside the default scan.
             let all_free: Vec<&WorkspaceRecord> = effective_free.iter().chain(cached_unhealthy.iter()).collect();
 
             // Ordering: the --prefer workspace first (from either category —
-            // an explicit request always earns its probe), then effective-free
-            // candidates, then this lease's revalidation window.
+            // an explicit request always earns its probe), then ordered
+            // eligible effective-free candidates, then this lease's
+            // revalidation window (skipping backed-off entries).
             // Workspaces listed in --exclude are skipped entirely so the engine
             // can avoid re-offering a workspace it just refused (e.g. occupancy
             // guard) without looping forever on the same candidate.
@@ -706,7 +784,7 @@ pub(super) fn run_workspace_with_process_table(
                 {
                     queue.push(w);
                 }
-                queue.extend(effective_free.iter());
+                queue.extend(ordered_eligible_free.iter().copied());
                 queue.extend(revalidate.iter().copied());
 
                 let mut v: Vec<&WorkspaceRecord> = Vec::new();
@@ -721,6 +799,7 @@ pub(super) fn run_workspace_with_process_table(
             let mut health_checks: Vec<serde_json::Value> = Vec::new();
             // Live probes actually performed, and how the scan ended.
             let mut probes = 0usize;
+            let mut effective_free_probed = 0usize;
             let mut revalidations = 0usize;
             // Of those, the ones drawn from this lease's rotation window —
             // the only ones that may advance the persisted cursor.
@@ -746,7 +825,9 @@ pub(super) fn run_workspace_with_process_table(
                     scan_truncated = Some("max_probes");
                     break;
                 }
-                if Instant::now() >= scan_deadline {
+                if Instant::now() >= scan_deadline
+                    || crate::app::jj::budgeted_timeout(Some(scan_deadline), LEASE_HEALTH_PROBE_BUDGET).is_none()
+                {
                     scan_truncated = Some("time_budget");
                     break;
                 }
@@ -762,6 +843,9 @@ pub(super) fn run_workspace_with_process_table(
                 }
 
                 probes += 1;
+                if eligible_free_ids.contains(ws_id.as_str()) && prefer.as_deref() != Some(ws_id.as_str()) {
+                    effective_free_probed += 1;
+                }
                 if matches!(
                     ws.health_status,
                     Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted)
@@ -773,9 +857,15 @@ pub(super) fn run_workspace_with_process_table(
                 }
 
                 // Any error from check_workspace_health skips this workspace
-                // rather than hard-failing the lease. The pool is not fixed —
-                // cube provisions a fresh workspace when none are usable.
-                let probe_deadline = scan_deadline.min(Instant::now() + LEASE_HEALTH_PROBE_BUDGET);
+                // rather than hard-failing the lease. Record backoff so the
+                // next lease does not spend its budget on the same stuck
+                // workspace until the backoff expires or background reconcile
+                // clears it. A timeout caused by the remaining scan budget
+                // (DeadlineExceeded, or CommandTimedOut after the scan
+                // deadline clamped this probe) is budget exhaustion, not a
+                // probe failure.
+                let (probe_deadline, scan_deadline_clamped) =
+                    lease_probe_deadline(Instant::now(), scan_deadline, LEASE_HEALTH_PROBE_BUDGET);
                 let outcome = match check_workspace_health_within(
                     runner,
                     database_path,
@@ -785,12 +875,24 @@ pub(super) fn run_workspace_with_process_table(
                     Ok(o) => o,
                     Err(e) => {
                         let err_str = e.to_string();
+                        let budget_exhausted = probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                        let backoff_info = maybe_record_lease_probe_failure(
+                            &store,
+                            &repo,
+                            ws_id,
+                            leased_at_epoch_s,
+                            probe_backoff_enabled,
+                            &e,
+                            scan_deadline_clamped,
+                        );
                         health_checks.push(json!({
                             "workspace_id": ws_id,
                             "health": "error",
                             "skipped": true,
                             "reason": "health_check_error",
                             "error": err_str,
+                            "probe_failures": backoff_info.map(|(n, _)| n),
+                            "probe_backoff_until_epoch_s": backoff_info.map(|(_, until)| until),
                         }));
                         audit!(
                             database_path,
@@ -798,11 +900,17 @@ pub(super) fn run_workspace_with_process_table(
                             repo = repo,
                             workspace_id = ws_id,
                             error = err_str,
+                            probe_failures = backoff_info.map(|(n, _)| n),
+                            probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                         );
                         // A probe that never spawned (the scan ran out of
                         // budget) says nothing about this workspace.
-                        if !matches!(e, CubeError::DeadlineExceeded { .. }) {
+                        if !budget_exhausted {
                             let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
+                        }
+                        if budget_exhausted {
+                            scan_truncated = Some("time_budget");
+                            break;
                         }
                         continue;
                     }
@@ -813,6 +921,7 @@ pub(super) fn run_workspace_with_process_table(
                             ws.health_status,
                             Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted)
                         );
+                        let had_probe_backoff = ws.probe_failures > 0 || ws.probe_backoff_until_epoch_s.is_some();
                         health_checks.push(json!({
                             "workspace_id": ws_id,
                             "health": "clean",
@@ -834,6 +943,16 @@ pub(super) fn run_workspace_with_process_table(
                                 prior_health = ws.health_status.map(|h| h.as_str()).unwrap_or("unknown"),
                                 new_health = "clean",
                             );
+                        } else if had_probe_backoff {
+                            store.clear_workspace_probe_backoff(&repo, ws_id)?;
+                            audit!(
+                                database_path,
+                                "workspace.health_reconciled",
+                                repo = repo,
+                                workspace_id = ws_id,
+                                prior_health = "probe_backoff",
+                                new_health = "clean",
+                            );
                         }
                         clean_candidate = Some(ws_id.clone());
                         break;
@@ -841,8 +960,8 @@ pub(super) fn run_workspace_with_process_table(
                     WorkspaceHealthOutcome::StaleWorkingCopy(recovery_kind) => {
                         // Run `jj workspace update-stale` to recover the working
                         // copy, then retry the health check. If recovery or the
-                        // retry fails, skip this workspace; never hard-fail the
-                        // lease over one bad workspace.
+                        // retry fails, skip this workspace and record backoff so
+                        // subsequent leases skip it instead of retrying every time.
                         let update_stale_inv = CommandInvocation {
                             cwd: ws.workspace_path.clone(),
                             program: "jj".to_string(),
@@ -875,6 +994,8 @@ pub(super) fn run_workspace_with_process_table(
                                             ws.health_status,
                                             Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted)
                                         );
+                                        let had_probe_backoff =
+                                            ws.probe_failures > 0 || ws.probe_backoff_until_epoch_s.is_some();
                                         health_checks.push(json!({
                                             "workspace_id": ws_id,
                                             "health": "stale_recovered_clean",
@@ -893,6 +1014,16 @@ pub(super) fn run_workspace_with_process_table(
                                                     ws.health_status.map(|h| h.as_str()).unwrap_or("unknown"),
                                                 new_health = "clean",
                                             );
+                                        } else if had_probe_backoff {
+                                            store.clear_workspace_probe_backoff(&repo, ws_id)?;
+                                            audit!(
+                                                database_path,
+                                                "workspace.health_reconciled",
+                                                repo = repo,
+                                                workspace_id = ws_id,
+                                                prior_health = "probe_backoff",
+                                                new_health = "clean",
+                                            );
                                         }
                                         clean_candidate = Some(ws_id.clone());
                                         break;
@@ -904,11 +1035,24 @@ pub(super) fn run_workspace_with_process_table(
                                             WorkspaceHealthOutcome::BrokenEmpty => "broken_empty_after_stale_recovery",
                                             WorkspaceHealthOutcome::Clean => unreachable!(),
                                         };
+                                        let backoff_info = match &other {
+                                            WorkspaceHealthOutcome::DirtyWorkingCopy => {
+                                                store.update_workspace_health(&repo, ws_id, WorkspaceHealth::Dirty)?;
+                                                scan_probes.insert(ws_id.clone());
+                                                None
+                                            }
+                                            WorkspaceHealthOutcome::StaleWorkingCopy(_) if probe_backoff_enabled => {
+                                                record_lease_probe_failure(&store, &repo, ws_id, leased_at_epoch_s)
+                                            }
+                                            _ => None,
+                                        };
                                         health_checks.push(json!({
                                             "workspace_id": ws_id,
                                             "health": "stale",
                                             "skipped": true,
                                             "reason": reason,
+                                            "probe_failures": backoff_info.map(|(n, _)| n),
+                                            "probe_backoff_until_epoch_s": backoff_info.map(|(_, until)| until),
                                         }));
                                         audit!(
                                             database_path,
@@ -916,16 +1060,31 @@ pub(super) fn run_workspace_with_process_table(
                                             repo = repo,
                                             workspace_id = ws_id,
                                             reason = reason,
+                                            probe_failures = backoff_info.map(|(n, _)| n),
+                                            probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                         );
                                     }
                                     Err(e) => {
                                         let err_str = e.to_string();
+                                        let budget_exhausted =
+                                            probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                                        let backoff_info = maybe_record_lease_probe_failure(
+                                            &store,
+                                            &repo,
+                                            ws_id,
+                                            leased_at_epoch_s,
+                                            probe_backoff_enabled,
+                                            &e,
+                                            scan_deadline_clamped,
+                                        );
                                         health_checks.push(json!({
                                             "workspace_id": ws_id,
                                             "health": "stale",
                                             "skipped": true,
                                             "reason": "health_check_failed_after_stale_recovery",
                                             "error": err_str,
+                                            "probe_failures": backoff_info.map(|(n, _)| n),
+                                            "probe_backoff_until_epoch_s": backoff_info.map(|(_, until)| until),
                                         }));
                                         audit!(
                                             database_path,
@@ -934,18 +1093,36 @@ pub(super) fn run_workspace_with_process_table(
                                             workspace_id = ws_id,
                                             reason = "health_check_failed_after_stale_recovery",
                                             error = err_str,
+                                            probe_failures = backoff_info.map(|(n, _)| n),
+                                            probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                         );
+                                        if budget_exhausted {
+                                            scan_truncated = Some("time_budget");
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
+                                let budget_exhausted = probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                                let backoff_info = maybe_record_lease_probe_failure(
+                                    &store,
+                                    &repo,
+                                    ws_id,
+                                    leased_at_epoch_s,
+                                    probe_backoff_enabled,
+                                    &e,
+                                    scan_deadline_clamped,
+                                );
                                 health_checks.push(json!({
                                     "workspace_id": ws_id,
                                     "health": "stale",
                                     "skipped": true,
                                     "reason": "stale_recovery_failed",
                                     "error": err_str,
+                                    "probe_failures": backoff_info.map(|(n, _)| n),
+                                    "probe_backoff_until_epoch_s": backoff_info.map(|(_, until)| until),
                                 }));
                                 audit!(
                                     database_path,
@@ -954,7 +1131,13 @@ pub(super) fn run_workspace_with_process_table(
                                     workspace_id = ws_id,
                                     reason = "stale_recovery_failed",
                                     error = err_str,
+                                    probe_failures = backoff_info.map(|(n, _)| n),
+                                    probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                 );
+                                if budget_exhausted {
+                                    scan_truncated = Some("time_budget");
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1006,9 +1189,15 @@ pub(super) fn run_workspace_with_process_table(
             // was, so the next lease re-offers the same entries instead of the
             // set being skipped past unprobed.
             if window_revalidations > 0 {
-                let next_cursor = advanced_stale_cursor(cached_unhealthy.len(), cursor, window_revalidations);
+                let next_cursor = advanced_stale_cursor(revalidate_pool.len(), cursor, window_revalidations);
                 if let Err(e) = store.set_pool_metadata_i(&cursor_key, next_cursor) {
                     eprintln!("warning: cube could not persist the health revalidation cursor for `{repo}`: {e}");
+                }
+            }
+            if mru_ordering_enabled && effective_free_probed > 0 {
+                let next_free_cursor = advance_free_cursor(free_cursor, effective_free_probed);
+                if let Err(e) = store.set_pool_metadata_i(&free_cursor_key, next_free_cursor) {
+                    eprintln!("warning: cube could not persist the free health scan cursor for `{repo}`: {e}");
                 }
             }
 
@@ -1025,6 +1214,7 @@ pub(super) fn run_workspace_with_process_table(
                 "workspace.health_scan",
                 repo = repo,
                 effective_free = effective_free.len(),
+                probe_backed_off = effective_free_backed_off.len(),
                 cached_unhealthy = cached_unhealthy.len(),
                 trusted_cache_skips = cached_unhealthy.len().saturating_sub(revalidations),
                 probed = probes,
@@ -1038,6 +1228,7 @@ pub(super) fn run_workspace_with_process_table(
             );
             let scan_summary = json!({
                 "effective_free": effective_free.len(),
+                "probe_backed_off": effective_free_backed_off.len(),
                 "cached_unhealthy": cached_unhealthy.len(),
                 "trusted_cache_skips": cached_unhealthy.len().saturating_sub(revalidations),
                 "probed": probes,
@@ -1192,6 +1383,7 @@ pub(super) fn run_workspace_with_process_table(
                         .effective_free(&effective_free)
                         .cached_unhealthy(&cached_unhealthy)
                         .exclude(&exclude)
+                        .probe_backed_off(&effective_free_backed_off)
                         .probes(probes)
                         .maybe_scan_truncated(scan_truncated)
                         .health_checks(&health_checks)
@@ -1376,6 +1568,7 @@ pub(super) fn run_workspace_with_process_table(
                         .effective_free(&effective_free)
                         .cached_unhealthy(&cached_unhealthy)
                         .exclude(&exclude)
+                        .probe_backed_off(&effective_free_backed_off)
                         .probes(probes)
                         .maybe_scan_truncated(scan_truncated)
                         .health_checks(&health_checks)
@@ -2018,9 +2211,11 @@ pub(super) fn run_workspace_with_process_table(
             } else {
                 records.clone()
             };
-            let ttl_secs = config::load_config().unwrap_or_default().unhealthy_gc.max_age_secs();
+            let cfg = config::load_config().unwrap_or_default();
+            let ttl_secs = cfg.unhealthy_gc.max_age_secs();
+            let probe_backoff_enabled = cfg.pool.lease_probe_backoff();
             let cleanup_marks = cleanup_marks_by_workspace(&store, repo.as_deref())?;
-            let retention = retention_summary(&retention_source, &cleanup_marks, now, ttl_secs);
+            let retention = retention_summary(&retention_source, &cleanup_marks, now, ttl_secs, probe_backoff_enabled);
 
             let in_scope_records: Vec<_> = store
                 .list_repos()?
@@ -2037,7 +2232,7 @@ pub(super) fn run_workspace_with_process_table(
                 .collect();
             let store_gc = crate::app::store_gc::store_gc_attention(&store, &in_scope);
 
-            let mut message = format_workspace_list(&records, &cleanup_marks, now);
+            let mut message = format_workspace_list(&records, &cleanup_marks, now, probe_backoff_enabled);
             if let Some(block) = format_retention_summary(&retention) {
                 message.push_str(&block);
             }

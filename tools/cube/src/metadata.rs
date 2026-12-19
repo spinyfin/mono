@@ -165,6 +165,14 @@ pub struct WorkspaceRecord {
     /// generation is unchanged. A deleted-and-rediscovered row restarts at
     /// zero, which never matches a recorded non-zero generation.
     pub lease_generation: i64,
+    /// Consecutive lease-time health probe failures (timeouts or errors)
+    /// recorded on this free workspace. Cleared on claim, release, health
+    /// classification/promotion, or background reconciliation.
+    pub probe_failures: u32,
+    /// Unix timestamp (seconds) until which lease health scans skip this
+    /// workspace because recent probes timed out or errored. Cleared alongside
+    /// [`Self::probe_failures`].
+    pub probe_backoff_until_epoch_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
