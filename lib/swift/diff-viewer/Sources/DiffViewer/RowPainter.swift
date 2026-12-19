@@ -17,10 +17,11 @@ struct RowPainter {
 
     /// One column of a code row. `row` is the whole row; `words` are UTF-8
     /// ranges within the line. `selected` counts UTF-16 units of the whole line.
-    /// Returns how wide the text and its badges are.
+    /// Returns how wide the text and its badges are, and the move-label frame.
     func drawCode(_ line: DiffLine, _ laidOut: LaidOutLine, words: [Range<Int>],
-                  selected: (range: Range<Int>, continues: Bool)?, in column: DiffColumn, of row: CGRect) -> CGFloat {
-        let colors = colors(for: line.kind)
+                  selected: (range: Range<Int>, continues: Bool)?, moved: Bool, moveLabel: String?,
+                  in column: DiffColumn, of row: CGRect) -> (width: CGFloat, label: CGRect?) {
+        let colors = colors(for: line.kind, moved: moved)
         let band = band(of: column, in: row)
         fill(band, colors.background)
 
@@ -45,18 +46,25 @@ struct RowPainter {
         draw(laidOut, x: codeX, baseline: baseline)
 
         var width = laidOut.width
+        var labelFrame: CGRect?
         if laidOut.text.isTruncated {
             width += metrics.advance
-            width += drawBadge("⋯ line truncated", x: codeX + width, in: row)
+            width += drawBadge("⋯ line truncated", x: codeX + width, in: row).width
         }
         if line.hasNoFinalNewline {
             width += metrics.advance
-            width += drawBadge("no newline at end of file", x: codeX + width, in: row)
+            width += drawBadge("no newline at end of file", x: codeX + width, in: row).width
+        }
+        if let moveLabel {
+            width += metrics.advance
+            let badge = drawBadge(moveLabel, x: codeX + width, in: row, color: theme.moveText)
+            labelFrame = badge.frame
+            width += badge.width
         }
         context.restoreGState()
 
         drawGutter(line, colors, in: column, of: row, baseline: baseline)
-        return width
+        return (width, labelFrame)
     }
 
     /// The space beside a line that has no partner on the other side.
@@ -115,16 +123,21 @@ struct RowPainter {
         let sign: String?
     }
 
-    private func colors(for kind: DiffLineKind) -> LineColors {
+    private func colors(for kind: DiffLineKind, moved: Bool = false) -> LineColors {
+        if moved {
+            let sign = kind == .addition ? "+" : "−"
+            return LineColors(background: theme.moveBackground, gutter: theme.moveGutter,
+                              word: nil, sign: sign)
+        }
         switch kind {
         case .context:
-            LineColors(background: theme.background, gutter: theme.background, word: nil, sign: nil)
+            return LineColors(background: theme.background, gutter: theme.background, word: nil, sign: nil)
         case .addition:
-            LineColors(background: theme.additionBackground, gutter: theme.additionGutter,
-                       word: theme.additionWord, sign: "+")
+            return LineColors(background: theme.additionBackground, gutter: theme.additionGutter,
+                              word: theme.additionWord, sign: "+")
         case .deletion:
-            LineColors(background: theme.deletionBackground, gutter: theme.deletionGutter,
-                       word: theme.deletionWord, sign: "−")
+            return LineColors(background: theme.deletionBackground, gutter: theme.deletionGutter,
+                              word: theme.deletionWord, sign: "−")
         }
     }
 
@@ -161,6 +174,11 @@ struct RowPainter {
         let baseline = baseline(in: band)
         var right = visible.maxX - 12
         let counts = layout.counts[index]
+        if counts.moved > 0 {
+            let line = LineText.layOut(", \(counts.moved) moved", font: metrics.boldFont)
+            right -= width(of: line)
+            draw(line, theme.moveText, x: right, baseline: baseline)
+        }
         for (text, color) in [("−\(counts.deletions)", theme.deletionText),
                               ("+\(counts.additions)", theme.additionText)] where !file.hunks.isEmpty {
             let line = LineText.layOut(text, font: metrics.boldFont)
@@ -221,12 +239,14 @@ struct RowPainter {
 
     // MARK: Primitives
 
-    private func drawBadge(_ text: String, x: CGFloat, in row: CGRect) -> CGFloat {
+    private func drawBadge(_ text: String, x: CGFloat, in row: CGRect,
+                           color: NSColor? = nil) -> (width: CGFloat, frame: CGRect) {
         let line = LineText.layOut(text, font: metrics.font)
         let width = width(of: line) + 8
-        fill(CGRect(x: x, y: row.minY + 1, width: width, height: row.height - 2), theme.hunkBackground)
-        draw(line, theme.secondaryText, x: x + 4, baseline: baseline(in: row))
-        return width
+        let frame = CGRect(x: x, y: row.minY + 1, width: width, height: row.height - 2)
+        fill(frame, theme.hunkBackground)
+        draw(line, color ?? theme.secondaryText, x: x + 4, baseline: baseline(in: row))
+        return (width, frame)
     }
 
     private func baseline(in row: CGRect) -> CGFloat {

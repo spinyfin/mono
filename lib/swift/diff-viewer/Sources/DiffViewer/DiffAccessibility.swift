@@ -33,17 +33,29 @@ extension DiffLayout {
     }
 
     private func spokenLine(_ line: DiffLine, inFile file: Int) -> String {
-        let kind = switch line.kind {
-        case .addition: "added"
-        case .deletion: "removed"
-        case .context: "unchanged"
+        let fileID = diffFile(at: file).id
+        let side: DiffSide = line.kind == .deletion ? .old : .new
+        let address = line.address(in: fileID, side: side)
+        let partner = address.flatMap { moves.partner(of: $0) }
+        let kind: String
+        var destination = ""
+        if let partner {
+            kind = "moved"
+            let direction = partner.side == .new ? "to" : "from"
+            destination = " \(direction) \(partner.file.displayName(on: partner.side)):\(partner.lineNumber)"
+        } else {
+            kind = switch line.kind {
+            case .addition: "added"
+            case .deletion: "removed"
+            case .context: "unchanged"
+            }
         }
         let number = (line.kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
         let shown = LineText(bytes(of: line, inFile: file))
         var text = shown.string.allSatisfy(\.isWhitespace) ? "blank" : shown.string
         if shown.isTruncated { text += ", line truncated" }
         if line.hasNoFinalNewline { text += ", no newline at end of file" }
-        return "Line \(number), \(kind): \(text)"
+        return "Line \(number), \(kind)\(destination): \(text)"
     }
 
     package func spokenHeader(file index: Int) -> String {
@@ -57,7 +69,9 @@ extension DiffLayout {
         }
         var parts = ["File \(Self.title(for: file))", status]
         if !file.hunks.isEmpty {
-            parts.append("\(counts[index].additions) added, \(counts[index].deletions) removed")
+            var change = "\(counts[index].additions) added, \(counts[index].deletions) removed"
+            if counts[index].moved > 0 { change += ", \(counts[index].moved) moved" }
+            parts.append(change)
         }
         if let note = headerNote(ofFile: index) { parts.append(note) }
         parts.append(collapsed.contains(index) ? "collapsed" : "expanded")
@@ -111,6 +125,12 @@ extension DiffCanvasView {
             header.setAccessibilityRole(.button)
             header.setAccessibilityLabel(description)
             element = header
+        } else if let destination = moveDestination(for: row, in: layout) {
+            let button = DiffHeaderElement()
+            button.press = { [weak self] in self?.onClickMoveLabel?(destination) }
+            button.setAccessibilityRole(.button)
+            button.setAccessibilityLabel(description)
+            element = button
         } else {
             element = NSAccessibilityElement()
             element.setAccessibilityRole(.staticText)
@@ -118,6 +138,19 @@ extension DiffCanvasView {
         }
         element.setAccessibilityParent(self)
         return element
+    }
+
+    /// The partner of a row that starts a move block, so VoiceOver can jump.
+    private func moveDestination(for row: DiffRowPosition, in layout: DiffLayout) -> DiffLineAddress? {
+        guard case let .lines(hunk, old, new) = layout[row] else { return nil }
+        let lines = layout.diffFile(at: row.file).hunks[hunk].lines
+        let file = layout.diffFile(at: row.file).id
+        for (index, side) in [(old, DiffSide.old), (new, .new)] {
+            guard let index, let address = lines[index].address(in: file, side: side),
+                  layout.moves.blockStarting(at: address) != nil else { continue }
+            return layout.moves.partner(of: address)
+        }
+        return nil
     }
 
     package override func accessibilityHitTest(_ point: NSPoint) -> Any? {

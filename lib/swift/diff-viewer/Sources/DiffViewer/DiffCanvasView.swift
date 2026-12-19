@@ -24,8 +24,13 @@ package final class DiffCanvasView: NSView {
     var accessibilityElements: [DiffRowPosition: NSAccessibilityElement] = [:]
     var onMouseDown: (() -> Void)?
     var onClickHeader: ((Int) -> Void)?
+    var onClickMoveLabel: ((DiffLineAddress) -> Void)?
     /// Reports a drawn line that reaches further right than the view does.
     var onWiderContent: ((CGFloat) -> Void)?
+    /// Move labels painted in the last draw, in canvas coordinates.
+    private var moveLabels: [(frame: CGRect, destination: DiffLineAddress)] = []
+    /// Hits from the last draw, so tests can click a label.
+    package var moveLabelHits: [(frame: CGRect, destination: DiffLineAddress)] { moveLabels }
 
     /// Rows painted by the last draw, so tests can bound the work.
     package private(set) var paintedRows = 0
@@ -54,6 +59,8 @@ package final class DiffCanvasView: NSView {
 
     package override func draw(_ dirtyRect: NSRect) {
         paintedRows = 0
+        // A partial redraw would otherwise drop labels that are still on screen.
+        moveLabels.removeAll { $0.frame.intersects(dirtyRect) }
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.setFillColor(theme.background.cgColor)
         context.fill(dirtyRect)
@@ -72,6 +79,8 @@ package final class DiffCanvasView: NSView {
             next = layoutModel.position(after: position)
         }
         // One viewport of overscan above and below.
+        let keep = visible.insetBy(dx: 0, dy: -visible.height)
+        moveLabels.removeAll { !$0.frame.intersects(keep) }
         cache.prune(keeping: (visible.minY - visible.height)...(visible.maxY + visible.height))
         if layoutModel.canvasWidth(textWidth: widest, viewport: visible.width) > bounds.width {
             onWiderContent?(widest)
@@ -97,11 +106,20 @@ package final class DiffCanvasView: NSView {
                     painter.drawFiller(column, in: row)
                     continue
                 }
-                let words = lines[index].kind == .context ? []
+                let line = lines[index]
+                let side = column.side ?? (line.kind == .deletion ? .old : .new)
+                let address = line.address(in: layout.diffFile(at: position.file).id, side: side)
+                let moved = address.map { layout.moves.isMoved($0) } ?? false
+                let moveLabel = address.flatMap { layout.moves.blockStarting(at: $0)?.label(from: side) }
+                let words = line.kind == .context || moved ? []
                     : words?.ranges(file: position.file, hunk: hunk,
                                     source: layout.source(ofFile: position.file), drawing: row)[index] ?? []
-                widest = max(widest, paint(lines[index], at: position, in: column, words: words,
-                                           row: row, with: painter, in: layout))
+                let painted = paint(line, at: position, in: column, words: words, moved: moved,
+                                    moveLabel: moveLabel, row: row, with: painter, in: layout)
+                if let frame = painted.label, let destination = address.flatMap({ layout.moves.partner(of: $0) }) {
+                    moveLabels.append((frame, destination))
+                }
+                widest = max(widest, painted.width)
             }
             if columns.count > 1 { painter.drawDivider(before: columns[1], in: row) }
             return widest
@@ -110,7 +128,8 @@ package final class DiffCanvasView: NSView {
     }
 
     private func paint(_ line: DiffLine, at position: DiffRowPosition, in column: DiffColumn, words: [Range<Int>],
-                       row: CGRect, with painter: RowPainter, in layout: DiffLayout) -> CGFloat {
+                       moved: Bool, moveLabel: String?, row: CGRect, with painter: RowPainter,
+                       in layout: DiffLayout) -> (width: CGFloat, label: CGRect?) {
         let laidOut = laidOutLine(line, at: position, side: column.side, in: layout)
         var selected: (range: Range<Int>, continues: Bool)?
         if let selection, selection.side == column.side,
@@ -120,7 +139,8 @@ package final class DiffCanvasView: NSView {
             let length = laidOut.text.isTruncated ? Int.max : laidOut.text.string.utf16.count
             selected = selection.span(at: position, length: length)
         }
-        return painter.drawCode(line, laidOut, words: words, selected: selected, in: column, of: row)
+        return painter.drawCode(line, laidOut, words: words, selected: selected, moved: moved, moveLabel: moveLabel,
+                                in: column, of: row)
     }
 
     /// The line as drawn and hit-tested, in whatever colour is known for it.
@@ -133,6 +153,10 @@ package final class DiffCanvasView: NSView {
 
     /// Toggles the file whose header is at `point`.
     package func click(at point: CGPoint) {
+        if let destination = moveLabels.first(where: { $0.frame.contains(point) })?.destination {
+            onClickMoveLabel?(destination)
+            return
+        }
         if let file = layoutModel?.headerFile(atOffset: point.y) { onClickHeader?(file) }
     }
 
@@ -140,7 +164,9 @@ package final class DiffCanvasView: NSView {
         onMouseDown?()
         endDrag()
         let point = convert(event.locationInWindow, from: nil)
-        if layoutModel?.headerFile(atOffset: point.y) != nil {
+        if let destination = moveLabels.first(where: { $0.frame.contains(point) })?.destination {
+            onClickMoveLabel?(destination)
+        } else if layoutModel?.headerFile(atOffset: point.y) != nil {
             click(at: point)
         } else {
             beginSelection(at: point, clickCount: event.clickCount,

@@ -11,15 +11,21 @@ public struct DiffView: NSViewRepresentable {
     private let contents: (any DiffContentProvider)?
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
+    private let showsMoves: Bool
+    private let onMovesChange: ((DiffMoves) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
     /// nil, so the same file can be asked for again. Source text is coloured by
     /// `highlighter`, with what `contents` supplies for files near the viewport;
-    /// a change to either takes effect with the next document.
+    /// a change to either takes effect with the next document. `showsMoves`
+    /// (default true) restyles moved lines; turning it off restores added and
+    /// removed colours without reopening the diff.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
-                onVisibleFileChange: ((DiffFileID) -> Void)? = nil) {
+                onVisibleFileChange: ((DiffFileID) -> Void)? = nil,
+                showsMoves: Bool = true,
+                onMovesChange: ((DiffMoves) -> Void)? = nil) {
         self.document = document
         self.mode = mode
         self.theme = theme
@@ -27,12 +33,15 @@ public struct DiffView: NSViewRepresentable {
         self.contents = contents
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
+        self.showsMoves = showsMoves
+        self.onMovesChange = onMovesChange
     }
 
     @MainActor
     public final class Coordinator {
         var handledTarget: DiffFileID?
         var onVisibleFileChange: ((DiffFileID) -> Void)?
+        var onMovesChange: ((DiffMoves) -> Void)?
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
@@ -51,15 +60,20 @@ public struct DiffView: NSViewRepresentable {
             // Hosts set state here, which is not allowed during a view update.
             Task { coordinator?.onVisibleFileChange?(file) }
         }
+        view.onMovesChange = { [weak coordinator] moves in
+            Task { coordinator?.onMovesChange?(moves) }
+        }
         return view
     }
 
     package func update(_ view: DiffNSView, coordinator: Coordinator) {
         coordinator.onVisibleFileChange = onVisibleFileChange
+        coordinator.onMovesChange = onMovesChange
         view.theme = theme
         view.mode = mode
         view.highlighter = highlighter
         view.contents = contents
+        view.showsMoves = showsMoves
         view.document = document
         guard let target = scrollTarget else {
             coordinator.handledTarget = nil

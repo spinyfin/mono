@@ -81,6 +81,16 @@ extension ChatViewModel {
         #endif
     }
 
+    /// Default-on overlay of moved lines in the native viewer. Off restores
+    /// added and removed colours without reopening the diff.
+    var isNativeDiffMovesEnabled: Bool {
+        #if canImport(DiffViewer)
+        featureFlags.first(where: { $0.name == "native_diff_moves" })?.enabled ?? true
+        #else
+        false
+        #endif
+    }
+
     /// Toggle a feature flag. Optimistically patches the cached
     /// snapshot so the UI feels instantaneous; the engine's
     /// `feature_flag_set` echo reconciles state once the on-disk
