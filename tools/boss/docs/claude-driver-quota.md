@@ -53,7 +53,7 @@ plan reading and cannot turn a landed plan reading into a probe timeout.
 
 Fresh, explicitly enabled, payable credits with positive headroom cover
 plan quota and automatic short-window pacing. Manual concurrency caps and
-runtime refusals still apply. Credit observations expire after 30 minutes
+refusals from runs admitted on credits still apply. Credit observations expire after 30 minutes
 plus 25 seconds (two sampler intervals plus a probe timeout). Failed or
 unreadable observations revoke
 credit capacity. Raw plan holds remain stored, so disabling the flag restores
@@ -73,6 +73,16 @@ covered. Real runtime exhaustion remains a hard condition.
 Credit observations extend the existing typed credit state and its JSON
 history storage from [mono#5035](https://github.com/spinyfin/mono/pull/5035).
 Claude monetary headroom remains separate from Antigravity whole AI credits.
+
+`usage_credit_refusal_recovery` defaults on and applies the shared launch-credit
+tracking to Claude and Codex. A fresh payable observation also covers an older
+subscription refusal recorded before credits were available, releasing ordinary
+and review dispatch on that observation rather than at the weekly reset. The
+raw refusal remains stored. Turning this switch off restores the previous
+refusal hold immediately, while the existing credit-aware flags still control
+coverage of plan readings. Billing and authentication failures always hold;
+a run refused after admission on credits remains held even if observations
+subsequently fail or the switches change.
 
 ## What the probe deadline covers
 

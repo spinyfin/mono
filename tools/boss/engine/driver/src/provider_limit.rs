@@ -121,6 +121,9 @@ const CREDIT_REFUSAL_MARKERS: &[&str] = &[
     "insufficient credits",
     "out of credits",
     "credits exhausted",
+    "credits_depleted",
+    "credits depleted",
+    "workspace_owner_usage_limit_reached",
     "payment required",
 ];
 
@@ -152,6 +155,12 @@ pub fn is_auth_refusal_text(text: &str) -> bool {
     contains_any(&lower, AUTH_REFUSAL_MARKERS) || has_status_token(&lower, "401")
 }
 
+/// Explicit billing or credit exhaustion cannot be covered by a plan-credit observation.
+pub fn is_credit_refusal_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    contains_any(&lower, CREDIT_REFUSAL_MARKERS) || has_status_token(&lower, "402")
+}
+
 /// Classify whether `text` from `driver_slug` at spawn or run time is a hard
 /// driver refusal (hard rate limit, auth failure, or credits exhausted).
 pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: i64) -> Option<HardDriverRefusal> {
@@ -170,7 +179,7 @@ pub fn classify_hard_driver_refusal(driver_slug: &str, text: &str, now_epoch_s: 
         });
     }
     let lower = trimmed.to_ascii_lowercase();
-    let is_credit = contains_any(&lower, CREDIT_REFUSAL_MARKERS) || has_status_token(&lower, "402");
+    let is_credit = is_credit_refusal_text(trimmed);
     let is_auth = contains_any(&lower, AUTH_REFUSAL_MARKERS) || has_status_token(&lower, "401");
     if !is_credit && !is_auth {
         return None;

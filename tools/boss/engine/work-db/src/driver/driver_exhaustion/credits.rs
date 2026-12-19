@@ -1,11 +1,11 @@
-//! A fresh credit observation can cover plan holds, never a failed request.
+//! A fresh credit observation can cover plan holds, including refusals before credits became usable.
 //! Keep raw plan holds intact so flag rollback and stale observations are immediate.
 use super::*;
 use boss_protocol::{DriverCreditState, DriverQuotaEntry, DriverQuotaOutcome};
 
 /// A driver whose credits can cover its plan quota. Each has its own stored
 /// observation and runtime-flag mirror, so one switch never affects another.
-struct Provider {
+pub(super) struct Provider {
     driver: &'static str,
     observation_key: &'static str,
     flag_key: &'static str,
@@ -29,7 +29,7 @@ const CODEX: Provider = Provider {
 };
 const PROVIDERS: [Provider; 2] = [CLAUDE, CODEX];
 
-fn provider(driver: &str) -> Option<&'static Provider> {
+pub(super) fn provider(driver: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.driver == driver)
 }
 
@@ -47,6 +47,7 @@ pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry, now: i64) -> R
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![provider.observation_key, value],
     )?;
+    super::credit_refusals::record_usable(conn, provider.driver, now)?;
     Ok(was_available != available(conn, provider.driver, now)?)
 }
 
@@ -68,6 +69,15 @@ pub(crate) fn available(conn: &Connection, driver: &str, now: i64) -> Result<boo
     if !flag_enabled(conn, provider)? {
         return Ok(false);
     }
+    let Some((observed, credit)) = observation(conn, provider)? else {
+        return Ok(false);
+    };
+    Ok(observed <= now
+        && now.saturating_sub(observed) <= CLAUDE_CREDIT_FRESH_SECS
+        && credit.is_some_and(provider.usable))
+}
+
+fn observation(conn: &Connection, provider: &Provider) -> Result<Option<(i64, Option<DriverCreditState>)>> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM metadata WHERE key=?1",
@@ -75,13 +85,15 @@ pub(crate) fn available(conn: &Connection, driver: &str, now: i64) -> Result<boo
             |r| r.get(0),
         )
         .optional()?;
-    let Some(raw) = raw else {
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
+}
+
+pub(super) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
+    let Some(provider) = provider(driver) else {
         return Ok(false);
     };
-    let (observed, credit): (i64, Option<DriverCreditState>) = serde_json::from_str(&raw)?;
-    Ok(observed <= now
-        && now.saturating_sub(observed) <= CLAUDE_CREDIT_FRESH_SECS
-        && credit.is_some_and(provider.usable))
+    Ok(observation(conn, provider)?.is_some_and(|(_, credit)| credit.is_some_and(provider.usable)))
 }
 
 /// Drivers whose plan quota is currently covered by credits.
@@ -95,12 +107,29 @@ pub(crate) fn covered_drivers(conn: &Connection, now: i64) -> Result<Vec<&'stati
     Ok(covered)
 }
 
+pub(super) fn project_refusal_coverage(
+    conn: &Connection,
+    driver: &str,
+    entry: &mut DriverExhaustion,
+    now: i64,
+) -> Result<()> {
+    if provider(driver).is_some() {
+        entry.credits_available = available(conn, driver, now)?
+            && super::credit_refusals::enabled(conn)?
+            && !boss_engine_driver::provider_limit::is_credit_refusal_text(entry.effective_refusal_message());
+    }
+    Ok(())
+}
+
 pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverExhaustion>) -> Result<()> {
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
     for driver in covered_drivers(conn, now)? {
         let Some(entry) = entries.get_mut(driver) else {
             continue;
         };
+        // Use the same pre-credit/refused-on-credits distinction as Antigravity.
+        // Explicit billing failures cannot be paid by a stale positive balance.
+        project_refusal_coverage(conn, driver, entry, now)?;
         if let Some(until) = entry.active_refusal_until() {
             // Project only the runtime refusal; retain the raw plan for rollback.
             entry.until_epoch_s = until;
@@ -121,20 +150,25 @@ pub(super) fn project(conn: &Connection, entries: &mut BTreeMap<String, DriverEx
 impl WorkDb {
     /// Runtime flag mirror; recompute waiting work from the preserved raw plan.
     pub fn set_claude_credit_aware(&self, enabled: bool) -> Result<()> {
-        self.set_usage_credit_flag(&CLAUDE, enabled)
+        self.set_usage_credit_flag(CLAUDE.flag_key, enabled)
     }
 
     /// The Codex counterpart of [`Self::set_claude_credit_aware`].
     pub fn set_codex_credit_aware(&self, enabled: bool) -> Result<()> {
-        self.set_usage_credit_flag(&CODEX, enabled)
+        self.set_usage_credit_flag(CODEX.flag_key, enabled)
     }
 
-    fn set_usage_credit_flag(&self, provider: &Provider, enabled: bool) -> Result<()> {
+    /// Restore legacy refusal holds immediately without discarding raw evidence.
+    pub fn set_usage_credit_refusal_recovery(&self, enabled: bool) -> Result<()> {
+        self.set_usage_credit_flag(super::credit_refusals::FLAG, enabled)
+    }
+
+    fn set_usage_credit_flag(&self, flag_key: &str, enabled: bool) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![provider.flag_key, enabled.to_string()],
+            params![flag_key, enabled.to_string()],
         )?;
         let mut pending = PendingEvents::new();
         crate::driver_pacing::refresh_quota_and_pacing_waiters(&tx, &mut pending)?;
@@ -194,7 +228,12 @@ mod tests {
         ClaudeUsageCredits, CodexCredits, DriverQuotaLimit, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
     };
 
-    fn snapshot(now: i64, enabled: Option<bool>, remaining: Option<u64>, payable: Option<bool>) -> DriverQuotaSnapshot {
+    pub(super) fn snapshot(
+        now: i64,
+        enabled: Option<bool>,
+        remaining: Option<u64>,
+        payable: Option<bool>,
+    ) -> DriverQuotaSnapshot {
         let mut reading = DriverQuotaReading::from_windows(
             vec![
                 DriverQuotaLimit::builder()
@@ -448,7 +487,7 @@ mod tests {
         assert!(!record(&conn, &sample.entries[0], now + 2).unwrap());
     }
 
-    fn codex_snapshot(now: i64, credits: Option<bool>) -> DriverQuotaSnapshot {
+    pub(super) fn codex_snapshot(now: i64, credits: Option<bool>) -> DriverQuotaSnapshot {
         let mut reading = DriverQuotaReading::from_windows(
             vec![
                 DriverQuotaLimit::builder()
@@ -556,3 +595,7 @@ mod tests {
         assert!(codex_blocked(&db));
     }
 }
+
+#[cfg(test)]
+#[path = "credit_refusal_tests.rs"]
+mod refusal_tests;

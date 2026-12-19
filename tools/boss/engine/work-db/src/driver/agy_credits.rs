@@ -11,7 +11,7 @@ pub(crate) fn is_agy(driver: &str) -> bool {
     matches!(driver, "agy" | "agy-3p")
 }
 
-fn credit_aware(conn: &Connection) -> Result<bool> {
+pub(crate) fn credit_aware(conn: &Connection) -> Result<bool> {
     let flag: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [FLAG], |row| row.get(0))
         .optional()?;
@@ -43,36 +43,7 @@ fn load(conn: &Connection) -> Result<BTreeMap<String, boss_protocol::DriverQuota
         .unwrap_or_else(|| Ok(BTreeMap::new()))
 }
 
-/// Persist launch context separately from replaceable provider observations.
-pub(crate) fn remember_execution(conn: &Connection, execution: &str, driver: &str, now: i64) -> Result<()> {
-    if is_agy(driver) {
-        let credits = available(conn, now)?.get(driver).copied().unwrap_or(false);
-        conn.execute(
-            "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![
-                format!("agy_execution_credits:{execution}:{driver}"),
-                credits.to_string()
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn execution_had_credits(conn: &Connection, execution: &str, driver: &str) -> Result<bool> {
-    if !is_agy(driver) {
-        return Ok(false);
-    }
-    let context: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key=?1",
-            [format!("agy_execution_credits:{execution}:{driver}")],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(context) = context {
-        return Ok(context == "true");
-    }
-    // Conservative compatibility for workers launched before context tracking.
+pub(super) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
     Ok(matches!(load(conn)?.get(driver), Some(entry)
         if matches!(&entry.outcome, boss_protocol::DriverQuotaOutcome::Reading(reading)
             if reading.credits.is_some_and(|credits| credits.available()))))
@@ -97,6 +68,7 @@ pub(crate) fn record(conn: &Connection, entry: &boss_protocol::DriverQuotaEntry,
         "INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         params![KEY, serde_json::to_string(&entries)?],
     )?;
+    crate::driver_exhaustion::credit_refusals::record_usable(conn, &entry.driver, now)?;
     let currently_available = available(conn, now)?.get(&entry.driver).copied().unwrap_or(false);
     Ok(previously_available != currently_available)
 }
