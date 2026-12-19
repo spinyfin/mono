@@ -1,1298 +1,1668 @@
-# Human attention: one typed decision on its subject, admitted by contract and withdrawn by the engine
+# Human attention: reach the owner with few asks, and settle the rest
 
-- **Date:** 2026-12-09
-- **Status:** Design for review. This document changes no behaviour.
-- **Requested by:** the repo owner on 2026-12-09.
-- **Baseline:** origin `main` at `bce19d90`. Inventory figures were gathered on 2026-12-09 from the engine through the CLI. Code citations were re-read on the baseline and name a file and a symbol, not a line.
+- **Date:** 2026-12-09. Revised 2026-12-14 and 2026-12-17.
+- **Status:** Design for review. This document changes no behaviour. No new implementation row is filed until the repo owner has reviewed it.
+- **Requested by:** the repo owner on 2026-12-09; re-scoped by the repo owner on 2026-12-15.
+- **Baseline:** origin `main` at `991b6392f9d910903031cedaf4e773cd77d6a66b` and the engine's attention report of 2026-12-17.
 - **Scope:** `tools/boss/protocol`, `tools/boss/engine`, `tools/boss/cli`, `tools/boss/app-macos`.
-- **Related designs:** [Attentions](attentions.md), [Notification dedup scoring](notification-dedup-scoring.md), [Needs Attention](needs-attention-blocked-workers-ask-the-operator-a-typed-question-on-the-kanban.md), [Background coordinator gatekeeper](background-coordinator-gatekeeper-for-worker-questions.md), [Dispatch halt state vs attention items](dispatch-halt-state-vs-attention-items.md), [Task persistence, parking and autonomous progression](task-persistence-parking-and-autonomous-progression.md), [Worker escalation that reaches the human](worker-escalation-that-reaches-the-human-without-killing-the-run.md), [Comments in the markdown viewer](comments-in-markdown-viewer.md), [Comment-triggered document revisions](comment-triggered-document-revisions.md), [Auto-populate project tasks](auto-populate-project-tasks-on-design-pr-merge.md), [Navigator work view](navigator-work-view.md).
-- **Related contracts:** [Attention lifecycle](../attention-lifecycle.md), [Owner answers](../owner-answers.md), [Finding dispositions](../finding-dispositions.md).
-- **Vocabulary:** "the owner" is the person the code calls the operator. "The background reviewer" is the unattended gatekeeper coordinator. "The interactive coordinator" is the coordinator session the owner chats with.
+- **Related designs:** [Attentions](attentions.md), [Notification dedup scoring](notification-dedup-scoring.md), [Needs Attention](needs-attention-blocked-workers-ask-the-operator-a-typed-question-on-the-kanban.md), [Background coordinator gatekeeper](background-coordinator-gatekeeper-for-worker-questions.md), [Auto-merge intent for low-risk PRs](auto-merge-intent-for-low-risk-prs.md), [Dispatch halt state vs attention items](dispatch-halt-state-vs-attention-items.md), [Task persistence, parking and autonomous progression](task-persistence-parking-and-autonomous-progression.md), [Worker escalation that reaches the human](worker-escalation-that-reaches-the-human-without-killing-the-run.md), [Comments in the markdown viewer](comments-in-markdown-viewer.md), [Auto-populate project tasks](auto-populate-project-tasks-on-design-pr-merge.md), [Navigator work view](navigator-work-view.md).
+- **Related contracts:** [Attention report](../attention-report.md), [Attention lifecycle](../attention-lifecycle.md), [Owner answers](../owner-answers.md), [Merge intent](../merge-intent.md), [Coordinator session handoff](../coordinator-session-handoff.md), [Finding dispositions](../finding-dispositions.md).
+- **Vocabulary:** "The owner" is the person the code calls the operator. "The background coordinator" is the unattended gatekeeper coordinator; older task names call it the background reviewer. "The interactive coordinator" is the coordinator session the owner chats with. "An ask" is anything that needs the owner to decide or act: a card question, a merge approval, a document question, or a fleet emergency. It is not the existing `boss decision` command, which records standing product rulings.
 
-Boss asks for the owner's attention through three separate stores, and they perform very differently: questions on kanban cards get answered (71 of 77), attentions mostly get dismissed (about 8% of closed groups were acted on), and engine signals mostly never clear (262 of 306 open for more than a week). This design keeps exactly one thing that asks, says what it must contain and when the engine must take it away, and gives everything that is not a decision a home that does not ask.
+The goal of this project is that Boss runs by itself and pulls the owner in only when needed, with requests that are short, clear and answerable in place; that stale requests go away on their own; and that follow-ups are never lost. Boss misses that goal today in two ways that the earlier versions of this design did not address. It cannot say whether the owner has seen an ask, because nothing records it. And it asks a lot: 16 card questions a day, plus a merge approval for most of about 78 merged pull requests a day. This version is built around those two facts. Everything else is in support of them.
+
+## Revision — 2026-12-17: rebuilt around reach and load
+
+On 2026-12-15 the repo owner judged that the project had drifted: it was polishing the attention machinery instead of solving the problem it was opened for. The review behind that judgement found four things, and all four hold up against the current code and numbers.
+
+- **The design answered the wrong question.** It asked "what is allowed to ask, and who is responsible when an ask is stale?". Two thirds of the rows hardened wording, templates, premises and popovers on a surface where 92% of questions were already answered.
+- **Nothing measured reach or load.** No record exists of when the owner sees an ask, and no number adds up what reaches the owner across all surfaces.
+- **The one surface the owner reads was left out.** The interactive coordinator chat was excluded for everything except three fleet emergencies.
+- **New quiet places were added.** A Candidates tray with no badge and no notification, and a health pane inside the Gatekeeper Digest window, both repeat what went wrong with the Notifications window.
+
+What changes in this version:
+
+| Area           | Before                                            | Now                                                                                                                      |
+| -------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Core question  | What may ask, and who withdraws it                | Did the owner see it in time, and should Boss have settled it instead ([sections 1 to 5](#1-reach))                      |
+| Surfaces       | Board card first; chat only for three emergencies | One feed of asks, shown in the coordinator chat panel, the session-start brief, system notifications and the card        |
+| Volume         | Measured, with no target                          | Targets per day across all surfaces, including merges, with an alarm                                                     |
+| Urgency        | One notification per question, all alike          | Two lanes set by the engine: needs you now, and can wait                                                                 |
+| Authority      | The human-only list was a fixed input             | The list is still the owner's. Section 3 proposes changes for the owner to accept or refuse, each with a safety argument |
+| Holding places | Tray and pane the owner had to go and look at     | Every holding place has a deadline and a default outcome that Boss carries out                                           |
+| Measures       | Answer rate on cards                              | Asks per day, time to seen, time to answer, share settled by Boss, stale before seen                                     |
+| Plan           | 41 rows, mostly contract and lifecycle            | 17 keep, 12 change, 7 cancel, 5 defer, and 14 new rows. The active plan has 29 rows                                      |
+| Flags          | Dark launches with a study before each            | Every switch defaults on, as an emergency off switch                                                                     |
+
+The decisions the repo owner approved on 2026-12-14 all stand. They are restated in the next section, and the sections they refer to keep their numbers.
+
+### Verification against current main
+
+Every file and line below was checked at `991b6392f9d910903031cedaf4e773cd77d6a66b`. Most line numbers in the 2026-12-14 version had moved.
+
+| Fact this design relies on                                                                                                                                                                                                               | Where                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The human-only list, and the rule that only a blocking prerequisite or a Boss bug may start automatically                                                                                                                                | `engine/core/src/bg_coordinator/environment.rs:368-373`                                                                                                                  |
+| The background coordinator is told not to use START for candidates                                                                                                                                                                       | `engine/core/src/bg_coordinator/environment.rs:203-213`                                                                                                                  |
+| Owner Yes on a candidate Raise card already creates the task in one step, behind `candidate_decisions` (default on)                                                                                                                      | `engine/work-db/src/candidate_review.rs:584`, `candidate_decisions.rs:69`, `:172`                                                                                        |
+| Owner Yes on a deferred-scope Raise sets the existing task running without the shared transaction                                                                                                                                        | `engine/work-db/src/deferred_scope_triage.rs:544`; START, KEEP, REJECT and RAISE at `:592`                                                                               |
+| A stalled candidate review or deferred-scope review still files an owner attention                                                                                                                                                       | `engine/work-db/src/candidate_review.rs:225`, `deferred_scope_triage.rs:383`                                                                                             |
+| An origin-gap decision is still inserted as an open question with no coordinator review                                                                                                                                                  | `engine/work-db/src/origin_gaps.rs:177`                                                                                                                                  |
+| The follow-up triage path that creates tasks, and the paced drain that feeds it                                                                                                                                                          | `engine/work-db/src/attentions.rs:1338`, `gatekeeper_resolution.rs:1126`, `gatekeeper.rs:2227`                                                                           |
+| A design cannot complete without a stored plan that the coordinator has reviewed                                                                                                                                                         | `engine/work-db/src/project_plans.rs:229`, `:241`, `:1135`, `:1893`                                                                                                      |
+| One engine decision already goes to the coordinator first: what to do when a worker declares that it could not finish. The coordinator may run it again once, park it, or pass it on (mono#5126, switch `declared_incomplete_decisions`) | `engine/core/src/bg_coordinator/environment.rs`, `engine/work-db/src/declared_incomplete.rs`                                                                             |
+| The other engine-written questions go straight to the owner                                                                                                                                                                              | `engine/work-db/src/progression/progression_ladder.rs:1001`, `review/review_scope_gate.rs:699`, `merge/merge_intent_decision.rs:431`, `deferred_scope_owner_gate.rs:886` |
+| Existing card checks to reuse                                                                                                                                                                                                            | `protocol/src/types/gatekeeper.rs:420` (`validate_gatekeeper_card`), `protocol/src/types/gatekeeper_card_effects.rs`                                                     |
+| The shared condition registry, which now includes `CiStalled`                                                                                                                                                                            | `protocol/src/health_wire.rs:110`, `engine/app/src/app/conditions.rs:676`, `:735`                                                                                        |
+| The owner notification feed lists only blocked tasks, candidates and origin gaps, and is dropped if no app is listening                                                                                                                  | `engine/app/src/app/decision_notifications.rs`                                                                                                                           |
+| A question is re-notified after three days                                                                                                                                                                                               | `engine/storage-values/src/progression.rs:183`                                                                                                                           |
+| The session-start brief has no list of open asks                                                                                                                                                                                         | `engine/core/src/coordinator_handoff.rs:516`; the untrusted-text fence it uses is at `:432`                                                                              |
+| An engine prompt to the chat costs a model turn and proves only that the coordinator received it                                                                                                                                         | `engine/coordinator-chat/src/service.rs:547`                                                                                                                             |
+| Nothing records that the owner has seen anything                                                                                                                                                                                         | No such table, column or wire request exists in `engine/work-db`, `protocol` or `app-macos`                                                                              |
+
+Paths in this document are relative to `tools/boss` unless they start at the repository root.
+
+## Decisions approved on 2026-12-14
+
+The first revision matched the design to the background coordinator as built. The repo owner approved these decisions, and they are unchanged.
+
+- **A. Who decides candidates.** The background coordinator decides first. The owner sees what it raises, and can inspect everything in the Candidates tray. The owner's accept, reject or restore is final and overrides any coordinator verdict, including for deferred scope. Origin-chain edges are kept.
+- **B. One meaning for Raise.** The owner's Yes on any card the coordinator raises performs the action, through one shared candidate-to-task transaction. There is no second decision.
+- **C. Follow-up triage Accept and Forward retire** once candidates are on, and the backlog conversion is coordinated with the coordinator's follow-up drain.
+- **D. One Start policy.** Deferred-scope START and candidate Start share one eligibility rule and one recursion guard. The guard covers every path by which the coordinator creates a task.
+- **E. No release gate after plan approval.** The coordinator reviews the stored plan before a design completes. Running a failed plan again is an engine or coordinator action and never an owner request.
+- **F. Smaller points.** Origin-gap decisions go through the coordinator. A stalled review leaves the work in the tray, marked unreviewed, and files no owner attention. Fleet and CI-stall alerts use the existing condition registry. Measurement covers the coordinator's own filtering.
+
+Two of these are already partly live on main. Decision B holds for candidates through `candidate_decisions`, which also supplies the final owner authority of decision A, so the separate `candidate_owner_authority` flag named in the first revision is not needed. The `CiStalled` condition and its detector exist (mono#4993).
 
 ## Verdict
 
-Keep one thing that asks the owner for attention, and make the engine responsible for both its quality and its removal.
-
-1. **One asking thing.** A _request_ is a decision with concrete options about one named subject. It lives where card questions live today (`operator_questions`) and is shown on its subject: the kanban card, or the passage of the design document.
-2. **Admitted by one contract.** Every producer, whether a worker, the background reviewer, a progression agent or the engine itself, goes through one admission function in the engine. A request with no subject, no narrowed pointer to what to look at, no consequences on its options, or no recommendation is refused before it is stored. Today these rules exist only in the worker CLI.
-3. **Withdrawn by the engine.** Every request declares the facts it depends on. The write path that changes a fact withdraws the request in the same transaction, and one periodic reconcile is the backstop. A stale request is an engine defect with a named owner, never a chore for the owner.
-4. **Four homes that do not ask.** State the engine can describe goes on the card's status row with its remedy as a button. Follow-up ideas become _candidates_ in a collapsed tray per product. Engine notices stay in the record they describe. Fleet emergencies go to the health banner and, rarely, to the interactive coordinator.
-5. **The attention-group store stops being a human surface.** Its questions become requests, its follow-ups become candidates, its engine notices stop being filed, and the Notifications window leaves the owner's view once the backlog has drained: its toolbar button is shown only while an attention group is open.
-6. **Every engine signal gets a clearing owner.** Three kinds account for 283 of the 306 open signals, and none of the three has any code path that clears it.
-7. **Urgent escalation takes two keys.** The background reviewer may _request_ an escalation; the engine verifies the named condition against its own health data, writes the message itself, caps and deduplicates it, and delivers it to the interactive coordinator with an id the coordinator can check. It ships off behind a flag.
-8. **Measured where the owner already looks.** Acted-on share, time to answer, age of open items, candidate outcomes and escalations per week are reported by one verb and shown in one pane.
+1. **An ask counts only when the owner has seen it.** The engine records when each ask became visible to the owner, when it was seen, and when it was answered. Getting it seen is Boss's job.
+2. **One feed, shown where the owner already looks.** The engine serves a single list of everything that needs the owner, from every store. The app pins it at the top of the interactive coordinator chat. Each new coordinator session opens with it. The card stays the place with full context.
+3. **Two lanes.** The engine marks each ask "needs you now" or "can wait". By default the owner sees and is interrupted by only the first. The second is one line, presented once a day.
+4. **Few asks, and a number to hold Boss to.** The proposed target is at most 50 asks a day of every kind without any new authority, and at most 25 if the owner accepts the delegations proposed here. Today it is up to 94.
+5. **Boss settles more, on evidence.** Questions the engine writes go to the background coordinator first, which they skip today. A kind of decision can be handed to the coordinator only by the owner, only after the record shows the owner nearly always takes the recommendation, and it can be taken back with one switch.
+6. **Nothing is held quietly.** Every place that holds something for the owner has a deadline and a default outcome that Boss carries out when it passes. Being listed somewhere is not enough.
+7. **Success is measured against the goal:** asks per day, time to seen, time to answer, the share Boss settled, and asks that went stale before the owner saw them.
 
 ## The contested property
 
-The contested property is **what is allowed to ask, and who is responsible when an ask is wrong or stale**.
+The contested property is **whether an ask reaches the owner in time, and whether it needed to reach the owner at all**.
 
-> A request for the owner's attention is a typed decision attached to the thing it is about. It is admitted only if it passes one engine-enforced content contract, and it carries machine-checkable premises that the engine uses to withdraw it. Anything that is not a decision is never presented as one.
+> An ask is delivered when the owner has seen it, not when it has been stored or listed. Until then it is Boss's problem. Boss may bring an ask to the owner only if neither the engine nor the background coordinator is able and allowed to settle it.
 
-Four invariants follow. Each is stated at the level of the property it protects, with the dimension on which any equivalence holds.
+Five invariants follow.
 
-- **One asking surface.** There is one stored kind of thing that asks, one validator in front of its only insert path, and one component that renders it. Producers are equal with respect to _admission_ (the same validator, the same refusals). They are not equal with respect to _trust_: text that originates from a worker still passes the background reviewer before the owner sees it.
-- **Stale is the engine's defect.** An open request whose premise is false is a bug. The owner is the write path that changed the fact; the periodic reconcile only bounds how long a missed case can last. Dismissing is never the way stale things go away.
-- **Not asking is still a decision about where it goes.** Each class that may not ask has a named home. "Do not raise a request" never means "drop it".
-- **Rarity is measured, not capped.** No volume limit may silently drop a decision. The one capped channel is the interrupt for fleet emergencies, and its state stays visible on the health banner when the interrupt is suppressed.
+- **Stored is not delivered.** An ask that is open and unseen past its lane's limit is a fault in Boss, and it is reported as one. The owner is never at fault for not having looked.
+- **One list, many views.** Every surface renders the same engine feed. No surface keeps its own list, and answering in one place clears it in all of them.
+- **The coordinator looks first.** Every ask that contains a judgement passes the background coordinator before the owner sees it, whoever wrote it: a worker, a reviewer or the engine. The exceptions are the merge approval itself and conditions the engine verifies, which contain nothing for the coordinator to judge.
+- **Holding something has a deadline.** A holding place without a date and a default outcome is not allowed.
+- **Targets are alarms, never caps.** Going over a target is a defect to fix at its source. It never hides, delays or drops an ask. This keeps the rule set by [Task persistence](task-persistence-parking-and-autonomous-progression.md), where `expected_questions_per_week` already works this way.
+
+The rules the first version was built on still hold as support: an ask is a typed decision about a named subject, and the engine withdraws it when its reason goes away.
 
 ## Problem and findings
 
-### Three stores, three outcomes
+Figures are from `boss report attention` on 2026-12-17 (seven days ending that morning) unless stated. That report is read-only and anyone can run it again.
 
-| Store                                               | What it holds                                                  | Where the owner sees it                                                    | Open now                                                                            | Outcome                                         |
-| --------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------- |
-| Attention groups (`attention_groups`, `attentions`) | Questions and follow-ups                                       | Notifications window, navigator Attention slot; never on a card            | 256 groups / 407 members; 205 older than 7 days, 121 older than 30, oldest 178 days | 49 groups acted on against 588 dismissed        |
-| Engine signals (`work_attention_items`)             | Failure and operational signals with a declared clearing shape | Per work item or per run only; no fleet-wide list or aggregate verb exists | 306 on 245 tasks; 262 older than 7 days, 156 older than 30                          | Three kinds hold 283 of the 306 and never clear |
-| Card questions (`operator_questions`)               | Typed questions that park the task in Doing, Needs Attention   | On the card                                                                | 3                                                                                   | 71 of 77 answered, 2 withdrawn, 1 dismissed     |
+### How much reaches the owner
 
-The difference tracks placement and contract, not volume. Card questions sit on their subject, have typed answers that do something, and are withdrawn by about ten hand-written rules. Attentions sit in a separate window, mostly describe finished work, and by design never close.
+| What reaches the owner                  | Last 7 days | Per day | Source                                                                           |
+| --------------------------------------- | ----------: | ------: | -------------------------------------------------------------------------------- |
+| Card questions opened                   |         114 |    16.3 | Attention report                                                                 |
+| Pull requests merged in this repository |         547 |      78 | GitHub search, 2026-12-10 to 2026-12-16                                          |
+| **Combined, upper bound**               |     **661** |  **94** | Not every merge is proven to be an owner press; one press can outlive CI repairs |
+| Design-document questions               | not counted |       – | Three groups are open and nothing counts them as load                            |
+| Follow-up groups filed in Notifications | not counted |       – | Listed where the owner does not look; 249 are open                               |
 
-### What is in the attention-group pile
+Merging is human-only, so it is by far the largest thing Boss asks of the owner, and the earlier versions of this design did not mention it.
 
-- **Follow-ups on finished work.** 251 of the 256 open groups are follow-ups. 242 of those sit on tasks that are done or deleted. `engine/work-db/src/attentions/lifecycle.rs` excludes follow-ups from closure on purpose ("followups are filed as a task finishes and are meant to outlive it"), so nothing ever removes them.
-- **Engine notices filed as follow-ups.** Three engine writers file notices into this store with `kind("followup")` and `source_kind("manual")`: the auto-populate outcome notice (`engine/core/src/populator.rs`, group key prefix `followup|populate`; 39 open, 15 of them on archived projects), the "planner run interrupted by engine restart" notice (`engine/app/src/app/server/startup_attentions.rs`, `raise_recovered_planner_run_attentions`), and the automation duplicate-suppression notice (`engine/work-db/src/automations.rs`, `source_kind("automation_dedup_gate")`). Each duplicates a record that already has its own surface: the project header's planner affordance with Release and Undo (`app-macos/Sources/PlannerAffordances.swift`, `PlannerRunAffordance`) and the automation suppression list (`ListAutomationDedupSuppressions`).
-- **Decisions and planned work mislabelled as follow-ups.** One open follow-up reads "If the repo owner accepts that recommendation, set ...", which is a pending decision. Another is a design task that no task ever implemented. Both are invisible among the low-value items next to them.
-- **Scoring that does nothing.** Every member has `score` 1 and `confidence_source` "structured". The dedup scorer is not wired: `engine/app/src/app/attentions.rs` carries a `TODO` where `decide_dedup` would be called.
-- **Design questions that outlive their design.** A design question 138 days old sits on an open, untouched design PR with four options and no recommendation. There is a rule that resolves a design's questions when its PR merges and no rule for a design PR that closes unmerged.
+### Where card questions come from
 
-### Why engine signals never clear
+| Written by                                    |  Opened | Answered | Withdrawn | Dismissed | Median time to answer | 90th percentile |
+| --------------------------------------------- | ------: | -------: | --------: | --------: | --------------------- | --------------- |
+| A worker, unfiltered                          |       0 |        0 |         0 |         0 | –                     | –               |
+| Worker text rewritten by the coordinator      |      41 |       35 |         4 |         2 | 1h 21m                | 16h 21m         |
+| Raised by the coordinator                     |      33 |       20 |        11 |         2 | 4m                    | 1h 18m          |
+| Passed through because the coordinator failed |       1 |        0 |         1 |         0 | –                     | –               |
+| The engine                                    |      26 |       23 |         3 |         0 | 48m                   | 17h 20m         |
+| Worker or engine, not separable in old rows   |      13 |        7 |         6 |         0 | 38m                   | 19h 34m         |
+| **All**                                       | **114** |   **85** |    **25** |     **4** | **34m**               | **13h 34m**     |
 
-- `pr_review_cycle_bound` (209 open) is a string literal filed in `engine/completion/src/pr_transition.rs` and `engine/completion/src/run_done_declaration.rs`. It is not a constant in `engine/storage-values/src/attention_kinds.rs`, so it has no entry in `ATTENTION_LIFECYCLES` and escapes the test that every kind constant is registered. No code names it in order to resolve it. It is also load-bearing: `engine/work-db/src/unscheduled_wait.rs` reads an open one as a hold on the card.
-- `ci_remediation_exhausted` (44 open) is declared `ClearedBy::HumanDecision` with the reason that clearing it "would silently hand the item a fresh budget". The budget is not in the signal: it is `tasks.ci_attempts_used`, which `retry_ci_remediation_in_tx` in `engine/work-db/src/blocking.rs` resets without resolving the signal. Nothing else resolves it either.
-- `pr_review_batch_stale` (30 open) is declared `ClearedBy::HumanDecision` because it "records that a review batch was reaped". It is a record of something that already happened, held open as if a decision were pending.
-- `ClearedBy` has no shape for "the work item ended", and `HumanDecision` does not say where the human decides. 42 of the 101 registered kinds declare `HumanDecision`. Since engine signals are deliberately not rendered on cards ([Dispatch halt state vs attention items](dispatch-halt-state-vs-attention-items.md)), a kind declared this way with no card question and no button has no place where the decision can be made.
+Three things stand out.
 
-### Where the content rules are enforced today
+- **The coordinator's filter works for workers.** No worker question reached the owner without passing it.
+- **The engine skips the filter.** Between 26 and 39 cards, 23% to 34% of the total, were written by the engine and went straight to the owner. One kind now goes to the coordinator first (mono#5126, merged as this revision was written). These figures are from before that.
+- **One card in five was pointless.** 25 of the 114 (22%) were withdrawn before anyone answered. The reason to ask had gone.
 
-- The labelled explanation (`Context:`, `Yes:`, `No:`, `Recommendation:`, `Details:`) is checked in `cli/src/propose/explanation.rs` only. The engine's `engine/proposal-validation` does not check it.
-- `OperatorQuestion` in `protocol/src/types/proposal.rs` is `{ text, answer_type, explanation }`. It has no field for a subject, for what to look at, or for a recommendation. The app recovers the recommendation by parsing prose (`recommendedOption(among:)` in `app-macos/Sources/OperatorQuestionExplanation.swift`). A subject exists only inside per-item choices.
-- Nine production `INSERT INTO operator_questions` statements in six modules of `engine/work-db/src` write question rows: the shared `insert_question_row` in `gatekeeper.rs`, two decision-card inserts in `gatekeeper_resolution.rs`, one each in `progression_ladder.rs` and `review_scope_gate.rs`, two in `prerequisite_edge_resolution.rs` (one records an already-answered question, one promotes a waiting linked question by copying its stored JSON), and two inside the SQL trigger in `question_dedup.rs` that promotes a linked question the same way. None of them runs a content check, so every engine-authored question bypasses the CLI rules entirely. This week's examples (process narrative on forwarded cards, a popover pointing at "the changes above" with nothing above) are what that produces.
+### What the coordinator already settles
 
-### Two dead ends and one missing channel
+| Trigger                   | Reviewed | Settled by the coordinator | Passed to the owner | Failed open |
+| ------------------------- | -------: | -------------------------: | ------------------: | ----------: |
+| Worker question           |       83 |                   41 (49%) |                  41 |           1 |
+| Worker declared blocked   |       80 |                   43 (54%) |                  25 |           2 |
+| Request for more effort   |       39 |                   31 (79%) |                   3 |           4 |
+| Ambiguous or exhausted CI |       21 |                   20 (95%) |                   0 |           1 |
+| Follow-up proposals       |       86 |                   65 (76%) |                   1 |           0 |
+| Deferred scope            |       16 |                  16 (100%) |                   0 |           0 |
+| Candidate                 |       19 |                   16 (84%) |                   0 |           0 |
+| Project plan              |       38 |                   33 (87%) |                   4 |           0 |
+| Live blocker report       |        1 |                          0 |                   0 |           0 |
+| **All**                   |  **383** |              **265 (69%)** |              **74** |       **8** |
 
-- A question from an item that cannot be parked (already in review) skips the background reviewer, is stored as withdrawn and appears only in Notifications (mono#4384). On 2026-12-09 the owner chose to keep this rule in mono#4390. Notifications is the surface the owner does not read.
-- Dismissing a card question leaves the task `blocked` with `blocked_reason = 'question_dismissed'` and `autostart = 0` (`engine/work-db/src/question_dismissal.rs`). The note the owner typed goes nowhere.
-- The background reviewer's only channel to the owner is a card. `engine/app/src/app/background_confinement.rs` denies it `CoordinatorChat` and `SetCoordinatorHandoff`. It is driven by events, and no event describes a fleet-wide condition, so during an outage it is never asked. The engine has health issue kinds for an unreachable endpoint (`infrastructure_outage` in `engine/progression-network-gate/src/lib.rs`) and a stalled merge poller (`engine/merge-poller/src/pass_trace.rs`), and no detector for "CI is not moving".
+The remaining 36 were overtaken by a newer event or an owner action. Set against the 114 cards that reached the owner, Boss settled 265 of 379, or **about 70%**.
+
+Failing open is no longer a big source of load. It was 8 of 383 in the last week. The all-time rate of 37% comes almost entirely from one early episode in which 237 follow-up reviews timed out.
+
+### How an ask reaches the owner, and where that breaks
+
+- **One notification, then three days of silence.** The app posts one system notification for each new question, all with the same weight. The engine's reminder comes after three days (`engine/storage-values/src/progression.rs:183`).
+- **Only if the app is listening.** The feed is published to connected subscribers and dropped otherwise. Nothing records whether it was delivered.
+- **Only some asks.** The feed covers blocked tasks, candidates and origin gaps. It leaves out questions on work that cannot be parked, design-document questions, merge-ready pull requests and fleet conditions.
+- **Not where the owner is.** The surface the owner demonstrably uses is the interactive coordinator chat. Neither that chat nor the brief that opens each session says what is waiting.
+- **Nobody knows whether it was seen.** "Median time to answer" mixes two different delays: how long the ask sat unseen, and how long the decision took. Only Boss can fix the first one.
+
+### Where things go quiet
+
+| Holding place                     | What sits there now                                     | What makes it surface |
+| --------------------------------- | ------------------------------------------------------- | --------------------- |
+| Attention groups in Notifications | 249 open; 247 older than 7 days, 124 older than 30 days | Nothing               |
+| Engine signals                    | 25,556 open; 22,144 older than 7 days; 37 stale kinds   | Nothing               |
+| Tasks created by automations      | 346 open; 59 not started after 14 days                  | Nothing               |
+| Design-document questions         | 3 open groups                                           | Nothing               |
+| Candidates (planned tray)         | Kept proposals                                          | Nothing, as designed  |
+| Attention health (planned pane)   | The numbers in this section                             | Nothing, as designed  |
+
+The signal count is fleet-wide. The 306 quoted in the first version was for a subset of tasks, so the two must not be read as growth.
+
+Attention groups also show why listing is not enough. Of the 714 groups ever closed, 86 (12%) led to anything. Once the coordinator began deciding them, 35 of the 69 closed in the last week did.
+
+### Findings from the first version that still hold
+
+- The three stores hold different things. Card questions block work, follow-ups block nothing, and most engine signals are records. One list with one badge gives them equal weight.
+- Engine signals pile up because many kinds have no code that clears them. mono#5051 fixes the three kinds that dominated the first inventory.
+- Dismissing a card leaves its task blocked, and nothing reads the owner's note.
+- A question from a task that cannot be parked is stored as withdrawn and shows only in Notifications.
 
 ## Goals
 
-- One model of "a thing that needs the owner", with a high bar and explicit examples of what does not qualify.
-- Every request says why the owner is seeing it, exactly what to look at, what each choice does, and which choice is recommended, and it says nothing about how it reached them.
-- Every request is attached to its context: the card, the passage of the design document, the PR and files it is about.
-- Every request, signal and candidate stops being shown when its premise stops being true, with a named owner for each trigger and no indefinite accumulation.
-- A defined raising bar for each kind of agent, with the background reviewer as the filter in front of the owner.
-- Design-document questions anchored in the document, alongside comment threads, with a rule for abandoned designs.
-- A rare, verified, rate-limited path from the background reviewer to the interactive coordinator.
-- Follow-ups that are never lost and never in the way: linked candidates with an origin, a rationale, dedup, expiry and one-click accept or reject.
-- A decision for each of the three stores and for the existing backlog.
-- Numbers that say whether this works, visible in the app.
+1. **Reach.** The owner sees every ask that needs them now within minutes while they are at the machine, and every other ask within a day.
+2. **Load.** The owner gets few asks, counted across every surface, against a target that Boss is responsible for meeting.
+3. **Autonomy.** Boss settles everything it is able and allowed to settle, and the owner can widen what it is allowed to settle, kind by kind, on evidence.
+4. **Priority.** What needs the owner now is separate from what can wait, and only the first interrupts.
+5. **Nothing lost.** Everything held for later has a date and a default outcome that Boss carries out.
+6. **Asks worth answering.** Each ask is short, says what each choice does, recommends one, and opens the exact thing to look at.
+7. **Numbers that show whether this works**, taken from the goal and not from the existing card surface.
 
 ## Non-goals
 
-- **A new outbound channel.** No Slack, email or digest. The task-persistence design made the same choice, and nothing here needs one.
-- **Mirroring requests into GitHub PR comments.** That would create a second place to answer, on a surface the engine cannot withdraw from.
-- **Timeouts or automatic answers on decisions.** The Needs Attention design ruled out "No automatic Yes or No", and a decision that answers itself is not the owner's decision. Age is shown and reminded instead.
-- **A per-day cap on requests.** The task-persistence design rejected it because it hides a breach by dropping questions. Volume is measured and treated as a defect to fix at the producer.
-- **Changing which actions are human-only.** The list in `engine/core/src/bg_coordinator/environment.rs` (merges, security and check exceptions, feature flags, traffic allocation, dispatch pause overrides, destructive actions, critical priority) is an input here.
-- **Moving every engine signal to a typed board field.** This design fixes the rule and the kinds that dominate the backlog. It does not re-home each of the 101 registered kinds.
-- **Redesigning the comment-thread substrate.** Anchors, the margin and answer agents are reused as built.
-- **Re-opening historical deferred scope.** Scope a task was asked to deliver and did not is not optional work. Existing deferrals stay real, gated, linked tasks as mono#4399 built them, and nothing reclassifies or migrates them. New deferrals are classified explicitly as later work or blocked (section 11): `later` goes through candidates, and `blocked` goes to durable origin-gap records.
-- **Deleting anything.** Every closure is a recorded state change with a reason, as in the attention lifecycle contract.
-- **Redoing work in flight.** Narrative removal (mono#4540, merged), the merge popover (mono#4542 merged, mono#4502 open), CI retry (mono#4541, merged), the Start review button (mono#4549), creator labels (mono#4553, merged), subject headers (mono#4390) and the single choice component are prerequisites, not scope.
+- **Deciding for the owner what may be delegated.** This document proposes. The human-only list in `engine/core/src/bg_coordinator/environment.rs:368-373` changes only when the owner accepts a proposal in [section 3](#3-load-and-autonomy).
+- **Building low-risk automatic merging.** [Auto-merge intent for low-risk PRs](auto-merge-intent-for-low-risk-prs.md) already owns that. This design counts its effect and depends on it.
+- **Automatic answers.** Time never answers an ask. It can move an ask to the urgent lane, and it can end a holding period for something that was never an ask.
+- **Capping asks.** Targets raise an alarm. They never hide, delay or drop an ask.
+- **Mirroring asks into GitHub comments.** That would create a place to answer that Boss cannot take back.
+- **Reworking every engine signal.** Signals are the engine's records. They are not an owner surface ([section 4](#4-no-quiet-sinks)).
+- **Deleting history.** Every closure records a reason, and rows are kept.
+- **Re-opening historical deferred scope.** Existing deferred tasks keep their identity and their gates.
+
+An outbound channel away from the Mac (phone, email or Slack) was a non-goal. It is now an open question for the owner, with a recommendation, because reach is the point of the project.
 
 ## Alternatives considered
 
-Each alternative is followed by the reason it was not chosen and the fact that reason rests on, so the rejection can be checked.
+### For reaching the owner
+
+| Option                                                   | Verdict                         | Why                                                                                                                                                                                                                               |
+| -------------------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pin asks in the coordinator chat panel, drawn by the app | **Chosen, main surface**        | It is where the owner already is. The app draws it from engine data, so it costs no model turn, puts no worker text into the coordinator's context, and can record what was on screen. Answers are the owner's own button presses |
+| List asks in the session-start brief                     | **Chosen, second surface**      | It costs nothing extra and lets the owner ask "what needs me?". It covers only the start of a session, and it reaches the coordinator first, so it cannot be the main route                                                       |
+| Send each ask into the chat as an engine message         | Kept for fleet emergencies only | Each one costs a model turn and takes over the conversation. Delivery proves that the coordinator got it, not that the owner did. At 16 asks a day it would make the chat unreadable                                              |
+| System notification for every ask                        | Narrowed to the urgent lane     | This is today's behaviour. With equal weight for everything, the urgent ones are lost among the rest                                                                                                                              |
+| Improve the Notifications window                         | Rejected                        | It is a place to go and look. 247 of its 249 entries are more than a week old                                                                                                                                                     |
+| A new "inbox" window                                     | Rejected                        | Same reason. The navigator's Attention slot already serves as an index                                                                                                                                                            |
+| Phone, email or Slack                                    | Open; recommended "not yet"     | It helps only when the owner is away. Time to seen, split by active and away, will show how much that costs. It also sends project text to an outside service, which needs the owner's approval                                   |
+| Let the background coordinator write to the chat         | Rejected again                  | It reads worker text, which is untrusted. A write path from there into the session that acts for the owner is a route from any worker to the owner's authority. The engine writes and delivers instead                            |
 
-### A. Repair the attention-group store in place
+### For reducing load
 
-Wire the dedup scorer, add closure rules for follow-ups, and show groups on cards.
+| Option                                                    | Verdict                               | Why                                                                                                                                                 |
+| --------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Improve the wording of asks                               | Kept only as far as it is built       | 85 of the 89 asks that were answered or dismissed were answered. Better wording does not reduce how many there are                                  |
+| A daily cap                                               | Rejected                              | It hides the problem by losing decisions                                                                                                            |
+| Send engine-written asks through the coordinator          | **Chosen**                            | It needs no new authority. The coordinator settles half of the worker questions it sees, and the engine's cards skip it                             |
+| Check that an ask is still needed just before it is shown | **Chosen**                            | One ask in five was withdrawn before it was answered                                                                                                |
+| Approve several ready pull requests together              | **Chosen, subject to the owner**      | The owner still approves every one. It cuts presses on the largest source of load                                                                   |
+| Give the coordinator wider authority at once              | Rejected                              | The human-only list is the owner's. Nothing today records how often the owner agrees with the recommendation, so there is no evidence to rest it on |
+| Let the owner hand over one kind of decision at a time    | **Chosen as a mechanism, nothing on** | Each kind has its own evidence, daily limit and off switch                                                                                          |
 
-Not chosen. The store holds two populations that need opposite treatment: a question holds something up and must be answered, and a follow-up holds nothing up. One list with one badge gives them the same weight, which is how five questions came to sit among 251 follow-ups. Ranking would not help, because the inputs carry no signal: `score` is 1 and `confidence_source` is "structured" for every member. Showing groups on cards would mean building a second question renderer next to the one that already gets 71 of 77 answered. Precedent: the Needs Attention design kept card questions out of this store on purpose, and the two outcomes in the table above are the result.
+### Kept from the first version
 
-### B. Make everything a card question
+Follow-ups stay out of the task list, because a task row counts as open work everywhere and most suggestions are declined. They are candidates instead. Design-document questions do not become comment threads, because a thread has no choices and no bound answer. Attention groups are not repaired, because they mix things that block work with things that do not.
 
-File follow-ups, notices and signals as questions so that everything is on a card with buttons.
+## The core design
 
-Not chosen. A card question parks its task, and 242 of 251 follow-up groups are on tasks that are finished, so there is nothing to park. At the December inflow (80 groups in nine days) this adds roughly nine cards a day to a column that holds three. It also breaks the rule in [Owner answers](../owner-answers.md) that a question on the board is a decision and never a to-do: a follow-up is a suggestion with nothing waiting on it.
+Sections 1 to 5 answer the five questions this project exists to answer. Sections 6 to 18 are the mechanics that support them. Sections 11, 12, 13 and 15 keep their earlier numbers because the approved decisions refer to them.
 
-### C. One inbox that lists everything
+```mermaid
+flowchart LR
+  W[Workers, reviewers, engine] --> C{Background coordinator}
+  C -->|settles it| D[Done: one line in the daily summary]
+  C -->|needs the owner| F[Feed of asks]
+  M[Ready pull requests] --> F
+  E[Verified fleet conditions] --> F
+  F --> N[Needs you now]
+  F --> L[Can wait]
+  N --> S[Coordinator chat, notification, Dock badge]
+  L --> B[One line, once a day]
+  S --> R[Seen, then answered]
+  B --> R
+```
 
-Keep the stores and add a single window that lists requests, signals and candidates together.
+### 1. Reach
 
-Not chosen. It is the Notifications window again. The property that failed there is detachment from context, not the lack of a list. An index already exists and is kept: the navigator Attention slot lists what needs the owner and opens the subject. A second place to act is what this design removes.
+#### One feed
 
-### D. Follow-ups as task rows
+The engine serves one list of open asks, the **feed**. It is computed from the stores that exist today, so nothing moves and nothing is stored twice. Each entry has a stable id, the subject, the kind, the one-line question, the choices and the recommendation, what is waiting on it, its lane with the reason for it, and when it became visible, was first seen and was last announced.
 
-Create each proposed follow-up as a task that does not start on its own, or add a `candidate` task status or a fifth board column.
+The feed includes every open card question, whatever the status of its task; questions raised on candidates, origin gaps and plans; design-document questions; pull requests that are ready and need the owner's approval; and the conditions in [section 13](#13-fleet-and-ci-stall-alerts). It replaces the `work.decisions` snapshot, which covers only part of this.
 
-Not chosen. A task row counts as open work everywhere: `schedule_project_postmortem` in `engine/work-db/src/project_postmortem.rs` requires zero open tasks, and `engine/work-db/src/stuck_report.rs` reports a todo that will not start on its own as `S21_manual_start`. Most suggestions are declined (588 dismissed against 49 acted on), so most such rows would be created only to be cancelled. A new status or column would have to be taught to every status-aware surface.
+The feed is a new crate, `engine/owner-asks`, holding the entry type, the lane rule and the batch rule as pure functions. `work-db` supplies the rows and `engine/app` publishes them. A command, `boss waiting`, prints the same list, so the interactive coordinator can answer "what needs me?" from the engine and not from memory.
 
-Two pieces of existing practice had to be checked against this. First, the auto-populate design rejected a `proposed` status because `autostart = false` was enough for staged tasks. That reasoning does not transfer: staged tasks come from an approved design and nearly all are released, while follow-ups are unrequested and mostly declined. Second, since mono#4498 the background reviewer's Accept already creates a parked task for the proposals it accepts (`GatekeeperFollowupAction::Accept`). That is this alternative in use for a subset. This design splits it in two: Keep leaves the proposal a candidate, and Start creates a task that runs on its own, for the few candidates that are obvious and strong (section 11). The tasks Accept has already created stay tasks (see Risks).
+#### Where each kind of ask appears
 
-### E. Let the background reviewer write to the coordinator chat
+"Seen within" is a target. "While active" means the owner has used the app or written in the chat in the last ten minutes.
 
-Lift the denial of `CoordinatorChat` so the reviewer can message the interactive coordinator directly.
+| Kind of ask                                                                      | Where it appears                                                                         | How the owner is told                                                      | Usual lane                                            | Seen within                          |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------- | ------------------------------------ |
+| Work has stopped across the fleet                                                | Chat panel, health banner                                                                | Notification at once, and an engine message to the interactive coordinator | Now                                                   | 15 minutes while active              |
+| Something only the owner can do on an account or a machine: sign in, quota, disk | Chat panel, Window → CI & Host Health                                                    | Notification at once                                                       | Now if work is stopped, otherwise can wait            | 15 minutes while active, or 24 hours |
+| A product or scope decision raised by the coordinator                            | Chat panel, and the card of the work it is about                                         | By lane                                                                    | Can wait, unless it meets a rule in section 2         | 24 hours                             |
+| Security or check exception, including the file limit                            | Chat panel, and the card                                                                 | By lane                                                                    | Can wait, unless it meets a rule in section 2         | 24 hours                             |
+| Park, archive or discard work                                                    | Chat panel, and the card                                                                 | By lane                                                                    | Can wait                                              | 24 hours                             |
+| A plan question the coordinator could not settle                                 | Chat panel, and the design task's card                                                   | By lane                                                                    | Now if the project has nothing else to run            | 15 minutes while active, or 24 hours |
+| Questions in a design document                                                   | Chat panel as one ask for the document, opening at the questions; the design task's card | By lane                                                                    | Can wait                                              | 24 hours                             |
+| An unfinished chain or origin gap that needs a choice                            | Chat panel, and the card of the original work                                            | By lane                                                                    | Can wait                                              | 24 hours                             |
+| A candidate the coordinator raised                                               | Chat panel, and the Candidates tray                                                      | By lane                                                                    | Can wait                                              | 24 hours                             |
+| Feature flag, traffic share, dispatch pause or critical priority                 | Chat panel, and the card                                                                 | By lane                                                                    | Now if it is stopping work, otherwise can wait        | 15 minutes while active, or 24 hours |
+| Merge approval                                                                   | Chat panel as one line, "Ready to merge: 6", opening the list; the card in Review        | Counted in the line; notification only in the urgent lane                  | Can wait, unless critical or holding up three or more | 24 hours                             |
 
-Not chosen. The reviewer reads worker-authored text, which is untrusted and fenced in its prompt for that reason. A write channel from that session into the one session that acts with the owner's authority is a path from any worker's output to the coordinator. The receiving session could not tell a genuine message from an induced one. The chosen path keeps the denial and has the engine write and verify the message.
+#### The surfaces
 
-### F. Escalate on engine thresholds alone
+1. **The coordinator chat panel is the main one.** A strip is pinned above the conversation. It shows each "now" ask as a complete card using the question component the board already has: the question, the choices with what each does, the recommendation, and a link to the exact thing to look at. Below that are two single lines, "4 can wait" and "Ready to merge: 6", which expand. When the feed is empty the strip is not shown. The app draws the strip from the feed. No model turn is used, worker text never enters the coordinator's context, and an answer goes through the same request as a press on the card, so it counts as the owner's own ([Owner answers](../owner-answers.md)).
+2. **The session-start brief lists what is waiting.** The engine adds a section with the "now" asks in full and a count of the rest. Titles written by workers or the background coordinator go inside the fence the brief already uses for untrusted text. The coordinator is told to open with these and to use `boss waiting` when asked.
+3. **System notifications and the Dock badge** are for the "now" lane only. The badge is the number of "now" asks. Pressing a notification opens the ask.
+4. **The card, or the document, stays the place with full context.** Nothing is removed from the board.
 
-Skip the reviewer; the engine messages the coordinator when a condition has lasted long enough.
+The chat panel depends on `coordinator_native_chat`, which is on by default. If it is off, the brief, the notification and the card still carry everything.
 
-Not chosen as the only key. A threshold cannot tell a quiet evening from stalled CI, or a planned change from an outage, without reading context, and the owner asked for a guard that can make that call. It is kept as the fallback at a higher threshold, because the reviewer needs the same network and model service that an outage may have taken away.
+#### When an ask counts as seen
 
-### G. Raise the escalation as a card question
+| Moment    | Recorded when                                                                                                                                                                                                                                                                                          |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Created   | The ask became visible to the owner. Time spent in coordinator review is reported separately and does not count                                                                                                                                                                                        |
+| Announced | A notification was accepted by the system, the daily batch was shown, or a session brief carried it                                                                                                                                                                                                    |
+| Seen      | The whole question was on screen in the front window for two seconds, or the owner pressed its notification, or answered it. A count such as "4 can wait" is not "seen". Neither is a mention by the coordinator, which is recorded as "mentioned", because the engine cannot tell whether it was read |
+| Answered  | The answer was accepted                                                                                                                                                                                                                                                                                |
 
-Not chosen. A fleet condition has no work item as its subject and no options: "the endpoint is unreachable" is state. It fails the admission test below, and a card does not interrupt anyone.
+Each event is added to a table and never changed: the ask, the surface, the moment, and whether the owner was active. That gives time to seen and time to answer for each kind, lane and surface. For a pull request, "created" is the moment it became ready to merge.
 
-### H. Design questions as comment threads only
+An ask in the "now" lane that stays unseen for 15 minutes while the owner is active is announced once more. After an hour it is reported as a missed target. The record is never used to judge the owner; it is used to find surfaces that do not work.
 
-Turn every manifest question into a comment thread at its anchor.
+### 2. Prioritisation
 
-Not chosen as the whole answer. A thread has replies, not choices: no consequence per option, no recommendation, no bound answer, and nothing that lists it under what needs the owner. Answer agents reply to threads, which is the wrong actor for a decision that belongs to the owner. The part that fits is kept: free-text questions become threads.
+The engine sets the lane. A worker or the coordinator cannot simply claim that something is urgent.
 
-### I. Keep design questions as attention groups and add anchoring
+**An ask needs the owner now when one of these is true:**
 
-Finish the original plan: leave the storage alone and place the existing sidebar items at their anchors.
+1. Work has stopped across the fleet, or an account or machine problem that only the owner can fix is stopping work.
+2. A Critical item is stopped on it.
+3. It holds up three or more other items, or its project has nothing else it can run.
+4. It has a real deadline within the next six hours.
+5. It could wait, but it has now held up work for 24 hours.
+
+**Everything else can wait.** The background coordinator may move an ask up if it gives a reason, which is stored, shown with the ask, and counted. It cannot move one down.
+
+| Lane          | In the chat panel     | Notification                                   | Dock badge  | When it is presented                                                                                        |
+| ------------- | --------------------- | ---------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------- |
+| Needs you now | A full card           | At once, grouped if several arrive in a minute | Counted     | Immediately. Repeated after 15 minutes if unseen while the owner is active, then every four hours           |
+| Can wait      | One line with a count | None                                           | Not counted | Once a day, at the owner's first activity after a set hour (09:00 by default). Always open to look at early |
 
-Not chosen. It fixes placement and leaves the rest: no rule for an abandoned design, no requirement for a recommendation, and a second renderer and answer path beside the card component.
+The daily batch is one screen: the asks that can wait, oldest first; how many pull requests are ready; and one line on what Boss decided by itself since the last batch, with a link to the details. Answering all, some or none is fine. What remains comes back the next day, or moves up under rule 5.
 
-## Chosen approach
+**What this costs.** An ask that can wait may now wait up to a day, where the median is 34 minutes today. That is the price of fewer interruptions. Rule 5 limits it, the owner can open the line at any time, and the report adds up the hours that work spent parked on the owner so the cost stays visible. If that total rises by more than a quarter over two weeks, the lanes need changing. The kill switch restores one notification for each ask.
 
-### 1. Five classes, one of which asks
+### 3. Load and autonomy
 
-| Class           | What it is                                                       | Where it lives                                                                                                 | Does it ask?  |
-| --------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------- |
-| Request         | A decision only the owner can make, with something waiting on it | On its subject: the kanban card or the passage of the design document. Indexed by the navigator Attention slot | Yes           |
-| State           | A condition the engine can describe, with a known remedy         | The card's status row and popover, the project header, or the health banner, with the remedy as a button       | No            |
-| Candidate       | Optional work nobody is waiting on                               | The Candidates tray of its product, with a chip on the card that proposed it                                   | No            |
-| Notice          | Something that happened and needs no decision                    | The record of the thing that happened                                                                          | No            |
-| Fleet emergency | An engine-verified condition that stops work across the fleet    | Health banner and system notification; rarely, a message to the interactive coordinator                        | It interrupts |
+#### Targets
 
-The older rule from [Dispatch halt state vs attention items](dispatch-halt-state-vs-attention-items.md) still decides between the first two: if every open instance vanished, would the board still show what is going on? If yes, it is state.
+An ask counts once, when it is first announced or seen on any surface. Presses to approve a merge count too.
+
+| Per day                       | Today        | Stage 1: no new authority | Stage 2: if the owner accepts the delegations below |
+| ----------------------------- | ------------ | ------------------------- | --------------------------------------------------- |
+| Decisions                     | 16.3         | 10                        | 5                                                   |
+| … of which need the owner now | not measured | 3                         | 2                                                   |
+| Merge approvals (presses)     | up to 78     | 40                        | 20                                                  |
+| **All asks**                  | **up to 94** | **50**                    | **25**                                              |
 
-### 2. The admission test
+**How stage 1 is reached.**
 
-A request is admitted only when all five hold.
+- 39 cards a week are, or may be, written by the engine and skip the coordinator. Worker questions that go through it are settled about half the time. The same rate removes about 20.
+- 25 cards a week are withdrawn before they are answered. Checking the reason again just before an ask is shown removes most of them. About five of these are also in the first group.
+- That takes 114 down to about 74 a week, or 10.6 a day. The last step to 10 has to come from the coordinator raising fewer of the blocks that workers declare, where it now passes on 31%.
+- Approving ready pull requests in groups halves the presses if the average group is two.
 
-1. **Something concrete waits on it:** a work item, a PR, a staged batch of tasks, or a design.
-2. **The engine and its agents cannot settle it.** Either the automatic remedies were tried and are recorded as exhausted, or the action is on the human-only list.
-3. **It can be put as two to six concrete options**, each with what happens next, and with a recommendation.
-4. **It has a subject the owner can open.**
-5. **It has at least one premise the engine can check.**
+Stage 2 depends on the owner's decisions below and on the separate auto-merge project, so its numbers are an estimate.
 
-What does not qualify, and where it goes instead:
+**When a target is missed**, the report says so and the strip shows one line: "Boss asked 71 times yesterday; the target is 50. Biggest source: engine questions about scope." The background coordinator gets the same condition and may file a fix for the biggest source through its existing bug path. Nothing is held back.
 
-| What an agent might raise                                                     | Why it is not a request                      | What happens instead                                                                    |
-| ----------------------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------- |
-| A CI build failed with no failed job                                          | The engine can settle it                     | Automatic retry (mono#4541). If retries run out it is state on the card                 |
-| "Please review the whole PR"                                                  | No narrowed thing to look at                 | Refused at admission. The producer names the files, findings or checks, or does not ask |
-| AI review reached its cycle limit                                             | State with a known remedy                    | Card status with a Start review button (mono#4549)                                      |
-| "This task will wait for PR X"                                                | Nothing to decide                            | Dependency state on the card (mono#4257)                                                |
-| "Say how many questions a drill retry repeats"                                | Nothing waits                                | Candidate, which the background reviewer may reject as too small                        |
-| "If the repo owner accepts that recommendation, set ..." filed as a follow-up | It is a request in the wrong class           | The background reviewer raises it as a decision with options                            |
-| A design question with four options and no recommendation                     | Fails rule 3                                 | Refused until it carries a recommendation or says why none can be given                 |
-| "Planner run interrupted by engine restart. Investigate and re-run."          | The engine can settle it                     | The engine re-runs the planner once                                                     |
-| "Possible duplicate of task X" from an automation                             | Nothing to decide                            | The suppression record                                                                  |
-| "Infrastructure is unreachable"                                               | No options                                   | Fleet emergency                                                                         |
-| "Auto-populated 8 staged tasks. Review them, then run `boss project release`" | It qualifies, and is filed in the wrong form | A request on the project with Release and Undo buttons                                  |
+#### Who settles each kind of ask
 
-### 3. The content contract
+| Kind of ask                                                                                                                          | Evidence, last 7 days                          | Who settles it from now on                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker questions                                                                                                                     | Coordinator settled 49%, passed on 49%         | Coordinator first, as today. Delegation by kind may widen what it settles                                                                                             |
+| Blocks declared by workers                                                                                                           | Settled 54%, raised 31%                        | Coordinator first, as today. The report breaks raises down by reason, so the largest can be fixed at its source                                                       |
+| Questions the engine writes: review scope, finding decisions, merge-intent holds, stuck-work choices, prerequisites, major deferrals | 26 to 39 cards, none of them reviewed          | **Change:** coordinator first. It answers what it is allowed to, and passes the rest on with a recommendation. The parts on the human-only list still go to the owner |
+| A worker that declared it could not finish                                                                                           | Coordinator first since mono#5126; no data yet | Coordinator, as built. It may run the work again once or park it. This is the pattern for the row above                                                               |
+| Requests for more effort                                                                                                             | Settled 79%; 4 timeouts                        | Coordinator. On a timeout the engine applies its existing automatic rule, and the owner is not asked                                                                  |
+| Ambiguous or exhausted CI                                                                                                            | 20 of 21 settled, none passed on               | Coordinator. Never an ask                                                                                                                                             |
+| Follow-up proposals                                                                                                                  | 65 of 86 settled, 1 raised                     | Coordinator, as candidates. Asked only if the coordinator raises one                                                                                                  |
+| Deferred scope and candidates                                                                                                        | 32 of 35 settled, none raised                  | Coordinator. It may start small, well-evidenced work ([section 11](#11-follow-ups-as-candidates))                                                                     |
+| Origin gaps                                                                                                                          | No sample yet                                  | **Change:** coordinator first                                                                                                                                         |
+| Plan approval                                                                                                                        | 33 of 38 settled, 4 raised                     | Coordinator. Raises only a product choice                                                                                                                             |
+| Releasing a plan's tasks, or running a failed plan again                                                                             | –                                              | Engine, then coordinator. Never an ask                                                                                                                                |
+| Design-document questions                                                                                                            | 3 groups open in Notifications                 | **Change:** coordinator first, then one ask for each document                                                                                                         |
+| Merge approval                                                                                                                       | Up to 78 a day                                 | Owner. Group approval now; the auto-merge project for low-risk pull requests later                                                                                    |
+| Security and check exceptions, traffic share, critical priority, discarding unpublished work                                         | Not separable in the report                    | Owner                                                                                                                                                                 |
+| Fleet-wide stops, accounts and machines                                                                                              | –                                              | Engine recovery first, then the owner                                                                                                                                 |
 
-The contract is a set of typed fields stored beside the question and checked by one function. The fields are a value of their own, written to a new nullable column `request_json` on `operator_questions`. They are not added to `OperatorQuestion` in `tools/boss/protocol/src/types/proposal.rs`, and the reason is checkable: on the baseline that type is built by struct literal at 160 places in 58 files (37 of them test files) and it rejects unknown keys, so one more field on it is a mechanical sweep across three PRs that delivers nothing by itself. What workers and the background reviewer send therefore keeps its shape, the admission function derives the fields from it (below), and the board projection `OperatorQuestionView`, which is constructed only through its builder, gains one optional field that carries them to the app without touching a call site. Rows written before this change have no fields and stay readable. The subject alone is also written to two indexed columns (its kind and its key), so that the write path that ends a subject can find the requests that depend on it (section 6).
+#### Handing over a kind of decision
 
-| Field          | Rule                                                                                                                                                                                                                                       |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Subject        | A work item (with its PR when one is bound), a project, or a document path with an anchor. Set by the engine from the caller's context. Never free text                                                                                    |
-| Reason         | One of a closed set: an action only the owner may take; a choice that changes what gets built; automatic remedies exhausted; instructions that conflict; a release held for confirmation. Plus at most two plain sentences on why this one |
-| Look at        | One to five typed pointers: a PR file with a line range, a CI job, a review finding, a document anchor, a work item, a staged batch. Or an explicit "nothing to inspect" with a reason. A bare PR link is not a pointer                    |
-| Choices        | Two to six. Each has a label, one sentence on what the engine does next, and the bound action it already has today                                                                                                                         |
-| Recommendation | A choice and a one-line reason, or an explicit "no recommendation" with the reason                                                                                                                                                         |
-| Details        | Free text, collapsed. Technical evidence, symbols and links belong here and nowhere else                                                                                                                                                   |
-| Premises       | At least one. The engine derives the default set from the subject; a producer may add more                                                                                                                                                 |
-| Producer       | Which kind of producer raised it. Used for measurement. Never rendered                                                                                                                                                                     |
+The owner can delegate one kind of decision to the background coordinator. Nothing is delegated when this ships.
 
-**Why the fields are typed.** The four principles the owner stated map to structure, not to wording advice. "Why am I seeing this" is the reason class, and the component renders a fixed phrase for each class, so that line cannot carry process narrative. "Exactly what to look at" is the pointer list, and each pointer opens the exact place. "Choices must be obvious" is one button per choice with its consequence beneath and the recommendation marked inside its own button, read from the field instead of parsed out of prose. "About the decision, never how it reached them" is the producer field being stored and not shown.
+- **Only the owner can switch it on or off.** Coordinator sessions, interactive or background, are refused.
+- **Evidence comes first.** The report shows, for each kind, how often the owner's answer matched the recommendation. A kind is offered for delegation after at least 30 owner answers, with at least 95% matching and none reversed within 14 days. The owner may still say no, or say yes earlier.
+- **Every delegation has limits:** a daily maximum, a condition the engine checks itself, and an undo. At the maximum, the next case becomes an ordinary ask.
+- **It is visible.** Each use is recorded as decided by the coordinator under that delegation, and appears in the daily batch.
+- **It switches itself off** if the owner reverses two uses within seven days, and says so.
 
-**Lints on the owner-visible fields.** The existing checks are reused where they live today: `question_internal_id_error` and `owner_voiced_label` in `tools/boss/protocol/src/types/answer_actions.rs`, and `OperatorQuestion::validate_no_cli_instructions`. Two are added: a reference to content that is not there ("above", "below", "attached", "the changes") when no pointer is present, and process vocabulary ("forwarded", "relied on", the names of internal roles) outside Details. Word lists can be evaded and are only a backstop. The typed subject, the typed pointers and the fixed reason phrase are what carry the property.
+#### Proposals for the human-only list
 
-**One function, one insert.** The admission function lives in `tools/boss/engine/proposal-validation`, which `work-db` already depends on. It returns an admitted value that only it can construct, and the single insert function for `operator_questions` accepts nothing else. The five statements that write new question text (the shared insert, the two decision-card inserts, the progression ladder and the review-scope gate) become calls to it. The other four do not author text. Three promote a waiting linked question by copying JSON that was stored earlier, so the link row is admitted when it is written. One records a question that was answered before it was shown. A test that scans the non-test `work-db` sources asserts that the only `INSERT INTO operator_questions` statements are the admitted insert and those four named statements, so a new writer cannot bypass the contract.
+These are for the owner to decide. The list stays as it is until they do.
 
-**Workers do not need a new format on day one.** The labelled explanation maps to the fields one to one: `Context:` to the reason sentences, `Yes:` and `No:` to the two consequences, `Recommendation:` to the recommendation, `Details:` to details. The admission function parses the labels the CLI already requires into the fields. That is the only place prose is parsed: a failure there can still be returned to whoever wrote the text, and the app reads fields for every row that has them instead of parsing labels a second time. The CLI gains `--why <reason class>` and a repeatable `--look-at <pointer>`, writes them as two more labelled sections (`Why:` and `Look at:`, one pointer per line in a fixed form), and checks its own output with the same parser before sending. The parser sits in `tools/boss/protocol` beside the label definitions, because the CLI does not depend on the engine's validation crate. The worker instructions in `tools/boss/engine/execution-runner/src/operator_question.rs` gain the pointer rule.
+| On the list today                | Proposal                                                                                                                                                        | Safety argument                                                                                                                                                                                                                       | Recommendation                                                   |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Park work                        | The coordinator may park any item after two failed attempts with the same cause. It may already park work whose worker declared it could not finish (mono#5126) | Nothing is lost: the branch, the pull request and the history stay, and one press resumes it. At most five a day. Not for Critical items or items that others wait on                                                                 | **Yes**                                                          |
+| Archive work                     | The coordinator may archive an item that the engine can prove is obsolete                                                                                       | The engine checks the proof: a merged pull request that delivers it, or a live duplicate. The row stays and the owner can restore it. At most five a day. Not if there are unpublished changes                                        | **Yes**                                                          |
+| Lift a dispatch pause            | The coordinator may lift a pause that Boss itself set, once its cause has cleared                                                                               | The engine set it and can check that the cause is gone. A pause the owner set is never touched                                                                                                                                        | **Yes**                                                          |
+| Merge                            | Low-risk pull requests merge without a press                                                                                                                    | Owned by [the auto-merge project](auto-merge-intent-for-low-risk-prs.md), with its own size, path, review and head checks. In its calibration over 983 pull requests, 22 (2.2%) passed every rule, and no merge path is qualified yet | **Yes, when that project is ready.** Its effect will be small    |
+| Merge                            | Standing approval for all pull requests of a plan the owner approved                                                                                            | It could remove the most load, though nobody has measured how many merges belong to an approved plan. But plan approval says what to build, and not that the code is right. A bad merge reaches main before anyone looks              | **Not now.** Look again with three months of post-merge findings |
+| Feature flags                    | The coordinator may switch off a default-on switch after a verified regression                                                                                  | Turning off a kill switch restores known behaviour. But tying a regression to one switch is a judgement, and the older behaviour is not always the safer one                                                                          | **Not yet.** Ask in the urgent lane with a recommendation        |
+| Security and check exceptions    | No change                                                                                                                                                       | An exception is a change of policy, and the one asking is the one who gains                                                                                                                                                           | **Stay with the owner**                                          |
+| Traffic share, critical priority | No change                                                                                                                                                       | Rare, and they express what the owner wants                                                                                                                                                                                           | **Stay with the owner**                                          |
+| Discard unpublished work         | No change                                                                                                                                                       | It cannot be undone                                                                                                                                                                                                                   | **Stay with the owner**                                          |
 
-**Engine producers use templates.** Each engine-authored question (finding decisions, prerequisite edges, the review-scope gate, the file-count split, the progression ladder) gets a static template that passes the contract, and a test asserts that every template does. When text written by an agent fails admission, the refusal is returned to that agent once as a typed error. If the second attempt fails, the engine files its own template for that trigger and places the agent's text under Details. A refusal therefore never drops a decision and never shows unvetted text above the fold.
+#### Approving several pull requests at once
 
-**Shadow first.** The validator ships counting what it would refuse, by rule and by producer, and admits everything. Enforcement is the flag `request_admission_enforce`. This study validates one option; it does not choose between options. The criterion for turning the flag on is that engine producers show zero would-refuse for seven days. A high would-refuse rate for workers is fixed in the worker instructions, not by relaxing the contract.
+The "Ready to merge" line opens a list: title, size, review result and checks for each pull request. The owner can tick several and press once. The engine records a separate approval for each pull request at the exact head that was shown. One whose head has changed since is left out and reported. Pull requests with open findings, a check exception or a security flag cannot be ticked in the list and are approved one by one. After the press each one follows [Merge intent](../merge-intent.md) as if it had been pressed alone.
 
-### 4. Where a request appears
+### 4. No quiet sinks
 
-| Subject                                                                                        | Where the owner sees it                                                                                                                                                                 |
-| ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A work item that can be parked                                                                 | On its own card in Doing, Needs Attention. This is today's behaviour                                                                                                                    |
-| A work item that cannot be parked (in review, finished, held for another reason), or a project | A decision card in Needs Attention whose header names the subject and its PR, plus a chip on the subject's own card that opens it                                                       |
-| A design document                                                                              | In the document margin at its anchor, plus one decision card for the document ("3 questions on the design for ...") with an Open document button, plus a chip on the design task's card |
+For everything Boss holds, this table says what happens if the owner never looks.
 
-The decision card is not new machinery. The background reviewer's `RaiseCard` resolution and its follow-up Forward action already create a parked decision-card item, and mono#4390 gives such cards a subject header. This design makes that the rule for every subject that cannot hold the question itself.
+| Holding place                                      | Deadline                                                    | What Boss does when it passes                                                                  | When the owner hears about it                                                           |
+| -------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Open asks                                          | By lane: 15 minutes while active, or 24 hours               | Announces again, moves "can wait" up when it holds up work, and reports a missed target        | Always                                                                                  |
+| Kept candidates                                    | 14 days, then up to two renewals of 30 days                 | The coordinator decides again: start it, renew it with a reason, or let it lapse with a reason | In the daily batch: "Boss started 2 and dropped 5 suggestions". An ask if it raises one |
+| Unreviewed candidates and deferred scope           | 48 hours                                                    | Retries the review. After that, one coordinator-health condition covers all of them            | Once, as one condition. Never item by item                                              |
+| Follow-up groups in Notifications                  | Converted once, then gone                                   | Each becomes a candidate or is closed with a reason. The window is hidden                      | One line with the totals                                                                |
+| Origin gaps                                        | 7 days                                                      | The coordinator looks again: settle it, raise it, or record why it still stands                | When it needs a choice                                                                  |
+| Design-document questions                          | 24 hours to be seen; 21 days without activity on the design | The coordinator settles what it can. For an idle design, it proposes keeping or shelving it    | One ask for each document                                                               |
+| Parked work                                        | 14 days                                                     | The coordinator resumes it, splits it, or proposes archiving it                                | When it needs a choice                                                                  |
+| Tasks created by automations that have not started | 14 days                                                     | The coordinator starts, merges or archives them, as far as it is allowed                       | In the daily batch                                                                      |
+| Engine signals                                     | None. They are records                                      | They clear by rule or with their item. A kind that needs the owner must enter the feed         | Never from here                                                                         |
+| Attention health                                   | Checked every day                                           | A missed target becomes a condition, and the coordinator files a fix                           | One line in the strip, only when a target is missed                                     |
+| Account and machine conditions                     | When automatic recovery ends                                | Enters the feed                                                                                | At once if it stops work                                                                |
 
-This deliberately replaces a current rule. Today a question from a task already in review is stored as withdrawn and appears only in Notifications (mono#4384), and on 2026-12-09 the owner chose to keep it in mono#4390. It was right while Notifications was the only other place to put it. Under the flag `decision_cards_for_unparkable` the question goes to a decision card instead, and the task itself stays in review exactly as it does today.
+One daily sweep enforces this. For each holding place it counts what is past its deadline. Anything overdue goes back to whoever is responsible for it, and if it is still overdue a day later the sweep raises one condition for that holding place. The target for overdue items is zero.
 
-The navigator Attention slot stays as the index: it counts open requests and opens their subject. The `work.decisions` feed and the "Decision needed" system notification stay, and the feed's query in `tools/boss/engine/app/src/app/decision_notifications.rs` is widened to include decision cards and document subjects. Nothing is mirrored to GitHub.
+A new holding place has to declare its deadline, its default outcome and who carries it out, in code. The sweep works from those declarations, so a place without one cannot be added by accident.
 
-### 5. How a request is answered
+### 5. Success metrics
 
-One component renders every request, in this order: the reason line, the pointers, one button per choice with its consequence, the recommendation inside its button with its reason, the age, and a collapsed Details. That component is in flight as a separate change; this design supplies its fields and does not build a second one. Answers go through the existing answer verb. No new verb is needed.
+| Measure                        | Definition                                                                                                                   | Today                                                             | Target                                                                                |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| **Asks per day**               | Asks first announced or seen that day, on every surface, with merge presses on their own line                                | 16.3 decisions, up to 78 merges                                   | 10 and 40, then 5 and 20                                                              |
+| **Time to seen**               | From created to seen, by lane, with time while the owner was active and away kept apart                                      | Not measured                                                      | Now: 90% within 15 minutes while active. Can wait: 90% within 24 hours                |
+| **Time to answer**             | From created to answered, and from seen to answered                                                                          | Median 34 minutes, 90th percentile 13.5 hours, from created       | Now: 90% within an hour while active. From seen to answered: median under two minutes |
+| **Share settled by Boss**      | Decisions settled by the engine or the coordinator, out of those plus the ones that reached the owner. Merges are kept apart | About 70% (265 of 379)                                            | 80%, then 90%                                                                         |
+| **Stale before seen**          | Asks withdrawn before the owner saw them, out of all that were announced                                                     | 22% withdrawn before an answer (25 of 114); "before seen" unknown | Under 5%                                                                              |
+| **Overdue in a holding place** | Items past the deadline in section 4                                                                                         | 247 attention groups older than 7 days                            | 0                                                                                     |
 
-**"None of these" always exists, and it leads somewhere.** Every request offers it, and it requires a note. Today it maps to `DismissOperatorQuestion`, which leaves the task blocked as `question_dismissed` with nothing reading the note. Under the flag `none_of_these_guidance`, the note goes back to whoever asked:
+Two guards keep these honest. If Boss settles more but gets it wrong, **owner reversals** rise; the limit is 5% of what the coordinator settled. There were 14 owner actions that overtook a coordinator review in the last week, and none of them overrode a candidate verdict. If batching makes work wait, **hours parked on the owner** rise, as described in section 2.
 
-| Who asked                                        | What the note does                                                                                                                                                    |
-| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A run that is waiting or can be dispatched again | The item is dispatched again with the note as guidance from the owner, through the existing restart-after-answer path                                                 |
-| The background reviewer, through a decision card | A new reviewer event carries the original question and the note. The reviewer re-briefs the item or raises a rewritten request                                        |
-| The engine, from a template                      | The template declares the outcome. The default is that the condition stays visible as state with its buttons and the request is not raised again for the same premise |
+The targets fit together. At stage 1, Boss settles about 20 more a week and about 70 reach the owner: 285 of 355, or 80%. At stage 2 about 35 reach the owner: 320 of 355, or 90%. The answer rate on cards is no longer a headline number. It was 92% when this project was opened, and the problem was already there.
 
-This also closes the gap the Needs Attention design left open (no free-text answer). A loop of asking and declining is bounded by the reviewer's existing cap of four events per item per hour and by the progression ladder. With the flag off, dismissal behaves as it does today.
+## Supporting mechanics
 
-### 6. Lifecycle: premises the engine checks
+### 6. What may become an ask
 
-A premise is a typed fact. A request stays open while all of its premises hold and is withdrawn the moment one does not. The withdrawal records which premise failed.
+| Class           | What it is                                                       | Where it lives                                                          | Does it ask?                         |
+| --------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------ |
+| Ask             | A decision only the owner can make, with something waiting on it | The feed, and its subject: a card, a document passage or a pull request | Yes                                  |
+| State           | A condition the engine can describe, with a known remedy         | The card's status row, the project header, or Window → CI & Host Health | No, until the remedy needs the owner |
+| Candidate       | Optional work nobody is waiting on                               | The Candidates tray, with a deadline                                    | No, unless the coordinator raises it |
+| Record          | Something that happened                                          | With the thing that happened                                            | No                                   |
+| Fleet emergency | A verified condition that stops work everywhere                  | The feed, in the urgent lane                                            | Yes                                  |
 
-| Premise                         | True while                                                                               | The write path that owns the trigger                                                    |
-| ------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Work item open                  | The item is not done, deleted or archived                                                | The status, delete and archive writers in `work-db`                                     |
-| PR open                         | The PR is neither merged nor closed                                                      | The PR transition in `tools/boss/engine/completion/src/pr_transition.rs`                |
-| Asking run waiting              | The run that asked is still parked on this question                                      | Execution terminal and restart paths                                                    |
-| Check failing                   | The named check is red on the PR's current head                                          | CI watch in `tools/boss/engine/merge-poller/src/ci_watch.rs`, on head change or success |
-| Dependency unmet                | The prerequisite is not done                                                             | `tools/boss/engine/work-db/src/prerequisite_edge_resolution.rs`                         |
-| Finding open                    | The finding has no disposition                                                           | `tools/boss/engine/work-db/src/finding_decision.rs`                                     |
-| In the manifest, design PR open | The question is in the manifest at the PR's head and the PR is open                      | Manifest ingestion on head change; the PR transition                                    |
-| Staged batch unreleased         | The planner run's tasks are still staged and the project is not archived                 | The release, unpopulate and archive handlers                                            |
-| Planner run still latest        | The failed planner run is still the project's latest run and the project is not archived | The planner run writers and the archive handler                                         |
-| Producer reconciles             | The producer's own check says so                                                         | The named producer. An escape hatch, counted separately                                 |
+An ask must pass four tests: something concrete waits on it; the engine and the coordinator cannot settle it, or are not allowed to; it can be put as two to six choices with a recommendation; and the owner can open what it is about. Asking for a review of a whole pull request, reporting that something is unreachable, or filing a suggestion all fail.
 
-**Inline first, reconcile second.** The write path that changes the fact withdraws dependent requests in the same transaction. There is precedent: the SQL trigger `operator_questions_task_override` already withdraws a question when its own task is deleted or its status is edited. Premises extend that to subjects other than the row's own item (a decision card about another task, a document, a staged batch) and to facts the trigger cannot see (a check, a finding, a dependency). A generic pass in the existing five-minute `attention_reconcile_sweep` evaluates every open request's premises and withdraws any that are false. Each withdrawal made by the sweep is counted as a missed inline owner. That count is a defect measure with a target of zero, which is what makes "stale is the engine's defect" checkable.
+### 7. What an ask contains, and how it is answered
 
-**No accumulation.** The engine-derived default premise for every subject is bounded by the life of that subject: the work item is open, the PR is open, the design PR is open, the batch is unreleased. A request cannot outlive its subject. A subject that stays open for months is visible as "open beyond N days" in the report.
+mono#5028 adds the typed fields beside each question: subject, reason, what to look at, choices with consequences, recommendation, details, and who wrote it. It records what would be refused and refuses nothing. The feed needs the subject and the recommendation from it, and so does the evidence for delegation, so this row is kept.
 
-**No timers on decisions.** Time never answers or withdraws a request. Age is shown on the request, the existing `remind_after` re-notifies, and the report counts requests open beyond three and seven days.
+The rest of the earlier contract work is cut back. `validate_gatekeeper_card` (`protocol/src/types/gatekeeper.rs:420`) and the check that an over-limit split names only effects that are wired up stay the only validators for cards the coordinator writes. There is no second validator, no template library and no enforcement flag. Candidate cards and origin-gap questions are written by agents, not by engine templates, and they pass the same validator. The text the coordinator passes on is the coordinator's responsibility, and the report shows which kinds take the owner longest to answer.
 
-**Existing withdrawal rules move one at a time.** The hand-written rules (about ten distinct `withdrawn_reason` values today: dedup supersession, linked-item dismissal, work resumed and so on) are restated as premises one by one and stay in place until each is covered. What a parked item does when its question is withdrawn is unchanged.
+Every writer goes through one insert. That is where an ask gets its first reviewer, its lane inputs and its "created" time. The exact list of writers comes from the source, not from a hand-kept list.
 
-**The risk is a wrong withdrawal.** A bug in a premise evaluator could withdraw a live decision. A withdrawal is a status change that records the premise that failed; the row is never deleted. The report lists every premise withdrawal, and the flag `request_premise_withdrawal` ships off in a mode that records what it would withdraw. This study validates one option. The criterion for turning the flag on is seven days of would-withdraw records with none judged wrong.
+Answers use the verbs that exist today. An answer on any surface closes the ask on all of them. "None of these" keeps its current effect; sending the owner's note back to whoever asked is deferred.
 
-### 7. Engine signals: every kind gets an owner for its clearing
+### 8. When an ask goes away
 
-Engine signals stay state. They are not rendered as questions and this design does not put them on cards. What changes is that the clearing contract becomes complete.
+The engine withdraws an ask when its reason to exist has gone. It checks at two moments: **just before the ask is first shown or batched**, and in the existing five-minute reconcile sweep. The first is new, and it is what brings "stale before seen" down.
 
-- **Every kind is a registered constant.** `pr_review_cycle_bound` becomes a constant with a lifecycle entry, and a test fails when a string literal is passed as a kind to the filing function.
-- **`pr_review_cycle_bound` clears exactly when the hold ends:** a review run started after the signal was filed, the PR merged or closed, or the item ended. Because `engine/work-db/src/unscheduled_wait.rs` reads the open row as the hold on the card, clearing at those moments keeps the wait projection correct. The owner's decision point is the Start review button from mono#4549.
-- **`ci_remediation_exhausted` clears on the owner's retry** (`retry_ci_remediation_in_tx`), on green required checks for the PR's current head, or when the item ends. The registry's stated reason is corrected: the budget is `tasks.ci_attempts_used`, so resolving the signal grants nothing.
-- **`pr_review_batch_stale` is filed already resolved.** It is a record of a batch that was reaped. The record is kept and nothing stays open.
-- **Signals end with their item.** The registry gains a per-kind "ends with its item" property, on by default. When an item becomes done, deleted or archived, its open signals resolve with that reason. The transition that ends the item is the positive evidence.
-- **A kind that waits for the owner must say where the owner decides.** Each of the 42 kinds declared `HumanDecision` names its decision point: a card question, a card button or a command. A test asserts that the named action resolves the kind. A kind with no decision point is a finding, and the audit either gives it one or changes its clearing shape.
-- **Stale kinds are reported.** The report lists kinds whose open items are older than seven days with no resolution of that kind in thirty days. That is the runtime check that the registry alone could not provide: all three of the dominant kinds would have appeared on it.
+The conditions checked are the ones that account for most withdrawals: the work item is still open; the pull request is still open; the run that asked is still waiting; the failing check is still red on the current head; the prerequisite is still unmet; the finding has no disposition; the candidate decision or origin gap is still current; and the question is still in the document.
 
-These clears change what the wait projection reports, so they sit behind the flag `attention_signal_clears`.
+The earlier plan to withdraw inside every write path is cancelled. Those rows touched many writers to save at most five minutes, and a check just before the ask is shown gives the owner the same result. The existing rules that withdraw at once stay.
 
-### 8. Status popovers are state with a button
+A wrong withdrawal would lose a decision. So each one records the condition that failed, nothing is deleted, the report lists them, and `request_premise_withdrawal` turns the behaviour off.
 
-A status popover (CI, AI review, merge, worker, revision) describes state. It follows four rules.
+### 9. Engine signals are records
 
-1. Its text is written by the engine from typed fields. Model output appears only inside a labelled, collapsed Details.
-2. If the state names something the owner can do, the popover carries that action as a button from the shared component.
-3. It never refers to content it does not show.
-4. It says who acts next (mono#4502 does this for merge states).
-
-A table-driven test over every status kind and state builds the popover model and asserts all four rules. For rule 4 it asserts that the model names who acts next, which mono#4502 supplies for merge states and this change supplies for the other kinds. The merge popover model is built in `tools/boss/engine/work-db/src/merge_popover.rs` and the rest in `tools/boss/app-macos/Sources/WorkCardStatus.swift`, so the test has an engine half and an app half. This lands after mono#4549 and mono#4502 so that it pins their behaviour instead of racing it.
-
-### 9. Who may raise what, and who filters
-
-| Producer                                  | May propose                                                                                                        | What stands between it and the owner                                                                                                                                                                                                                                                                                                                  |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker (implementation, design, revision) | A question when blocked; follow-up proposals; a deferred-scope declaration; an effort escalation                   | The background reviewer sees every one first and may answer, push back, re-brief, rewrite and forward, or raise a card. A worker never writes to the owner directly. `boss propose attention`, which files an engine signal with free text today, is rerouted to the reviewer as a live blocker report, the path `boss propose blocked` already takes |
-| Design worker                             | Questions in the manifest beside the design                                                                        | The same admission function, run when the worker declares done (so it can fix a refusal) and again at ingestion                                                                                                                                                                                                                                       |
-| Background reviewer                       | Answers, rewritten questions, decision cards, keep, start or reject on follow-ups, a request for urgent escalation | Its text passes the same admission. One retry, then the engine's template                                                                                                                                                                                                                                                                             |
-| Progression agents                        | Questions through the same insert                                                                                  | Admission                                                                                                                                                                                                                                                                                                                                             |
-| Engine components                         | Templated requests                                                                                                 | Admission at build time: a test runs every template through the validator                                                                                                                                                                                                                                                                             |
-| Interactive coordinator                   | Nothing to the owner; it is already talking to them                                                                | Not applicable                                                                                                                                                                                                                                                                                                                                        |
-
-**The bar for workers.** Ask only when blocked and when the answer changes what happens next. Name what to look at. Never ask for a review of a whole PR. Propose a follow-up only when a maintainer would schedule it. The bar is enforced by the filter, not by the wording: the current instructions already say "only include genuine, actionable proposals", and inflow still rose from 6 groups in June to 80 in the first nine days of December.
-
-**Failing open.** When the reviewer times out or hits its cap, a question is promoted as it stands, which under enforcement means it already passed admission when it was submitted. A follow-up proposal goes into the tray marked unreviewed. Neither is dropped.
+Engine signals are not an owner surface. mono#5051 makes the three largest kinds clear when their cause ends. Two rules cover the rest: a kind that needs the owner must publish to the feed, and a kind that needs nobody must clear with its item or by age. The deadline sweep reports kinds that do neither. There is no project to rework each of the registered kinds.
 
 ### 10. Design-document questions
 
-**The manifest keeps its name and gains fields.** The sibling `<doc>.attentions.json` is kept so that the 27 existing manifests and the design-worker instructions stay valid. Each entry may now carry `quote` (the exact passage, used with the heading `anchor` to locate it), `why`, a consequence per choice, and `recommendation`. The design worker's done declaration validates the manifest with the admission function and, under `request_admission_enforce`, refuses with a typed error while the worker can still fix it. In shadow it records what it would refuse. The check reads the manifest beside the document in the run's workspace. The manifest entry type, private to `tools/boss/engine/core/src/attentions_detector.rs` today, moves into `tools/boss/protocol` so that the done check and the detector read one definition.
+The questions beside a design (`<doc>.attentions.json`) go to the background coordinator first, with the design and its project. It answers what the code, the project's goals or earlier rulings already settle, and records why. What is left becomes **one ask for the document**: "The design for X has 3 questions", listing each question with its choices and recommendation, and opening the document at the first one. The viewer sidebar shows that ask there, and answers it.
 
-**Ingestion makes requests.** Under the flag `design_doc_requests`, the detector in `tools/boss/engine/core/src/attentions_detector.rs` stops creating an attention group and creates requests whose subject is the document and anchor, resolved through the existing `comment_anchor` crate. An entry whose passage cannot be found falls back to its heading, and failing that is listed in an "Unanchored questions" strip. An entry that fails admission is not shown as a request; the design task's card says how many could not be shown and why.
+The sidebar needs work for this. It reads attention groups today (`DesignRendererView.swift`, `DesignRendererQuestionsPanel.swift`), so writing the questions to the card-question store alone would open a document with none. A card question also cannot hold them yet: a per-item question gives every item the same choices and takes no typed text. So one change comes before ingestion. It lets each item carry its own choices or take a typed answer, records which document an ask is about, and has the sidebar show that ask. A document with no such ask still shows its attention groups.
 
-**Storage.** `operator_questions` allows one open row per work item (the unique index `operator_questions_one_open_per_item`), and a document usually has several open questions. Document requests are therefore stored against the document's decision-card item with subject kind "document" and the document path as subject key, and the unique index is narrowed to rows whose subject is a work item. The decision card lists its document's open requests and completes when the last one is answered or withdrawn. Every reader that assumes one open question per item is audited in the same change.
+One ask for each document avoids reworking the rule that allows one open question per item. Placing questions in the margin and applying partial answers are deferred.
 
-**Free-text questions become threads.** An entry of type `prompt` has no choices, so it becomes a comment thread at the same anchor, opened by the engine. The owner replies in the thread and the existing comment-triggered revision flow takes it from there. Questions and threads therefore share anchors and the margin and sit side by side. They are not one record type, because a choice has a bound answer and a thread has replies.
-
-**In the document.** Both viewer paths (the document read from disk and the document read from the PR) show a marker in the margin at each anchor, using the comment layer's anchor map. Opening a marker shows the request in the shared component. The flat sidebar in `DesignRendererQuestionsPanel.swift` shrinks to the unanchored strip.
-
-**Applying answers.** The existing behaviour is kept: the answered set produces one revision of the document (today's `build_qa_brief` and the task it creates, "Apply answered questions to ..."). It is dispatched when the last open question is answered or when the owner presses Apply answers on the document's decision card. Apply answers is one new engine request, because the verb that does this today acts on an attention group; answering a question still needs no new verb. The manifest at the PR's head is the source of truth for which questions are live, so a revision that removes a question withdraws it by premise.
-
-**Abandoned designs.** One rule per way a design can stop.
-
-| What happened to the design                           | What happens to its open questions                                                                                                                                                                                                                                                                  |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| PR merged                                             | Closed as merged (today's rule), and counted as "closed unanswered by merge"                                                                                                                                                                                                                        |
-| PR closed without merging                             | Withdrawn: the premise "design PR open" is false                                                                                                                                                                                                                                                    |
-| Design task deleted or archived, or project archived  | Withdrawn                                                                                                                                                                                                                                                                                           |
-| Design task parked                                    | Hidden with the parked task and shown again with it                                                                                                                                                                                                                                                 |
-| PR open with no commit, comment or answer for 21 days | The engine raises one request on the design: keep it open, or shelve it. Shelving archives the design task and withdraws its questions; the engine does not close pull requests, so the PR is left as it is. Asked once per idle window, and withdrawn by the idle check itself if activity resumes |
-
-The last row is what would have handled the 138-day question. It is consistent with "no timers on decisions": time raises a question and never answers one.
+| What happens to the design                  | What happens to its questions                                                                     |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Merged                                      | Closed as merged, and counted as unanswered                                                       |
+| Closed without merging, deleted or archived | Withdrawn                                                                                         |
+| Parked                                      | Hidden with it, and shown again when it resumes                                                   |
+| No commit, comment or answer for 21 days    | The coordinator settles the rest if it can, or proposes keeping or shelving the design as one ask |
 
 ### 11. Follow-ups as candidates
 
-**A candidate is a proposal row, not a task.** It has a name, a description, a required rationale, an effort and kind, and one or more origins. Each origin is the work item and PR that proposed it, set by the engine. Candidates get their own tables. Reusing the attention member rows was considered and not chosen: those rows carry the proposal fields, but they have one group and no review date, so a migration is needed either way, and keeping them would keep every reader of the attention tables filtering by kind indefinitely.
+Decisions A to D apply in full. Much of this is built: the store, the coordinator's review, the owner's accept, reject and restore, and project postmortem intake. What remains is starting good work without the owner, and making sure nothing sits.
 
-**How one arrives.** Workers keep calling `boss propose followup-task` with a name, description and rationale. Under the flag `candidate_tasks` the proposal becomes a candidate awaiting review instead of a member of a follow-up group, and the existing follow-up trigger asks the background reviewer for one of four verdicts:
+**The coordinator decides first.** It keeps, starts, rejects or raises. Keep sets a date on which it has to decide again. Raise is an ask in the feed that says exactly what Yes will do.
 
-- **Keep:** it appears in the tray.
-- **Start:** it is obvious and strong, so the reviewer accepts it and the task starts on its own (below).
-- **Reject**, with a reason from a closed set: duplicate, already done, too small, not actionable, outside the product.
-- **Raise as a decision:** it is really a request, and goes to a decision card.
+**The owner's word is final.** Accept, reject and restore override any verdict and any lapse. A late coordinator result cannot overwrite them, because the transaction checks a decision generation. Owner rejection suppresses equivalent proposals for 90 days; restore lifts that.
 
-Keep and Start replace the reviewer's current Accept, which creates a parked task. If the reviewer times out, the candidate appears in the tray marked unreviewed.
+**Yes means it is done.** Owner Accept, and Yes on a raised candidate, on raised deferred scope or on an old follow-up Forward card, all use the transaction in `candidate_decisions.rs:69`. It claims the source, creates or reuses the task, keeps every origin and chain edge, and closes the ask, all at once. A repeated answer makes one task. Deferred scope does not go through it yet (`deferred_scope_triage.rs:544`). A historical deferred task is reused and never created again.
 
-**Start, for obvious and strong candidates.** The reviewer chooses Start only when a maintainer would schedule the work without discussion: the scope is unambiguous, the rationale names concrete evidence (a failing check, a reproduced bug, a missing test for code that just changed), and the work is worth doing now. The engine then checks what it can: the effort is trivial or small, the kind is not a project, intake found no duplicate, the product is active, and the candidate was not proposed by a task the reviewer itself started, so started work cannot start more work. A Start that fails a check is recorded as Keep with the failed check as its reason. A started candidate becomes an ordinary task linked to its origins, labelled as created by the background reviewer (mono#4553), and dispatched like any other task. It asks the owner nothing, shows on the board as work in progress, and can be stopped like any task. It reuses the path today's Accept takes, with autostart on. Start is the flag `candidate_reviewer_start`, which ships off. With it off, a Start verdict is recorded as would-start and the candidate is kept in the tray, so the owner's own accept or reject on it is the evidence. The criterion for turning the flag on is two weeks in which the owner accepted at least nine in ten of the would-start candidates they decided.
+**One Start policy.** `candidate_reviewer_start` is on by default and covers candidates and deferred scope. To start, an item must be trivial or small, must not be a project, must have no live duplicate, must belong to an active product, must state concrete evidence, and must pass the recursion guard. At most five start in a day for each product. Otherwise it is kept, with the failed check recorded. Each start appears in the daily batch, and the owner can stop it like any task. The earlier two-week study with nothing started is dropped, because the guard, the limit and the switch bound the risk, and waiting for the owner to confirm each case would itself be load.
 
-**Project postmortem follow-ups arrive the same way.** Today `reconcile_postmortem_followups` in `tools/boss/engine/completion/src/postmortem_followups.rs` turns each entry the postmortem worker writes (a name, a description and the evidence) straight into a project task, labelled by its creator (mono#4553). Under `candidate_tasks` each entry becomes a candidate instead. Its origin is the postmortem task and its PR, its rationale is the evidence, and it goes through the same intake dedup and reviewer verdicts. Accepting or starting one creates the task in the postmortem's project, as the direct path does today. The artifact rule is unchanged: a missing or malformed artifact is still an error recorded on the postmortem task. With the flag off, postmortem follow-ups are created as tasks as they are today.
+**One recursion guard**, `coordinator_creation_guard`, covers every path on which the coordinator creates a task: candidate and deferred-scope Start, legacy follow-up Accept while it exists, prerequisites, Boss bug filing and over-limit splits. A task the coordinator created cannot lead to another one through a different route. The start rule at `environment.rs:368-373` changes to name candidates and deferred scope beside prerequisites and Boss bugs.
 
-**Dedup at intake.** The existing fingerprint in `tools/boss/engine/automation-dedup` is compared against three sets: open tasks in the product (reject as duplicate, with a link), open candidates (merge as an additional origin, shown as "proposed by 3 tasks", which is itself a signal of value), and candidates the owner rejected in the last 90 days (reject as previously declined, so a "no" is remembered).
+**Follow-up triage retires.** With `candidate_tasks` on, `boss gatekeeper followup accept` and `forward` return a typed result that points to the candidate path, and the paced drain (`gatekeeper.rs:2227`) stops adding events.
 
-**Where they live.** Each product's Backlog column ends in one collapsed strip, "Candidates · N". It has no colour and no badge, it does not count toward the navigator Attention slot, and it sends no notification. Expanded, each row shows the name, a chip for its origin that opens the origin card and PR, the rationale, the effort, the age, and Accept and Reject. The card that proposed a candidate shows a "2 follow-ups" chip that opens the tray filtered to them.
+**When the coordinator cannot review**, the item stays in the tray marked unreviewed. No owner attention is filed, nothing lapses, and the 48-hour rule in section 4 applies.
 
-**One click.** Accept creates an ordinary Backlog task linked to its origins, as if the owner had added it. Reject closes the candidate, with an optional reason. Apart from Start, the background reviewer cannot accept; workers cannot accept or reject.
+**The tray is for looking, not for processing.** It lists kept, unreviewed, rejected and lapsed candidates with their origin, reason and date, and offers Accept, Reject and Restore. It has no badge, because nothing in it needs the owner: that is what the deadline guarantees. The daily batch links to it.
 
-**Expiry and relevance.** Nothing waits on a candidate, so candidates are the one place where time may close something. This is a named exception to positive evidence only, and it is safe because a lapsed candidate strands no work, stays listed and can be restored.
+**Origin gaps.** A blocked deferral becomes an origin-gap record, not a task. When it needs a choice, the coordinator reviews it first and then raises it (`origin_gaps.rs:177` inserts it directly today). If the coordinator cannot run, the question is passed on marked as not reviewed, because here work really is blocked on an answer. That is the one difference from candidates.
 
-| Event                                                         | What happens                                                                                                                                                   |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Accepted or rejected by the owner, or started by the reviewer | Closed                                                                                                                                                         |
-| A task with the same fingerprint is created                   | Closed as duplicate, linked to the task                                                                                                                        |
-| Origin item deleted, or product archived                      | Lapsed, with that reason                                                                                                                                       |
-| Origin PR closed without merging                              | The reviewer re-checks relevance now                                                                                                                           |
-| 14 days in the tray                                           | The reviewer re-checks against current `main` and open tasks. It renews for 30 days with a reason, or lapses the candidate with a reason. At most two renewals |
-| Reviewer unavailable at the review date                       | Lapsed as unreviewed                                                                                                                                           |
+### 12. Planner outcomes
 
-A candidate therefore spends at most 74 days in the tray. The re-check is the flag `candidate_relevance_review`.
+Decision E applies. The coordinator's approval of the stored plan is the only gate.
 
-**What stays a task.** Deferred scope already recorded stays a gated, linked task (mono#4399), because it is work the original task was asked to do. Nothing reclassifies or migrates those historical rows. The report counts automation-created tasks that have not started after 14 days, which covers the tasks created before candidates existed.
+| Outcome                                    | What happens                                                                     |
+| ------------------------------------------ | -------------------------------------------------------------------------------- |
+| Plan approved and the design merged        | The engine creates and releases the tasks, in dependency order                   |
+| The project already has tasks              | Matched by title. Nothing is duplicated or silently rewritten                    |
+| Missing or invalid plan, or over a limit   | Back to the coordinator to repair. The limit stays                               |
+| Interrupted or failed for a passing reason | The engine retries once, then the coordinator, with a bounded number of attempts |
+| Duplicate suppressed by an automation      | Recorded with the automation                                                     |
 
-**Deferred scope is classified, not inferred.** Live `boss propose deferred-scope` submissions and `[deferred-scope]` markers must explicitly classify each declaration as `later` or `blocked`; declarations without a category are rejected with a typed validation error. The engine never guesses a classification from the reason text, and a reason that mentions missing access, credentials, hardware, or an owner decision does not by itself create a gap or a question. Recording a review finding's `scope_disposition` alone also creates no unclassified task; workers must submit an explicit classified `deferred-scope` declaration naming `--finding <id>`. Historical deferrals are untouched: the gated follow-up tasks and migrated attentions created before classification stay as they are, with no backfill and no reclassification.
+None of these is an ask. Only a product choice that the coordinator cannot make reaches the owner, before the plan is approved.
 
-`later` is coherent work a worker can do after this PR. It goes through candidate intake (`candidate_tasks`) and background-reviewer triage (`candidate_reviews`: `Keep`, `Reject` with a closed-set reason, or `Raise` as a compact decision on the origin) before any task can be created, with its origin and finding provenance preserved. Unreviewed deferral candidates cannot be accepted directly into tasks, and when a `kept` deferral candidate is accepted into a task it automatically receives `blocks` dependency edges onto any unfinished origin PR chain root. `blocked` is work that cannot proceed until something outside the worker changes. It becomes a durable origin-gap record (`origin_gaps`), never a task, candidate, or execution. Each record carries a blocker kind from a closed set (`access`, `credentials`, `hardware_environment`, `owner_decision`, `other`), a required summary, reason and unblock condition, the origin task and chain root, execution and proposal provenance, and an optional review-finding id. A stable source key makes repeated intake idempotent. The gap is appended to the origin's history in the same transaction, so the origin shows what was blocked even when no work item exists. Queries read gaps by origin and aggregate current gaps across a product by blocker kind; there is no new report or RPC surface.
+### 13. Fleet and CI-stall alerts
 
-An `owner_decision` gap reuses the operator-question machinery. The caller must supply one meaningful structured decision with real alternatives; the engine does not synthesize one from the reason text. At most one origin-gap decision is open on an origin at a time, and it occupies its own question kind so it never overwrites a worker question or a candidate raise. Additional owner-decision gaps stay pending and are promoted one at a time as the current decision is answered or dismissed. Answering or dismissing records the outcome durably without restarting, dispatching, or archiving the origin. Completing the origin does not withdraw the request. Deleting the origin closes the gap and its question while keeping the record; deleting a revision moves its gaps to a live chain root instead. A blocked gap never creates a work item, candidate, or execution.
+The source is the existing condition registry (`ConditionKind`, `protocol/src/health_wire.rs:110`), which the coordinator reads through `bossctl conditions`. No second detector or list of conditions is added.
 
-### 12. Engine notices
+| Condition                                         | Evidence                                                                                                   | Coordinator asked after | Reaches the owner after |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------- | ----------------------- |
+| Infrastructure unreachable                        | The outage condition is active and at least one item is waiting on that endpoint                           | 10 minutes              | 30 minutes              |
+| CI not moving                                     | `CiStalled`: several pull requests have checks pending and none has changed state, after automatic retries | 30 minutes              | 60 minutes              |
+| Merge detection stalled                           | The merge poller's stall condition is active                                                               | 15 minutes              | 30 minutes              |
+| Account or machine problem only the owner can fix | The credential, quota or disk condition is active, automatic recovery has ended, and work is waiting       | Not asked               | At once                 |
 
-| Notice filed today                                                         | Class                                               | What it becomes                                                                                                                                                                                                                                                                                                                                         |
-| -------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Auto-populate: "review and release staged tasks"                           | Request                                             | A templated request on the project: "Release the 8 tasks planned from the design for ...?". It points at the staged batch, offers Release (recommended, because the plan passed validation) and Undo, and holds the premise "staged batch unreleased". It is shown as a decision card with the project in its header                                    |
-| Auto-populate: "skipped, project already has tasks"                        | Notice                                              | The planner run record only, visible in the project header's inspector and in `boss project plan-runs`                                                                                                                                                                                                                                                  |
-| Auto-populate: no breakdown found, malformed graph, too many tasks, failed | State, and a request because the project is waiting | The failed tint on the project header (it exists) gains a Run again button, backed by the existing manual populate request. One templated request states the failure in plain words and offers the remedies that fit it: run again, run again with the task limit raised for this run (the request already takes a cap), or leave the project unplanned |
-| "Planner run interrupted by engine restart"                                | Neither                                             | Startup recovery runs the planner again once. If that fails it is a failure as in the row above                                                                                                                                                                                                                                                         |
-| Automation duplicate suppression                                           | Notice                                              | The suppression record, already listable through `ListAutomationDedupSuppressions`. Nothing is filed                                                                                                                                                                                                                                                    |
+When a condition reaches the first time, the coordinator gets an event and may use the remedies it already has. When it reaches the second, the engine publishes an urgent ask, posts the notification and, for the three fleet conditions, queues one message to the interactive coordinator through `queue_engine_prompt`. The engine writes the message from its own record: what is down, since when, what is waiting and what was tried. The background coordinator's note, if any, goes inside the untrusted-text fence.
 
-All three writers stop filing follow-up groups. Release, Undo and Run again are new bound actions on a choice; every other choice in this design reuses an action that exists today. Because the automatic re-run creates staged tasks without being asked, the whole of this section sits behind the flag `planner_outcome_requests`. With it off, today's notices are filed as before.
+The earlier design needed two keys, an escalation verb, an id and a verify command. That is cancelled. It protected against an agent inventing an emergency, and no agent can start one here, because the engine acts only on its own condition. The background coordinator still cannot write to the chat.
 
-### 13. Urgent escalation to the interactive coordinator
-
-**Two keys.** The background reviewer may request an escalation. The engine decides whether one is delivered, and the engine writes it.
-
-**A closed list of conditions.** Each is something the engine observes itself. The times are initial values held in configuration.
-
-| Condition                  | The engine's own evidence                                                                                                                                                                  | Reviewer is asked at | Escalation allowed from | Engine alone delivers at |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------- | ----------------------- | ------------------------ |
-| Infrastructure unreachable | The `infrastructure_outage` health issue is active and at least one work item is waiting on that endpoint                                                                                  | 10 min               | 30 min                  | 60 min                   |
-| CI not moving              | A new detector: at least three PRs have required checks pending (not counting checks that wait for a person) and no check or job on any of them has changed state, after automatic retries | 30 min               | 45 min                  | 90 min                   |
-| Merge detection stalled    | The merge poller's detection-stall issue is active                                                                                                                                         | 15 min               | 30 min                  | 60 min                   |
-
-Driver quota and credential conditions are left off the list on purpose. They already have a banner and a known remedy, and quota exhaustion is routine. The list changes only by a design change.
-
-**The path.**
-
-1. When a condition reaches its first threshold, the engine opens an episode record and, while `fleet_episode_review` is on, gives the background reviewer an event carrying the engine's typed evidence. No worker text is involved. The reviewer's event table is keyed by a work item (`gatekeeper_events.work_item_id` is `NOT NULL`, with one active event per item), so fleet episodes get their own small table and the reviewer's dispatcher reads both.
-2. The reviewer may apply a remedy it is already allowed (its CI verbs), wait, or call a new request-escalation verb with the episode id and a short note. That verb is the only new thing the background session may call, and it refuses as disabled while `fleet_episode_review` is off.
-3. The engine checks the request against its own data at that moment: the episode is active and on the list, the persistence and impact floors are met, this episode has not already been escalated, and the rate caps allow it. Otherwise it refuses with a typed reason, and the refusal is counted. A request that passes is delivered when the flag `coordinator_urgent_escalation` is on, and is recorded as would-have-fired when it is off.
-4. The engine writes the message from a fixed template: what is down, since when, what is waiting, what was already retried automatically, the escalation id, and the instruction to verify. The reviewer's note is included only as fenced untrusted text, the same treatment worker evidence gets in the reviewer's own prompt.
-5. Delivery uses the engine prompt queue of the coordinator chat (`queue_engine_prompt`, origin `Engine`), which goes ahead of queued owner messages and never interrupts a turn. At the same moment the engine raises a critical issue on the health banner and a system notification, so the owner is reached even if no model session can run.
-6. The message itself tells the coordinator to run `boss escalation verify <id>` before acting, as the reset-handoff message does for `boss handoff verify`, and the session-start brief states the same rule. The verb returns the engine's current record: the condition, whether it is still active, the evidence and the delivery time. The coordinator acts only if it is active.
-
-**Why the coordinator can trust it.** Two properties, both checkable. The message arrives on the engine's queue, not as a message from another session, so the existing refusal to act on unverified cross-session messages is untouched and `background_confinement.rs` keeps denying `CoordinatorChat`. And the id resolves against engine state through a verb, the same pattern as `boss handoff verify`. A message that claims urgency and carries no verifiable id is ignored.
-
-**Staying rare.**
-
-- **Dedup:** one escalation per episode. The same episode may be raised again only after six hours of continued activity.
-- **Rate caps:** two in any 24 hours and four in any seven days, across all conditions.
-- **Clearing:** if the condition clears while the message is still queued, the message is withdrawn (the queue already supports withdrawing queued prompts). No "all clear" message is sent; the banner clears and `verify` reports it.
-- **No session:** if no interactive session is running, the record says so, the banner and notification still fire, and the next session-start brief carries the active episode.
-
-A cap is acceptable here although the task-persistence design rejected one for questions. A suppressed question is a lost decision. A suppressed interrupt loses only the interrupt, because the condition stays on the banner.
-
-**Failing open.** During an outage the reviewer may be unable to run at all. If the episode has no completed reviewer remedy (including when reviewer events are disabled) and the condition reaches the last column's threshold, the engine delivers the escalation itself, marked as raised without the reviewer. The caps and dedup still apply.
-
-**Shipped off, validated in shadow.** `ci_stall_detection` gates the new detector. `coordinator_urgent_escalation` gates delivery, both on a request and by the engine alone. Episode recording is passive. The separate `fleet_episode_review` flag gates all fleet-reviewer event emission and dispatch, including infrastructure and merge stalls, and the request-escalation verb. With that flag off, no fleet episode starts reviewer work; queued events are suppressed at dispatch and request calls return a typed disabled response without writing a would-have-fired record. Turning it on considers only episodes still active at their thresholds. With `fleet_episode_review` on and `coordinator_urgent_escalation` off, the reviewer may request and the engine records what it would have delivered. The engine-alone delivery path still depends only on `coordinator_urgent_escalation`, so disabling reviewer load does not disable the outage fallback. While `coordinator_urgent_escalation` is off, this path sends no coordinator message, escalation banner or notification. The study tunes thresholds; it does not choose between designs. The criterion for enabling delivery is at most one would-have-fired per week for two weeks, each judged genuine by the owner in the report.
+It stays rare: one message for each occurrence, again only after six hours, and at most two messages in 24 hours and four in seven days. At the limit the chat message is dropped, but the ask and the notification are not. A message still in the queue is withdrawn if the condition clears. The detector, the coordinator's event and the delivery each have a switch, all on by default.
 
 ### 14. Feature flags
 
-Every behaviour that can block, gate, reroute or refuse work is behind a runtime flag. A flag is one new file under `tools/boss/engine/feature-flags/src/flags/` (the build collects the directory, so no shared file is edited) and is toggled at runtime with `bossctl flags set` and `unset`. All fourteen ship off, although the crate's convention is that a flag defaults on unless it is known to be risky: each of these changes where a question or a piece of work goes. Turning one on is the repo owner's action, and each implementation PR says so.
+Every behaviour change has a runtime switch, one file in `engine/feature-flags/src/flags/`. All default **on**. None of these rows is an experiment.
 
-| Flag                            | Gates                                                                                                 | When off                                                                                           |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `request_admission_enforce`     | Refusing a request that fails the contract                                                            | Would-refuse is counted and the request is admitted                                                |
-| `request_premise_withdrawal`    | Withdrawing a request whose premise is false                                                          | Would-withdraw is counted                                                                          |
-| `attention_signal_clears`       | The new signal resolvers and "ends with its item"                                                     | Signals behave as today                                                                            |
-| `decision_cards_for_unparkable` | Decision cards for questions from items that cannot be parked; attention proposals go to the reviewer | Today's rules: the question is stored withdrawn, and an attention proposal files a signal directly |
-| `none_of_these_guidance`        | Sending the note back to the asker                                                                    | Today's dismissal                                                                                  |
-| `candidate_tasks`               | Follow-up proposals and project postmortem follow-ups become candidates; the tray is shown            | Follow-up groups and postmortem tasks as today                                                     |
-| `candidate_reviewer_start`      | The reviewer starting obvious, strong candidates itself                                               | A Start verdict is recorded as would-start and the candidate is kept                               |
-| `attention_backlog_conversion`  | Converting the open attention groups (section 16), only while `candidate_tasks` is on                 | The report shows what the conversion would do. Nothing is written                                  |
-| `candidate_relevance_review`    | The reviewer's re-check and lapse                                                                     | Candidates stay until the owner decides                                                            |
-| `design_doc_requests`           | Manifest questions as anchored requests; the idle-design request                                      | Attention groups as today                                                                          |
-| `planner_outcome_requests`      | The release request, the automatic re-run, no notices                                                 | Notices as today                                                                                   |
-| `ci_stall_detection`            | The CI-not-moving detector                                                                            | No detector                                                                                        |
-| `fleet_episode_review`          | Fleet-reviewer event emission and dispatch, and request-escalation calls                              | Episodes are recorded only; queued events are suppressed and calls return disabled                 |
-| `coordinator_urgent_escalation` | Delivering an escalation to the coordinator, on a request or by the engine alone                      | Enabled review requests are checked and recorded as would-have-fired. Nothing is delivered         |
+| Flag                                 | State on main       | What turning it off restores                                                       |
+| ------------------------------------ | ------------------- | ---------------------------------------------------------------------------------- |
+| `owner_ask_seen_tracking`            | New                 | No exposure records                                                                |
+| `owner_ask_feed`                     | New                 | The `work.decisions` snapshot as today                                             |
+| `coordinator_chat_asks`              | New                 | No strip in the chat panel                                                         |
+| `session_brief_asks`                 | New                 | The brief as today                                                                 |
+| `owner_ask_batching`                 | New                 | One notification for each question, and a reminder after three days                |
+| `owner_load_alarm`                   | New                 | The report without a condition or a line in the strip                              |
+| `engine_questions_coordinator_first` | New                 | Engine questions go straight to the owner                                          |
+| `owner_delegations`                  | New                 | Every delegation is ignored. With it on, nothing is delegated until the owner acts |
+| `group_merge_approval`               | New                 | Pull requests are approved one at a time                                           |
+| `holding_place_deadlines`            | New                 | No sweep. Holding places keep their own rules                                      |
+| `request_premise_withdrawal`         | New                 | Only today's withdrawal rules                                                      |
+| `candidate_reviewer_start`           | New                 | Start is recorded and the candidate is kept                                        |
+| `coordinator_creation_guard`         | New                 | Today's separate rules for each path                                               |
+| `candidate_relevance_review`         | New                 | No second look and no lapse                                                        |
+| `origin_gap_coordinator_review`      | New                 | Origin-gap questions go straight to the owner                                      |
+| `decision_cards_for_unparkable`      | New                 | Questions from work in review are stored as withdrawn                              |
+| `planner_outcome_requests`           | New                 | Planner notices as today                                                           |
+| `design_doc_requests`                | New                 | Document questions become attention groups                                         |
+| `attention_backlog_conversion`       | New                 | Attention groups stay as they are                                                  |
+| `candidate_tasks`                    | Exists, default off | Follow-up groups as today. The retirement row changes the default to on            |
+| `candidate_decisions`                | Exists, default on  | The owner's one-step Yes and final authority                                       |
+| `ci_stall_detection`                 | Exists, default off | No detector. The fleet row changes the default to on                               |
+| `fleet_episode_review`               | In mono#5024, off   | No coordinator event for a fleet condition. The row changes the default to on      |
+| `coordinator_urgent_escalation`      | New                 | Conditions stay in the health window                                               |
+| `attention_signal_clears`            | In mono#5051, off   | Signals stay open as today. To be changed to on before that pull request merges    |
+| `request_admission_shadow`           | In mono#5028, on    | No typed fields and no would-refuse record                                         |
 
-The popover rule and the report need no flag: they render or read and cannot block, gate, reroute or refuse anything. The flags `notification_dedup`, `notification_dedup_sensibility` and `notification_dedup_taxonomy` are removed with the unwired scorer they were written for. `attentions_questions_backstop` stays with the legacy path it belongs to; under `design_doc_requests` it has no effect, because ingestion reads only the manifest.
+Some off states put work back on paths that the removal wave deletes: the old snapshot, the notification for each question, attention groups and follow-up triage. "Retire the switches whose off state needs the old paths" therefore deletes `owner_ask_feed`, `owner_ask_batching`, `planner_outcome_requests`, `design_doc_requests`, `attention_backlog_conversion`, `candidate_tasks`, `attentions_questions_backstop` and `bg_coordinator_followup_triage`, and makes the new behaviour unconditional. The table describes these switches up to then.
+
+`request_admission_enforce`, `none_of_these_guidance` and `candidate_owner_authority` from earlier versions are dropped.
 
 ### 15. Measurement
 
-One report, read through one verb, `boss report attention [--since <window>] [--json]`, and shown in one pane, "Attention health", in the Gatekeeper Digest window, which is where the owner already reviews what the background reviewer did.
+The measures in section 5 go into the existing report, `boss report attention`. It gains three sections: **load** (asks per day by kind, lane and surface, with merges), **reach** (time to seen, time to answer, missed targets, stale before seen) and **autonomy** (share settled, hours parked on the owner, and, for each kind, how often the owner's answer matched the recommendation).
 
-| Area                     | What is reported                                                                                                                                                                                            |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Requests                 | Opened per week by producer; shares answered, answered "none of these", withdrawn by premise, withdrawn by the sweep, dismissed; median and 90th-percentile time to answer; open beyond 3 and 7 days        |
-| Admission                | Refusals and would-refuse by rule and producer; share of worker questions the reviewer settled without the owner                                                                                            |
-| Candidates               | Proposed, kept, rejected by reason, accepted, lapsed; started by the reviewer and would-start, and how started tasks ended; open count and oldest per product; share of shown candidates that were accepted |
-| Engine signals           | Open by kind; older than 7 days; stale kinds                                                                                                                                                                |
-| Escalations              | Requested, refused by reason, delivered, would-have-fired, per week                                                                                                                                         |
-| Design questions         | Open by document with age; closed unanswered by merge                                                                                                                                                       |
-| Automation-created tasks | Not started after 14 days                                                                                                                                                                                   |
+It already reports the coordinator's own filtering, as decision F asks, and keeps doing so: outcomes by trigger, the share passed on or raised, the share that failed open, and owner overrides by earlier verdict. Rates show their denominators. Failing open is counted once for each review and not for each retry.
 
-Baselines from the 2026-12-09 inventory: 71 of 77 card questions answered; about 8% of closed attention groups acted on; 262 engine signals older than seven days. Time to answer here is the owner's time, from created to answered. It is not the click-to-clear latency covered in [Operator answer latency](../operator-answer-latency.md).
-
-The report lands first, before any behaviour changes, so the baseline and the result are measured by the same instrument. Target lines on the pane are markers to revisit after four weeks, not gates on any change.
+The targets are constants in the engine, shown by the report and compared every day. A missed target becomes a condition in the registry. The health pane shows the same numbers for anyone who wants the detail, and nobody has to open it for a missed target to surface.
 
 ### 16. The existing backlog
 
-**Attention groups (256 open).** An idempotent engine job converts open groups in bounded batches and closes each with a recorded reason. It runs behind its own flag, `attention_backlog_conversion`, and only while `candidate_tasks` is on. While that flag is off the same classification is shown as a read-only preview section in the report, so the owner sees the counts from the real database before any write, and the conversion starts only when they turn it on. A preview that landed in the same change as an unconditional job would have no authority over it. Rules, in order:
+The conversion handles the 249 open attention groups in small batches, and records a reason for each:
 
-1. Engine notices (the 39 auto-populate groups, planner-restart notices, automation duplicate notices) are closed as retired notices. Where a batch is still staged on a live project, the release request appears through the planner rules above.
-2. Follow-ups whose product is archived are closed with that reason.
-3. Members whose fingerprint matches an existing task are closed as duplicates, linked to the task.
-4. Members that match each other become one candidate with several origins.
-5. Everything else becomes a candidate awaiting review. These are not counted in the tray's number. The relevance review drains them at a bounded rate, and they lapse at their review date if the reviewer is off.
+1. Engine notices are closed as retired notices.
+2. Follow-ups on archived products are closed with that reason.
+3. A follow-up that matches an existing task is closed and linked to it.
+4. Follow-ups that match each other become one candidate with several origins.
+5. The rest become candidates waiting for the coordinator's review, at a steady pace.
+6. Design questions whose design is still open move to the feed. Others are closed.
 
-The review is a one-time cost of roughly 200 to 350 evaluations. At the reviewer's observed cost of about $0.20 to $0.25 per evaluation that is an estimated $50 to $100.
+It runs after the follow-up drain has stopped. It skips a group that has an active follow-up event, and checks again inside the transaction that claims the group, so a late answer and the conversion cannot both create something. The report shows a preview first. The review is a one-time cost of roughly 200 to 350 evaluations, estimated at $50 to $100 from the observed cost of $0.20 to $0.25 each.
 
-The five open question groups: the three design questions are ingested as requests if their design PR is open (the idle-design rule then asks about the 138-day one) and closed otherwise. A legacy entry with no recommendation is admitted only through this path, marked as such. The two worker-transcript questions go through the reviewer if their task is still open and are closed with the reason recorded otherwise.
+The Notifications window is hidden as soon as no group is open, and removed in the last row. Engine signals need no conversion: they drain as their rules take effect. Tables and read commands stay as history.
 
-**Engine signals (306 open).** There is no data migration. The lifecycle changes and the reconcile sweep drain them: the 30 batch-stale records resolve at once, and the cycle-limit and CI-exhausted signals resolve wherever a later review ran, the checks are green, or the item ended. Those that remain are real holds with a button. The report shows the count before and after.
+### 17. What this changes in earlier designs
 
-**Card questions.** No migration. Rows without the new fields are rendered by the existing prose parsing until they close.
+| Earlier decision                                                                                                                     | Now                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| [Attentions](attentions.md): one window for questions and follow-ups                                                                 | Superseded. The window goes                                                                              |
+| [Notification dedup scoring](notification-dedup-scoring.md)                                                                          | Superseded and removed (mono#4989)                                                                       |
+| Needs Attention: card questions are separate, and time never answers them                                                            | Stands                                                                                                   |
+| Gatekeeper: no posting into the coordinator chat, no new alert channel                                                               | Changed. The app shows asks in the chat panel. Only the engine may post a message, for fleet emergencies |
+| Gatekeeper: follow-up Accept creates a parked task                                                                                   | Retired once candidates are on                                                                           |
+| Task persistence: no daily cap on questions; a weekly alarm                                                                          | Stands, and is extended to all asks                                                                      |
+| [Decision kept in mono#4390](https://github.com/spinyfin/mono/pull/4390): a question from work in review shows only in Notifications | Replaced by `decision_cards_for_unparkable`                                                              |
+| [Worker escalation that reaches the human](worker-escalation-that-reaches-the-human-without-killing-the-run.md)                      | Stays unbuilt. A worker reaches the owner only through the coordinator                                   |
+| This design, first version: the chat is excluded, the human-only list is fixed, and no target is set for volume                      | Reversed by the re-scope                                                                                 |
 
-Nothing is deleted. The attention tables and their read verbs stay as history.
+Tests that assert an old rule change in the pull request that changes the rule.
 
-**The Notifications window.** Its toolbar button is shown only while an attention group is open. It therefore disappears when the conversion finishes, and it comes back if a flag is turned off and the legacy path files a group again, so the flag-off state never writes to a store the owner cannot see. Retirement is a later owner decision, not an implementation row in this plan. After four weeks with the replacement flags on and no legacy writes in the report, the owner can commission removal of the legacy question and signal paths, then the attention-group writers and completed conversion job, then the Notifications window and legacy sidebar. Any such deletion must be sized under the same file and line limits as other changes; hand-written file deletions have no exception. The attention tables and read verbs remain history. Flags with no legacy path behind them (`candidate_reviewer_start`, `candidate_relevance_review` and the three escalation flags) stay as switches.
+### 18. How each part is checked
 
-### 17. What this changes in earlier designs, and the tests that pin them
-
-| Earlier decision                                                                                                                                   | Status under this design                                                                                                                                                                                                                |
-| -------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Attentions](attentions.md): one store and window for questions and follow-ups                                                                     | Superseded as a surface. The document gets a superseded note                                                                                                                                                                            |
-| [Notification dedup scoring](notification-dedup-scoring.md)                                                                                        | Superseded. It was never wired                                                                                                                                                                                                          |
-| Needs Attention: card questions kept separate from attentions; no timeouts                                                                         | Stands. Its "no free-text answer" gap is closed by the "None of these" note                                                                                                                                                             |
-| Gatekeeper non-goals: no posting into the coordinator chat, no new alert channel                                                                   | Amended for one class only: engine-verified fleet conditions. Everything else stands                                                                                                                                                    |
-| Gatekeeper Alternative 4: no fleet banner inferred from several workers' blockers                                                                  | Stands. This design uses conditions the engine observes, not inference from worker questions                                                                                                                                            |
-| Gatekeeper follow-up triage: Accept creates a parked task                                                                                          | Replaced by Keep under `candidate_tasks`, and by Start, which creates a task that runs on its own, under `candidate_reviewer_start`                                                                                                     |
-| Project postmortems: each follow-up is created as a project task without review                                                                    | Replaced by candidates under `candidate_tasks`                                                                                                                                                                                          |
-| mono#4384, kept in mono#4390 by the owner on 2026-12-09: a question from a task in review is stored as withdrawn and appears only in Notifications | Replaced under `decision_cards_for_unparkable`                                                                                                                                                                                          |
-| [Worker escalation that reaches the human](worker-escalation-that-reaches-the-human-without-killing-the-run.md) (superseded, never built)          | Its concerns about a coordinator channel are answered for fleet conditions only: the banner covers "no session", the engine-written text and `verify` cover trust, the caps cover noise. Worker-to-coordinator escalation stays unbuilt |
-| [Attention lifecycle](../attention-lifecycle.md)                                                                                                   | Extended: registered constants only, ends with its item, a decision point for every `HumanDecision` kind                                                                                                                                |
-| Task persistence: no per-day cap on questions                                                                                                      | Stands, and is the reason the only cap here is on an interrupt                                                                                                                                                                          |
-
-Tests that assert the old premises are changed in the same PR as the behaviour, so that a green suite cannot keep certifying the old rule: `followup_gating_tests.rs` and `attention_group_closure_reason_tests.rs` (follow-ups never close), `gatekeeper_routing_tests.rs` (unparkable questions go to Notifications), the tests in `postmortem_followups.rs` (each postmortem entry becomes a task), the lifecycle registry tests (CI-exhausted is `HumanDecision` with no resolver), and the six test files that file `pr_review_cycle_bound` as a string literal.
-
-### 18. How each part is validated
-
-- **Each study says what it decides.** The admission shadow, the premise shadow, the escalation shadow and the would-start record for the reviewer's Start verdict each validate one option against a stated criterion. None of them chooses between options.
-- **Checks sit inside the change they judge.** Each implementation task carries its own end-to-end check. There is no final verification task, because a gate at the end has no authority over the tasks before it.
-- **Integration is checked on a real engine.** Three paths cross enough components that a hand-built fixture cannot find their bugs: a decision card for an in-review item is answered and the item proceeds; a design question answered in the margin dispatches one revision; an escalation is delivered and verified. Each is exercised on an isolated engine using the recipe in `.claude/CLAUDE.md`, in the task that builds it.
-- **App changes are checked by screenshot** through the quiet `--capture-to` path, with what was and was not verified stated in the PR.
+- **Each row carries its own check** in a running engine or app, and before and after screenshots where it changes the screen. There is no final verification row.
+- **Two weeks of numbers come before the third wave.** Rows in the third wave start once the reach and load report has 14 days of data. If time to seen misses its target, fixing that comes first.
+- **Races get tests:** an answer on two surfaces at once, the owner's override against a late coordinator verdict, the conversion against the drain, and a withdrawal against an answer.
+- **Each switch is tested off as well as on.**
+- **Every path by which the coordinator creates a task** is tested against the recursion guard.
 
 ## Risks / open questions
 
-This section and the inventory figures above are the perishable part of the document. They were true on 2026-12-09. The report in section 15 is where current numbers live, and a figure here that disagrees with the report is out of date, not a second source.
-
 ### Risks
 
-- **A premise check withdraws a decision that was still live.** The withdrawal ships off and records what it would have done. A withdrawn row is never deleted, the report lists every premise withdrawal with its premise, and the flag is turned on only after seven days in which none was judged wrong.
-- **A word-list rule refuses good text, or is evaded.** The two added lints are a backstop behind the typed fields, not the contract. In shadow the report counts would-refuse by rule, and a rule that produces false positives is fixed or dropped before enforcement, never enforced as it stands. Evasion costs nothing structural: the subject, the pointers and the choices are fields, and no wording gets a request past a missing field.
-- **Enforcement stalls a worker.** A producer gets one typed refusal naming the rule. A second failure is not a second refusal: the engine files its own template for that decision and puts the agent's text under Details. A decision is never dropped by admission.
-- **Agent text is parsed into fields.** The parse happens once, at admission, where a failure can still be returned to the writer. A parse failure is a would-refuse count in shadow. Engine producers build the fields directly and never go through the parser.
-- **The background reviewer is unavailable or expensive.** Worker questions already promote as they stand when it times out, and that stays. New candidates then appear unreviewed and are marked so. A candidate lapses without review only while `candidate_relevance_review` is on. The one-time backlog review is estimated at $50 to $100 and runs in bounded batches.
-- **A flag is off and the legacy path files into the old store.** The Notifications button is shown whenever an attention group is open, so the flag-off state never writes somewhere the owner cannot see.
-- **Narrowing the one-open-question index breaks a reader.** The index still holds for work-item subjects, which is every row that exists today. The change that narrows it carries the audit of every reader that assumes one open question per item.
-- **Decision cards add volume to Needs Attention.** The questions they carry are filed today as withdrawn rows and attention groups, so the volume is moved and made visible, not created. The report counts requests by producer, and the background reviewer still settles what it can first.
-- **Signal clears change what the board says a card is waiting for.** `engine/work-db/src/unscheduled_wait.rs` reads the open `pr_review_cycle_bound` row as the hold. The clears fire only at the moments that hold ends, sit behind `attention_signal_clears`, and the six tests that pin the literal move in the same change.
-- **A candidate lapses that was worth doing.** A lapsed candidate stays listed and can be restored. Before it lapses the reviewer has looked at it up to three times against current `main`, a candidate proposed by more than one task says so, and nothing lapses while `candidate_relevance_review` is off.
-- **The reviewer starts work the owner would not have chosen.** Start is limited to trivial and small work that is not a project and has no duplicate. It ships recording would-start, and is turned on only after the owner's own decisions on those candidates agree with it. Started work cannot start more work, each started task names its origins and its creator, and the report shows how started tasks ended.
-- **Escalation thresholds are first guesses.** They are configuration, the path runs in shadow first, and the criterion for turning it on is stated in section 13.
-- **The engine delivers an escalation alone during an outage.** That happens only for a condition the engine observes itself, with a fixed template, under the same caps and dedup. The health banner shows the condition whether or not a message is delivered.
-- **"CI not moving" fires on a quiet day.** It needs at least three PRs pending on the same CI, excludes human-gated checks, and is studied in shadow before it can request anything.
-- **Work in flight lands differently from what this assumes.** Entries are sequenced after the capability, not after a PR number. No open PR for the unified choice component was found by title on the baseline, so the entry that renders the fields names that capability as its prerequisite. mono#3901 and mono#4380 change how questions are withdrawn; the premise entries forward-port onto whichever has landed. mono#4575 touches the merge popover. mono#3855 extends the scorer that this design removes.
-- **Tasks the reviewer's Accept or a postmortem already created stay tasks.** They are not converted back. The report counts automation-created tasks not started after 14 days, which is where they show if they pile up.
-- **Old manifests have no recommendation.** A manifest entry written before this design is admitted only through the backlog conversion, marked as a legacy entry. New manifests are held to the contract when the design worker declares done.
+- **Batching hides something urgent.** The engine's rules may put an ask in the wrong lane. The 24-hour rule, the visible count in the strip, the coordinator's promotion and the switch limit the damage. "Can wait" asks that the owner answers within minutes of the batch will show which rules are wrong.
+- **The strip becomes another thing to ignore.** If it is always full it will be. It shows at most three full cards and then a count, and the target of three urgent asks a day is the real protection.
+- **Seen is measured wrongly.** Two seconds in the front window does not prove reading. It is a consistent measure, and comparing surfaces matters more than the exact number.
+- **The coordinator settles something it should not.** Owner reversals are counted, delegations have limits and switch themselves off, and the human-only list is unchanged until the owner acts.
+- **Engine questions slow down.** Passing them through the coordinator adds a review, and failing open has to work. If the coordinator is down or times out, the question is passed on as it is today.
+- **Starting candidates creates unwanted work.** Five a day, small work only, with a guard and a switch. The report shows how started tasks ended.
+- **Group approval becomes rubber-stamping.** Only pull requests with a clean review and green checks can be ticked, and each shows its review result. Post-merge findings for group approvals are reported apart from single ones.
+- **The merge figure is an upper bound.** Nothing records owner presses as such. The report row fixes that, and the merge targets may need to change when it lands.
+- **The conversion and the drain race.** Covered in section 16.
+- **Six related pull requests are open, and four of them conflict with main.** Their verdicts are in the table below. mono#4954, on keeping deferred scope visible, is separate work, and it touches the same files as the Start row, so it should land first.
 
 ### Open questions
 
-Each of these is undecided, and each names what will decide it. None blocks an entry in the breakdown.
+- How much time to seen is lost while the owner is away from the Mac? The first two weeks of data answer this.
+- How many merges are owner presses, and how many belong to an approved plan?
+- Which kinds do the engine's own cards fall into? The report does not split them yet, and the per-card digest is open only to the coordinator and the owner, so this design could not check it.
 
-- **Are the escalation thresholds and caps right?** The two-week shadow study in section 13 decides.
-- **Are 21 idle days for a design, and 14 and 30 days for a candidate review, the right windows?** They are configuration. Revisit with the report's lapse and restore counts.
-- **Do the 33 kinds declared `ProducerReconciles` need the audit the 42 `HumanDecision` kinds get?** The stale-kinds report decides: a kind that appears there has a producer that is not reconciling.
-- **When should legacy code be retired?** The owner can commission retirement separately. The report shows readiness: the legacy path it deletes has written nothing for four weeks with its flags on.
+### Decisions for the owner
 
-### Decisions most worth the owner's review
+Nothing below is assumed. Rows that depend on an answer say so.
 
-Four choices here change something the owner uses or decided earlier. The design review is the decision point for each, and each one either ships behind a flag that starts off or is sequenced last, so approving the document does not switch any of them on.
+1. **Are the load targets right?** At most 50 asks a day with no new authority (10 decisions and 40 merge presses), then 25. _Recommended: yes, as a start, to be looked at again after two weeks of data._
+2. **Which delegations do you accept?** _Recommended: yes to parking after two failures, to archiving proven-obsolete work, and to lifting pauses that Boss set itself; not yet for switching off a faulty feature; not now for standing merge approval._ Section 3 gives the safety argument for each. Nothing is delegated until you say so.
+3. **May several ready pull requests be approved with one press?** You still approve every one, at the exact version shown. _Recommended: yes._ The row for it waits for this answer.
+4. **Should asks that can wait come once a day?** The default hour is 09:00. _Recommended: yes._ The cost is that some answers come later than they do now.
+5. **Should Boss reach you away from the Mac?** It would send short project text to a phone, email or chat service. _Recommended: not yet. Decide once the data shows whether urgent asks are missed mainly while you are away._
 
-1. The Notifications window leaves the owner's view once the backlog has drained.
-2. Today a question from a task already in review is stored as withdrawn and appears only in Notifications (mono#4384). On 2026-12-09 the owner chose to keep that rule in mono#4390. This design shows the question as a decision card instead.
-3. The engine delivers an urgent escalation alone when the background reviewer cannot run.
-4. Candidates lapse by time. This is the one place the design lets time, not evidence, close something, and section 11 says why.
+No questions manifest accompanies this document, so nothing here is filed into the Notifications window that it retires.
 
-No questions manifest accompanies this document. A manifest is for a decision the design cannot proceed without, and none of the four is that.
+## Implementation plan
+
+### Verdict on every existing row
+
+This covers all 41 rows that exist today, by title. "Built" is the state on 2026-12-17.
+
+- **Keep** (17): serves the goal as written.
+- **Change** (12): needs a new brief. The table says what changes, and the breakdown below has the new brief.
+- **Cancel** (7): polish that does not serve the goal.
+- **Defer** (5): worth doing later, not part of this plan.
+
+| Existing row                                                                               | Built           | Verdict    | Why, or what changes                                                                                                                            |
+| ------------------------------------------------------------------------------------------ | --------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reject unregistered attention kinds at filing, re-raise and resolve                        | mono#4636       | **Keep**   | Built on: the deadline sweep relies on kinds being registered                                                                                   |
+| Classify deferred scope as later work or blocked, and route it through candidates          | mono#4825       | **Keep**   | Built on: later work is settled without the owner                                                                                               |
+| Review-finding decision card repeats the finding title four times                          | mono#4678       | **Keep**   | A finished fix. Nothing here depends on it                                                                                                      |
+| Store candidates with origins and intake dedup                                             | mono#4679       | **Keep**   | Built on: the candidate store                                                                                                                   |
+| Review stored candidates with Keep, Reject and origin decisions                            | mono#4757       | **Keep**   | Built on: the coordinator's review. **Remove** its stall attention to the owner, in "Recheck candidate relevance and lapse expired candidates"  |
+| Record structured origin gaps and owner decisions without creating work                    | mono#4791       | **Keep**   | Built on: the record. **Remove** the question it puts straight to the owner, in "Raise questions about unparkable work as decision cards"       |
+| Centralize deferred-scope marker rendering                                                 | mono#4858       | **Keep**   | A finished refactor. Nothing here depends on it                                                                                                 |
+| Make legacy deferred-scope owner-gate fixture tolerate optional payload fields             | mono#4873       | **Keep**   | A finished test fix. Nothing here depends on it                                                                                                 |
+| Centralize origin-gap types and lifecycle helpers                                          | mono#4890       | **Keep**   | Built on, with the origin-gap record                                                                                                            |
+| Report attention health from the engine                                                    | mono#5001       | **Keep**   | Built on: the report gains load, reach and autonomy                                                                                             |
+| Route project postmortem follow-ups into candidate intake                                  | mono#4990       | **Keep**   | Built on: one path for follow-ups                                                                                                               |
+| List candidates and let the owner accept, reject or restore them                           | mono#4952       | **Keep**   | Built on: the owner's final say                                                                                                                 |
+| Remove the unwired notification scoring                                                    | mono#4989       | **Keep**   | Finished. It removed dead code                                                                                                                  |
+| Detect CI that is not moving                                                               | mono#4993       | **Keep**   | Built on: a source for fleet emergencies. Its switch goes on with the fleet row                                                                 |
+| Move CI infrastructure-failure notices out of Settings into the operational alerts surface | mono#5034, open | **Keep**   | Finish it. It conflicts with main                                                                                                               |
+| Add request fields and the admission check in shadow mode                                  | mono#5028, open | **Keep**   | Finish it. The feed and the evidence for delegation use its fields. It conflicts with main                                                      |
+| Clear the cycle-limit, CI-exhausted and stale-batch signals behind attention_signal_clears | mono#5051, open | **Keep**   | Finish it, with its switch on by default                                                                                                        |
+| Show attention health in the app                                                           | mono#5053, open | **Change** | A pane nobody has a reason to open is a quiet sink. Hold it until the new measures exist, lead with them, and open it from a missed-target line |
+| Open fleet-condition episodes and ask the background reviewer                              | mono#5024, open | **Change** | Switches on by default, owner thresholds as in section 13, and no verify step. It conflicts with main                                           |
+| Route every card-question writer through one admitted insert                               | No              | **Change** | The purpose becomes one place for first review, lane and timing, not a full contract for each writer                                            |
+| Give every request premises and check them in the reconcile sweep                          | No              | **Change** | Fewer conditions, also checked just before an ask is shown, and on by default                                                                   |
+| Let the background reviewer start obvious candidates behind candidate_reviewer_start       | No              | **Change** | On by default with a daily limit, sharing one policy and one recursion guard with deferred scope                                                |
+| Recheck candidate relevance and lapse expired candidates                                   | No              | **Change** | Every kept candidate has a date and an outcome, shown in the daily batch                                                                        |
+| Show the Candidates tray on the board                                                      | No              | **Change** | For looking and overriding. It is linked from the daily batch and no longer expected to be read                                                 |
+| Raise questions about unparkable work as decision cards                                    | No              | **Change** | Delivered by the feed, for any subject, with origin gaps through the coordinator first                                                          |
+| Replace planner notices with a release request and automatic re-runs                       | No              | **Change** | No release request. Renamed "Handle approved planner outcomes and retries without owner requests"                                               |
+| Ingest design-document questions as anchored requests                                      | No              | **Change** | Coordinator first, then one ask for each document. It takes in the idle-design rule                                                             |
+| Convert the attention backlog and hide the empty Notifications window                      | No              | **Change** | Coordinates with the follow-up drain, and is on by default                                                                                      |
+| Deliver a verified escalation to the interactive coordinator                               | No              | **Change** | The engine acts on its own condition, and publishes an urgent ask as well as the message                                                        |
+| Hold every status popover to the state-with-a-button rule                                  | mono#5009, open | **Cancel** | Popover polish. The pull request is finished except for conflicts and can merge as an ordinary app fix, outside this project                    |
+| Fill engine-authored card questions from typed templates                                   | No              | **Cancel** | Better wording for questions that should mostly not reach the owner. They go to the coordinator first instead                                   |
+| Refuse a request that fails the contract once then use the engine template                 | No              | **Cancel** | Enforces form. The existing card validator stays, and shadow records show where it matters                                                      |
+| Withdraw requests inline where the premise changes                                         | No              | **Cancel** | Many writers changed to save at most five minutes. The check before an ask is shown covers it                                                   |
+| End signals with their item and name a decision point for every owner-decided kind         | No              | **Cancel** | Reworks records the owner never sees. The deadline sweep reports the kinds that still matter                                                    |
+| Allow several open document requests on one decision card                                  | No              | **Cancel** | One ask for each document makes it unnecessary                                                                                                  |
+| Check and record escalation requests and let a session verify one                          | No              | **Cancel** | No agent can start an emergency, so there is nothing to verify                                                                                  |
+| Have workers and design workers supply the request fields                                  | No              | **Defer**  | Improves the content of asks. Look again if time from seen to answered misses its target                                                        |
+| Render request fields in the shared question component                                     | No              | **Defer**  | Goes with the row above                                                                                                                         |
+| Send the note on a declined request back to whoever asked                                  | No              | **Defer**  | 4 of 114 asks were dismissed in the last week                                                                                                   |
+| Progress answered and idle designs                                                         | No              | **Defer**  | The idle rule moves to the design-question row. Applying partial answers can wait                                                               |
+| Show design questions in the document margin and on the document card                      | No              | **Defer**  | The viewer sidebar will show the ask, and the problem is reaching the owner                                                                     |
+
+### What already merged that becomes dead weight
+
+No merged row is wasted as a whole. These parts are removed by the rows named:
+
+| Dead weight                                                                                           | Removed by                                                                                                                                             |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Owner attentions when candidate or deferred-scope review stalls                                       | "Recheck candidate relevance and lapse expired candidates" and "Give everything held for the owner a deadline"                                         |
+| Origin-gap questions sent straight to the owner                                                       | "Raise questions about unparkable work as decision cards"                                                                                              |
+| Follow-up triage Accept and Forward, with the paced drain                                             | Switched off by "Retire follow-up triage Accept and Forward when candidates are enabled", and deleted by "Remove the paths the decision feed replaces" |
+| The `work.decisions` snapshot, the path that notifies for each question, and the Notifications window | "Remove the paths the decision feed replaces"                                                                                                          |
+| The off switches that still lead to those paths                                                       | "Retire the switches whose off state needs the old paths"                                                                                              |
+
+### New rows
+
+| New row                                                                | Serves          | What it adds                                                            | Files |
+| ---------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------- | ----- |
+| Record when the owner sees each decision                               | Reach           | A record of when each ask was announced, seen and answered              | 21    |
+| Serve one feed of owner decisions with a lane for each                 | Reach, priority | One list of everything waiting, with its lane, and `boss waiting`       | 28    |
+| Show decisions that need the owner in the coordinator chat             | Reach           | The strip in the coordinator chat                                       | 14    |
+| Open each coordinator session with the decisions waiting               | Reach           | Asks in the session-start brief                                         | 6     |
+| Deliver what can wait once a day and remind by urgency                 | Priority        | The daily batch, the Dock badge, and notifications only for urgent asks | 14    |
+| Report asks per day, time to seen and the share settled by Boss        | Measures        | The success metrics, and a line when a target is missed                 | 12    |
+| Send engine-written questions to the background coordinator first      | Autonomy        | 26 to 39 cards a week get a first review                                | 17    |
+| Let the owner delegate a decision kind to the coordinator              | Autonomy        | Owner-controlled delegation with limits                                 | 26    |
+| Approve several ready pull requests with one press                     | Load            | Fewer merge presses                                                     | 22    |
+| Retire follow-up triage Accept and Forward when candidates are enabled | Load            | One path for follow-ups. In the design since 2026-12-14, never filed    | 13    |
+| Give everything held for the owner a deadline                          | No quiet sinks  | A checked deadline for every holding place                              | 19    |
+| Show a design document's question ask in the viewer sidebar            | Reach           | The ask can be read and answered beside the document                    | 13    |
+| Retire the switches whose off state needs the old paths                | Cleanup         | No switch can send work to a removed path                               | 31    |
+| Remove the paths the decision feed replaces                            | Cleanup         | The old snapshot, window and verbs are gone                             | 30    |
+
+### Order
+
+| Wave                        | Rows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | What it gives the owner                                                                      |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| 1. Reach and measurement    | Record when the owner sees each decision; Serve one feed of owner decisions with a lane for each; Show decisions that need the owner in the coordinator chat; Open each coordinator session with the decisions waiting; Deliver what can wait once a day and remind by urgency; Move CI infrastructure-failure notices out of Settings into the operational alerts surface; Add request fields and the admission check in shadow mode; Clear the cycle-limit, CI-exhausted and stale-batch signals behind attention_signal_clears; Report asks per day, time to seen and the share settled by Boss                                                                 | Sees what is waiting in the chat, is interrupted only for urgent asks, and the numbers start |
+| 2. Autonomy and emergencies | Route every card-question writer through one admitted insert; Send engine-written questions to the background coordinator first; Let the background reviewer start obvious candidates behind candidate_reviewer_start; Let the owner delegate a decision kind to the coordinator; Raise questions about unparkable work as decision cards; Handle approved planner outcomes and retries without owner requests; Give every request premises and check them in the reconcile sweep; Approve several ready pull requests with one press; Open fleet-condition episodes and ask the background reviewer; Deliver a verified escalation to the interactive coordinator | Gets fewer asks, and always hears about a fleet-wide stop                                    |
+| 3. Nothing sits             | Retire follow-up triage Accept and Forward when candidates are enabled; Recheck candidate relevance and lapse expired candidates; Show the Candidates tray on the board; Show a design document's question ask in the viewer sidebar; Ingest design-document questions as anchored requests; Convert the attention backlog and hide the empty Notifications window; Give everything held for the owner a deadline; Show attention health in the app                                                                                                                                                                                                                | Follow-ups, designs and old notifications reach an outcome                                   |
+| 4. Removal                  | Retire the switches whose off state needs the old paths; Remove the paths the decision feed replaces                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | The old paths are gone                                                                       |
+
+**Wave 1 and wave 2 can run side by side.** The breakdown lists exact dependencies.
+
+**Wave 3 waits for evidence.** It starts after the reach and load report has 14 days of data. If time to seen misses its target then, fixing reach comes first.
+
+**Two rows wait for the owner.** Group approval needs decision 3. Delegation needs decision 2, and is not built if nothing is delegated.
+
+mono#4954 is open work outside this project that keeps deferred scope visible. It touches the files of the Start row and should merge before it.
+
+### Size
+
+A pull request may change 45 files. Each row is planned at 40 or fewer, with at most three deliverables and 1,500 changed lines. The largest is 31 files. Where a pull request is already open, the estimate covers what is left to change. The 1,500-line figure plans work still to be written: mono#5028 (25 files, 1,676 lines) and mono#5024 (29 files, 1,730 lines) are already open and well inside the 45-file limit, so they merge whole.
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 30 in-scope entries. Candidate triage, task creation through reviewer Start, and relevance review are separate capabilities. Owner Accept and reviewer Start share one candidate-to-task transaction entry; answered and idle designs share one design-progression entry. These two cohesive groupings keep the plan within the planner limit without removing behaviour. Legacy retirement remains prose in section 16, not a speculative task.
+29 rows: 14 new, 12 materially changed and 3 unchanged. Cancelled and deferred rows are not repeated here. The existing tasks are to be reconciled with this list by title after the repo owner has reviewed the design; nothing has been filed from it.
 
-**Reading the entries.**
+Unless a brief says otherwise, every switch restores today's behaviour when it is off, each row tests it off as well as on, and a row that changes the screen includes before and after screenshots. "(new)" marks a file that the row creates.
 
-- Each estimate includes the tests, the flag file and the documentation the entry names. None is above 25 files or 1,500 changed lines, including hand-written deletions. The repository limit is 30 files per PR.
-- `(new)` marks a file the entry creates, and `(deleted)` a file it removes. A file created by an earlier entry is listed without the mark.
-- A new engine request costs the same seven files every time: `tools/boss/protocol/src/wire/requests.rs`, `tools/boss/protocol/src/wire/events.rs`, `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`, `tools/boss/protocol/src/request_contract.rs`, `tools/boss/protocol/src/request_contract_tests.rs`, `tools/boss/engine/app/src/app/dispatch.rs` and `tools/boss/engine/app/src/app/background_confinement.rs`. Entries 1, 16, 23 and 29 each pay that cost.
-- A flag is one new file under `tools/boss/engine/feature-flags/src/flags/`. All fourteen ship off. The PR that adds one says that the change ships inert, that `bossctl flags set <flag>` makes it live, and that turning it on is the repo owner's action.
-- No entry adds a crate. The new units are storage modules over tables that already live in `tools/boss/engine/work-db`, sweeps in `tools/boss/engine/core`, a detector inside the merge poller, and one validator that joins the existing `tools/boss/engine/proposal-validation` crate. None has a vocabulary of its own and several consumers, which is the repository's bar for a crate. The parser for labelled explanation sections goes in `tools/boss/protocol`, because the CLI and the engine both depend on it already.
-- An entry that changes behaviour carries its own end-to-end check, and section 18 names the three that run on an isolated engine. There is no closing verification entry.
-- This work was requested by the repo owner on 2026-12-09. A PR that cites the request says that and nothing more.
+### Record when the owner sees each decision
 
-**The planner's limit.**
+**New — 2026-12-17.** Today nothing records whether the owner saw a question. Add an append-only table of announced, seen, mentioned and answered moments for each open ask, with the surface and whether the owner was active. The app reports "seen" when the whole question has been on screen in the key window for two seconds, or its notification is pressed. Only the app may report it; coordinator sessions are refused. Start with the board card, the question popover and notifications, so there is a baseline before any new surface ships.
 
-The planner creates at most 30 tasks from one design. Removing the three retirement rows and splitting candidate review into three capabilities would produce 32 entries. Sharing candidate task creation between owner Accept and reviewer Start removes one row; grouping answered and idle design progression removes another. Both combined entries remain at or below 25 files, 1,500 changed lines and three major deliverables. The resulting 30-entry plan needs no cap override.
+Switch: `owner_ask_seen_tracking`, on.
 
-**Work in flight (state on 2026-12-10).**
+Wave 1: reach and measurement.
 
-- Merged, and assumed by the entries: mono#4540 (process narrative hidden on question cards), mono#4541 (incomplete CI builds retried as infrastructure failures), mono#4542 (merge repair reviews without raw model replies), mono#4553 (creating automations shown on cards and in review guides), mono#4548 (card-question storage in its own module, `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`) and mono#4384 (withdrawn reviewer questions retired).
-- Open, and waited for by name: mono#4390 (actionable cards for questions the reviewer passes through, with the subject header) before entry 7; mono#4549 (Start review on the cycle-limit popover) and mono#4502 (who acts next on every merge status) before entry 13.
-- Not found as a PR: the single question and choice component. Entry 7 starts after it lands. If no PR for it exists when entry 7 is reached, the worker declares it as a prerequisite and does not build a second component.
-- Open, and touching files these entries change: mono#3901 and mono#4380 (question withdrawal; entries 9 and 10), mono#4333 (session rules for requests; entries 1, 16, 23 and 29), mono#4575 and mono#4257 (card status popovers; entry 13), mono#4525 (follow-up proposals; entry 14), and mono#3854 and mono#3855 (the scorer that entry 26 removes). An entry forward-ports over whichever of these has landed and keeps its changes. Historical follow-up tasks created by mono#4399 stay untouched, while live deferred-scope declarations now classify work as `later` candidates or `blocked` origin gaps as described in section 11.
-
-**Order and parallelism.**
-
-The table gives each entry a number so that the notes below can refer to it. Entries appear in dependency order.
-
-| #   | Entry                                                                              | Section | Depends on         | Flag it adds                    |
-| --- | ---------------------------------------------------------------------------------- | ------- | ------------------ | ------------------------------- |
-| 1   | Report attention health from the engine                                            | 15      | none               | none                            |
-| 2   | Show attention health in the app                                                   | 15      | 1                  | none                            |
-| 3   | Add request fields and the admission check in shadow mode                          | 3       | none               | none                            |
-| 4   | Have workers and design workers supply the request fields                          | 3, 10   | 3                  | none                            |
-| 5   | Route every card-question writer through the admitted insert                       | 3       | 3                  | none                            |
-| 6   | Refuse a request that fails the contract once then use the engine template         | 3       | 1, 4, 5            | `request_admission_enforce`     |
-| 7   | Render request fields in the shared question component                             | 3, 4    | 3                  | none                            |
-| 8   | Send the note on a declined request back to whoever asked                          | 5       | 5, 7               | `none_of_these_guidance`        |
-| 9   | Give every request premises and check them in the reconcile sweep                  | 6       | 1, 5               | `request_premise_withdrawal`    |
-| 10  | Withdraw requests inline where the premise changes                                 | 6       | 9                  | none                            |
-| 11  | Give the three dominant engine signals a clearing owner                            | 7       | 1                  | `attention_signal_clears`       |
-| 12  | End signals with their item and name a decision point for every owner-decided kind | 7       | 11                 | none                            |
-| 13  | Hold every status popover to the state-with-a-button rule                          | 8       | none               | none                            |
-| 14  | Store candidates with origins and intake dedup                                     | 11      | 1                  | `candidate_tasks`               |
-| 15  | Have the background reviewer triage follow-up proposals into candidates            | 11      | 14                 | none                            |
-| 16  | List candidates and decide whether to create a task                                | 11      | 15                 | `candidate_reviewer_start`      |
-| 17  | Recheck candidate relevance and lapse expired candidates                           | 11      | 15                 | `candidate_relevance_review`    |
-| 18  | Show the Candidates tray on the board                                              | 11      | 16                 | none                            |
-| 19  | Raise questions about unparkable work as decision cards                            | 4, 9    | 5, 9               | `decision_cards_for_unparkable` |
-| 20  | Replace planner notices with a release request and automatic re-runs               | 12      | 19                 | `planner_outcome_requests`      |
-| 21  | Allow several open requests on one document                                        | 10      | 19                 | none                            |
-| 22  | Ingest design-document questions as anchored requests                              | 10      | 4, 21              | `design_doc_requests`           |
-| 23  | Progress answered and idle designs                                                 | 10      | 22                 | none                            |
-| 24  | Show design questions in the document margin and on the document card              | 10      | 7, 22, 23          | none                            |
-| 25  | Convert the attention backlog and hide the empty Notifications window              | 16      | 14, 15, 17, 20, 22 | `attention_backlog_conversion`  |
-| 26  | Remove the unwired notification scoring                                            | 17      | none               | none                            |
-| 27  | Detect CI that is not moving                                                       | 13      | none               | `ci_stall_detection`            |
-| 28  | Open fleet-condition episodes and ask the background reviewer                      | 13      | 27                 | `fleet_episode_review`          |
-| 29  | Check and record escalation requests and let a session verify one                  | 13      | 1, 28              | none                            |
-| 30  | Deliver a verified escalation to the interactive coordinator                       | 13      | 29                 | `coordinator_urgent_escalation` |
-
-Entries at the same depth have no dependency between them and may run in parallel:
-
-- Depth 0: 1, 3, 13, 26, 27.
-- Depth 1: 2, 4, 5, 7, 11, 14, 28.
-- Depth 2: 6, 8, 9, 12, 15, 29.
-- Depth 3: 10, 16, 17, 19, 30.
-- Depth 4: 18, 20, 21.
-- Depth 5: 22.
-- Depth 6: 23, 25.
-- Depth 7: 24.
-
-The longest chain is 3, 5, 9, 19, 21, 22, 23, 24. Candidate triage (15), task creation including Start (16), and relevance review (17) are separate entries; backlog conversion (25) waits for relevance review so converted candidates have a bounded review path.
-
-**Files several entries touch.**
-
-When entries share a file without a dependency between them, the intended landing order is by number. Whichever lands second forward-ports over the first and keeps its changes. Registration files receive each entry's own module, migration, command or parser additions; keep both sides when resolving concurrent additions. The table lists shared files outside a single dependency chain, derived from the likely-file lists.
-
-| Entries, in landing order                         | Files                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1, 3, 4, 16, 29                                   | `tools/boss/protocol/src/types.rs`                                                                                                                                                                                                                                                                                                                            |
-| 1, 3, 5, 9, 14, 21, 22, 23, 25, 28                | `tools/boss/engine/work-db/src/lib.rs`                                                                                                                                                                                                                                                                                                                        |
-| 1, 5, 6, 8, 9, 10, 12, 14, 20, 21, 22, 23, 25, 28 | `tools/boss/engine/work-db/src/tests.rs`                                                                                                                                                                                                                                                                                                                      |
-| 1, 6, 9, 14, 16, 22, 25, 29                       | `tools/boss/engine/work-db/src/attention_report.rs`, `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`                                                                                                                                                                                                                                          |
-| 1, 16, 23, 29                                     | `tools/boss/protocol/src/wire/requests.rs`, `tools/boss/protocol/src/wire/events.rs`, `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`, `tools/boss/protocol/src/request_contract.rs`, `tools/boss/protocol/src/request_contract_tests.rs`, `tools/boss/engine/app/src/app/dispatch.rs`, `tools/boss/engine/app/src/app/background_confinement.rs` |
-| 1, 16, 26, 29                                     | `tools/boss/engine/app/src/app.rs`                                                                                                                                                                                                                                                                                                                            |
-| 2, 7, 18                                          | `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`                                                                                                                                                                                                                                                                                                     |
-| 2, 18                                             | `tools/boss/app-macos/Sources/EngineEvent.swift`, `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`                                                                                                                                                                                                                                            |
-| 2, 18, 24                                         | `tools/boss/app-macos/Sources/EngineClient+Requests.swift`                                                                                                                                                                                                                                                                                                    |
-| 3, 5, 6, 9, 19, 21, 22                            | `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`                                                                                                                                                                                                                                                                                                 |
-| 3, 5, 8, 15, 19                                   | `tools/boss/engine/work-db/src/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
-| 3, 14, 21, 28                                     | `tools/boss/engine/work-db/src/schema_init.rs`, `tools/boss/engine/work-db/src/schema_migration_registry.rs`, `tools/boss/engine/work-db/src/schema_migration_tests.rs`                                                                                                                                                                                       |
-| 4, 6, 11                                          | `tools/boss/engine/completion/src/run_done_declaration.rs`                                                                                                                                                                                                                                                                                                    |
-| 4, 8                                              | `tools/boss/engine/execution-runner/src/operator_question.rs`                                                                                                                                                                                                                                                                                                 |
-| 5, 6, 8, 9, 20, 22, 23                            | `tools/boss/engine/work-db/src/request_templates.rs`                                                                                                                                                                                                                                                                                                          |
-| 5, 6, 8, 15, 16, 19                               | `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`                                                                                                                                                                                                                                                                                                      |
-| 6, 8, 15, 16, 19, 28                              | `tools/boss/protocol/src/types/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
-| 6, 14, 19                                         | `tools/boss/engine/work-db/src/proposal_apply.rs`                                                                                                                                                                                                                                                                                                             |
-| 6, 15                                             | `tools/boss/engine/app/src/app/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                 |
-| 6, 15, 16, 19, 28, 29                             | `tools/boss/cli/src/gatekeeper.rs`                                                                                                                                                                                                                                                                                                                            |
-| 7, 8, 24                                          | `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`                                                                                                                                                                                                                                                                                            |
-| 7, 19                                             | `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`                                                                                                                                                                                                                                                                                                  |
-| 8, 15, 16, 17, 28, 29                             | `tools/boss/engine/core/src/bg_coordinator/prompt.rs`                                                                                                                                                                                                                                                                                                         |
-| 8, 19                                             | `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`                                                                                                                                                                                                                                                                                      |
-| 8, 20, 23                                         | `tools/boss/engine/app/src/app/work_items.rs`                                                                                                                                                                                                                                                                                                                 |
-| 9, 10, 20, 22, 23                                 | `tools/boss/engine/work-db/src/request_premises.rs`                                                                                                                                                                                                                                                                                                           |
-| 9, 11, 12                                         | `tools/boss/engine/work-db/src/attention_reconcile.rs`, `tools/boss/docs/attention-lifecycle.md`                                                                                                                                                                                                                                                              |
-| 10, 11                                            | `tools/boss/engine/completion/src/pr_transition.rs`                                                                                                                                                                                                                                                                                                           |
-| 10, 11, 27                                        | `tools/boss/engine/merge-poller/src/ci_watch.rs`                                                                                                                                                                                                                                                                                                              |
-| 10, 12                                            | `tools/boss/engine/work-db/src/workitems.rs`, `tools/boss/engine/work-db/src/done_sections.rs`                                                                                                                                                                                                                                                                |
-| 10, 19                                            | `tools/boss/engine/work-db/src/pr_flow.rs`, `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`                                                                                                                                                                                                                                              |
-| 11, 19, 21                                        | `tools/boss/engine/work-db/src/navigator_projection.rs`                                                                                                                                                                                                                                                                                                       |
-| 14, 15, 16, 17, 25                                | `tools/boss/engine/work-db/src/candidate_tasks.rs`                                                                                                                                                                                                                                                                                                            |
-| 14, 16, 17                                        | `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`                                                                                                                                                                                                                                                                                                |
-| 15, 16, 17, 28, 29                                | `tools/boss/engine/core/src/bg_coordinator/environment.rs`                                                                                                                                                                                                                                                                                                    |
-| 15, 17, 28                                        | `tools/boss/engine/core/src/bg_coordinator/tests.rs`                                                                                                                                                                                                                                                                                                          |
-| 16, 29                                            | `tools/boss/cli/src/lib.rs`, `tools/boss/cli/src/commands.rs`                                                                                                                                                                                                                                                                                                 |
-| 17, 23, 26, 28                                    | `tools/boss/engine/core/src/lib.rs`                                                                                                                                                                                                                                                                                                                           |
-| 17, 23, 28                                        | `tools/boss/engine/app/src/app/server.rs`                                                                                                                                                                                                                                                                                                                     |
-| 18, 19                                            | `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`                                                                                                                                                                                                                                                                                                  |
-
-### Report attention health from the engine
-
-Adds the read-only report that every later entry is measured by, before any behaviour changes (section 15). One engine request returns a list of titled sections, each a list of labelled values, so a later entry adds a section in the storage query without touching the wire or the app. The first sections are computed from data that exists today. Card questions: opened, answered, withdrawn and dismissed, median and 90th-percentile time to answer, and open beyond 3 and 7 days. Attention groups: open by kind and source, age bands, and the acted-on share of closed groups. Engine signals: open by kind, older than 7 days, and kinds with no clearing owner. Automation-created tasks: not started after 14 days. `boss report attention [--since <window>] [--json]` prints it, which also closes the gap that engine signals have no list or aggregate verb. No flag, because it only reads.
+Task kind: project_task
 
 Major deliverables:
 
-1. The report request and its result type, classified as a read in the request contract.
-2. The four baseline sections computed in one storage module, with tests over a seeded database that reproduce each number.
-3. `boss report attention` with text and JSON output, and an operational page for the report listed in the docs index.
+1. Exposure table and store
+2. App request, with access limited to the app
+3. Reporter on the card, the popover and notifications
 
 Likely changed files:
 
-- `tools/boss/protocol/src/types/attention_report.rs` (new)
-- `tools/boss/protocol/src/types.rs`
+- `tools/boss/engine/work-db/src/schema_owner_ask_exposures.rs` (new)
+- `tools/boss/engine/work-db/src/owner_ask_exposures.rs` (new)
+- `tools/boss/engine/work-db/src/owner_ask_exposures_tests.rs` (new)
+- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_seen_tracking.rs` (new)
 - `tools/boss/protocol/src/wire/requests.rs`
-- `tools/boss/protocol/src/wire/events.rs`
 - `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
-- `tools/boss/engine/work-db/src/attention_report.rs` (new)
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/app/src/app/attention_report.rs` (new)
+- `tools/boss/engine/app/src/app/owner_ask_exposures.rs` (new)
 - `tools/boss/engine/app/src/app.rs`
-- `tools/boss/cli/src/report.rs`
-- `tools/boss/cli/src/output.rs`
-- `tools/boss/docs/attention-report.md` (new)
-- `tools/boss/docs/operational-docs.md`
+- `tools/boss/app-macos/Sources/OwnerAskExposureReporter.swift` (new)
+- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/ReviewNotificationCenter+Decisions.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
+- `tools/boss/app-macos/Tests/BossTests/OwnerAskExposureTests.swift` (new)
 
-Estimated size: ~19 files / ~1,200 changed lines
+Estimated size: ~21 files / ~900 changed lines
 
-Effort hint: large
+Reasoning: Reach cannot be improved or even judged without it, and the baseline has to come first.
+
+Scope: in-scope
+
+Effort: medium
 
 Dependencies: none
 
-Scope: in-scope
+### Serve one feed of owner decisions with a lane for each
 
-### Show attention health in the app
+**New — 2026-12-17.** Compute one list of open asks from the existing stores: card questions whatever the status of their task, questions on candidates, origin gaps and plans, open design-document question groups, and pull requests that are ready and need approval. Give each a lane by the rules in section 2, with the reason. Publish it on the `owner.asks` topic and print it with `boss waiting`. The entry type and the lane rule live in a new crate, `engine/owner-asks`, as pure functions; the engine crates only wire them. Use the typed fields from mono#5028 when they are present and the parsed explanation otherwise.
 
-Adds the pane "Attention health" to the Gatekeeper Digest window, where the owner already reviews what the background reviewer did (section 15). The pane renders whatever sections the report returns, so a section added by a later entry appears without an app change. Target lines are drawn as markers to revisit and gate nothing. The pane is covered by the window's quiet capture path so it can be checked by screenshot.
+Switch: `owner_ask_feed`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The pane and its entry in the Gatekeeper Digest window, loading the report for a chosen window of 7, 28 or 90 days.
-2. Generic section rendering, with a decoding test against a recorded report payload.
-3. A capture mode for the pane in the existing digest capture, with the screenshot attached to the run.
+1. `engine/owner-asks` crate with the entry and lane rules
+2. Feed query and published topic
+3. `boss waiting`
 
 Likely changed files:
 
-- `tools/boss/app-macos/Sources/AttentionHealthModels.swift` (new)
-- `tools/boss/app-macos/Sources/AttentionHealthPane.swift` (new)
-- `tools/boss/app-macos/Sources/ChatViewModel+AttentionHealth.swift` (new)
-- `tools/boss/app-macos/Sources/GatekeeperDigestWindow.swift`
-- `tools/boss/app-macos/Sources/GatekeeperDigestToolbar.swift`
-- `tools/boss/app-macos/Sources/BossGatekeeperDigestCapture.swift`
-- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
-- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
-- `tools/boss/app-macos/Sources/EngineEvent.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`
-- `tools/boss/app-macos/Tests/BossTests/AttentionHealthTests.swift` (new)
+- `tools/boss/engine/owner-asks/BUILD.bazel` (new)
+- `tools/boss/engine/owner-asks/Cargo.toml` (new)
+- `tools/boss/engine/owner-asks/src/lib.rs` (new)
+- `tools/boss/engine/owner-asks/src/lane.rs` (new)
+- `tools/boss/engine/owner-asks/src/tests.rs` (new)
+- `Cargo.toml`
+- `Cargo.lock`
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_feed.rs` (new)
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (new)
+- `tools/boss/engine/work-db/src/owner_ask_feed_tests.rs` (new)
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/protocol/src/types/owner_ask.rs` (new)
+- `tools/boss/protocol/src/types.rs`
+- `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/protocol/src/wire/requests.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
+- `tools/boss/protocol/src/request_contract.rs`
+- `tools/boss/protocol/src/request_contract_tests.rs`
+- `tools/boss/engine/app/src/app/owner_asks.rs` (new)
+- `tools/boss/engine/app/src/app/dispatch.rs`
+- `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/engine/app/BUILD.bazel`
+- `tools/boss/engine/app/Cargo.toml`
+- `tools/boss/cli/src/waiting_commands.rs` (new)
+- `tools/boss/cli/src/commands.rs`
+- `tools/boss/cli/src/lib.rs`
 
-Estimated size: ~11 files / ~700 changed lines
+Estimated size: ~28 files / ~1,350 changed lines
 
-Effort hint: medium
-
-Dependencies: Report attention health from the engine
+Reasoning: Every reach surface, the lanes and the load count need one definition of what is waiting.
 
 Scope: in-scope
+
+Effort: large
+
+Dependencies: Record when the owner sees each decision
+
+### Show decisions that need the owner in the coordinator chat
+
+**New — 2026-12-17.** Pin a strip above the conversation in the coordinator chat panel, drawn by the app from the feed. "Needs you now" asks are full cards using the shared question component, at most three before a count. "N can wait" and "Ready to merge: N" are single lines that expand. No model turn is used and no worker text reaches the coordinator. Answers use the same request as the card. Report exposures from the strip. Include before and after screenshots with no asks, one, and many.
+
+Switch: `coordinator_chat_asks`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Feed client and model in the app
+2. The strip, with answers in place
+3. Exposure reports from the strip
+
+Likely changed files:
+
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatAskStrip.swift` (new)
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatAskStripModel.swift` (new)
+- `tools/boss/app-macos/Sources/OwnerAskModels.swift` (new)
+- `tools/boss/app-macos/Sources/ChatViewModel+OwnerAsks.swift` (new)
+- `tools/boss/app-macos/Sources/BossCoordinatorChatAsksCapture.swift` (new)
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatPanel.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
+- `tools/boss/app-macos/Sources/EngineEvent.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`
+- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/BossCapturePlan.swift`
+- `tools/boss/app-macos/Tests/BossTests/CoordinatorChatAskStripTests.swift` (new)
+- `tools/boss/engine/feature-flags/src/flags/coordinator_chat_asks.rs` (new)
+
+Estimated size: ~14 files / ~1,000 changed lines
+
+Reasoning: It puts asks on the surface the owner demonstrably uses.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Serve one feed of owner decisions with a lane for each
+
+### Open each coordinator session with the decisions waiting
+
+**New — 2026-12-17.** Add a "Waiting for you" section to the engine-written coordinator session brief: "now" asks in full, then counts. Text written by workers or the background coordinator goes inside the existing untrusted-text fence. Tell the coordinator to open with it and to use `boss waiting` when asked what is waiting. Record these as announced, not seen. Update the handoff guide.
+
+Switch: `session_brief_asks`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Brief section with fenced text
+2. Coordinator instruction to open with it
+
+Likely changed files:
+
+- `tools/boss/engine/core/src/coordinator_handoff.rs`
+- `tools/boss/engine/core/src/coordinator_tmux/session_start.rs`
+- `tools/boss/engine/feature-flags/src/flags/session_brief_asks.rs` (new)
+- `tools/boss/engine/work-db/src/owner_ask_exposures.rs` (from an earlier row)
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (from an earlier row)
+- `tools/boss/docs/coordinator-session-handoff.md`
+
+Estimated size: ~6 files / ~350 changed lines
+
+Reasoning: It also reaches sessions that run in a terminal, where the strip is not shown.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: Serve one feed of owner decisions with a lane for each
+
+### Deliver what can wait once a day and remind by urgency
+
+**New — 2026-12-17.** Notify at once only for the "now" lane, grouped, and count only that lane in the Dock badge. Hold the rest for one daily batch at the first owner activity after a set hour (default 09:00 local). Announce a "now" ask again after 15 unseen minutes while the owner is active, then every four hours. Move an ask up once it has held up work for 24 hours. The batch has one line on what Boss decided since the last one. Replace the fixed three-day reminder. Off restores a notification for each question.
+
+Switch: `owner_ask_batching`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Batch and reminder rules in `engine/owner-asks`
+2. Notifications and Dock badge by lane
+3. The daily batch, with the line on what Boss decided
+
+Likely changed files:
+
+- `tools/boss/engine/owner-asks/src/batch.rs` (new)
+- `tools/boss/engine/owner-asks/src/batch_tests.rs` (new)
+- `tools/boss/engine/owner-asks/src/lib.rs` (from an earlier row)
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
+- `tools/boss/engine/app/src/app/owner_asks.rs` (from an earlier row)
+- `tools/boss/engine/storage-values/src/progression.rs`
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_batching.rs` (new)
+- `tools/boss/app-macos/Sources/ReviewNotificationCenter.swift`
+- `tools/boss/app-macos/Sources/ReviewNotificationCenter+Decisions.swift`
+- `tools/boss/app-macos/Sources/DecisionReminderSchedule.swift`
+- `tools/boss/app-macos/Sources/BossMacApp.swift`
+- `tools/boss/app-macos/Sources/OwnerAskDockBadge.swift` (new)
+- `tools/boss/app-macos/Sources/OwnerAskBatchView.swift` (new)
+- `tools/boss/app-macos/Tests/BossTests/OwnerAskBatchTests.swift` (new)
+
+Estimated size: ~14 files / ~950 changed lines
+
+Reasoning: Separating what is urgent only helps if the rest stops interrupting.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Serve one feed of owner decisions with a lane for each; Show decisions that need the owner in the coordinator chat
+
+### Move CI infrastructure-failure notices out of Settings into the operational alerts surface
+
+**Unchanged in substance — existing task name retained.** Finish mono#5034 as written. It moves CI infrastructure notices out of Settings into the operational alerts window, which section 13 links to. Rebase and merge.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Rebase and merge the open pull request
+
+Likely changed files:
+
+- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/boss/app-macos/Sources/BossConditionsCapture.swift`
+
+Estimated size: ~2 files / ~60 changed lines still to change. mono#5034 is 31 files / 1,157 lines as it stands
+
+Reasoning: Operational alerts get one home, outside Settings.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: none
 
 ### Add request fields and the admission check in shadow mode
 
-Introduces the typed content contract (section 3) without changing what the owner sees. A request-fields value holds the subject, the reason class, the look-at pointers, a consequence per choice, the recommendation, details, premises and the producer. It is stored in a new nullable `request_json` column on `operator_questions`, with indexed `subject_kind` and `subject_key` columns backfilled for existing rows as subject kind "work item". `OperatorQuestion` does not change, and `OperatorQuestionView` gains one optional `request` field, so no construction site changes. The admission function lives in `tools/boss/engine/proposal-validation`, reuses the existing lints, adds two (a reference to content that is not shown, and process vocabulary), and returns an admitted value that only it can construct. In this entry it runs at the worker and reviewer insert, never refuses, and stores its verdict inside `request_json`.
+**Unchanged in substance — existing task name retained.** Finish mono#5028 as written. Its typed subject and recommendation feed the list of asks and the evidence for delegation. Admission stays in shadow: there is no later row that refuses.
+
+Switch: `request_admission_shadow`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The request-fields types, the shared parser that maps the labelled sections of an explanation (`Context:`, `Yes:`, `No:`, `Recommendation:`, `Details:`, `Why:`, `Look at:`) to fields, and the two added lints, with unit tests.
-2. The migration (three columns, one index, backfill) with an upgrade test, the row mapper, and the optional `request` field on the view.
-3. The admission function and its shadow verdict at the worker and reviewer insert, with a test that a failing question is still admitted and its verdict stored.
+1. Rebase and merge the open pull request
 
 Likely changed files:
 
-- `tools/boss/protocol/src/types/request_fields.rs` (new)
-- `tools/boss/protocol/src/types.rs`
-- `tools/boss/protocol/src/types/proposal.rs`
-- `tools/boss/protocol/src/types/answer_actions.rs`
-- `tools/boss/protocol/src/types/tests.rs`
-- `tools/boss/engine/proposal-validation/src/admission.rs` (new)
-- `tools/boss/engine/proposal-validation/src/lib.rs`
-- `tools/boss/engine/proposal-validation/src/tests.rs`
-- `tools/boss/engine/work-db/src/schema_request_fields.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
 - `tools/boss/engine/work-db/src/schema_migration_registry.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/engine/work-db/src/mappers.rs`
-- `tools/boss/engine/work-db/src/gatekeeper.rs`
 
-Estimated size: ~16 files / ~1,200 changed lines
+Estimated size: ~3 files / ~60 changed lines still to change. mono#5028 is 25 files / 1,676 lines as it stands
 
-Effort hint: large
+Reasoning: The evidence for delegation needs typed recommendations.
+
+Scope: in-scope
+
+Effort: small
 
 Dependencies: none
 
-Scope: in-scope
+### Clear the cycle-limit, CI-exhausted and stale-batch signals behind attention_signal_clears
 
-### Have workers and design workers supply the request fields
+**Unchanged in substance — existing task name retained.** Finish mono#5051, with its switch on by default. The three largest signal kinds then clear when their cause ends.
 
-Gives the agents that write questions the means to meet the contract (sections 3 and 10). The question flags on `boss propose done` gain `--why <reason class>` and a repeatable `--look-at <pointer>`, written into the explanation as `Why:` and `Look at:` sections and checked locally with the shared parser, so a worker sees a problem before the engine does. The worker rules gain the pointer rule: name the file, the lines, the check or the PR section, because "review the PR" will be refused. The design-question manifest entry type moves from the detector into `tools/boss/protocol` and gains the optional fields `quote`, `why`, a consequence per choice and `recommendation`; manifests in today's shape still parse. The design worker's done declaration validates the manifest beside the document in the run's workspace and, in this entry, only records what it would refuse. Refusing arrives with the enforcement entry.
+Switch: `attention_signal_clears`, changed to on before merge.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. `--why` and `--look-at` on the question flags with local validation, the worker rules and the owner-answers page updated, and the tests that pin the rules text updated with them.
-2. The manifest entry type in `protocol` with the new optional fields, read by the detector and described in the design-worker prompt, with tests for a manifest in today's shape and one with every new field.
-3. The done declaration's manifest check in shadow, with a test for a manifest that would be refused.
+1. Default the switch to on, and merge
 
 Likely changed files:
 
-- `tools/boss/cli/src/propose/explanation.rs`
-- `tools/boss/cli/src/propose.rs`
-- `tools/boss/cli/src/propose_tests.rs`
-- `tools/boss/cli/src/operator_question_text.rs`
-- `tools/boss/engine/execution-runner/src/operator_question.rs`
-- `tools/boss/engine/core/src/worker_setup_tests/claude_md.rs`
-- `tools/boss/engine/execution-runner/src/runner/worker_spawn/tests.rs`
-- `tools/boss/docs/owner-answers.md`
-- `tools/boss/protocol/src/types/question_manifest.rs` (new)
-- `tools/boss/protocol/src/types.rs`
-- `tools/boss/engine/core/src/attentions_detector.rs`
-- `tools/boss/engine/proposal-validation/src/admission.rs`
-- `tools/boss/engine/proposal-validation/src/tests.rs`
-- `tools/boss/engine/completion/src/run_done_declaration.rs`
-- `tools/boss/engine/completion/src/tests/manifest_check_tests.rs` (new)
-- `tools/boss/engine/completion/src/tests.rs`
-- `tools/boss/engine/execution-runner/src/runner/prompt/design.rs`
+- `tools/boss/engine/feature-flags/src/flags/attention_signal_clears.rs` (from mono#5051)
 
-Estimated size: ~17 files / ~1,300 changed lines
+Estimated size: ~1 files / ~20 changed lines still to change. mono#5051 is 29 files / 1,175 lines as it stands
 
-Effort hint: large
-
-Dependencies: Add request fields and the admission check in shadow mode
+Reasoning: It removes most of the standing signals with no further work.
 
 Scope: in-scope
 
-### Route every card-question writer through the admitted insert
+Effort: small
 
-Makes the admission function the only way question text reaches the table, still in shadow (section 3). Nine statements insert into `operator_questions` today. The five that write text (the shared insert, the two decision-card inserts, the progression ladder and the review-scope gate) become calls to one insert that takes an admitted value. The other four author no text (three promote a waiting linked question, one records a question that was answered before it was shown) and stay as they are, named in a source-scan test that fails when an insert statement appears anywhere else. Engine-authored questions move to templates that fill the fields from typed data: finding decisions, prerequisite edges, the review-scope gate, the file-count split and the progression ladder.
+Dependencies: none
+
+### Report asks per day, time to seen and the share settled by Boss
+
+**New — 2026-12-17.** Extend `boss report attention` with load (asks per day by kind, lane and surface, with owner merge presses), reach (time to seen and to answer, missed targets, stale before seen) and autonomy (share settled, hours parked on the owner, and how often the answer matched the recommendation, by kind). Split engine-written cards by kind. Hold the targets as engine constants, and raise one registry condition when one is missed for a day. Show it as one line in the strip. Never hold an ask back because of a target.
+
+Switch: `owner_load_alarm`, on.
+
+Wave 1: reach and measurement.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. One admitted-insert function, used by all five text-writing statements.
-2. Engine templates for the five engine-authored question kinds, each with a test asserting a subject, a reason class, at least one pointer or an explicit "nothing to inspect", a consequence per choice and a recommendation.
-3. A source-scan test that names the four permitted non-authoring inserts and fails on any other.
+1. Load, reach and autonomy sections in the report
+2. Targets, the missed-target condition and its line in the strip
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/attention_report.rs`
+- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
+- `tools/boss/engine/work-db/src/attention_report_load.rs` (new)
+- `tools/boss/engine/work-db/src/attention_report_load_tests.rs` (new)
+- `tools/boss/protocol/src/types/attention_report.rs`
+- `tools/boss/protocol/src/health_wire.rs`
+- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/boss/engine/app/src/app/attention_report.rs`
+- `tools/boss/client/src/attention_report.rs`
+- `tools/boss/docs/attention-report.md`
+- `tools/boss/engine/feature-flags/src/flags/owner_load_alarm.rs` (new)
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatAskStrip.swift` (from an earlier row)
+
+Estimated size: ~12 files / ~900 changed lines
+
+Reasoning: These are the success metrics, and they decide whether the later waves go ahead.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Record when the owner sees each decision; Show decisions that need the owner in the coordinator chat; Add request fields and the admission check in shadow mode
+
+### Route every card-question writer through one admitted insert
+
+**Materially changed — 2026-12-17.** Send every writer of a card question through one insert function. The change to the brief: its purpose is now that one place decides who reviews an ask first, stamps when the owner could first see it, and supplies the lane inputs. The work to build a full contract for each writer is dropped. Find the writers from the source, with a scan test that fails on a direct insert and names the file. Behaviour is the same as today until the next row uses it, so it needs no switch.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. One insert used by every writer
+2. Scan test for direct inserts
 
 Likely changed files:
 
 - `tools/boss/engine/work-db/src/gatekeeper.rs`
 - `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/progression_ladder.rs`
-- `tools/boss/engine/work-db/src/review_scope_gate.rs`
+- `tools/boss/engine/work-db/src/progression/progression_ladder.rs`
+- `tools/boss/engine/work-db/src/review/review_scope_gate.rs`
 - `tools/boss/engine/work-db/src/prerequisite_edge_resolution.rs`
 - `tools/boss/engine/work-db/src/prerequisite_question.rs`
 - `tools/boss/engine/work-db/src/finding_decision.rs`
 - `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs` (new)
-- `tools/boss/engine/work-db/src/tests/request_templates_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests/question_insert_scan_tests.rs` (new)
+- `tools/boss/engine/work-db/src/candidate_review.rs`
+- `tools/boss/engine/work-db/src/origin_gaps.rs`
 - `tools/boss/engine/work-db/src/tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/BUILD.bazel`
+- `tools/boss/engine/work-db/src/tests/question_insert_scan_tests.rs` (new)
 
-Estimated size: ~14 files / ~1,000 changed lines
+Estimated size: ~13 files / ~700 changed lines
 
-Effort hint: large
-
-Dependencies: Add request fields and the admission check in shadow mode
+Reasoning: Coordinator-first review, lanes and time to seen all depend on there being one way in.
 
 Scope: in-scope
 
-### Refuse a request that fails the contract once then use the engine template
+Effort: medium
 
-Turns the shadow verdict into behaviour, behind the flag `request_admission_enforce`, which ships off (section 3). With it on, a worker's question, a card the background reviewer forwards or raises, and a design worker's manifest that fail admission are refused once, with a typed error naming the rule and the field, while the author can still fix it. A second failure for the same question is not refused: the engine posts its template for that kind of question with the agent's text under Details, so a decision is never lost to a lint. The report gains the Admission section: refusals and would-refuse by rule and producer, and the share of worker questions the reviewer settled without the owner. The criterion for turning the flag on is that engine producers show zero would-refuse for seven days.
+Dependencies: Record when the owner sees each decision; Add request fields and the admission check in shadow mode
 
-Major deliverables:
+### Send engine-written questions to the background coordinator first
 
-1. The flag and the refuse-once path for workers, the reviewer and the design done declaration, with the typed error printed by the CLI.
-2. The second-failure fallback to the engine template, with a test that the question still reaches the card.
-3. The Admission section in the report.
+**New — 2026-12-17.** Questions the engine writes go straight to the owner today. Route them to the background coordinator first: stuck-work choices, review scope, finding decisions, merge-intent holds, prerequisites and major deferrals. It answers what its authority allows and passes on the rest with a recommendation. Parts on the human-only list still reach the owner. Follow the pattern of mono#5126, which did this for work a worker declared incomplete. A timeout or failure passes the question on unchanged, as today. Report each kind apart.
 
-Likely changed files:
+Switch: `engine_questions_coordinator_first`, on.
 
-- `tools/boss/engine/feature-flags/src/flags/request_admission_enforce.rs` (new)
-- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/proposal_apply.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
-- `tools/boss/engine/app/src/app/gatekeeper.rs`
-- `tools/boss/protocol/src/types/gatekeeper.rs`
-- `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/engine/completion/src/run_done_declaration.rs`
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-- `tools/boss/engine/work-db/src/tests/request_admission_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
+Wave 2: autonomy and emergencies.
 
-Estimated size: ~13 files / ~750 changed lines
-
-Effort hint: medium
-
-Dependencies: Have workers and design workers supply the request fields; Route every card-question writer through the admitted insert; Report attention health from the engine
-
-Scope: in-scope
-
-### Render request fields in the shared question component
-
-Shows the typed fields wherever a question is rendered (sections 3 and 4). This entry starts after the unified question and choice component and the subject header of mono#4390 have landed, and it extends that one component instead of adding another. When a row carries request fields, the component renders the subject header, the reason line ("Why you are seeing this"), the look-at pointers as links that open the file, PR section, check or document anchor, each choice with its consequence under its button, the recommendation inside its button, and Details collapsed. A row without the fields renders through today's prose parser, which stays as the fallback until old rows close.
+Task kind: project_task
 
 Major deliverables:
 
-1. Decoding of the optional `request` field and a typed model for pointers.
-2. The component rendering each field, with render tests for a full request, a request with "nothing to inspect", and a row without the fields.
-3. Screenshots of the three cases through the existing question capture mode.
+1. Coordinator event for engine-written questions
+2. Authority and prompt for each kind
+3. Fail-open and reporting by kind
 
 Likely changed files:
 
-- `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`
-- `tools/boss/app-macos/Sources/OperatorQuestionDecisionContent.swift`
-- `tools/boss/app-macos/Sources/OperatorQuestionExplanation.swift`
-- `tools/boss/app-macos/Sources/OperatorQuestionItemViews.swift`
-- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
-- `tools/boss/app-macos/Sources/OperatorQuestionLookAt.swift` (new)
-- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
-- `tools/boss/app-macos/Sources/BossOperatorQuestionCapture.swift`
-- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionCardRenderTests.swift`
-- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionExplanationTests.swift`
-
-Estimated size: ~10 files / ~800 changed lines
-
-Effort hint: medium
-
-Dependencies: Add request fields and the admission check in shadow mode
-
-Scope: in-scope
-
-### Send the note on a declined request back to whoever asked
-
-Closes the "no free-text answer" gap (section 5), behind the flag `none_of_these_guidance`, which ships off. With it on, every request offers "None of these", which requires a short note. The note is routed by producer: to the waiting run through the existing restart-after-answer path, to the background reviewer as a new event kind when the reviewer wrote the card, and to the outcome the engine template names when the engine asked. With the flag off, dismissing a question behaves as it does today.
-
-Major deliverables:
-
-1. The flag, the note stored with the dismissal, and the three routes, with a test for each.
-2. The reviewer's new event kind and prompt section, and the worker rules telling a restarted run how to read the note.
-3. The "None of these" control with its required note in the shared component, with a render test.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/none_of_these_guidance.rs` (new)
-- `tools/boss/engine/work-db/src/question_dismissal.rs`
-- `tools/boss/engine/work-db/src/question_restart.rs`
+- `tools/boss/engine/work-db/src/engine_question_review.rs` (new)
+- `tools/boss/engine/work-db/src/engine_question_review_tests.rs` (new)
 - `tools/boss/engine/work-db/src/gatekeeper.rs`
 - `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
-- `tools/boss/engine/work-db/src/tests/question_decline_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
+- `tools/boss/engine/work-db/src/progression/progression_ladder.rs`
+- `tools/boss/engine/work-db/src/review/review_scope_gate.rs`
+- `tools/boss/engine/work-db/src/finding_decision.rs`
+- `tools/boss/engine/work-db/src/merge/merge_intent_decision.rs`
+- `tools/boss/engine/work-db/src/prerequisite_question.rs`
+- `tools/boss/engine/work-db/src/deferred_scope_owner_gate.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/protocol/src/types/gatekeeper.rs`
 - `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
-- `tools/boss/engine/app/src/app/work_items.rs`
-- `tools/boss/engine/execution-runner/src/operator_question.rs`
-- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel+OperatorQuestions.swift`
-- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/dispatcher.rs`
+- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+- `tools/boss/engine/feature-flags/src/flags/engine_questions_coordinator_first.rs` (new)
 
-Estimated size: ~15 files / ~1,000 changed lines
+Estimated size: ~17 files / ~1,200 changed lines
 
-Effort hint: medium
-
-Dependencies: Route every card-question writer through the admitted insert; Render request fields in the shared question component
+Reasoning: 26 to 39 cards a week skip the filter that settles about half of the rest.
 
 Scope: in-scope
+
+Effort: large
+
+Dependencies: Route every card-question writer through one admitted insert
+
+### Let the background reviewer start obvious candidates behind candidate_reviewer_start
+
+**Materially changed — 2026-12-17.** Let the coordinator start an eligible candidate. What changes: it is on by default, with no two-week study first; one eligibility rule covers candidates and deferred scope; at most five start in a day for each product; each start shows in the daily batch. Eligible means trivial or small, not a project, no live duplicate, an active product, concrete evidence, and the recursion guard passed, all checked when it is applied. The guard covers candidate and deferred Start, legacy follow-up Accept, prerequisites, Boss bug filing and over-limit splits, using stored ancestry. Update the start rule in the coordinator environment.
+
+Switches: `candidate_reviewer_start` and `coordinator_creation_guard`, both on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Shared eligibility and recursion guard
+2. Candidate Start with the daily limit
+3. Deferred-scope Start and the owner Yes on the shared transaction
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/coordinator_creation_policy.rs` (new)
+- `tools/boss/engine/work-db/src/coordinator_creation_policy_tests.rs` (new)
+- `tools/boss/engine/work-db/src/candidate_review.rs`
+- `tools/boss/engine/work-db/src/candidate_decisions.rs`
+- `tools/boss/engine/work-db/src/deferred_scope_triage.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_guard.rs`
+- `tools/boss/engine/work-db/src/attentions.rs`
+- `tools/boss/engine/work-db/src/followup_shape.rs`
+- `tools/boss/engine/work-db/src/question_dedup.rs`
+- `tools/boss/engine/work-db/src/attention_report.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/protocol/src/types/gatekeeper.rs`
+- `tools/boss/cli/src/gatekeeper.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+- `tools/boss/engine/feature-flags/src/flags/candidate_reviewer_start.rs` (new)
+- `tools/boss/engine/feature-flags/src/flags/coordinator_creation_guard.rs` (new)
+
+Estimated size: ~19 files / ~1,300 changed lines
+
+Reasoning: Follow-ups are only "never lost" if good ones get done without the owner.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: none
+
+### Let the owner delegate a decision kind to the coordinator
+
+**New — 2026-12-17.** Let the owner hand one kind of decision to the coordinator, and take it back. Each delegation names the kind, a daily limit and a condition the engine checks itself. Setting one is owner-only; every coordinator session is refused. Build the kinds the owner accepts in this design; if none are accepted, do not build this row. At the limit the next case becomes an ask. Two owner reversals in seven days switch a delegation off and say so. Uses are recorded under the delegation and shown in the daily batch.
+
+Switch: `owner_delegations`, on (nothing is delegated until the owner acts).
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Delegation store and owner-only verbs
+2. Engine checks, limits and automatic switch-off
+3. Coordinator authority for delegated kinds
+
+Likely changed files:
+
+- `tools/boss/engine/owner-asks/src/delegation.rs` (new)
+- `tools/boss/engine/owner-asks/src/delegation_tests.rs` (new)
+- `tools/boss/engine/owner-asks/src/lib.rs` (from an earlier row)
+- `tools/boss/engine/work-db/src/schema_owner_delegations.rs` (new)
+- `tools/boss/engine/work-db/src/owner_delegations.rs` (new)
+- `tools/boss/engine/work-db/src/owner_delegations_tests.rs` (new)
+- `tools/boss/engine/work-db/src/schema_init.rs`
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/protocol/src/types/gatekeeper.rs`
+- `tools/boss/protocol/src/wire/requests.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
+- `tools/boss/protocol/src/request_contract.rs`
+- `tools/boss/protocol/src/request_contract_tests.rs`
+- `tools/boss/engine/app/src/app/owner_delegations.rs` (new)
+- `tools/boss/engine/app/src/app/dispatch.rs`
+- `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app.rs`
+- `tools/boss/cli/src/delegation_commands.rs` (new)
+- `tools/boss/cli/src/commands.rs`
+- `tools/boss/cli/src/lib.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/feature-flags/src/flags/owner_delegations.rs` (new)
+
+Estimated size: ~26 files / ~1,350 changed lines
+
+Reasoning: It is the only way to reach the second load target without changing the human-only list in code.
+
+Scope: in-scope
+
+Effort: large
+
+Dependencies: Report asks per day, time to seen and the share settled by Boss; Send engine-written questions to the background coordinator first
+
+### Raise questions about unparkable work as decision cards
+
+**Materially changed — 2026-12-17.** Questions from work that is in review, done or archived are lost to the board today. Raise them as asks on the right subject, whatever the status of the task. What changes: the feed is now the delivery path, so any subject will do; origin-gap questions go to the coordinator first and pass on marked as not reviewed when it cannot run; both switches are on by default.
+
+Switches: `decision_cards_for_unparkable` and `origin_gap_coordinator_review`, both on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Asks on work that cannot be parked
+2. Origin gaps reviewed by the coordinator first
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/decision_cards_for_unparkable.rs` (new)
+- `tools/boss/engine/feature-flags/src/flags/origin_gap_coordinator_review.rs` (new)
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/proposal_apply.rs`
+- `tools/boss/engine/work-db/src/pr_flow.rs`
+- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
+- `tools/boss/engine/work-db/src/navigator_projection.rs`
+- `tools/boss/engine/work-db/src/attentions/worker_questions.rs`
+- `tools/boss/engine/work-db/src/origin_gaps.rs`
+- `tools/boss/engine/work-db/src/origin_gaps_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`
+- `tools/boss/protocol/src/types/gatekeeper.rs`
+- `tools/boss/cli/src/gatekeeper.rs`
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
+- `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`
+- `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`
+- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`
+
+Estimated size: ~19 files / ~1,000 changed lines
+
+Reasoning: These questions are real and the owner never sees them.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Route every card-question writer through one admitted insert; Serve one feed of owner decisions with a lane for each
+
+### Handle approved planner outcomes and retries without owner requests
+
+**Materially changed — 2026-12-17.** This replaces the row "Replace planner notices with a release request and automatic re-runs". The coordinator approves the stored plan, and that is the only gate. A merged design with an approved plan creates and releases its tasks. A project that already has tasks is matched by title. An invalid or over-limit plan goes back to the coordinator. A failed run is retried once by the engine with an idempotent key, then by the coordinator a bounded number of times. None of these asks the owner.
+
+Switch: `planner_outcome_requests`, on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Outcomes handled by the engine or coordinator
+2. Bounded, idempotent retries
+3. Planner notices no longer filed as owner attentions
+
+Likely changed files:
+
+- `tools/boss/engine/work-db/src/project_plans.rs`
+- `tools/boss/engine/work-db/src/project_plans/tests.rs`
+- `tools/boss/engine/work-db/src/attention_report.rs`
+- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
+- `tools/boss/engine/app/src/app/planner_ops.rs`
+- `tools/boss/engine/core/src/populator.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/feature-flags/src/flags/planner_outcome_requests.rs` (new)
+
+Estimated size: ~9 files / ~750 changed lines
+
+Reasoning: It removes a whole kind of ask.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
 
 ### Give every request premises and check them in the reconcile sweep
 
-Makes "why this is still true" part of the request (section 6). Each engine template and each agent-authored kind declares premises from the closed set: work item open, PR open, asking run waiting, check failing, dependency unmet, finding open, and producer reconciles. Later entries add the manifest, staged-batch and planner-run premises. One evaluator answers whether a premise holds, from engine data only. The five-minute attention reconcile sweep evaluates every open request and, behind the flag `request_premise_withdrawal`, which ships off, withdraws a request whose premise is false with that premise as the recorded reason. With the flag off it counts what it would withdraw. Premises live in `request_json`, so there is no migration. The report gains the shares withdrawn by premise and withdrawn by the sweep. The criterion for turning the flag on is seven days of would-withdraw records with none judged wrong.
+**Materially changed — 2026-12-17.** Withdraw an ask when its reason has gone. What changes: check just before an ask is first shown or batched, as well as in the five-minute sweep; cover only the conditions in section 8; on by default. Record the condition that failed. Nothing is deleted.
+
+Switch: `request_premise_withdrawal`, on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The premise set and its evaluator with a test per premise, and premises declared by every engine template.
-2. The sweep pass with the flag and would-withdraw counting, with a test that a request on a merged PR is withdrawn with the flag on and only counted with it off.
-3. The withdrawal shares in the report, and the premise table added to the attention lifecycle page.
+1. Conditions and their checks
+2. Check before delivery and in the sweep
+3. Withdrawals by condition in the report
 
 Likely changed files:
 
 - `tools/boss/engine/work-db/src/request_premises.rs` (new)
 - `tools/boss/engine/work-db/src/tests/request_premises_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (from an earlier row)
 - `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
 - `tools/boss/engine/work-db/src/attention_reconcile.rs`
-- `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
-- `tools/boss/engine/feature-flags/src/flags/request_premise_withdrawal.rs` (new)
-- `tools/boss/protocol/src/types/request_fields.rs`
 - `tools/boss/engine/work-db/src/attention_report.rs`
 - `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-- `tools/boss/docs/attention-lifecycle.md`
-
-Estimated size: ~13 files / ~1,100 changed lines
-
-Effort hint: large
-
-Dependencies: Route every card-question writer through the admitted insert; Report attention health from the engine
-
-Scope: in-scope
-
-### Withdraw requests inline where the premise changes
-
-Gives each premise an owner at the place its truth changes, so that the sweep is a backstop and not the mechanism (section 6). The transitions that end a work item, close or merge a PR, settle a prerequisite edge, close a finding, end the asking run, or turn a failing check green evaluate the premises of the requests on that subject in the same transaction. The withdrawal rules that are written by hand today are restated as premises. Once every owner is in place, a request the sweep withdraws means a transition was forgotten, which is what the report's sweep share measures. Behaviour stays under `request_premise_withdrawal`. If mono#3901 or mono#4380 has merged, this entry forward-ports over its withdrawal changes and keeps them.
-
-Major deliverables:
-
-1. Inline evaluation at the six transitions, each with a test that the request is withdrawn in the same transaction.
-2. Today's hand-written withdrawal rules expressed as premises, with the existing withdrawal tests still passing.
-3. A test that, with every inline owner in place, the sweep finds nothing left to withdraw across the same six scenarios.
-
-Likely changed files:
-
-- `tools/boss/engine/work-db/src/workitems.rs`
-- `tools/boss/engine/work-db/src/done_sections.rs`
-- `tools/boss/engine/work-db/src/prerequisite_edge_resolution.rs`
-- `tools/boss/engine/work-db/src/finding_decision.rs`
-- `tools/boss/engine/work-db/src/pr_flow.rs`
-- `tools/boss/engine/work-db/src/request_premises.rs`
-- `tools/boss/engine/completion/src/pr_transition.rs`
-- `tools/boss/engine/merge-poller/src/ci_watch.rs`
-- `tools/boss/engine/work-db/src/tests/request_inline_withdrawal_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`
-
-Estimated size: ~11 files / ~800 changed lines
-
-Effort hint: medium
-
-Dependencies: Give every request premises and check them in the reconcile sweep
-
-Scope: in-scope
-
-### Give the three dominant engine signals a clearing owner
-
-Addresses the three kinds that make up 283 of the 306 open engine signals (section 7), behind the flag `attention_signal_clears`, which ships off. `pr_review_cycle_bound` becomes a registered constant in the lifecycle registry, a test fails when a signal is filed under a kind that is not registered, and the four source files and six test files that use the string literal move to the constant in this entry. With the flag on, that signal clears when a later review runs, when the PR merges or closes, or when the item ends. `ci_remediation_exhausted` gains resolvers at the manual retry, at green required checks and at the end of the item, and its registry reason is corrected, because the budget is the per-task attempts counter. `pr_review_batch_stale` is filed already resolved, since it records a fact and asks nothing. The Start review button that the cycle-limit hold needs is mono#4549.
-
-Major deliverables:
-
-1. The registered constant, the test that rejects an unregistered kind, and every literal site moved to the constant.
-2. Resolvers for the cycle-limit and CI-exhausted kinds behind the flag, each with a test, and batch-stale filed as resolved.
-3. The attention lifecycle page updated for the three kinds.
-
-Likely changed files:
-
-- `tools/boss/engine/storage-values/src/attention_kinds.rs`
-- `tools/boss/engine/storage-values/src/attention_lifecycle.rs`
-- `tools/boss/engine/storage-values/src/tests.rs`
-- `tools/boss/engine/completion/src/pr_transition.rs`
-- `tools/boss/engine/completion/src/run_done_declaration.rs`
-- `tools/boss/engine/work-db/src/unscheduled_wait.rs`
-- `tools/boss/engine/work-db/src/navigator_projection.rs`
-- `tools/boss/engine/work-db/src/attention_reconcile.rs`
-- `tools/boss/engine/work-db/src/attention_filing.rs`
-- `tools/boss/engine/work-db/src/review_batches.rs`
-- `tools/boss/engine/work-db/src/blocking.rs`
-- `tools/boss/engine/merge-poller/src/ci_watch.rs`
-- `tools/boss/engine/work-db/src/tests/wait_scale_fixture.rs`
-- `tools/boss/engine/work-db/src/tests/review_skip_settlement_tests.rs`
-- `tools/boss/engine/work-db/src/tests/navigator_projection_tests.rs`
-- `tools/boss/engine/work-db/src/tests/queued_wait_tests.rs`
-- `tools/boss/engine/completion/src/tests/*.rs` (~2 files)
-- `tools/boss/engine/feature-flags/src/flags/attention_signal_clears.rs` (new)
-- `tools/boss/docs/attention-lifecycle.md`
-
-Estimated size: ~20 files / ~1,000 changed lines
-
-Effort hint: large
-
-Dependencies: Report attention health from the engine
-
-Scope: in-scope
-
-### End signals with their item and name a decision point for every owner-decided kind
-
-Completes the signal lifecycle (section 7), under the same flag `attention_signal_clears`. A signal ends when its work item is done, deleted or archived, whatever its kind, applied where items end. Each of the 42 kinds whose clearing shape is "the owner decides" gets a named decision point, meaning the existing button or bound action that clears it, and a table-driven test fails for a kind that has none. A kind with no real decision point today has its clearing shape changed to one the engine owns. This entry adds no buttons.
-
-Major deliverables:
-
-1. "Ends with its item" at the transitions that end an item, with a test per transition.
-2. The decision-point table for every owner-decided kind, and the test that enforces it.
-3. The attention lifecycle page extended with the decision point for each kind.
-
-Likely changed files:
-
-- `tools/boss/engine/storage-values/src/attention_lifecycle.rs`
-- `tools/boss/engine/storage-values/src/tests.rs`
-- `tools/boss/engine/work-db/src/workitems.rs`
-- `tools/boss/engine/work-db/src/done_sections.rs`
-- `tools/boss/engine/work-db/src/attention_filing.rs`
-- `tools/boss/engine/work-db/src/attention_reconcile.rs`
-- `tools/boss/engine/work-db/src/tests/signal_decision_point_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/docs/attention-lifecycle.md`
-
-Estimated size: ~9 files / ~900 changed lines
-
-Effort hint: large
-
-Dependencies: Give the three dominant engine signals a clearing owner
-
-Scope: in-scope
-
-### Hold every status popover to the state-with-a-button rule
-
-Applies the four popover rules (section 8) to every card status popover: its text is written by the engine from typed fields, with model output only inside a collapsed Details; an action the state names is a button in the popover; it never refers to content it does not show; and it says who acts next, which mono#4502 supplies for merge states and this entry supplies for the other kinds. The rules are enforced by a table-driven test with an engine half, over the merge popover's builder, and an app half, over the status model, so a popover state cannot be added without a row. This entry starts after mono#4549 and mono#4502 have landed and extends them; mono#4575 and mono#4257 touch nearby code. No flag, because it changes rendering only.
-
-Major deliverables:
-
-1. The engine-side table test over every merge popover state, with a fix for each state that fails it.
-2. The app-side table test over every status kind (CI, AI review, merge, worker, revision), with a fix for each that fails it.
-3. Screenshots of the changed popovers through the card-status capture mode.
-
-Likely changed files:
-
-- `tools/boss/engine/work-db/src/merge_popover.rs`
-- `tools/boss/engine/work-db/src/merge_popover_tests.rs`
-- `tools/boss/app-macos/Sources/WorkCardStatus.swift`
-- `tools/boss/app-macos/Sources/WorkBoardCardStatusRow.swift`
-- `tools/boss/app-macos/Sources/WorkCardPopover.swift`
-- `tools/boss/app-macos/Tests/BossTests/WorkCardStatusTests.swift`
-- `tools/boss/app-macos/Sources/BossCardStatusCapture.swift`
-
-Estimated size: ~7 files / ~600 changed lines
-
-Effort hint: medium
-
-Dependencies: none
-
-Scope: in-scope
-
-### Store candidates with origins and intake dedup
-
-Creates the candidate store (section 11), behind the flag `candidate_tasks`, which ships off. Candidates and their origins get their own tables. With the flag on, `boss propose followup-task` writes a candidate awaiting review, with the origin work item and PR set by the engine, in place of a member of a follow-up group. Project postmortem follow-ups take the same intake: `reconcile_postmortem_followups` writes each entry as a candidate whose origin is the postmortem task and its PR and whose rationale is the entry's evidence, and accepting one later creates the task in the postmortem's project. A missing or malformed postmortem artifact is still an error on the postmortem task. With the flag off, the follow-up group and the postmortem tasks are written as today. Intake compares the existing fingerprint against three sets: open tasks in the product (rejected as a duplicate, with a link), open candidates (merged as an additional origin), and candidates the owner rejected in the last 90 days (rejected as previously declined). The closures that need no reviewer are included: a task with the same fingerprint is created, the origin item is deleted, or the product is archived. Until the reviewer entry lands, a candidate is stored as unreviewed. The report gains the Candidates section. If mono#4525 has merged, intake forward-ports over its changes to follow-up proposals.
-
-Major deliverables:
-
-1. The two tables with their migration and upgrade test, and the candidate storage module.
-2. Intake under the flag with the three dedup comparisons and the automatic closures, each tested, the follow-up gating tests extended to cover the flag-on path, and the postmortem follow-up tests extended so that the flag-on path writes candidates and the flag-off path still writes tasks.
-3. The Candidates section in the report.
-
-Likely changed files:
-
-- `tools/boss/engine/work-db/src/schema_candidate_tasks.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/candidate_tasks.rs` (new)
-- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/proposal_apply.rs`
-- `tools/boss/engine/automation-dedup/src/lib.rs`
-- `tools/boss/engine/feature-flags/src/flags/candidate_tasks.rs` (new)
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
-- `tools/boss/engine/completion/src/postmortem_followups.rs`
+- `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
+- `tools/boss/protocol/src/types/request_fields.rs` (from mono#5028)
+- `tools/boss/engine/feature-flags/src/flags/request_premise_withdrawal.rs` (new)
+- `tools/boss/docs/attention-lifecycle.md`
 
-Estimated size: ~15 files / ~1,200 changed lines
+Estimated size: ~12 files / ~850 changed lines
 
-Effort hint: large
-
-Dependencies: Report attention health from the engine
+Reasoning: 22% of asks are withdrawn before they are answered.
 
 Scope: in-scope
 
-### Have the background reviewer triage follow-up proposals into candidates
+Effort: medium
 
-Puts the reviewer in front of the tray (section 11). Under `candidate_tasks`, the existing follow-up trigger asks for Keep, Reject with a reason from the closed set, or Raise as a decision through the existing forward path. Keep replaces Accept, which creates a parked task today; with the flag off, Accept behaves as before. A timeout leaves the candidate visible and marked unreviewed. Task creation and periodic relevance review have separate entries.
+Dependencies: Route every card-question writer through one admitted insert; Serve one feed of owner decisions with a lane for each
 
-Major deliverables:
+### Approve several ready pull requests with one press
 
-1. Keep, Reject and Raise verdicts with the reviewer prompt and environment text, including the closed reject reasons.
-2. Verdict application and timeout handling, with the follow-up gating tests proving that Keep creates no task and the flag-off path still creates a parked task.
+**New — 2026-12-17.** Needs the owner's yes to decision 3. Open the "Ready to merge" line as a list with title, size, review result and checks. Let the owner tick several and approve them once. Send one existing merge request for each pull request, with the exact head that was shown. Leave out and report any whose head has changed. Those with open findings, a check exception or a security flag cannot be ticked. Count one press. Report post-merge findings apart from single approvals.
 
-Likely changed files:
+Switch: `group_merge_approval`, on.
 
-- `tools/boss/protocol/src/types/gatekeeper.rs`
-- `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/candidate_tasks.rs`
-- `tools/boss/engine/app/src/app/gatekeeper.rs`
-- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
-- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
-- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
-- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
+Wave 2: autonomy and emergencies.
 
-Estimated size: ~10 files / ~600 changed lines
-
-Effort hint: medium
-
-Dependencies: Store candidates with origins and intake dedup
-
-Scope: in-scope
-
-### List candidates and decide whether to create a task
-
-Adds the requests the owner decides with (section 11). Listing returns a product's candidates with their origins, rationale, effort, age and state. Accept creates an ordinary Backlog task linked to its origins through the existing task-creation path; a candidate from a project postmortem is created in that project. Reject closes the candidate with an optional reason from the closed set. Restore reopens a lapsed or rejected candidate. Accept and reject are refused for the background session and for worker sessions; the reviewer's Start uses a separate verdict, not the owner's accept request. `boss candidate list`, `accept`, `reject` and `restore` drive them. If mono#4333 has merged, the session-rule edit forward-ports over it. This entry adds Start to the triage verdicts behind `candidate_reviewer_start`, which ships off. The common candidate-to-task transaction checks for an active product and duplicates; Start additionally requires trivial or small effort, non-project work, and an origin not started by the reviewer. A failed check keeps the candidate with its reason. With the flag off, a passing Start records would-start and keeps the candidate. With it on, Start creates the linked task with autostart on and the reviewer as creator. The Candidates report records would-start, started and how started tasks ended.
+Task kind: project_task
 
 Major deliverables:
 
-1. The list, accept, reject and restore requests and CLI commands, with tests that owner-only actions are refused for background and worker sessions.
-2. One atomic candidate-to-task path for owner Accept and reviewer Start, preserving project and origin links, with tests for repeated acceptance, each Start eligibility check and prevention of recursive starts.
-3. The Start verdict, reviewer instructions, flag and report counts, with tests that flag-off records would-start without creating a task and flag-on starts the linked task.
+1. Group approval request over the existing one
+2. The list with eligibility and results
 
 Likely changed files:
 
-- `tools/boss/protocol/src/types/candidate.rs` (new)
-- `tools/boss/protocol/src/types.rs`
+- `tools/boss/engine/app/src/app/review.rs`
+- `tools/boss/engine/app/src/app/review_conflict_merge.rs`
+- `tools/boss/engine/app/src/app/dispatch.rs`
+- `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app/review_group_merge.rs` (new)
+- `tools/boss/engine/app/src/app/review_group_merge_tests.rs` (new)
+- `tools/boss/engine/app/src/app.rs`
 - `tools/boss/protocol/src/wire/requests.rs`
-- `tools/boss/protocol/src/wire/events.rs`
 - `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/background_confinement.rs`
-- `tools/boss/engine/app/src/app/candidates.rs` (new)
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/work-db/src/candidate_tasks.rs`
-- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`
-- `tools/boss/cli/src/candidate_commands.rs` (new)
-- `tools/boss/cli/src/lib.rs`
-- `tools/boss/cli/src/commands.rs`
-- `tools/boss/cli/src/output.rs`
-- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/protocol/src/types/gatekeeper.rs`
-- `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
-- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
-- `tools/boss/engine/feature-flags/src/flags/candidate_reviewer_start.rs` (new)
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
+- `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (from an earlier row)
+- `tools/boss/engine/work-db/src/owner_ask_exposures.rs` (from an earlier row)
+- `tools/boss/app-macos/Sources/ReadyToMergeList.swift` (new)
+- `tools/boss/app-macos/Sources/BossReadyToMergeCapture.swift` (new)
+- `tools/boss/app-macos/Sources/ChatViewModel+ReviewActions.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
+- `tools/boss/app-macos/Sources/EngineEvent.swift`
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatAskStrip.swift` (from an earlier row)
+- `tools/boss/app-macos/Tests/BossTests/ReadyToMergeListTests.swift` (new)
+- `tools/boss/engine/feature-flags/src/flags/group_merge_approval.rs` (new)
 
-Estimated size: ~25 files / ~1,500 changed lines
+Estimated size: ~22 files / ~1,150 changed lines
 
-Effort hint: large
-
-Dependencies: Have the background reviewer triage follow-up proposals into candidates
+Reasoning: Merge presses are the largest part of the load, and this removes some with no new authority.
 
 Scope: in-scope
 
-### Recheck candidate relevance and lapse expired candidates
+Effort: large
 
-Implements the expiry table in section 11 behind `candidate_relevance_review`, which ships off. A bounded sweep asks the reviewer to check a candidate again at 14 days and when its origin PR closes without merging. The reviewer renews it for 30 days with a reason, at most twice, or lapses it. A candidate whose review date passes while the reviewer is unavailable lapses as unreviewed. With the flag off, neither the sweep nor lapse runs and candidates stay until the owner decides.
+Dependencies: Show decisions that need the owner in the coordinator chat; Report asks per day, time to seen and the share settled by Boss
+
+### Open fleet-condition episodes and ask the background reviewer
+
+**Materially changed — 2026-12-17.** Finish mono#5024, with two changes before it merges: both switches on by default, and the owner thresholds in section 13. It opens an episode from the existing condition registry and gives the coordinator an event. Drop any preparation for a verify command.
+
+Switches: `fleet_episode_review` and `ci_stall_detection`, both changed to on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The flagged sweep, review trigger and reviewer instructions, with tests for age and closed-origin triggers and for no review while disabled.
-2. Renewal and lapse transitions with tests for every row of the expiry table, the two-renewal bound and reviewer unavailability.
+1. Switches on by default, with the thresholds in section 13
+2. Rebase and merge the open pull request
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/fleet_episode_review.rs` (from mono#5024)
+- `tools/boss/engine/feature-flags/src/flags/ci_stall_detection.rs`
+- `tools/boss/engine/core/src/fleet_condition_sweep.rs` (from mono#5024)
+- `tools/boss/engine/work-db/src/fleet_episodes.rs` (from mono#5024)
+- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
+- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/boss/protocol/src/health_wire.rs`
+
+Estimated size: ~7 files / ~200 changed lines still to change. mono#5024 is 29 files / 1,730 lines as it stands
+
+Reasoning: A fleet-wide stop is the one thing that must always reach the owner.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: none
+
+### Deliver a verified escalation to the interactive coordinator
+
+**Materially changed — 2026-12-17.** Publish an urgent ask when a fleet condition passes its owner threshold, or when an account or machine condition only the owner can fix is stopping work. For the three fleet conditions, also queue one engine-written message to the interactive coordinator. What changes: the engine acts on its own condition, so the escalation verb, its id and the verify step are gone; owner-only conditions are included; the limits cap the chat message, never the ask. Withdraw a queued message if the condition clears.
+
+Switch: `coordinator_urgent_escalation`, on.
+
+Wave 2: autonomy and emergencies.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Urgent asks from conditions
+2. Engine message to the interactive coordinator, with limits
+3. Withdrawal when the condition clears
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/coordinator_urgent_escalation.rs` (new)
+- `tools/boss/engine/coordinator-chat/src/queue.rs`
+- `tools/boss/engine/coordinator-chat/src/service.rs`
+- `tools/boss/engine/coordinator-chat/src/queue_tests.rs`
+- `tools/boss/engine/core/src/coordinator_tmux/chat_delivery.rs`
+- `tools/boss/engine/core/src/fleet_condition_sweep.rs` (from mono#5024)
+- `tools/boss/engine/core/src/coordinator_handoff.rs`
+- `tools/boss/engine/work-db/src/fleet_episodes.rs` (from mono#5024)
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (from an earlier row)
+- `tools/boss/protocol/src/health_wire.rs`
+- `tools/boss/engine/app/src/app/handler_helpers.rs`
+- `tools/boss/app-macos/Sources/ReviewNotificationCenter.swift`
+- `tools/boss/docs/coordinator-session-handoff.md`
+
+Estimated size: ~13 files / ~900 changed lines
+
+Reasoning: It closes the path from detection to the owner.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Open fleet-condition episodes and ask the background reviewer; Deliver what can wait once a day and remind by urgency
+
+### Retire follow-up triage Accept and Forward when candidates are enabled
+
+**New — 2026-12-17.** In the design since 2026-12-14, and never filed. With candidates on, `boss gatekeeper followup accept` and `forward` return a typed result that points to the candidate path, and the paced drain stops adding events. Convert outstanding Forward cards, and raised deferred scope, by a stable source key, so that Yes uses the shared transaction once. Change the default of `candidate_tasks` to on. Off restores follow-up triage, until the switch is retired.
+
+Switch: `candidate_tasks`, changed to on.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Retired accept, forward and drain
+2. Conversion of outstanding Forward cards
+3. `candidate_tasks` on by default
+
+Likely changed files:
+
+- `tools/boss/cli/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/attentions.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/candidate_review.rs`
+- `tools/boss/engine/work-db/src/deferred_scope_triage.rs`
+- `tools/boss/engine/work-db/src/question_dedup.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
+- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/dispatcher.rs`
+- `tools/boss/engine/feature-flags/src/flags/candidate_tasks.rs`
+
+Estimated size: ~13 files / ~900 changed lines
+
+Reasoning: Two paths for the same follow-up can create the work twice.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Let the background reviewer start obvious candidates behind candidate_reviewer_start
+
+### Recheck candidate relevance and lapse expired candidates
+
+**Materially changed — 2026-12-17.** Give every kept candidate a date and make the coordinator decide again on it. What changes: on by default; the outcome is start, renew or lapse, where Start uses the shared policy; the outcome shows in the daily batch; and stalled reviews fail open to the tray, with the owner attention in the merged candidate review row removed. Look again at 14 days, or when the origin pull request closes unmerged. Renew for 30 days at most twice, so nothing is held for longer than 74 days. Nothing lapses while the coordinator is unavailable.
+
+Switch: `candidate_relevance_review`, on.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Dated second look with start, renew or lapse
+2. Stalled reviews fail open without an owner attention
 
 Likely changed files:
 
 - `tools/boss/engine/feature-flags/src/flags/candidate_relevance_review.rs` (new)
 - `tools/boss/engine/core/src/candidate_review_sweep.rs` (new)
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/app/src/app/server.rs`
-- `tools/boss/engine/work-db/src/candidate_tasks.rs`
-- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`
 - `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
 - `tools/boss/engine/core/src/bg_coordinator/environment.rs`
 - `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+- `tools/boss/engine/app/src/app/server.rs`
+- `tools/boss/engine/work-db/src/candidate_tasks.rs`
+- `tools/boss/engine/work-db/src/tests/candidate_tasks_tests.rs`
+- `tools/boss/engine/work-db/src/candidate_review.rs`
+- `tools/boss/engine/work-db/src/deferred_scope_triage.rs`
 
-Estimated size: ~9 files / ~600 changed lines
+Estimated size: ~11 files / ~850 changed lines
 
-Effort hint: medium
-
-Dependencies: Have the background reviewer triage follow-up proposals into candidates
+Reasoning: Without a date the candidate store is the next quiet sink.
 
 Scope: in-scope
 
+Effort: medium
+
+Dependencies: Let the background reviewer start obvious candidates behind candidate_reviewer_start
+
 ### Show the Candidates tray on the board
 
-Adds the one place candidates are seen (section 11). Each product's Backlog column ends in a collapsed strip, "Candidates · N", with no colour and no badge. It does not count toward the navigator Attention slot and sends no notification. Expanded, each row shows the name, an origin chip that opens the origin card and PR, the rationale, the effort, the age, and Accept and Reject. The card that proposed a candidate shows a follow-ups chip with the count, which opens the tray filtered to them. The strip is absent while `candidate_tasks` is off or the product has no candidates.
+**Materially changed — 2026-12-17.** Show the candidate store in the app. What changes: it is for looking and overriding, not for processing. It has no badge, because the dates guarantee an outcome. The daily batch links to it, and unreviewed items are marked. Accept, Reject and Restore use the merged verbs. It shows nothing new to act on, so it needs no switch beyond `candidate_tasks`. Include before and after screenshots.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The tray strip and its rows, with Accept, Reject and the reject-reason menu wired to the candidate requests.
-2. The follow-ups chip on the proposing card, opening the tray filtered to that card.
-3. Render tests for the collapsed, expanded and empty states, and a capture mode with screenshots of each.
+1. Tray with origin, reason and date
+2. Owner actions, with a link from the daily batch
 
 Likely changed files:
 
@@ -1300,7 +1670,6 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/CandidateModels.swift` (new)
 - `tools/boss/app-macos/Sources/ChatViewModel+Candidates.swift` (new)
 - `tools/boss/app-macos/Sources/BossCandidateTrayCapture.swift` (new)
-- `tools/boss/app-macos/Tests/BossTests/CandidateTrayTests.swift` (new)
 - `tools/boss/app-macos/Sources/WorkBoardColumnScrollView.swift`
 - `tools/boss/app-macos/Sources/ChatViewModel+WorkBoardSections.swift`
 - `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`
@@ -1308,132 +1677,72 @@ Likely changed files:
 - `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
 - `tools/boss/app-macos/Sources/EngineEvent.swift`
 - `tools/boss/app-macos/Sources/ChatViewModel+EventHandling.swift`
+- `tools/boss/app-macos/Tests/BossTests/CandidateTrayTests.swift` (new)
 
 Estimated size: ~12 files / ~900 changed lines
 
-Effort hint: medium
-
-Dependencies: List candidates and decide whether to create a task
+Reasoning: The owner can check and override what the coordinator did.
 
 Scope: in-scope
 
-### Raise questions about unparkable work as decision cards
+Effort: medium
 
-Removes the path by which a question lands in the Notifications window (sections 4 and 9), behind the flag `decision_cards_for_unparkable`, which ships off. Today a question from an item that cannot be parked, meaning one in review or a project, is stored withdrawn and filed again as an attention. With the flag on it becomes a decision card whose subject is that item or project, admitted like any other request, with a chip on the subject's own card that opens it, and the feed of pending decisions includes it. `boss propose attention` is rerouted under the same flag: the proposal goes to the background reviewer as a live blocker report, and the reviewer answers it, pushes back or raises a card. The check for this entry runs on an isolated engine: a decision card for an in-review item is answered and the item proceeds.
+Dependencies: Recheck candidate relevance and lapse expired candidates
 
-Major deliverables:
+### Show a design document's question ask in the viewer sidebar
 
-1. The flag and the decision-card path for in-review items and projects, with the routing and withdrawal tests that pin today's rule changed in the same PR.
-2. The attention-proposal reroute to the reviewer, with a test that no attention is filed while the flag is on.
-3. The chip on the subject's card and the widened decisions feed, with the isolated-engine check described in the PR.
+**New — 2026-12-17.** Do this before the questions move to the card-question store, so the Open document button never opens a document without them. Let a per-item question give each item its own choices or take a typed answer, and let its subject name a document. When a document has an open ask, the viewer sidebar shows it with the shared question component and answers it with the same verb as the card. When it has none, the sidebar shows attention groups as today. It needs no switch of its own: nothing writes such an ask until the next row, behind `design_doc_requests`. Include app tests for both sources and before and after screenshots.
 
-Likely changed files:
+Wave 3: nothing sits.
 
-- `tools/boss/engine/feature-flags/src/flags/decision_cards_for_unparkable.rs` (new)
-- `tools/boss/engine/work-db/src/gatekeeper.rs`
-- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
-- `tools/boss/engine/work-db/src/proposal_apply.rs`
-- `tools/boss/engine/work-db/src/pr_flow.rs`
-- `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/engine/work-db/src/navigator_projection.rs`
-- `tools/boss/engine/work-db/src/attentions/worker_questions.rs`
-- `tools/boss/protocol/src/types/gatekeeper.rs`
-- `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/engine/app/src/app/decision_notifications.rs`
-- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
-- `tools/boss/engine/work-db/src/tests/gatekeeper_withdrawal_tests.rs`
-- `tools/boss/app-macos/Sources/WorkBoardCardBadgeStrip.swift`
-- `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`
-- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionKanbanTests.swift`
-
-Estimated size: ~16 files / ~1,300 changed lines
-
-Effort hint: large
-
-Dependencies: Route every card-question writer through the admitted insert; Give every request premises and check them in the reconcile sweep
-
-Scope: in-scope
-
-### Replace planner notices with a release request and automatic re-runs
-
-Replaces the engine notices that are filed as follow-ups today (section 12), behind the flag `planner_outcome_requests`, which ships off. After a successful plan the engine raises one templated request on the project, "Release the N tasks planned from the design for ...?", which points at the staged batch, offers Release (recommended) and Undo, and holds the premise "staged batch unreleased". A failed plan raises one request that states the failure in plain words and offers the remedies that fit it (run again, run again with the task limit raised for this run, or leave the project unplanned), holding the premise "planner run still latest", and the failed project header gains a Run again button. A run interrupted by an engine restart is run again once at startup. A skipped plan and a suppressed duplicate automation file nothing, because their existing records are the notice. Release, Undo and Run again are new bound actions on a choice, and each calls an operation that exists today.
+Task kind: project_task
 
 Major deliverables:
 
-1. The release request with the Release and Undo bound actions and its premise, with a test that releasing by any route withdraws it.
-2. The failure request with the Run again bound action, the header button, and the single automatic re-run at startup, each tested.
-3. The three notice writers filing nothing while the flag is on, with a test that no follow-up group is created.
+1. Per-item choices and typed answers on a card question
+2. Viewer sidebar reads and answers the document's ask
 
 Likely changed files:
 
-- `tools/boss/engine/feature-flags/src/flags/planner_outcome_requests.rs` (new)
-- `tools/boss/engine/core/src/populator.rs`
-- `tools/boss/engine/app/src/app/server/startup_attentions.rs`
-- `tools/boss/engine/app/src/app/planner_ops.rs`
-- `tools/boss/engine/app/src/app/work_items.rs`
-- `tools/boss/engine/work-db/src/automations.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
-- `tools/boss/engine/work-db/src/request_premises.rs`
 - `tools/boss/protocol/src/types/proposal.rs`
-- `tools/boss/engine/work-db/src/answer_actions.rs`
-- `tools/boss/engine/work-db/src/operator_disposition.rs`
-- `tools/boss/engine/work-db/src/attentions/worker_questions.rs`
-- `tools/boss/engine/work-db/src/progression_ladder.rs`
-- `tools/boss/engine/work-db/src/tests/planner_outcome_request_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/app-macos/Sources/PlannerAffordances.swift`
-- `tools/boss/app-macos/Tests/BossTests/PlannerFailureRenderingTests.swift`
-
-Estimated size: ~17 files / ~1,300 changed lines
-
-Effort hint: large
-
-Dependencies: Raise questions about unparkable work as decision cards
-
-Scope: in-scope
-
-### Allow several open requests on one document
-
-Prepares storage for design-document questions (section 10). `operator_questions` allows one open row per work item through the unique index `operator_questions_one_open_per_item`, and a document usually has several open questions. A migration narrows that index to rows whose subject is a work item. A request with subject kind "document" is stored against the document's decision-card item, keyed by the document path, and that card lists its open requests and completes when the last one is answered or withdrawn. Every reader that assumes one open question per item (the row mapper, the navigator projection, question dedup and the question reads) is audited and changed here. Nothing creates a document request until the ingestion entry, so this entry changes no behaviour and needs no flag.
-
-Major deliverables:
-
-1. The index migration, with an upgrade test proving that a work-item subject still allows only one open row.
-2. The document subject kind, and the document decision card that holds several requests and completes on the last.
-3. The reader audit, with a test per reader over an item that holds three open document requests.
-
-Likely changed files:
-
-- `tools/boss/engine/work-db/src/schema_document_requests.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/mappers.rs`
-- `tools/boss/engine/work-db/src/navigator_projection.rs`
-- `tools/boss/engine/work-db/src/question_dedup.rs`
+- `tools/boss/protocol/src/types/answer_labels.rs`
 - `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
-- `tools/boss/protocol/src/types/request_fields.rs`
-- `tools/boss/engine/work-db/src/tests/document_requests_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
+- `tools/boss/app-macos/Sources/Models+OperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/OperatorQuestionItemViews.swift`
+- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel+OperatorQuestions.swift`
+- `tools/boss/app-macos/Sources/DesignRendererView.swift`
+- `tools/boss/app-macos/Sources/MarkdownDocumentChrome.swift`
+- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
+- `tools/boss/app-macos/Sources/BossCustomDisclosureCaptureView.swift`
+- `tools/boss/app-macos/Tests/BossTests/OpenQuestionGroupsForDocPathTests.swift`
+- `tools/boss/app-macos/Tests/BossTests/OperatorQuestionCardRenderTests.swift`
 
-Estimated size: ~12 files / ~800 changed lines
+Estimated size: ~13 files / ~900 changed lines
 
-Effort hint: medium
-
-Dependencies: Raise questions about unparkable work as decision cards
+Reasoning: The sidebar reads only attention groups, so moving the questions without this would hide them.
 
 Scope: in-scope
+
+Effort: large
+
+Dependencies: Serve one feed of owner decisions with a lane for each
 
 ### Ingest design-document questions as anchored requests
 
-Moves design questions out of attention groups (section 10), behind the flag `design_doc_requests`, which ships off. With it on, the detector creates one request per manifest entry, with the document as its subject and an anchor resolved from the entry's `quote` and heading through the existing `comment_anchor` crate. An entry whose passage cannot be found falls back to its heading and, failing that, is marked unanchored. An entry of type `prompt` has no choices, so it becomes a comment thread opened by the engine at the same anchor. An entry that fails admission is not shown as a request, and the design task's card says how many could not be shown and why. Each request holds the premise "in the manifest at the PR head, and the design PR open", so a revision that removes a question, a merge and a close each withdraw it. The report gains the Design questions section.
+**Materially changed — 2026-12-17.** Read questions from a design's manifest into the card-question store instead of an attention group. What changes: the coordinator reviews them first and answers what is already settled; what is left becomes one ask for the document, with an Open document button; on by default. Close, hide or withdraw with the design as section 10 says. An answer starts one revision of the design, as today. Include the idle rule: after 21 quiet days the coordinator settles the rest or raises one ask to keep or shelve the design.
+
+Switch: `design_doc_requests`, on.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. Ingestion under the flag with anchor resolution and its two fallbacks, with tests for a found passage, a heading-only match and an unanchored entry.
-2. `prompt` entries opened as engine comment threads, and the manifest premise with tests for removal, merge and close.
-3. The Design questions section in the report.
+1. Coordinator review of document questions
+2. One ask for each document
+3. Lifecycle with the design, including idle designs
 
 Likely changed files:
 
@@ -1441,123 +1750,54 @@ Likely changed files:
 - `tools/boss/engine/core/src/attentions_detector.rs`
 - `tools/boss/engine/core/src/design_detector.rs`
 - `tools/boss/engine/work-db/src/design_requests.rs` (new)
-- `tools/boss/engine/work-db/src/tests/design_requests_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/work-db/src/design_requests_tests.rs` (new)
+- `tools/boss/engine/work-db/src/request_premises.rs` (from an earlier row)
+- `tools/boss/engine/work-db/src/owner_ask_feed.rs` (from an earlier row)
 - `tools/boss/engine/work-db/src/comments.rs`
-- `tools/boss/engine/work-db/src/request_premises.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
 - `tools/boss/engine/work-db/src/pr_flow/operator_questions.rs`
 - `tools/boss/engine/work-db/src/attention_report.rs`
 - `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
-
-Estimated size: ~13 files / ~1,000 changed lines
-
-Effort hint: large
-
-Dependencies: Have workers and design workers supply the request fields; Allow several open requests on one document
-
-Scope: in-scope
-
-### Progress answered and idle designs
-
-Keeps today's behaviour, one revision of the document from the answered set, on the new store (section 10). The verb that does this today acts on an attention group, so this entry adds one engine request that takes a document's decision card, builds the brief from its answered requests with the existing brief builder, and dispatches one revision task. The same path runs by itself when the last open request on a document is answered. The CLI gains the matching command. Answering a question needs no new verb.
-
-Adds the rule for an abandoned design that no premise covers (section 10), under `design_doc_requests`. A sweep finds design PRs that are open with no commit, comment or answer for 21 days and raises one templated request on the design: keep it open, or shelve it. Shelve uses the existing archive action on the design task, which withdraws the document's open questions by premise. The engine does not close pull requests, so the PR is left as it is. The request is asked once per idle window and is withdrawn by the idle check itself if activity resumes. The other rows of the abandoned-design table (PR closed, task deleted or archived, task parked) are premises that exist by this point, and each gets a test here.
-
-Major deliverables:
-
-1. The apply-answers request and CLI command, refusing empty or already-applied answers, with automatic dispatch on the last answer and a test that exactly one revision is created.
-2. The idle-design sweep and templated keep-or-shelve request, withdrawn when activity resumes, with a test that shelving archives the task and withdraws its questions.
-3. Behaviour tests for each row of the abandoned-design table, including closed PRs, deleted or archived tasks and parked tasks.
-
-Likely changed files:
-
-- `tools/boss/protocol/src/wire/requests.rs`
-- `tools/boss/protocol/src/wire/events.rs`
-- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
-- `tools/boss/protocol/src/request_contract.rs`
-- `tools/boss/protocol/src/request_contract_tests.rs`
-- `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/background_confinement.rs`
-- `tools/boss/engine/work-db/src/design_answers.rs` (new)
-- `tools/boss/engine/work-db/src/tests/design_answers_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/attentions.rs`
-- `tools/boss/engine/app/src/app/work_items.rs`
-- `tools/boss/cli/src/work_cmds.rs`
-- `tools/boss/engine/core/src/idle_design_sweep.rs` (new)
-- `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/app/src/app/server.rs`
-- `tools/boss/engine/work-db/src/request_templates.rs`
-- `tools/boss/engine/work-db/src/request_premises.rs`
-- `tools/boss/engine/work-db/src/design_requests.rs`
-- `tools/boss/engine/work-db/src/tests/design_requests_tests.rs`
-- `tools/boss/engine/work-db/src/tests/idle_design_tests.rs` (new)
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
 
-Estimated size: ~22 files / ~1,500 changed lines
+Estimated size: ~14 files / ~1,000 changed lines
 
-Effort hint: large
-
-Dependencies: Ingest design-document questions as anchored requests
+Reasoning: Design questions reach only a window the owner does not open.
 
 Scope: in-scope
 
-### Show design questions in the document margin and on the document card
+Effort: large
 
-Puts each question where its passage is (section 10). Both viewer paths, the document read from disk and the document read from the PR, show a marker in the margin at each anchored request, using the comment layer's anchor map, beside comment threads. Opening a marker shows the request in the shared question component and answers it in place. The flat sidebar shrinks to an "Unanchored questions" strip. The document's decision card on the board lists its open requests and carries the Apply answers button. With `design_doc_requests` off, the sidebar behaves as it does today. The check for this entry runs on an isolated engine: a design question answered in the margin dispatches one revision.
-
-Major deliverables:
-
-1. Margin markers in both viewer paths that open the shared component, with tests for marker placement against the anchor map.
-2. The unanchored strip, and the document card listing several requests with Apply answers.
-3. Screenshots through the quiet capture path, and the isolated-engine check described in the PR.
-
-Likely changed files:
-
-- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
-- `tools/boss/app-macos/Sources/DesignRendererView.swift`
-- `tools/boss/app-macos/Sources/DesignsView.swift`
-- `tools/boss/app-macos/Sources/MarkdownDocumentChrome.swift`
-- `tools/boss/app-macos/Sources/Comments/MarkdownCommentAnchorMap.swift`
-- `tools/boss/app-macos/Sources/Comments/CommentLayer.swift`
-- `tools/boss/app-macos/Sources/ChatViewModel+DesignDocs.swift`
-- `tools/boss/app-macos/Sources/Models+DesignDocs.swift`
-- `tools/boss/app-macos/Sources/WorkBoardCardOperatorQuestion.swift`
-- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
-- `tools/boss/app-macos/Tests/BossTests/DesignsTests.swift`
-- `tools/boss/app-macos/Tests/BossTests/MarkdownDocumentChromeTests.swift`
-
-Estimated size: ~13 files / ~1,100 changed lines
-
-Effort hint: large
-
-Dependencies: Ingest design-document questions as anchored requests; Render request fields in the shared question component; Progress answered and idle designs
-
-Scope: in-scope
+Dependencies: Send engine-written questions to the background coordinator first; Give every request premises and check them in the reconcile sweep; Show a design document's question ask in the viewer sidebar
 
 ### Convert the attention backlog and hide the empty Notifications window
 
-Deals with the 256 open attention groups (section 16), behind the flag `attention_backlog_conversion`, which ships off and acts only while `candidate_tasks` is on. With the flag off, the report shows a read-only preview of what the conversion would do, computed from the real database, so the owner sees the counts before any write. With it on, an idempotent job converts open groups in bounded batches, one batch per pass of the existing reconcile sweep, and closes each group with a recorded reason. It applies the five rules in order: retired engine notices; follow-ups whose product is archived; members whose fingerprint matches an existing task; members that match each other, merged into one candidate; and everything else as a candidate awaiting review, not counted in the tray's number. The five open question groups follow the rule in section 16. Nothing is deleted. The Notifications toolbar button and menu entry are shown only while an attention group is open. The navigator Attention slot does not change.
+**Materially changed — 2026-12-17.** Convert the open attention groups by the rules in section 16. What changes: on by default, after the preview has been shown; it runs once the follow-up drain has stopped and skips groups with an active follow-up event, checking again in the claim; and the window is hidden when no group is open.
+
+Switch: `attention_backlog_conversion`, on.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. One classification shared by the preview section and the job, with a test per rule.
-2. The conversion job under the flag, with tests that it is idempotent, bounded per pass and writes nothing while the flag is off, and the group-closure tests changed for the new reasons.
-3. The toolbar button and menu entry shown only while a group is open, with an app test, and the superseded note on the attentions design.
+1. Preview and batched conversion with reasons
+2. Window hidden when nothing is open
 
 Likely changed files:
 
 - `tools/boss/engine/feature-flags/src/flags/attention_backlog_conversion.rs` (new)
 - `tools/boss/engine/work-db/src/backlog_conversion.rs` (new)
-- `tools/boss/engine/work-db/src/tests/backlog_conversion_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/work-db/src/backlog_conversion_tests.rs` (new)
 - `tools/boss/engine/work-db/src/candidate_tasks.rs`
 - `tools/boss/engine/work-db/src/attention_report.rs`
 - `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
 - `tools/boss/engine/work-db/src/tests/attention_group_closure_reason_tests.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/lib.rs`
 - `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
 - `tools/boss/app-macos/Sources/ContentViewChrome.swift`
 - `tools/boss/app-macos/Sources/BossMacApp.swift`
@@ -1567,186 +1807,208 @@ Likely changed files:
 
 Estimated size: ~16 files / ~1,100 changed lines
 
-Effort hint: large
-
-Dependencies: Store candidates with origins and intake dedup; Have the background reviewer triage follow-up proposals into candidates; Recheck candidate relevance and lapse expired candidates; Replace planner notices with a release request and automatic re-runs; Ingest design-document questions as anchored requests
+Reasoning: 247 groups older than a week are follow-ups that were lost in practice.
 
 Scope: in-scope
 
-### Remove the unwired notification scoring
+Effort: large
 
-Deletes the scorer that was designed for attention dedup and never wired (section 17). Its two modules have no caller beyond two flag-gated blocks that do nothing, and its three flags gate nothing else. This entry removes the modules, the two blocks, the three flag files and their names from the flag-order test, and adds a superseded note to the design that proposed it. It also confirms how a stored override for a removed flag is handled, and adds a test if none exists. The `score` field on attention members stays, because the wire and the app read it. The planner fixtures that are named after that design are not touched. If mono#3854 or mono#3855 has merged, the removal includes what it added.
+Dependencies: Retire follow-up triage Accept and Forward when candidates are enabled; Ingest design-document questions as anchored requests
+
+### Give everything held for the owner a deadline
+
+**New — 2026-12-17.** Add a crate, `engine/holding-places`, in which each holding place declares its deadline, its default outcome and who carries it out: open asks, candidates, unreviewed deferrals, origin gaps, design questions, parked work, and automation tasks that have not started. A daily sweep counts what is overdue and returns it to whoever is responsible. If it is still overdue a day later, raise one condition for that holding place, never one for each item. Signal kinds with no rule to clear them are reported here too. Removes the stall attentions for deferred scope.
+
+Switch: `holding_place_deadlines`, on.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The two modules and their call sites removed, with the build and the existing tests passing.
-2. The three flags removed, the flag-order test updated, and a stored override for a removed flag shown to be harmless.
-3. The superseded note on the notification dedup scoring design.
+1. Declared deadlines in `engine/holding-places`
+2. Daily sweep that returns or raises overdue items
+3. Overdue count in the report
 
 Likely changed files:
 
-- `tools/boss/engine/core/src/dedup.rs`
+- `tools/boss/engine/holding-places/BUILD.bazel` (new)
+- `tools/boss/engine/holding-places/Cargo.toml` (new)
+- `tools/boss/engine/holding-places/src/lib.rs` (new)
+- `tools/boss/engine/holding-places/src/tests.rs` (new)
+- `Cargo.toml`
+- `Cargo.lock`
+- `tools/boss/engine/core/src/holding_place_sweep.rs` (new)
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/protocol/src/dedup.rs`
-- `tools/boss/protocol/src/lib.rs`
-- `tools/boss/engine/app/src/app/attentions.rs`
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/feature-flags/src/flags/notification_dedup.rs`
-- `tools/boss/engine/feature-flags/src/flags/notification_dedup_sensibility.rs`
-- `tools/boss/engine/feature-flags/src/flags/notification_dedup_taxonomy.rs`
-- `tools/boss/engine/feature-flags/src/tests.rs`
-- `tools/boss/docs/designs/notification-dedup-scoring.md`
-
-Estimated size: ~11 files / ~1,300 changed lines
-
-Effort hint: small
-
-Dependencies: none
-
-Scope: in-scope
-
-### Detect CI that is not moving
-
-Adds the one fleet condition the engine cannot see today (section 13), behind the flag `ci_stall_detection`, which ships off. The merge poller already observes the checks of every open PR. The detector reports a stall when at least three PRs have required checks pending, not counting checks that wait for a person, and no check or job on any of them has changed state for the configured time, after automatic retries. With the flag on it raises a health issue that says how many PRs are waiting and since when, and clears it when any check moves. The times are named values in one place. Nothing is asked or rerouted in this entry.
-
-Major deliverables:
-
-1. The detector over the poller's observations, with tests for the three-PR floor, person-gated checks, and a state change that resets the clock.
-2. The flag, and the health issue raised and cleared, recorded in the pass trace.
-3. The health issue on the wire and on the existing banner, with a wire test.
-
-Likely changed files:
-
-- `tools/boss/engine/merge-poller/src/ci_stall.rs` (new)
-- `tools/boss/engine/merge-poller/src/ci_watch.rs`
-- `tools/boss/engine/merge-poller/src/lib.rs`
-- `tools/boss/engine/merge-poller/src/pass_trace.rs`
-- `tools/boss/engine/feature-flags/src/flags/ci_stall_detection.rs` (new)
-- `tools/boss/protocol/src/health_wire.rs`
-- `tools/boss/engine/app/src/app/handler_helpers.rs`
-- `tools/boss/engine/merge-poller/src/tests/ci_stall_tests.rs` (new)
-- `tools/boss/engine/merge-poller/src/tests.rs`
-
-Estimated size: ~10 files / ~700 changed lines
-
-Effort hint: medium
-
-Dependencies: none
-
-Scope: in-scope
-
-### Open fleet-condition episodes and ask the background reviewer
-
-Gives fleet conditions a record and puts them in front of the reviewer (section 13, step 1). A sweep watches the three conditions on the closed list (infrastructure unreachable with work waiting, CI not moving, and merge detection stalled), opens an episode when one reaches its first threshold, and closes it when the condition clears. Episodes get their own small table, because the reviewer's event table is keyed by a work item. The reviewer's dispatcher reads open episodes as events that carry the engine's typed evidence and no worker text, and the reviewer may apply a remedy it is already allowed, or wait. The new `fleet_episode_review` flag ships off and gates event emission and dispatch for all three conditions. Passive episode open/close recording continues while off. Dispatch suppresses queued events after disabling; enabling queues only still-active eligible episodes. The CI condition appears only while `ci_stall_detection` is on.
-
-Major deliverables:
-
-1. The episode table with its migration and upgrade test, and the storage module with open, close and list.
-2. The sweep that opens and closes episodes for the three conditions, with a test per condition and threshold.
-3. The review flag and events, prompt and environment text, with dispatcher tests for disabled emission, disabling with queued events, re-enabling after a condition clears, and enabled delivery.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/fleet_episode_review.rs` (new)
-- `tools/boss/engine/work-db/src/schema_fleet_episodes.rs` (new)
-- `tools/boss/engine/work-db/src/schema_init.rs`
-- `tools/boss/engine/work-db/src/schema_migration_registry.rs`
-- `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/work-db/src/schema_migration_tests.rs`
-- `tools/boss/engine/work-db/src/fleet_episodes.rs` (new)
-- `tools/boss/engine/work-db/src/tests/fleet_episodes_tests.rs` (new)
-- `tools/boss/engine/work-db/src/tests.rs`
-- `tools/boss/engine/core/src/fleet_condition_sweep.rs` (new)
-- `tools/boss/engine/core/src/lib.rs`
+- `tools/boss/engine/core/BUILD.bazel`
+- `tools/boss/engine/core/Cargo.toml`
 - `tools/boss/engine/app/src/app/server.rs`
-- `tools/boss/engine/core/src/bg_coordinator/dispatcher.rs`
-- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
-- `tools/boss/engine/core/src/bg_coordinator/environment.rs`
-- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
-- `tools/boss/protocol/src/types/gatekeeper.rs`
-- `tools/boss/cli/src/gatekeeper.rs`
+- `tools/boss/engine/app/src/app/conditions.rs`
+- `tools/boss/protocol/src/health_wire.rs`
+- `tools/boss/engine/work-db/src/holding_places.rs` (new)
+- `tools/boss/engine/work-db/src/holding_places_tests.rs` (new)
+- `tools/boss/engine/work-db/src/lib.rs`
+- `tools/boss/engine/work-db/src/deferred_scope_triage.rs`
+- `tools/boss/engine/work-db/src/attention_report.rs`
+- `tools/boss/engine/feature-flags/src/flags/holding_place_deadlines.rs` (new)
 
-Estimated size: ~18 files / ~1,300 changed lines
+Estimated size: ~19 files / ~1,100 changed lines
 
-Effort hint: large
-
-Dependencies: Detect CI that is not moving
+Reasoning: It turns "never lost" into something the engine checks.
 
 Scope: in-scope
 
-### Check and record escalation requests and let a session verify one
+Effort: large
 
-Adds the two keys without the delivery (section 13, steps 2, 3 and 6). The request-escalation verb takes an episode id and a short note, and it is the only new call the background session is allowed. The engine checks each request against its own data at that moment: the episode is active and on the list, the persistence and impact floors are met, the episode has not been escalated in the last six hours, and the caps of two in 24 hours and four in seven days allow it. A request that fails is refused with a typed reason and counted. A request that passes is recorded as would-have-fired. The request path is gated by `fleet_episode_review` from the episode entry: with it off, return a typed disabled response before any escalation record is written. Verify remains a read available regardless of the flag. The read-only verify verb and `boss escalation verify <id>` return the engine's current record of an escalation: the condition, whether it is still active, the evidence and the delivery time. The report gains the Escalations section.
+Dependencies: Recheck candidate relevance and lapse expired candidates; Report asks per day, time to seen and the share settled by Boss
+
+### Show attention health in the app
+
+**Materially changed — 2026-12-17.** Hold mono#5053 until the new report sections exist. Then lead the pane with the measures in section 5, take the targets from the engine, and open it from the missed-target line in the strip. The existing detail stays below. Update the screenshots.
+
+Wave 3: nothing sits.
+
+Task kind: project_task
 
 Major deliverables:
 
-1. The request-escalation verb with its checks, typed refusals and would-have-fired record, allowed to the background session, with a test per refusal reason, including disabled calls that write no record.
-2. The verify verb and `boss escalation verify`, with a test that an unknown id and a cleared episode each say so.
-3. The Escalations section in the report.
+1. Success measures and targets at the top
+2. Opened from the missed-target line
 
 Likely changed files:
 
-- `tools/boss/protocol/src/wire/requests.rs`
-- `tools/boss/protocol/src/wire/events.rs`
-- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
-- `tools/boss/protocol/src/request_contract.rs`
-- `tools/boss/protocol/src/request_contract_tests.rs`
+- `tools/boss/app-macos/Sources/AttentionHealthModels.swift` (from mono#5053)
+- `tools/boss/app-macos/Sources/AttentionHealthPane.swift` (from mono#5053)
+- `tools/boss/app-macos/Sources/BossAttentionHealthCapture.swift` (from mono#5053)
+- `tools/boss/app-macos/Sources/ChatViewModel+AttentionHealth.swift` (from mono#5053)
+- `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatAskStrip.swift` (from an earlier row)
+- `tools/boss/app-macos/Sources/GatekeeperDigestWindow.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
+- `tools/boss/app-macos/Tests/BossTests/AttentionHealthTests.swift` (from mono#5053)
+
+Estimated size: ~8 files / ~400 changed lines still to change. mono#5053 is 13 files / 575 lines as it stands
+
+Reasoning: The detail should be one click from the line that says something is wrong.
+
+Scope: in-scope
+
+Effort: small
+
+Dependencies: Report asks per day, time to seen and the share settled by Boss; Show decisions that need the owner in the coordinator chat
+
+### Retire the switches whose off state needs the old paths
+
+**New — 2026-12-17.** Do this once every switch below has been on for four weeks and no attention group is open. Delete the switches whose off state puts work on a path the next row removes, and delete the branches that read them, so the new behaviour is unconditional. Nothing changes while the switches are on. It adds no switch; the way back is to revert it.
+
+Switches: removes `owner_ask_feed`, `owner_ask_batching`, `planner_outcome_requests`, `design_doc_requests`, `attention_backlog_conversion`, `candidate_tasks`, `attentions_questions_backstop` and `bg_coordinator_followup_triage`.
+
+Wave 4: removal.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Switches deleted
+2. Old-path branches no longer reachable
+
+Likely changed files:
+
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_feed.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/owner_ask_batching.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/planner_outcome_requests.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/design_doc_requests.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/attention_backlog_conversion.rs` (from an earlier row)
+- `tools/boss/engine/feature-flags/src/flags/candidate_tasks.rs`
+- `tools/boss/engine/feature-flags/src/flags/attentions_questions_backstop.rs`
+- `tools/boss/engine/feature-flags/src/flags/bg_coordinator_followup_triage.rs`
+- `tools/boss/engine/feature-flags/src/tests.rs`
+- `tools/boss/engine/app/src/app/proposals.rs`
+- `tools/boss/engine/app/src/app/gatekeeper.rs`
+- `tools/boss/engine/app/src/app/background_confinement.rs`
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
+- `tools/boss/engine/core/src/gatekeeper_timeout_sweep.rs`
+- `tools/boss/engine/core/src/gatekeeper_timeout_sweep/backlog_tests.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/attentions_detector.rs`
+- `tools/boss/engine/core/src/populator.rs`
+- `tools/boss/engine/core/src/attention_reconcile_sweep.rs`
+- `tools/boss/engine/completion/src/run_done_declaration.rs`
+- `tools/boss/engine/completion/src/pr_transition.rs`
+- `tools/boss/engine/completion/src/postmortem_followups.rs`
+- `tools/boss/engine/completion/src/tests/postmortem_followups.rs`
+- `tools/boss/engine/work-db/src/proposals.rs`
+- `tools/boss/engine/work-db/src/proposals/flags.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/candidate_review_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_owner_pending_tests.rs`
+- `tools/boss/engine/work-db/src/tests/upkeep_producer_tests.rs`
+- `tools/boss/engine/work-db/src/tests/followup_shape_tests.rs`
+
+Estimated size: ~31 files / ~900 changed lines
+
+Reasoning: A switch that sends follow-ups or design questions to a removed window would lose them.
+
+Scope: in-scope
+
+Effort: medium
+
+Dependencies: Deliver what can wait once a day and remind by urgency; Handle approved planner outcomes and retries without owner requests; Convert the attention backlog and hide the empty Notifications window; Retire follow-up triage Accept and Forward when candidates are enabled; Ingest design-document questions as anchored requests
+
+### Remove the paths the decision feed replaces
+
+**New — 2026-12-17.** Do this after the switches are retired. Remove the `work.decisions` snapshot and its notification path, the Notifications window, and the follow-up accept and forward verbs with their drain. The viewer sidebar stops reading attention groups. Keep the group views that the item navigator still uses, and keep the tables and read commands as history. No behaviour changes, so it needs no switch. If it would pass 40 files, split the app half from the engine half.
+
+Wave 4: removal.
+
+Task kind: project_task
+
+Major deliverables:
+
+1. Old decisions snapshot and notification path removed
+2. Notifications window removed
+3. Follow-up triage verbs and drain removed
+
+Likely changed files:
+
+- `tools/boss/engine/app/src/app/decision_notifications.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
-- `tools/boss/protocol/src/types/escalation.rs` (new)
-- `tools/boss/protocol/src/types.rs`
-- `tools/boss/engine/app/src/app/escalation.rs` (new)
-- `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/work-db/src/fleet_episodes.rs`
-- `tools/boss/engine/work-db/src/tests/fleet_episodes_tests.rs`
 - `tools/boss/cli/src/gatekeeper.rs`
-- `tools/boss/cli/src/escalation.rs` (new)
-- `tools/boss/cli/src/lib.rs`
-- `tools/boss/cli/src/commands.rs`
-- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/work-db/src/gatekeeper.rs`
+- `tools/boss/engine/work-db/src/gatekeeper_resolution.rs`
+- `tools/boss/engine/work-db/src/attentions.rs`
+- `tools/boss/engine/work-db/src/tests/followup_gating_tests.rs`
+- `tools/boss/engine/work-db/src/tests/gatekeeper_routing_tests.rs`
 - `tools/boss/engine/core/src/bg_coordinator/environment.rs`
-- `tools/boss/engine/work-db/src/attention_report.rs`
-- `tools/boss/engine/work-db/src/tests/attention_report_tests.rs`
+- `tools/boss/engine/core/src/bg_coordinator/prompt.rs`
+- `tools/boss/engine/core/src/bg_coordinator/dispatcher.rs`
+- `tools/boss/engine/core/src/bg_coordinator/tests.rs`
+- `tools/boss/protocol/src/wire/requests.rs`
+- `tools/boss/protocol/src/wire/events.rs`
+- `tools/boss/protocol/src/request_contract.rs`
+- `tools/boss/protocol/src/request_contract_tests.rs`
+- `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
+- `tools/boss/app-macos/Sources/AttentionsView.swift`
+- `tools/boss/app-macos/Sources/AttentionModels.swift`
+- `tools/boss/app-macos/Sources/ChatViewModel+Attentions.swift`
+- `tools/boss/app-macos/Sources/BossMacApp.swift`
+- `tools/boss/app-macos/Sources/ContentViewChrome.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Parsers.swift`
+- `tools/boss/app-macos/Sources/EngineClient+Requests.swift`
+- `tools/boss/app-macos/Sources/EngineEvent.swift`
+- `tools/boss/app-macos/Tests/BossTests/AttentionsTests.swift`
+- `tools/boss/app-macos/Sources/DesignRendererView.swift`
+- `tools/boss/app-macos/Sources/DesignRendererQuestionsPanel.swift`
+- `tools/boss/app-macos/Tests/BossTests/OpenQuestionGroupsForDocPathTests.swift`
 
-Estimated size: ~21 files / ~1,400 changed lines
+Estimated size: ~30 files / ~1,400 changed lines
 
-Effort hint: large
-
-Dependencies: Open fleet-condition episodes and ask the background reviewer; Report attention health from the engine
-
-Scope: in-scope
-
-### Deliver a verified escalation to the interactive coordinator
-
-Turns a would-have-fired record into a delivery (section 13, steps 4 and 5), behind the flag `coordinator_urgent_escalation`, which ships off. With it on, the engine writes the message from a fixed template: what is down, since when, what is waiting, what was already retried, the escalation id, and the instruction to run `boss escalation verify <id>` before acting. The reviewer's note is included only as fenced untrusted text. The message is queued on the coordinator chat's engine prompt queue, which goes ahead of queued owner messages and never interrupts a turn, and at the same moment the engine raises a critical health issue and a system notification. If the condition clears while the message is queued, the message is withdrawn. If the episode has no completed reviewer remedy at the last threshold (including when reviewer events are disabled), the engine delivers alone, marked as raised without the reviewer, under the same caps. With no interactive session running, the record says so, and the next session-start brief carries the active episode and the verify rule. The check for this entry runs on an isolated engine: an escalation is delivered and verified.
-
-Major deliverables:
-
-1. The flag, the fixed-template message and its delivery through the engine prompt queue with withdrawal on clear, covered by queue tests.
-2. Delivery by the engine alone at the last threshold, the critical health issue and the system notification.
-3. The session-start brief and the coordinator handoff page stating the verify rule, with the isolated-engine check described in the PR.
-
-Likely changed files:
-
-- `tools/boss/engine/feature-flags/src/flags/coordinator_urgent_escalation.rs` (new)
-- `tools/boss/engine/coordinator-chat/src/queue.rs`
-- `tools/boss/engine/coordinator-chat/src/service.rs`
-- `tools/boss/engine/coordinator-chat/src/queue_tests.rs`
-- `tools/boss/engine/core/src/coordinator_tmux/chat_delivery.rs`
-- `tools/boss/engine/core/src/fleet_condition_sweep.rs`
-- `tools/boss/engine/work-db/src/fleet_episodes.rs`
-- `tools/boss/engine/app/src/app/escalation.rs`
-- `tools/boss/protocol/src/health_wire.rs`
-- `tools/boss/engine/app/src/app/handler_helpers.rs`
-- `tools/boss/engine/core/src/coordinator_handoff.rs`
-- `tools/boss/app-macos/Sources/ReviewNotificationCenter.swift`
-- `tools/boss/app-macos/Tests/BossTests/EngineHealthBannerTests.swift`
-- `tools/boss/docs/coordinator-session-handoff.md`
-
-Estimated size: ~14 files / ~1,000 changed lines
-
-Effort hint: large
-
-Dependencies: Check and record escalation requests and let a session verify one
+Reasoning: Leaving the old paths in place would keep two answers to "what is waiting".
 
 Scope: in-scope
+
+Effort: medium
+
+Dependencies: Retire the switches whose off state needs the old paths
