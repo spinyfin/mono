@@ -395,10 +395,15 @@ impl PoolConfig {
     /// `CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES` (`0`/`false`/`off` or
     /// `1`/`true`/`on`) wins over `cube.toml`.
     pub fn reclaim_orphan_bazel_bases(&self) -> bool {
-        let from_env = std::env::var("CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES")
-            .ok()
-            .and_then(|value| parse_switch(&value));
-        from_env.or(self.reclaim_orphan_bazel_bases).unwrap_or(true)
+        let from_env = std::env::var("CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES").ok();
+        self.reclaim_orphan_bazel_bases_with_env(from_env.as_deref())
+    }
+
+    fn reclaim_orphan_bazel_bases_with_env(&self, env_val: Option<&str>) -> bool {
+        env_val
+            .and_then(parse_switch)
+            .or(self.reclaim_orphan_bazel_bases)
+            .unwrap_or(true)
     }
 
     /// Explicitly configured Bazel output-root directories, if overridden by
@@ -406,8 +411,13 @@ impl PoolConfig {
     /// `[pool] bazel-output-roots` in `cube.toml`. `None` means discover the
     /// host's standard Bazel cache roots.
     pub fn configured_bazel_output_roots(&self) -> Option<Vec<PathBuf>> {
-        if let Some(raw) = std::env::var_os("CUBE_POOL_BAZEL_OUTPUT_ROOTS") {
-            let paths = std::env::split_paths(&raw)
+        let from_env = std::env::var_os("CUBE_POOL_BAZEL_OUTPUT_ROOTS");
+        self.configured_bazel_output_roots_with_env(from_env.as_deref())
+    }
+
+    fn configured_bazel_output_roots_with_env(&self, env_val: Option<&std::ffi::OsStr>) -> Option<Vec<PathBuf>> {
+        if let Some(raw) = env_val {
+            let paths = std::env::split_paths(raw)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             return Some(paths);
@@ -588,13 +598,21 @@ mod tests {
         let off: CubeConfig =
             toml::from_str("[pool]\nreclaim-orphan-bazel-bases = false\nbazel-output-roots = [\"/tmp/b1\"]\n")
                 .expect("parse");
-        assert!(!off.pool.reclaim_orphan_bazel_bases());
+        assert!(!off.pool.reclaim_orphan_bazel_bases_with_env(None));
+        assert!(off.pool.reclaim_orphan_bazel_bases_with_env(Some("1")));
         assert_eq!(
-            off.pool.configured_bazel_output_roots(),
+            off.pool.configured_bazel_output_roots_with_env(None),
             Some(vec![PathBuf::from("/tmp/b1")])
         );
-        assert!(CubeConfig::default().pool.reclaim_orphan_bazel_bases());
-        assert_eq!(CubeConfig::default().pool.configured_bazel_output_roots(), None);
+        assert_eq!(
+            off.pool
+                .configured_bazel_output_roots_with_env(Some(std::ffi::OsStr::new("/tmp/env-root"))),
+            Some(vec![PathBuf::from("/tmp/env-root")])
+        );
+        let default = CubeConfig::default();
+        assert!(default.pool.reclaim_orphan_bazel_bases_with_env(None));
+        assert!(!default.pool.reclaim_orphan_bazel_bases_with_env(Some("0")));
+        assert_eq!(default.pool.configured_bazel_output_roots_with_env(None), None);
     }
 
     #[test]

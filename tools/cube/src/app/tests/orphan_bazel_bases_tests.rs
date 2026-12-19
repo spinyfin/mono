@@ -3,11 +3,16 @@
 //! and the runtime off switch.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
+use workspace_procs::{LiveProcess, Signal, WorkspaceProcessTable};
 use workspace_procs_testing::{StaticProcessTable, fake_process};
 
 use super::reclaim_tests::ConfigGuard;
@@ -16,12 +21,12 @@ use super::support::{
 };
 
 use crate::app::bazel_output_base::{hash_workspace_path, sweep_orphaned_output_bases};
-use crate::app::cleanup::{CleanupOptions, CleanupTrigger, run_cleanup_pass};
+use crate::app::cleanup::{CleanupOptions, CleanupReport, CleanupTrigger, run_cleanup_pass};
 use crate::app::disk::testing::{self, AMPLE_TEST_VOLUME, volume_with_free, with_reading, with_readings};
 use crate::app::errors::CubeError;
 use crate::app::orphan_bazel_bases::{
-    OrphanReclaimOptions, expand_scan_roots, host_bazel_cache_bases_for_env, reclaim_orphaned_bazel_output_bases,
-    testing::with_output_roots,
+    FailedOrphanBase, OrphanBazelReclaimReport, OrphanReclaimOptions, expand_scan_roots,
+    host_bazel_cache_bases_for_env, reclaim_orphaned_bazel_output_bases, testing::with_output_roots,
 };
 use crate::app::reclaim::{assert_mint_headroom, relieve_disk_pressure};
 use crate::command_runner::{CommandInvocation, CommandRunner};
@@ -321,9 +326,14 @@ fn disk_pressure_reports_per_candidate_skip_reasons_when_nothing_can_be_reclaime
     let base_removing =
         create_populated_output_base(&bazel_root, &hash_workspace_path(&removing_ws), Some(&removing_ws));
 
+    let mut bazel_server = fake_process(41, 1, "java", Some("/tmp"));
+    bazel_server.argv = vec![
+        "bazel(mono-agent-101)".to_string(),
+        format!("--output_base={}", base_server.display()),
+    ];
     let table = StaticProcessTable::new(
         vec![
-            fake_process(41, 1, "java", Some("/tmp")),
+            bazel_server,
             fake_process(42, 1, "test_runner", occupied_canon.to_str()),
         ],
         900,
@@ -427,6 +437,7 @@ impl CommandRunner for RecordingCleanupRunner {
 
 #[test]
 fn cleanup_pass_reclaims_orphans_before_sacrificing_warm_healthy_workspaces() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (tempdir, database_path) = with_database_path();
     let bazel_root = tempdir.path().join("bazel/_bazel_tester");
     fs::create_dir_all(&bazel_root).unwrap();
@@ -558,14 +569,13 @@ fn off_switch_disables_orphan_reclamation_via_config_and_env_without_faking_reco
     drop(config_guard);
     let config_on = format!("[pool]\nbazel-output-roots = [\"{}\"]\n", bazel_root.display());
     let _config_on = ConfigGuard::new(&config_on);
-    // SAFETY: ConfigGuard already holds ENV_MUTEX.
-    unsafe { std::env::set_var("CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES", "0") };
+    let env_off = EnvVarGuard::set("CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES", "0");
     let orphan_report = reclaim_orphaned_bazel_output_bases(
         &no_processes(),
         &store,
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
-            volume_path: Some(&workspace_root),
+            volume_paths: std::slice::from_ref(&workspace_root),
             dry_run: false,
             deadline: None,
         },
@@ -573,14 +583,14 @@ fn off_switch_disables_orphan_reclamation_via_config_and_env_without_faking_reco
     assert!(!orphan_report.enabled);
     assert!(orphan_base.is_dir(), "env off switch must preserve orphan");
 
-    // 3. Removing the env override re-enables reclamation and removes the orphan.
-    unsafe { std::env::remove_var("CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES") };
+    // 3. Dropping the env guard restores the env override, re-enabling reclamation.
+    drop(env_off);
     let enabled_report = reclaim_orphaned_bazel_output_bases(
         &no_processes(),
         &store,
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
-            volume_path: Some(&workspace_root),
+            volume_paths: std::slice::from_ref(&workspace_root),
             dry_run: false,
             deadline: None,
         },
@@ -641,7 +651,7 @@ fn interrupted_retirement_and_host_cache_root_discovery_handle_all_layouts() {
         &store,
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
-            volume_path: None,
+            volume_paths: &[],
             dry_run: false,
             deadline: None,
         },
@@ -659,4 +669,317 @@ fn interrupted_retirement_and_host_cache_root_discovery_handle_all_layouts() {
     assert!(manual.removed.is_empty());
     assert_eq!(manual.skipped_now_live, 1);
     assert!(ext_base.is_dir());
+}
+
+/// RAII guard for setting an env var while `ENV_MUTEX` is already held by the caller.
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: callers hold ENV_MUTEX (directly or via ConfigGuard).
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold ENV_MUTEX for the lifetime of this guard.
+        unsafe {
+            match &self.prev {
+                Some(prev) => std::env::set_var(self.key, prev),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn expired_deadline_short_circuits_many_candidates_as_budget_exhausted() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+
+    let workspace_ids: Vec<String> = (0..40).map(|i| format!("mono-agent-{i:03}")).collect();
+    let ws_refs: Vec<&str> = workspace_ids.iter().map(String::as_str).collect();
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &ws_refs, None);
+
+    let mut orphan_bases = Vec::new();
+    for i in 0..40 {
+        let vanished = workspace_root.join(format!("mono-agent-vanished-{i:03}"));
+        let base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+        orphan_bases.push(base);
+    }
+
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let start = Instant::now();
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            dry_run: false,
+            deadline: Some(expired),
+        },
+    );
+    let elapsed = start.elapsed();
+
+    assert!(report.deadline_reached);
+    assert_eq!(report.candidates_examined, 40);
+    assert!(report.removed.is_empty());
+    assert_eq!(report.skipped.len(), 40);
+    assert!(
+        report.skipped.iter().all(|s| s.reason == "budget_exhausted"),
+        "expected every candidate to short-circuit as budget_exhausted, got {:?}",
+        report.skip_counts()
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expired deadline pass took unexpectedly long: {elapsed:?}"
+    );
+    assert!(orphan_bases.iter().all(|b| b.is_dir()));
+}
+
+#[test]
+fn stale_server_pid_with_recycled_non_bazel_pid_is_reclaimed_and_unknown_cwd_lists_pids() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+    let vanished = workspace_root.join("mono-agent-201");
+    let orphan_base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+    fs::write(orphan_base.join("server/server.pid.txt"), "41\n").unwrap();
+
+    // Case 1: PID 41 was recycled by an unrelated non-Bazel process (`zsh`).
+    let recycled_table = StaticProcessTable::new(vec![fake_process(41, 1, "zsh", Some("/tmp"))], 900);
+    let report = reclaim_orphaned_bazel_output_bases(
+        &recycled_table,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            dry_run: false,
+            deadline: None,
+        },
+    );
+    assert_eq!(report.removed.len(), 1, "recycled non-Bazel PID must not block reclaim");
+    assert!(!orphan_base.exists());
+
+    // Case 2: An unreadable-cwd live process fails closed AND includes the
+    // offending PID and command in `process_verification_failed` detail.
+    let vanished_2 = workspace_root.join("mono-agent-202");
+    let orphan_base_2 = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished_2), Some(&vanished_2));
+    let unknown_cwd_table = StaticProcessTable::new(vec![fake_process(77, 1, "mystery_daemon", None)], 900);
+    let report_2 = reclaim_orphaned_bazel_output_bases(
+        &unknown_cwd_table,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            dry_run: false,
+            deadline: None,
+        },
+    );
+    assert!(report_2.removed.is_empty());
+    assert!(orphan_base_2.is_dir());
+    let skip = report_2.skipped.first().expect("skip entry");
+    assert_eq!(skip.reason, "process_verification_failed");
+    let detail = skip.detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains("77") && detail.contains("mystery_daemon"),
+        "expected offending pid and command in detail, got: {detail}"
+    );
+}
+
+#[test]
+fn process_appearing_under_stripe_lock_aborts_orphan_removal() {
+    struct AppearingOccupantTable {
+        calls: AtomicUsize,
+        occupant_cwd: PathBuf,
+    }
+
+    impl WorkspaceProcessTable for AppearingOccupantTable {
+        fn list(&self) -> io::Result<Vec<LiveProcess>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(vec![])
+            } else {
+                Ok(vec![fake_process(55, 1, "late_runner", self.occupant_cwd.to_str())])
+            }
+        }
+
+        fn snapshot(&self, _pid: i32) -> io::Result<LiveProcess> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        }
+
+        fn signal(&self, _pid: i32, _signal: Signal) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn own_pid(&self) -> i32 {
+            900
+        }
+    }
+
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+    let vanished = workspace_root.join("mono-agent-301");
+    let orphan_base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+    let orphan_canon = fs::canonicalize(&orphan_base).unwrap();
+
+    let table = AppearingOccupantTable {
+        calls: AtomicUsize::new(0),
+        occupant_cwd: orphan_canon,
+    };
+    let report = reclaim_orphaned_bazel_output_bases(
+        &table,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            dry_run: false,
+            deadline: None,
+        },
+    );
+    assert!(
+        report.removed.is_empty(),
+        "late occupant under stripe lock must abort removal"
+    );
+    assert!(orphan_base.is_dir());
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].reason, "active_process");
+}
+
+#[test]
+fn cleanup_report_summary_counts_orphan_removal_failures() {
+    let report = CleanupReport::builder()
+        .orphan_bazel_bases(
+            OrphanBazelReclaimReport::builder()
+                .enabled(true)
+                .failed(vec![
+                    FailedOrphanBase {
+                        path: PathBuf::from("/tmp/bazel/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                        workspace_path: Some(PathBuf::from("/tmp/ws/a")),
+                        error: "permission denied".to_string(),
+                    },
+                    FailedOrphanBase {
+                        path: PathBuf::from("/tmp/bazel/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                        workspace_path: Some(PathBuf::from("/tmp/ws/b")),
+                        error: "permission denied".to_string(),
+                    },
+                ])
+                .build(),
+        )
+        .build();
+    let summary = report.summary();
+    assert!(
+        summary.contains("2 failed"),
+        "summary must include orphan removal failures, got: {summary}"
+    );
+    assert!(
+        !summary.contains("0 failed"),
+        "summary must not report 0 failed: {summary}"
+    );
+}
+
+#[test]
+fn cleanup_pass_with_workspace_filter_audits_enabled_and_skip_reason() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+
+    let (store, _workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+    let (low, _) = floor_and_high_water();
+    let _disk = with_reading(volume_with_free(low - 2 * GIB));
+    let runner = FakeRunner::new(vec![]);
+
+    let report = run_cleanup_pass(
+        &runner,
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        &CleanupOptions {
+            repo: Some("mono"),
+            workspace: Some("mono-agent-001"),
+            trigger: CleanupTrigger::Manual,
+            dry_run: false,
+            deadline: None,
+        },
+    );
+    assert!(report.orphan_bazel_bases.enabled);
+    assert_eq!(report.orphan_reclaim_skipped_reason, Some("workspace_filter"));
+
+    let pass_event = audit_events(&tempdir)
+        .into_iter()
+        .find(|e| e["event"] == "pool.cleanup_pass")
+        .expect("pool.cleanup_pass event");
+    assert_eq!(pass_event["orphan_reclaim_enabled"], true);
+    assert_eq!(pass_event["orphan_reclaim_skipped_reason"], "workspace_filter");
+}
+
+#[test]
+fn corrupt_owner_record_does_not_mask_intact_marker_in_manual_sweep_and_stray_hex_file_is_ignored() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+
+    // C7: A corrupt/empty `.cube-removing-owner` must not mask an intact
+    // `DO_NOT_BUILD_HERE` pointing to a live non-Cube checkout (and must fail closed).
+    let external = tempdir.path().join("live-external-checkout");
+    fs::create_dir_all(&external).unwrap();
+    let ext_hash = hash_workspace_path(&external);
+    let ext_base = create_populated_output_base(&bazel_root, &ext_hash, Some(&external));
+    let corrupt_owner = bazel_root.join(format!("{ext_hash}.cube-removing-owner"));
+    fs::write(&corrupt_owner, "").unwrap();
+
+    let manual = sweep_orphaned_output_bases(&store, &bazel_root, false);
+    assert!(manual.removed.is_empty(), "corrupt owner record must fail closed");
+    assert!(ext_base.is_dir(), "intact external output base must survive");
+
+    // C8: A stray regular file with a 32-hex name in the Bazel root must not
+    // create a spurious candidate or emit `missing_ownership_marker`.
+    let stray_root = tempdir.path().join("bazel-stray/_bazel_tester");
+    fs::create_dir_all(&stray_root).unwrap();
+    let stray_file = stray_root.join("0123456789abcdef0123456789abcdef");
+    fs::write(&stray_file, b"not an output base").unwrap();
+
+    let _stray_roots = with_output_roots(std::slice::from_ref(&stray_root));
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            dry_run: false,
+            deadline: None,
+        },
+    );
+    assert_eq!(
+        report.candidates_examined, 0,
+        "regular 32-hex file must not be a candidate"
+    );
+    assert!(report.skipped.is_empty());
+    assert!(report.removed.is_empty());
+    assert!(stray_file.is_file());
 }

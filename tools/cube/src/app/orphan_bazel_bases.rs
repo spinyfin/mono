@@ -50,10 +50,10 @@ const ANCESTRY_WALK_DEPTH: usize = 64;
 
 pub(super) struct OrphanReclaimOptions<'a> {
     pub(super) database_path: Option<&'a Path>,
-    /// When set, only output bases sitting on the same filesystem volume as
-    /// `volume_path` are reclaimed; bases on other volumes are skipped with
-    /// `different_volume`.
-    pub(super) volume_path: Option<&'a Path>,
+    /// When non-empty, only output bases sitting on the same filesystem volume
+    /// as at least one path in `volume_paths` are reclaimed; bases on other
+    /// volumes are skipped with `different_volume`.
+    pub(super) volume_paths: &'a [PathBuf],
     pub(super) dry_run: bool,
     pub(super) deadline: Option<Instant>,
 }
@@ -127,6 +127,28 @@ impl OrphanBazelReclaimReport {
 pub(super) fn normalize_existing_ancestors(path: &Path) -> PathBuf {
     if !path.is_absolute() {
         return path.to_path_buf();
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    // Fast path when there are no `..` components: walk upward from the leaf
+    // until an existing ancestor canonicalizes, then reattach the missing suffix.
+    if !path.components().any(|c| matches!(c, Component::ParentDir)) {
+        let mut suffix = Vec::new();
+        let mut cur = path;
+        while let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if let Ok(mut canonical) = fs::canonicalize(parent) {
+                for part in suffix.into_iter().rev() {
+                    canonical.push(part);
+                }
+                return canonical;
+            }
+            cur = parent;
+        }
     }
     let mut normalized = PathBuf::from("/");
     for part in path.components() {
@@ -397,33 +419,86 @@ impl RegistryView {
     }
 }
 
+struct BazelServerPaths {
+    output_base_norm: Option<PathBuf>,
+    workspace_dir_norm: Option<PathBuf>,
+}
+
+struct NormalizedProcess {
+    pid: i32,
+    command: String,
+    cwd_norm: Option<PathBuf>,
+    bazel_server: Option<BazelServerPaths>,
+}
+
 struct ProcessView<'a> {
     table: &'a dyn WorkspaceProcessTable,
-    processes: std::result::Result<Vec<LiveProcess>, String>,
-    protected_pids: HashSet<i32>,
-    has_unknown_cwd: bool,
+    processes: std::result::Result<Vec<NormalizedProcess>, String>,
+    unknown_cwd: Vec<(i32, String)>,
 }
 
 impl<'a> ProcessView<'a> {
     fn capture(table: &'a dyn WorkspaceProcessTable) -> Self {
         match table.list() {
-            Ok(processes) => {
-                let by_pid: HashMap<i32, &LiveProcess> = processes.iter().map(|p| (p.pid, p)).collect();
+            Ok(raw_processes) => {
+                let by_pid: HashMap<i32, &LiveProcess> = raw_processes.iter().map(|p| (p.pid, p)).collect();
                 let protected_pids = own_ancestry(table.own_pid(), &by_pid);
-                let has_unknown_cwd = processes.iter().any(|p| p.cwd.is_none());
+                let mut unknown_cwd = Vec::new();
+                let mut processes = Vec::with_capacity(raw_processes.len());
+                for proc in &raw_processes {
+                    if proc.pid <= 1 || protected_pids.contains(&proc.pid) {
+                        continue;
+                    }
+                    if proc.cwd.is_none() {
+                        unknown_cwd.push((proc.pid, proc.command.clone()));
+                    }
+                    let cwd_norm = proc.cwd.as_deref().map(normalize_existing_ancestors);
+                    let bazel_server = bazel_procs::is_bazel_server(proc).then(|| BazelServerPaths {
+                        output_base_norm: bazel_procs::server_output_base(proc)
+                            .map(|p| normalize_existing_ancestors(&p)),
+                        workspace_dir_norm: bazel_procs::server_workspace_directory(proc)
+                            .map(|p| normalize_existing_ancestors(&p)),
+                    });
+                    processes.push(NormalizedProcess {
+                        pid: proc.pid,
+                        command: proc.command.clone(),
+                        cwd_norm,
+                        bazel_server,
+                    });
+                }
                 Self {
                     table,
                     processes: Ok(processes),
-                    protected_pids,
-                    has_unknown_cwd,
+                    unknown_cwd,
                 }
             }
             Err(err) => Self {
                 table,
                 processes: Err(err.to_string()),
-                protected_pids: HashSet::new(),
-                has_unknown_cwd: false,
+                unknown_cwd: Vec::new(),
             },
+        }
+    }
+
+    fn unknown_cwd_detail(&self) -> Option<String> {
+        if self.unknown_cwd.is_empty() {
+            return None;
+        }
+        const MAX_LISTED: usize = 10;
+        let listed: Vec<String> = self
+            .unknown_cwd
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(pid, cmd)| format!("{pid} ({cmd})"))
+            .collect();
+        let extra = self.unknown_cwd.len().saturating_sub(listed.len());
+        if extra > 0 {
+            Some(format!(
+                "unknown working directory for pids: {} (+{extra} more)",
+                listed.join(", ")
+            ))
+        } else {
+            Some(format!("unknown working directory for pids: {}", listed.join(", ")))
         }
     }
 
@@ -436,11 +511,8 @@ impl<'a> ProcessView<'a> {
             Ok(list) => list,
             Err(err) => return Err(("process_verification_failed", Some(err.clone()))),
         };
-        if self.has_unknown_cwd {
-            return Err((
-                "process_verification_failed",
-                Some("one or more live processes have an unreadable working directory".to_string()),
-            ));
+        if let Some(detail) = self.unknown_cwd_detail() {
+            return Err(("process_verification_failed", Some(detail)));
         }
 
         let mut base_paths = Vec::new();
@@ -451,7 +523,9 @@ impl<'a> ProcessView<'a> {
             base_paths.push(normalize_existing_ancestors(removing));
         }
 
-        // Check `server/server.pid.txt` in either tree first.
+        // Check `server/server.pid.txt` in either tree first, verifying the
+        // live process is actually a Bazel server (or unreadable, failing
+        // closed) so a recycled PID does not block reclamation indefinitely.
         for dir in entry.base_dir.iter().chain(entry.removing_dir.iter()) {
             let pid_file = dir.join("server/server.pid.txt");
             if let Ok(meta) = fs::symlink_metadata(&pid_file)
@@ -459,28 +533,34 @@ impl<'a> ProcessView<'a> {
                 && let Ok(raw) = fs::read_to_string(&pid_file)
                 && let Ok(pid) = raw.trim().parse::<i32>()
                 && pid > 1
-                && self.table.snapshot(pid).is_ok()
             {
-                return Err(("bazel_server_running", Some(format!("server pid {pid}"))));
+                match self.table.snapshot(pid) {
+                    Ok(proc) => {
+                        if pid_file_process_is_live_server(&proc, &base_paths, owner_norm) {
+                            return Err(("bazel_server_running", Some(format!("server pid {pid}"))));
+                        }
+                    }
+                    // ENOENT or ESRCH (3 on macOS and Linux) means the recorded process exited.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {}
+                    Err(err) => {
+                        return Err((
+                            "process_verification_failed",
+                            Some(format!("cannot inspect server pid {pid}: {err}")),
+                        ));
+                    }
+                }
             }
         }
 
         for proc in processes {
-            if proc.pid <= 1 || self.protected_pids.contains(&proc.pid) {
-                continue;
-            }
-            let proc_cwd_norm = proc.cwd.as_deref().map(normalize_existing_ancestors);
-            let inside_base = proc_cwd_norm
+            let inside_base = proc
+                .cwd_norm
                 .as_ref()
                 .is_some_and(|cwd| base_paths.iter().any(|base| cwd.starts_with(base)));
 
-            if bazel_procs::is_bazel_server(proc) {
-                let matches_output_base = bazel_procs::server_output_base(proc)
-                    .map(|p| normalize_existing_ancestors(&p))
-                    .is_some_and(|p| base_paths.contains(&p));
-                let matches_workspace = bazel_procs::server_workspace_directory(proc)
-                    .map(|p| normalize_existing_ancestors(&p))
-                    .is_some_and(|ws| ws == owner_norm);
+            if let Some(server) = &proc.bazel_server {
+                let matches_output_base = server.output_base_norm.as_ref().is_some_and(|p| base_paths.contains(p));
+                let matches_workspace = server.workspace_dir_norm.as_ref().is_some_and(|ws| ws == owner_norm);
                 if matches_output_base || matches_workspace || inside_base {
                     return Err(("bazel_server_running", Some(format!("server pid {}", proc.pid))));
                 }
@@ -491,6 +571,27 @@ impl<'a> ProcessView<'a> {
 
         Ok(())
     }
+}
+
+fn pid_file_process_is_live_server(proc: &LiveProcess, base_paths: &[PathBuf], owner_norm: &Path) -> bool {
+    // Fail closed when the OS did not let us inspect the process's argv or cwd.
+    if proc.argv.is_empty() || proc.cwd.is_none() {
+        return true;
+    }
+    if !bazel_procs::is_bazel_server(proc) {
+        return false;
+    }
+    let output_base = bazel_procs::server_output_base(proc).map(|p| normalize_existing_ancestors(&p));
+    let workspace_dir = bazel_procs::server_workspace_directory(proc).map(|p| normalize_existing_ancestors(&p));
+    let cwd_in_base = proc
+        .cwd
+        .as_deref()
+        .map(normalize_existing_ancestors)
+        .is_some_and(|cwd| base_paths.iter().any(|base| cwd.starts_with(base)));
+    output_base.as_ref().is_some_and(|p| base_paths.contains(p))
+        || workspace_dir.as_ref().is_some_and(|ws| ws == owner_norm)
+        || cwd_in_base
+        || (output_base.is_none() && workspace_dir.is_none())
 }
 
 fn own_ancestry(own_pid: i32, by_pid: &HashMap<i32, &LiveProcess>) -> HashSet<i32> {
@@ -544,13 +645,19 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
         return report;
     }
 
-    let target_volume = opts.volume_path.and_then(volume_id);
+    let target_volumes: Option<HashSet<u64>> = if opts.volume_paths.is_empty() {
+        None
+    } else {
+        let devs: HashSet<u64> = opts.volume_paths.iter().filter_map(|p| volume_id(p)).collect();
+        (!devs.is_empty()).then_some(devs)
+    };
+    let registry = RegistryView::capture(store);
     let process_view = ProcessView::capture(process_table);
     let euid = current_euid();
 
     for root in &roots {
-        let root_same_volume = match (target_volume, volume_id(root)) {
-            (Some(want), Some(have)) => want == have,
+        let root_same_volume = match (&target_volumes, volume_id(root)) {
+            (Some(want), Some(have)) => want.contains(&have),
             _ => true,
         };
         let candidates = match collect_root_candidates(root) {
@@ -567,6 +674,17 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
         for (hash, entry) in candidates {
             report.candidates_examined += 1;
             let display_path = entry.primary_path(root, &hash);
+
+            if !opts.dry_run && opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                report.deadline_reached = true;
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: None,
+                    reason: "budget_exhausted",
+                    detail: None,
+                });
+                continue;
+            }
 
             if !root_same_volume {
                 report.skipped.push(SkippedOutputBase {
@@ -598,7 +716,6 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 continue;
             }
 
-            let registry = RegistryView::capture(store);
             let owner_path = match resolve_candidate_owner(&entry) {
                 Ok(Some(owner)) => owner,
                 Ok(None) => {
@@ -692,7 +809,8 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 }
             };
 
-            // Re-verify under the stripe lock so a concurrent provision or
+            // Re-verify registry and live process occupancy under the stripe
+            // lock so a concurrent provision, newly started Bazel server, or
             // sibling pass that just finished is never raced.
             let fresh_registry = RegistryView::capture(store);
             if let Some(reason) = live_workspace_skip_reason(&fresh_registry, &hash, &owner_path, &owner_norm) {
@@ -705,8 +823,23 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 });
                 continue;
             }
+            let fresh_processes = ProcessView::capture(process_table);
+            if let Err((reason, detail)) = fresh_processes.check_candidate(&entry, &owner_norm) {
+                drop(lock_guard);
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason,
+                    detail,
+                });
+                continue;
+            }
 
-            let probe_target = opts.volume_path.unwrap_or(root.as_path());
+            let probe_target = if opts.volume_paths.len() == 1 {
+                opts.volume_paths[0].as_path()
+            } else {
+                root.as_path()
+            };
             let before = DiskSpace::probe(probe_target).ok();
             let removal = retire_and_remove_orphan(root, &hash, &owner_path);
             drop(lock_guard);
@@ -793,9 +926,9 @@ fn collect_root_candidates(root: &Path) -> io::Result<BTreeMap<String, Candidate
         let Ok(ft) = dir_entry.file_type() else {
             continue;
         };
-        let entry = map.entry(hash.to_string()).or_default();
         let path = dir_entry.path();
         if ft.is_symlink() {
+            let entry = map.entry(hash.to_string()).or_default();
             entry.invalid_reason = Some("symlink_entry");
             match kind {
                 EntryKind::BaseDir => entry.base_dir = Some(path),
@@ -805,14 +938,21 @@ fn collect_root_candidates(root: &Path) -> io::Result<BTreeMap<String, Candidate
             continue;
         }
         match kind {
-            EntryKind::BaseDir if ft.is_dir() => entry.base_dir = Some(path),
-            EntryKind::RemovingDir if ft.is_dir() => entry.removing_dir = Some(path),
-            EntryKind::OwnerRecord if ft.is_file() => entry.owner_file = Some(path),
+            EntryKind::BaseDir if ft.is_dir() => {
+                map.entry(hash.to_string()).or_default().base_dir = Some(path);
+            }
+            EntryKind::RemovingDir if ft.is_dir() => {
+                map.entry(hash.to_string()).or_default().removing_dir = Some(path);
+            }
+            EntryKind::OwnerRecord if ft.is_file() => {
+                map.entry(hash.to_string()).or_default().owner_file = Some(path);
+            }
             EntryKind::OwnerRecord => {
+                let entry = map.entry(hash.to_string()).or_default();
                 entry.owner_file = Some(path);
                 entry.invalid_reason = Some("invalid_ownership_marker");
             }
-            _ => {}
+            EntryKind::BaseDir | EntryKind::RemovingDir => {}
         }
     }
     Ok(map)
@@ -904,9 +1044,34 @@ fn retire_and_remove_orphan(root: &Path, hash: &str, owner_path: &Path) -> Resul
         }
     }
 
-    let base_exists = fs::symlink_metadata(&base_path).is_ok();
-    let removing_exists = fs::symlink_metadata(&removing_path).is_ok();
-    let owner_exists = fs::symlink_metadata(&owner_record_path).is_ok();
+    let base_meta = fs::symlink_metadata(&base_path).ok();
+    let removing_meta = fs::symlink_metadata(&removing_path).ok();
+    let owner_meta = fs::symlink_metadata(&owner_record_path).ok();
+    if let Some(meta) = &base_meta
+        && !meta.file_type().is_dir()
+    {
+        return Err(CubeError::BazelOutputBaseRemove {
+            path: base_path,
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to remove non-directory output base",
+            ),
+        });
+    }
+    if let Some(meta) = &removing_meta
+        && !meta.file_type().is_dir()
+    {
+        return Err(CubeError::BazelOutputBaseRemove {
+            path: removing_path,
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing to remove non-directory output base",
+            ),
+        });
+    }
+    let base_exists = base_meta.is_some();
+    let removing_exists = removing_meta.is_some();
+    let owner_exists = owner_meta.is_some();
     if !base_exists && !removing_exists && !owner_exists {
         return Ok(false);
     }
