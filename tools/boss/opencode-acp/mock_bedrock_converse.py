@@ -55,6 +55,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def _error(self, status, errtype, message, request_id):
+        self.send_response(status)
+        self.send_header("x-amzn-requestid", request_id)
+        self.send_header("x-amzn-errortype", errtype)
+        self.end_headers()
+        self.wfile.write(json.dumps({"message": message}).encode())
+
+    def _ok(self, wire, request_id):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.amazon.eventstream")
+        self.send_header("x-amzn-requestid", request_id)
+        self.send_header("Content-Length", str(len(wire)))
+        self.end_headers()
+        try:
+            self.wfile.write(wire)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
@@ -66,18 +84,10 @@ class Handler(BaseHTTPRequestHandler):
                 f"unexpected Authorization header: {self.headers.get('Authorization')!r}"
             )
         if number == 1:
-            self.send_response(429)
-            self.send_header("x-amzn-requestid", "mock-throttle-1")
-            self.send_header("x-amzn-errortype", "ThrottlingException")
-            self.end_headers()
-            self.wfile.write(b'{"message":"retry this mock request"}')
+            self._error(429, "ThrottlingException", "retry this mock request", "mock-throttle-1")
             return
         if number == 12:
-            self.send_response(403)
-            self.send_header("x-amzn-requestid", "mock-expired-token")
-            self.send_header("x-amzn-errortype", "ExpiredTokenException")
-            self.end_headers()
-            self.wfile.write(b'{"message":"mock credential expired"}')
+            self._error(403, "ExpiredTokenException", "mock credential expired", "mock-expired-token")
             return
         actions = {
             2: ("bash", {"description": "scrubbing and truncated exit",
@@ -93,12 +103,4 @@ class Handler(BaseHTTPRequestHandler):
             self.server.cancel_started.set()
             self.server.release.wait(60)
         wire = response(actions.get(number), stop_reason="max_tokens" if number == 11 else "end_turn")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/vnd.amazon.eventstream")
-        self.send_header("x-amzn-requestid", f"mock-success-{number}")
-        self.send_header("Content-Length", str(len(wire)))
-        self.end_headers()
-        try:
-            self.wfile.write(wire)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self._ok(wire, f"mock-success-{number}")
