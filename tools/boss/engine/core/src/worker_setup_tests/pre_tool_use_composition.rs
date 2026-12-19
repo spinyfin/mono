@@ -16,8 +16,8 @@ fn revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use() {
     // gh-pr-create guard, plus CI polling.
     assert_eq!(
         pre.len(),
-        9,
-        "revision PreToolUse must have shim + path + git store + boss-launch + github-repo-admin + PR redirect + checkleft + revision + CI polling, got {pre:?}",
+        8,
+        "revision_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard + revision pr guard, got {pre:?}",
     );
     // The revision pr-guard is the Bash-matcher entry whose command inspects
     // `cube pr ensure`; both the PR redirect guard and the boss-launch guard are
@@ -159,8 +159,8 @@ fn chore_implementation_has_pr_redirect_guard_but_no_revision_guard() {
     // The revision-only `gh pr create` guard (which blocks `cube pr ensure`) must NOT be present.
     assert_eq!(
         pre.len(),
-        8,
-        "chore PreToolUse must have shim + path + git store + boss-launch + github-repo-admin + PR redirect + checkleft + CI polling, got {pre:?}",
+        7,
+        "chore_implementation PreToolUse must have shim + path guard + git store guard + boss-launch guard + github-repo-admin guard + PR redirect guard + checkleft push guard, got {pre:?}",
     );
     assert_eq!(
         pre[0]["matcher"],
@@ -344,6 +344,7 @@ fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched()
 
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
+        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     let layered = pre_tool_use_for(&input, &read_guard);
@@ -359,6 +360,12 @@ fn experiment_guards_append_after_every_existing_hook_and_leave_them_untouched()
         extra
             .iter()
             .any(|(m, c)| m == "Read" && c.contains("boss-read-range-guard")),
+        "{extra:?}"
+    );
+    assert!(
+        extra
+            .iter()
+            .any(|(m, c)| m == "Bash" && c.contains("boss-ci-watch-guard")),
         "{extra:?}"
     );
 }
@@ -382,6 +389,7 @@ fn experiment_guards_compose_with_the_revision_guards() {
     input.execution_kind = "revision_implementation".into();
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
+        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     assert_eq!(
@@ -395,6 +403,7 @@ fn experiment_guards_compose_with_the_revision_guards() {
 fn a_non_standard_worker_never_gets_an_experiment_guard() {
     let read_guard = crate::driver::LaunchOptions {
         ranged_reads: true,
+        ci_watch_guard: true,
         ..crate::driver::LaunchOptions::default()
     };
     let mut input = sample_input();
