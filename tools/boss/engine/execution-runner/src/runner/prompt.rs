@@ -71,6 +71,10 @@ pub(super) struct ExecutionPromptParams<'a> {
     /// a design to resubmit the plan only when its entries change.
     #[builder(default)]
     project_plan_keep_approved_entries: bool,
+    #[builder(default)]
+    append_fix_commits: bool,
+    #[builder(default)]
+    main_red_resume: bool,
     execution: &'a WorkExecution,
     work_item: &'a WorkItem,
     workspace_path: &'a Path,
@@ -254,6 +258,8 @@ fn compose_execution_prompt_body(
 ) -> String {
     let ExecutionPromptParams {
         review_signal_checks,
+        append_fix_commits,
+        main_red_resume,
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
@@ -460,6 +466,8 @@ fn compose_execution_prompt_body(
                 (conflict_attempt, ci_attempt),
                 merge_order_preservation,
                 RevisionDirectiveOpts::builder()
+                    .append_fix_commits(append_fix_commits)
+                    .main_red_resume(main_red_resume)
                     .revision_parent_is_design(revision_parent_is_design)
                     .project_plan_value_review(project_plan_value_review)
                     .project_plan_scope_review(project_plan_scope_review)
@@ -1330,6 +1338,10 @@ fn compose_investigation_directive() -> String {
 #[derive(bon::Builder)]
 struct RevisionDirectiveOpts {
     #[builder(default)]
+    append_fix_commits: bool,
+    #[builder(default)]
+    main_red_resume: bool,
+    #[builder(default)]
     revision_parent_is_design: bool,
     project_plan_value_review: bool,
     project_plan_scope_review: bool,
@@ -1356,6 +1368,8 @@ fn compose_revision_directive(
 ) -> String {
     let (conflict_attempt, ci_attempt) = attempts;
     let RevisionDirectiveOpts {
+        append_fix_commits,
+        main_red_resume,
         revision_parent_is_design,
         project_plan_value_review,
         project_plan_scope_review,
@@ -1381,6 +1395,13 @@ fn compose_revision_directive(
     // must also run the repo's documented test commands. Other revisions
     // keep the full build-and-test-before-push gate.
     let is_conflict_resolution = conflict_attempt.is_some();
+    let rebase_required = crate::work::revision_rebase_policy::derive_revision_rebase_requirement(
+        is_conflict_resolution,
+        ci_attempt,
+        main_red_resume,
+    )
+    .is_some();
+    let append_fix = append_fix_commits && !rebase_required;
     let mut out = String::new();
     if ci_as_checkleft {
         out.push_str("For revisions under CI checkleft, this supersedes the worker rules instruction to re-run checkleft before every push: before every push, compare the cumulative non-deleted file count from `jj diff --stat` against the PR base with the approved bound. Follow the file-count protocol if it is over.\n\n");
@@ -1453,13 +1474,13 @@ fn compose_revision_directive(
             "The engine recovered this revision's prior work from its recorded execution bookmark. The engine did NOT run `cube workspace goto` for this \
              run, and running it now — or `jj new main` — would discard the preserved commits. Stay at `@`: \
              inspect `jj status`, `jj diff`, and `jj log -r '::@' -n 10` to see what the prior worker left, \
-             rebase the preserved work using the mandatory steps below, then continue with the requested changes.\n",
+             follow the history policy below, then continue with the requested changes.\n",
         );
     } else if pr_number != "?" {
         if is_conflict_resolution {
             out.push_str(&format!("The engine pre-positioned this workspace via `{cube} workspace goto`, so you are already on a fresh editable commit whose parent is the PR head — no branch discovery or checkout is needed. Do NOT start making changes yet: this is a conflict-resolution revision, and the ground-truth block below requires you to check GitHub's mergeable status and re-run the rebase FIRST.\n"));
         } else {
-            out.push_str(&format!("The engine pre-positioned this workspace via `{cube} workspace goto`, so you are already on a fresh editable commit whose parent is the PR head. Rebase before making changes — no branch discovery or checkout is needed.\n"));
+            out.push_str(&format!("The engine pre-positioned this workspace via `{cube} workspace goto`, so you are already on a fresh editable commit whose parent is the PR head. Follow the history policy below before making changes — no branch discovery or checkout is needed.\n"));
         }
         out.push('\n');
         out.push_str(
@@ -1481,8 +1502,19 @@ fn compose_revision_directive(
     out.push_str("Do not use `gh pr checkout` or `git checkout`. Use `jj edit --ignore-immutable <full-commit-id>` only to resolve a conflicted rebased commit, preserving its description; keep a local bookmark on your working-copy tip and return via that bookmark afterward.\n");
     out.push('\n');
     out.push_str("Steps:\n");
-    out.push_str(revision_rebase::REBASE_FIRST);
-    out.push_str("1. After the mandatory rebase, make the requested change.\n");
+    if append_fix {
+        out.push_str(revision_rebase::APPEND_FIX);
+    } else {
+        out.push_str(revision_rebase::REBASE_FIRST);
+        if append_fix_commits {
+            out.push_str(revision_rebase::RECORD_REWRITE);
+        }
+    }
+    out.push_str(if append_fix {
+        "1. Make the requested change in a NEW commit above the published PR head.\n"
+    } else {
+        "1. After the mandatory rebase, make the requested change.\n"
+    });
     out.push_str("2. `jj describe -m \"<short message describing THIS revision's change>\"`\n");
     out.push_str("3. Find the parent bookmark name and advance it to the new commit:\n");
     out.push_str("   ```\n");
@@ -1625,6 +1657,7 @@ fn compose_revision_directive(
             bazel_workspace,
             ci_fix_detailed_brief,
             run_done_proposals_seam_enabled,
+            append_fix,
             applications,
         ));
         if let WorkItem::Task(task) | WorkItem::Chore(task) = work_item
@@ -2109,7 +2142,14 @@ fn compose_conflict_resolution_fragment(
 /// is already covered by the shared revision directive.
 #[cfg(test)]
 fn compose_ci_remediation_fragment(attempt: &CiRemediation, bazel_workspace: Option<bool>, detailed: bool) -> String {
-    compose_ci_remediation_fragment_with_evidence(attempt, bazel_workspace, detailed, true, &mut Default::default())
+    compose_ci_remediation_fragment_with_evidence(
+        attempt,
+        bazel_workspace,
+        detailed,
+        true,
+        false,
+        &mut Default::default(),
+    )
 }
 
 fn compose_ci_remediation_fragment_with_evidence(
@@ -2117,6 +2157,7 @@ fn compose_ci_remediation_fragment_with_evidence(
     bazel_workspace: Option<bool>,
     detailed: bool,
     run_done_proposals_seam_enabled: bool,
+    append_fix: bool,
     applications: &mut crate::work::TreatmentApplications,
 ) -> String {
     if crate::work::queue_ci_evidence::queue_ci_verification_required(attempt) {
@@ -2327,22 +2368,25 @@ fn compose_ci_remediation_fragment_with_evidence(
              3. Stop. The merge-poller will observe the re-run's outcome on the next sweep.\n\n",
         );
     } else if !trunk_eviction_without_evidence {
-        out.push_str("### Action: rebase first, then fix\n\n");
-        out.push_str(
-            "Many CI failures on long-running PRs are caused by `main` moving. The cheapest \
+        if append_fix {
+            out.push_str("### Action: append a CI fix commit\n\nInspect the failing job first. Keep existing PR commits intact; a clean PR does not need a speculative rebase. Use the shared append-commit workflow above.\n\n");
+        } else {
+            out.push_str("### Action: rebase first, then fix\n\n");
+            out.push_str(
+                "Many CI failures on long-running PRs are caused by `main` moving. The cheapest \
              experiment is rebasing onto `main` HEAD before changing any code — if CI goes \
              green after the rebase, no fix-attempt slot is consumed.\n\n",
-        );
-        out.push_str("**Step 1 — Rebase locally onto the PR base, then validate before publishing**.\n\n");
-        out.push_str(&format!(
-            "```\n\
+            );
+            out.push_str("**Step 1 — Rebase locally onto the PR base, then validate before publishing**.\n\n");
+            out.push_str(&format!(
+                "```\n\
              {cube} workspace local-rebase --pr {pr_number}\n\
              # resolve from the base upward, run the build gate, then publish via cube pr update\n\
              ```\n\n",
-            cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION,
-            pr_number = attempt.pr_number,
-        ));
-        out.push_str(
+                cube = boss_engine_worker_bin::WORKER_CUBE_INVOCATION,
+                pr_number = attempt.pr_number,
+            ));
+            out.push_str(
             "**If the rebase produces conflicts on a stacked branch:** jj records conflicts \
              IN each commit independently — `jj git push` refuses to push ANY commit that \
              still contains a conflict, including ancestors. Resolving only the tip does NOT \
@@ -2356,9 +2400,9 @@ fn compose_ci_remediation_fragment_with_evidence(
              jj log -r '::<branch>' -T 'conflict ++ \"\\n\"'\n\
              ```\n",
         );
-        out.push_str("Follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n");
-        out.push_str(&format!(
-            "{CI_RERUN_WAIT}\n\n\
+            out.push_str("Follow \"Commit messages must be inline\" in the worker rules (`EDITOR=false`).\n\n");
+            out.push_str(&format!(
+                "{CI_RERUN_WAIT}\n\n\
              - **If post-rebase CI is green**, call \
              `\"$BOSS_BIN\" engine ci mark-succeeded-via-rebase --attempt-id <attempt-id>`. The engine \
              independently re-probes live CI for the PR's current head SHA before honoring this — \
@@ -2368,8 +2412,8 @@ fn compose_ci_remediation_fragment_with_evidence(
              `tasks.ci_attempts_used` so this attempt does not count against the PR's budget.\n\
              - **If post-rebase CI is still red**, continue to Step 2. The budget slot is now \
              consumed; this is the fix attempt the engine pre-classified.\n\n",
-        ));
-
+            ));
+        }
         out.push_str("**Step 2 — Read the log, classify, fix, push.**\n\n");
         ci_fix_detailed::push_failure_evidence(&mut out, attempt, detailed_section.as_ref());
         out.push_str(

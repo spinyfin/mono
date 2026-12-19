@@ -394,3 +394,167 @@ fn section_edit_refuses_an_unreadable_post_push_body() {
         "{err}"
     );
 }
+
+struct WorkerSessionEnvGuard {
+    prev_run_id: Option<String>,
+    prev_boss_bin: Option<String>,
+}
+
+impl WorkerSessionEnvGuard {
+    fn set(run_id: &str, boss_bin: &str) -> Self {
+        let prev_run_id = std::env::var("BOSS_RUN_ID").ok();
+        let prev_boss_bin = std::env::var("BOSS_BIN").ok();
+        // SAFETY: callers hold `ENV_MUTEX`.
+        unsafe {
+            std::env::set_var("BOSS_RUN_ID", run_id);
+            std::env::set_var("BOSS_BIN", boss_bin);
+        }
+        Self {
+            prev_run_id,
+            prev_boss_bin,
+        }
+    }
+}
+
+impl Drop for WorkerSessionEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold `ENV_MUTEX`.
+        unsafe {
+            match &self.prev_run_id {
+                Some(v) => std::env::set_var("BOSS_RUN_ID", v),
+                None => std::env::remove_var("BOSS_RUN_ID"),
+            }
+            match &self.prev_boss_bin {
+                Some(v) => std::env::set_var("BOSS_BIN", v),
+                None => std::env::remove_var("BOSS_BIN"),
+            }
+        }
+    }
+}
+
+fn run_protected(
+    runner: &FakeRunner,
+    extra: &[&str],
+    confirm: ConfirmSettings,
+) -> crate::app::errors::Result<RunResult> {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _checkleft = CheckleftEnvGuard::with_gate_disabled();
+    let _session = WorkerSessionEnvGuard::set("run_test", "/boss");
+    pr_update_with(update_args(extra), runner, confirm)
+}
+
+fn rewrite_probe(cwd: &Path) -> Vec<ExpectedCommand> {
+    let old_sha = "0000000000000000000000000000000000000001";
+    vec![
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "/boss",
+            &["pr", "status", "--json"],
+            r#"{"append_only":true}"#,
+        ),
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "gh",
+            &["api", "repos/spinyfin/mono/branches/my-feature", "--jq", ".commit.sha"],
+            &format!("{old_sha}\n"),
+        ),
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "jj",
+            &["log", "-r", "my-feature", "--no-graph", "-T", "commit_id"],
+            "abc123\n",
+        ),
+        ExpectedCommand::ok(
+            cwd.to_path_buf(),
+            "jj",
+            &[
+                "log",
+                "-r",
+                &format!("present({old_sha}) & ancestors(abc123)"),
+                "--no-graph",
+                "-T",
+                "commit_id",
+            ],
+            "",
+        ),
+    ]
+}
+
+#[test]
+fn protected_rewrite_with_body_file_introducing_reason_patches_before_push() {
+    let dir = TempDir::new().unwrap();
+    let reason = "Rebased onto main to resolve merge conflicts";
+    let new_body = format!("## Summary\n\nFix.\n\n## Rewrite\n\n{reason}\n");
+    let file = write(&dir, "body.md", &new_body);
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmds = lookup(&cwd, "## Summary\n\nFix.\n");
+    cmds.extend(rewrite_probe(&cwd));
+    // Authorizing body edit must be published BEFORE the non-fast-forward push,
+    // and must not be PATCHed a second time afterward.
+    cmds.push(patch_body(&cwd, &new_body));
+    cmds.extend(push(&cwd));
+    cmds.push(pr_read(&cwd, SETTLED));
+    let runner = FakeRunner::new(cmds);
+
+    let result = run_protected(&runner, &["--body-file", &file, "--rewrite-reason", reason], quick())
+        .expect("body edit introducing rewrite reason should authorize and publish");
+    runner.assert_exhausted();
+    assert_eq!(result.payload["body_updated"], true);
+}
+
+#[test]
+fn protected_rewrite_with_body_section_aborts_before_push_on_concurrent_edit() {
+    let dir = TempDir::new().unwrap();
+    let reason = "Rebased onto main to resolve merge conflicts";
+    let file = write(&dir, "rewrite.md", reason);
+    let current = "## Summary\n\nold summary\n";
+    let concurrent = "## Summary\n\nconcurrent summary\n";
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmds = lookup(&cwd, current);
+    cmds.extend(rewrite_probe(&cwd));
+    // Concurrent-section-edit check runs before any PATCH or push.
+    cmds.push(pr_read(&cwd, &serde_json::json!({"body": concurrent}).to_string()));
+    let runner = FakeRunner::new(cmds);
+
+    let err = run_protected(
+        &runner,
+        &[
+            "--body-section",
+            "Rewrite",
+            "--section-file",
+            &file,
+            "--rewrite-reason",
+            reason,
+        ],
+        quick(),
+    )
+    .expect_err("concurrent body edit must abort before pushing rewrite");
+    runner.assert_exhausted();
+    assert!(
+        err.to_string().contains("refusing to push rewrite"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string().contains("body changed during publication"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn protected_rewrite_rejects_body_edit_that_removes_existing_reason() {
+    let dir = TempDir::new().unwrap();
+    let reason = "Rebased onto main to resolve merge conflicts";
+    let old_body = format!("## Summary\n\nFix.\n\n## Rewrite\n\n{reason}\n");
+    let stripped_body = "## Summary\n\nFix.\n";
+    let file = write(&dir, "body.md", stripped_body);
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmds = lookup(&cwd, &old_body);
+    cmds.extend(rewrite_probe(&cwd));
+    // Neither PATCH nor push should be attempted when the resulting body omits the reason.
+    let runner = FakeRunner::new(cmds);
+
+    let err = run_protected(&runner, &["--body-file", &file, "--rewrite-reason", reason], quick())
+        .expect_err("removing rewrite reason in the same call must be rejected");
+    runner.assert_exhausted();
+    assert!(err.to_string().contains("--rewrite-reason"), "unexpected error: {err}");
+}

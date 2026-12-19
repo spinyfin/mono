@@ -1,5 +1,16 @@
 //! Shared revision rebase and publication contract.
 
+pub(super) const APPEND_FIX: &str = r#"
+**Append-commit policy for CI fixes and review fixes.** Existing PR commits are published history. Inspect `jj status`, `jj diff`, and the live PR head before editing. If `@` is already a new unpublished child, keep it. If `@` is a published commit (including recovered work that was pushed), run `jj new <published-head-sha> -m "<this fix>"` before editing. Preserve all unpublished work when recovering. Set descriptions only on NEW unpublished commits. After each push, start another new child before making further changes.
+
+Before every push, run `"$CUBE_BIN" workspace local-rebase --pr <bound-pr-number> --json`. With the runtime append policy enabled it fetches the current base but preserves history when the PR is mergeable. A clean PR must not be rebased just because main advanced. This supersedes generic rebase-first guidance in the worker rules. Publish with `cube pr update`; it requires a fast-forward for fix runs, including concurrent pushes. Never combine earlier commits into the fix or rewrite them to update their messages.
+
+If merge conflicts make rebasing unavoidable, resolve every conflicted commit from the base upward, preserve every existing commit and description, and record the old/new heads and why the rebase was required in the PR body. Pass that exact explanation with `cube pr update --rewrite-reason "<explanation already in PR body>"`. Any other unavoidable rewrite needs the same explicit justification. Do not use this exception for ordinary fixes or to combine commits. Verify the published head afterward.
+
+"#;
+
+pub(super) const RECORD_REWRITE: &str = "Record the old/new PR heads and why rebasing was required in the PR body. Publish with `cube pr update --rewrite-reason \"<exact explanation already in PR body>\"`; this records the exception. Preserve all commits and descriptions.\n";
+
 pub(crate) fn revision_conflict_notice(
     db: &crate::work::WorkDb,
     execution: &crate::work::WorkExecution,

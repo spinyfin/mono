@@ -22,6 +22,22 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct PrStatusView {
+    /// Live revision publication policy, independent of the cached PR snapshot.
+    #[serde(default)]
+    #[builder(default)]
+    pub append_only: bool,
+    /// True when this revision requires rebasing onto current base even if
+    /// the PR is currently mergeable (conflict resolution, merge-queue CI
+    /// verification, or resume after a main-red wait). Publication protection
+    /// (`append_only`) remains active so rewrites still require recorded
+    /// justification.
+    #[serde(default)]
+    #[builder(default)]
+    pub rebase_required: bool,
+    /// Human-readable justification for a required rebase, when
+    /// `rebase_required` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebase_required_reason: Option<String>,
     pub pr_url: Option<String>,
     /// Boss's normalized mergeability: `"mergeable"`, `"conflicting"`, or
     /// `"unknown"` — derived from GitHub's `mergeable` field. `None` before

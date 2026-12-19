@@ -823,6 +823,11 @@ pub(super) fn workspace_rebase(
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
 
     // Look up this workspace in the registry to get the repo and main_branch.
+    if super::fix_history::append_only(runner, &cwd)? {
+        return Err(CubeError::InvalidArgument(
+            "fix runs use cube workspace local-rebase and cube pr update to preserve published history".into(),
+        ));
+    }
     let workspace = find_workspace_record(runner, store, database_path, &cwd)?.ok_or_else(|| {
         CubeError::InvalidArgument(format!(
             "current directory `{}` is not a known cube workspace; \
@@ -1242,6 +1247,11 @@ pub(super) fn workspace_push_at(
     bookmark: Option<String>,
     pr: Option<u64>,
 ) -> Result<RunResult> {
+    if super::fix_history::append_only(runner, &cwd)? {
+        return Err(CubeError::InvalidArgument(
+            "fix runs use cube pr update to preserve published history".into(),
+        ));
+    }
     let (github_remote, owner_repo) = resolve_github_remote_for_workspace(runner, database_path, &cwd)?;
 
     let opts = RebaseOpts {

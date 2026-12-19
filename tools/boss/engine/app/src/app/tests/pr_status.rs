@@ -739,6 +739,24 @@ async fn status_and_body_resolve_pr_via_chain_root_for_revision_execution() {
     );
     assert_eq!(status.mergeable.as_deref(), Some("mergeable"));
     assert_eq!(status.head_sha.as_deref(), Some("root-sha"));
+    assert!(
+        status.append_only,
+        "revision publication preserves prior commits by default"
+    );
+    assert!(
+        !status.rebase_required,
+        "ordinary review/fix revision does not require rebasing a mergeable PR"
+    );
+    assert!(status.rebase_required_reason.is_none());
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::APPEND_FIX_COMMITS_FLAG, false)
+        .unwrap();
+    let status = status_view(call_status(&server_state, Some(self_pid()), &execution.id, false).await);
+    assert!(
+        !status.append_only,
+        "runtime kill switch restores the previous publication policy"
+    );
 
     db.set_execution_pr_body_before(&execution.id, "## Summary\nFixed it.")
         .unwrap();
@@ -748,6 +766,182 @@ async fn status_and_body_resolve_pr_via_chain_root_for_revision_execution() {
     assert_eq!(body.pr_url.as_deref(), Some(pr_url.as_str()));
     assert_eq!(body.title.as_deref(), Some("Fix the thing"));
     assert_eq!(body.body.as_deref(), Some("## Summary\nFixed it."));
+}
+
+#[tokio::test]
+async fn pr_status_marks_rebase_required_for_queue_ci_main_red_resume_and_conflicts_while_keeping_append_only() {
+    use boss_work_db::{CreateExecutionInput, CreateRevisionInput, FakePrStateChecker, PrOpenState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(temp.path().to_path_buf())
+            .db_path(temp.path().join("state.db"))
+            .build(),
+        None,
+    ));
+    let server_state =
+        ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
+    let db = &server_state.work_db;
+
+    let product = boss_engine_runtime::test_support::create_test_product(db);
+    let root = boss_engine_runtime::test_support::create_test_chore(db, product.id.clone(), "Parent PR");
+    let pr_url = "https://github.com/example/repo/pull/888".to_owned();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'in_review', pr_url = ?1 WHERE id = ?2",
+            rusqlite::params![pr_url, root.id],
+        )
+        .unwrap();
+    let checker = FakePrStateChecker::always(PrOpenState::Open);
+
+    // 1. Queue-CI verification revision: append_only stays true, rebase_required is true.
+    let queue_attempt_id = "crm_queue_888";
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO ci_remediations (id, product_id, work_item_id, pr_url, pr_number, head_branch, \
+             head_sha_at_trigger, attempt_kind, consumes_budget, failed_checks, failure_kind, status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 888, 'feat', 'head1', 'fix', 1, '[\"ci\"]', 'merge_queue_rebounce', 'dispatched', '2026-01-01T00:00:00Z')",
+            rusqlite::params![queue_attempt_id, product.id, root.id, pr_url],
+        )
+        .unwrap();
+    let queue_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root.id.clone())
+                .description("Verify on current main")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = ?1 WHERE id = ?2",
+            rusqlite::params![format!("ci-fix:{queue_attempt_id}"), queue_rev.id],
+        )
+        .unwrap();
+    let queue_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(queue_rev.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    server_state.worker_registry.register(self_pid(), queue_exec.id.clone());
+    let status = status_view(call_status(&server_state, Some(self_pid()), &queue_exec.id, false).await);
+    assert!(
+        status.append_only,
+        "publication protection must stay active for queue-CI"
+    );
+    assert!(
+        status.rebase_required,
+        "queue-CI verification requires rebasing onto main"
+    );
+    assert_eq!(
+        status.rebase_required_reason.as_deref(),
+        Some("Rebased onto current main for merge-queue CI verification")
+    );
+
+    // 2. Resumed main-red wait revision: append_only stays true, rebase_required is true.
+    let resume_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root.id.clone())
+                .description("Resume after main went green")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    let resume_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(resume_rev.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO ci_main_red_waits (id, work_item_id, parent_work_item_id, repo_slug, check_name, \
+             claimed_main_sha, failing_main_sha, status, created_at, updated_at, resolved_main_sha, resume_execution_id) \
+             VALUES ('mrw_888', ?1, ?2, 'example/repo', 'bazel-build', 'bad1234567890', 'bad1234567890', 'resolved', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z', 'good1234567890', ?3)",
+            rusqlite::params![resume_rev.id, root.id, resume_exec.id],
+        )
+        .unwrap();
+    server_state
+        .worker_registry
+        .register(self_pid(), resume_exec.id.clone());
+    let status = status_view(call_status(&server_state, Some(self_pid()), &resume_exec.id, false).await);
+    assert!(
+        status.append_only,
+        "publication protection must stay active for main-red resume"
+    );
+    assert!(
+        status.rebase_required,
+        "resumed main-red wait requires rebasing onto green main"
+    );
+    assert_eq!(
+        status.rebase_required_reason.as_deref(),
+        Some("Rebased onto green main after main-red CI wait")
+    );
+
+    // 3. Conflict resolution revision: append_only stays true, rebase_required is true.
+    let conflict_id = "crz_888";
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO conflict_resolutions (id, product_id, work_item_id, pr_url, pr_number, head_branch, \
+             base_branch, status, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 888, 'feat', 'main', 'dispatched', '2026-01-01T00:00:00Z')",
+            rusqlite::params![conflict_id, product.id, root.id, pr_url],
+        )
+        .unwrap();
+    let conflict_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(root.id.clone())
+                .description("Resolve merge conflict")
+                .build(),
+            &checker,
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_via = ?1 WHERE id = ?2",
+            rusqlite::params![format!("merge-conflict:{conflict_id}"), conflict_rev.id],
+        )
+        .unwrap();
+    let conflict_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(conflict_rev.id.clone())
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Ready)
+                .build(),
+        )
+        .unwrap();
+    server_state
+        .worker_registry
+        .register(self_pid(), conflict_exec.id.clone());
+    let status = status_view(call_status(&server_state, Some(self_pid()), &conflict_exec.id, false).await);
+    assert!(
+        status.append_only,
+        "publication protection must stay active for conflicts"
+    );
+    assert!(status.rebase_required, "conflict resolution requires rebasing");
+    assert_eq!(
+        status.rebase_required_reason.as_deref(),
+        Some("Rebased onto the default branch to resolve merge conflicts")
+    );
 }
 
 /// Drain every `work_invalidated` push an observer sink received, as

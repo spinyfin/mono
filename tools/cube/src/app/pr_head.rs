@@ -214,7 +214,7 @@ fn base_repo_url(runner: &dyn CommandRunner, database_path: Option<&Path>, cwd: 
 }
 
 /// The git directory behind the shared jj store.
-fn store_git_dir(cwd: &Path) -> Result<PathBuf> {
+pub(super) fn store_git_dir(cwd: &Path) -> Result<PathBuf> {
     let store = crate::lock::shared_repo_dir(cwd)?.join("store");
     let pointer = store.join("git_target");
     let target = std::fs::read_to_string(&pointer)

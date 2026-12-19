@@ -24,7 +24,8 @@ pub(super) fn local_rebase(
 ) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
     let resolver = worker_session_conflict_resolver(|name| std::env::var(name).ok());
-    rebase_at(runner, database_path, &cwd, pr, base, resolver.as_deref())
+    let policy = super::fix_history::history_policy(runner, &cwd)?;
+    rebase_with_policy(runner, database_path, &cwd, pr, base, resolver.as_deref(), &policy)
 }
 
 /// The `boss` binary of the Boss worker session cube is running in, if any.
@@ -75,6 +76,7 @@ fn reported_paths(report: &serde_json::Value, key: &str) -> Vec<String> {
     paths
 }
 
+#[cfg(test)]
 pub(super) fn rebase_at(
     runner: &dyn CommandRunner,
     database_path: Option<&Path>,
@@ -83,14 +85,45 @@ pub(super) fn rebase_at(
     base: Option<&str>,
     conflict_resolver: Option<&str>,
 ) -> Result<RunResult> {
+    rebase_with_policy(
+        runner,
+        database_path,
+        cwd,
+        pr,
+        base,
+        conflict_resolver,
+        &super::fix_history::RevisionHistoryPolicy::default(),
+    )
+}
+
+pub(super) fn rebase_with_policy(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    cwd: &Path,
+    pr: Option<u64>,
+    base: Option<&str>,
+    conflict_resolver: Option<&str>,
+    policy: &super::fix_history::RevisionHistoryPolicy,
+) -> Result<RunResult> {
     if pr.is_some() == base.is_some() {
         return Err(CubeError::InvalidArgument(
             "specify exactly one of --pr or --base".into(),
         ));
     }
+    if policy.append_only && pr.is_none() {
+        return Err(CubeError::InvalidArgument(
+            "append-only fix policy requires --pr <number> so PR mergeability and base branch can be verified; `--base` cannot bypass history protection".into(),
+        ));
+    }
     let (remote, owner_repo) = super::reset::resolve_github_remote_for_workspace(runner, database_path, cwd)?;
+    let mut preserve_head = false;
     let base = if let Some(pr) = pr {
         let pr = super::gh_pr::fetch_pr_json(runner, cwd, &owner_repo, pr)?;
+        if policy.append_only && !policy.rebase_required {
+            preserve_head = pr["mergeable"].as_bool().ok_or_else(|| CubeError::InvalidArgument(
+                "GitHub mergeability is unknown; retry local-rebase once it settles before deciding whether a rewrite is necessary".into(),
+            ))?;
+        }
         pr["base"]["ref"].as_str().unwrap_or_default().to_owned()
     } else {
         base.unwrap_or_default().to_owned()
@@ -107,6 +140,13 @@ pub(super) fn rebase_at(
     })?;
     // Quote symbols so branch names are never interpreted as revset operators.
     let destination = format!("{}@{}", serde_json::to_string(base)?, serde_json::to_string(&remote)?);
+    if preserve_head {
+        return RunResult::new(
+            "Fetched the PR base; preserved the mergeable PR history. Append fix commits to the current head.",
+            json!({"base_branch": base, "remote": remote, "destination": destination,
+                   "history_preserved": true, "rebased": false}),
+        );
+    }
     let rebase_output = super::jj::rebase_branch_onto(runner, database_path, cwd, "@", &destination)?;
     let mut conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
     let mut resolution = serde_json::Value::Null;
@@ -154,9 +194,22 @@ pub(super) fn rebase_at(
         }
         conflicts = conflict_listing(runner, database_path, cwd, &destination)?;
     }
+    let rewrite_reason = if policy.append_only {
+        Some(if policy.rebase_required {
+            policy
+                .rebase_required_reason
+                .as_deref()
+                .unwrap_or("Rebased onto the default branch as required by this revision")
+        } else {
+            "Rebased onto the default branch to resolve merge conflicts"
+        })
+    } else {
+        None
+    };
     RunResult::new(
         format!("Local rebase onto {base}@{remote}; no push or commit collapse.\n{conflicts}{resolution_note}"),
-        json!({"base_branch": base, "remote": remote, "destination": destination,
+        json!({"base_branch": base, "remote": remote, "destination": destination, "rebased": true,
+               "rewrite_reason": rewrite_reason,
                "rebase_output": rebase_output, "commits": conflicts,
                "mechanical_resolution": resolution}),
     )

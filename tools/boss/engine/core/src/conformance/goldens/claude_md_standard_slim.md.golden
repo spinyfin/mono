@@ -184,8 +184,8 @@ so writing paths in full is never a way around a boundary.
 Use `jj` for all VCS. Do not invoke `git` directly except via `gh`.
 
 - `jj git fetch` to sync; `jj new main@origin` for a fresh task;
-`jj edit <bookmark>` to resume.
-- `jj describe -m '...'` to set commit messages;
+inspect the positioned workspace to resume. Follow the revision history policy before editing published work.
+- `jj describe -m '...'` to describe new unpublished commits;
 `jj bookmark set <name> -r @` to create or advance a bookmark.
 - **NEVER push branches or open PRs with bare VCS commands** (`jj git push`,
 `git push`, `gh pr create`). A PreToolUse hook blocks these. Use:
@@ -210,8 +210,8 @@ no `jj file track .claude/...`).
 ### Commit messages must be inline
 
 Always pass `-m "…"` to `git commit`, `git rebase`, `jj commit`,
-`jj describe`, and amend/squash flows (`git commit --amend`,
-`jj squash`). The worker environment has no usable
+`jj describe`, and `jj new` for new unpublished commits.
+The worker environment has no usable
 `$EDITOR` — commands that fall through to one fail. Fix by
 re-running with `-m`. For splitting on jj 0.26 through 0.46, use
 `jj split --config 'ui.editor="true"' <paths>`, then

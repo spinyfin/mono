@@ -21,11 +21,11 @@ use crate::app::stage::run_stage;
 
 /// Resolved context for a PR create/update operation: the workspace, the
 /// github.com remote name + `owner/repo` slug, and the validated branch name.
-struct PrContext {
+pub(super) struct PrContext {
     pub(super) cwd: PathBuf,
-    github_remote: String,
-    owner_repo: String,
-    branch: String,
+    pub(super) github_remote: String,
+    pub(super) owner_repo: String,
+    pub(super) branch: String,
 }
 
 /// Resolve the cwd, github.com remote, and branch name shared by every
@@ -101,7 +101,7 @@ fn assert_working_copy_matches_branch(ctx: &PrContext, runner: &dyn CommandRunne
 }
 
 /// Resolve a jj revision expression to its commit id.
-fn jj_commit_id(runner: &dyn CommandRunner, cwd: &Path, revision: &str) -> Result<String> {
+pub(super) fn jj_commit_id(runner: &dyn CommandRunner, cwd: &Path, revision: &str) -> Result<String> {
     let out = runner
         .run(&RealCommandRunner::invocation(
             cwd,
@@ -138,11 +138,37 @@ fn jj_is_empty(runner: &dyn CommandRunner, cwd: &Path, revision: &str) -> Result
 /// `--body`/`--body-file`), when the caller has one to check — see
 /// [`run_checkleft_gate`] for why this must be resolved and passed in
 /// *before* the push, not looked up afterward.
-fn push_branch_to_github(ctx: &PrContext, runner: &dyn CommandRunner, pr_description: Option<&str>) -> Result<String> {
+fn push_branch_to_github(
+    ctx: &PrContext,
+    runner: &dyn CommandRunner,
+    pr_description: Option<&str>,
+    rewrite_reason: Option<&str>,
+) -> Result<String> {
+    push_branch_to_github_with(ctx, runner, pr_description, pr_description, rewrite_reason, || Ok(()))
+}
+
+fn push_branch_to_github_with(
+    ctx: &PrContext,
+    runner: &dyn CommandRunner,
+    pr_description: Option<&str>,
+    effective_body: Option<&str>,
+    rewrite_reason: Option<&str>,
+    before_rewrite_push: impl FnOnce() -> Result<()>,
+) -> Result<String> {
     // Run checkleft against the outgoing changes before pushing. Refuses
     // (with the findings) if checkleft reports errors — no PR push reaches
     // GitHub with a known convention violation.
     run_checkleft_gate(&ctx.cwd, pr_description)?;
+    if super::fix_history::append_only(runner, &ctx.cwd)? {
+        match super::fix_history::publish_protected(runner, ctx, effective_body, rewrite_reason)? {
+            super::fix_history::ProtectedPublish::Appended => {
+                return verify_push_reached_github(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch);
+            }
+            super::fix_history::ProtectedPublish::RewriteAuthorized => {
+                before_rewrite_push()?;
+            }
+        }
+    }
 
     // --allow-new is idempotent: fine when the remote bookmark already exists.
     // --ignore-working-copy: we push the named `ctx.branch` bookmark, an
@@ -369,7 +395,7 @@ pub(super) fn pr_create(args: PrCreateArgs, runner: &dyn CommandRunner) -> Resul
     }
 
     let body = resolve_pr_body(&args)?;
-    let head = push_branch_to_github(&ctx, runner, body.text.as_deref())?;
+    let head = push_branch_to_github(&ctx, runner, body.text.as_deref(), None)?;
     let url = gh_create_pr(&args, &ctx, runner, &body)?;
     let number = pr_number_from_url(&url);
     publication_result(url.clone(), publication_payload("created", &url, number, head))
@@ -495,11 +521,23 @@ pub(super) fn pr_update_with(
     let current_body = pr.get("body").and_then(|v| v.as_str()).unwrap_or_default();
     let new_body = body_edit.as_ref().map(|edit| edit.apply(current_body)).transpose()?;
     let pending_body = new_body.as_ref().filter(|(body, _)| body != current_body);
-
-    let head = push_branch_to_github(&ctx, runner, new_body.as_ref().map(|(body, _)| body.as_str()))?;
+    let effective_body = new_body
+        .as_ref()
+        .map(|(body, _)| body.as_str())
+        .or_else(|| pr.get("body").and_then(|v| v.as_str()));
     let number = pr_number_from_url(&url);
 
-    if let (Some((body, _)), Some(number)) = (pending_body, number) {
+    let mut body_patched = false;
+    let mut apply_pending_body = |after_push_head: Option<&str>| -> Result<()> {
+        if body_patched {
+            return Ok(());
+        }
+        let Some((body, _)) = pending_body else {
+            return Ok(());
+        };
+        let Some(number) = number else {
+            return Ok(());
+        };
         let update_body = || -> Result<()> {
             if matches!(body_edit, Some(BodyEdit::Section { .. })) {
                 let latest = gh_pr::fetch_pr_json(runner, &ctx.cwd, &ctx.owner_repo, number)?;
@@ -521,14 +559,31 @@ pub(super) fn pr_update_with(
             }
             patch_pr_body(runner, &ctx, number, body)
         };
-        update_body().map_err(|e| {
-            CubeError::InvalidArgument(format!(
+        update_body().map_err(|e| match after_push_head {
+            Some(head) => CubeError::InvalidArgument(format!(
                 "the push of `{}` landed at {head}, but the PR body was not updated: {e}. Re-run the same \
                  `cube pr update` command to retry the body edit.",
                 ctx.branch
-            ))
+            )),
+            None => CubeError::InvalidArgument(format!(
+                "refusing to push rewrite of `{}` because the PR body could not be updated first: {e}",
+                ctx.branch
+            )),
         })?;
-    }
+        body_patched = true;
+        Ok(())
+    };
+
+    let head = push_branch_to_github_with(
+        &ctx,
+        runner,
+        new_body.as_ref().map(|(body, _)| body.as_str()),
+        effective_body,
+        args.rewrite_reason.as_deref(),
+        || apply_pending_body(None),
+    )?;
+
+    apply_pending_body(Some(&head))?;
 
     let confirmation = match number {
         Some(number) => confirm_pr_state(runner, &ctx.cwd, &ctx.owner_repo, number, &head, confirm),
@@ -573,7 +628,7 @@ pub(super) fn ensure_pr_deprecated(args: PrCreateArgs, runner: &dyn CommandRunne
 
     let ctx = resolve_pr_context(args.branch.clone(), runner)?;
     let body = resolve_pr_body(&args)?;
-    let head = push_branch_to_github(&ctx, runner, body.text.as_deref())?;
+    let head = push_branch_to_github(&ctx, runner, body.text.as_deref(), None)?;
 
     if let Some(url) = list_open_pr(runner, &ctx.cwd, &ctx.owner_repo, &ctx.branch)? {
         let number = pr_number_from_url(&url);
@@ -720,6 +775,11 @@ fn infer_branch_from_ancestry(runner: &dyn CommandRunner, cwd: &Path) -> Result<
 /// position; cube keeps no per-PR pointer of its own.
 pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
+    if super::fix_history::append_only(runner, &cwd)? {
+        return Err(CubeError::InvalidArgument(
+            "fix runs publish through cube pr update, which preserves published history and records unavoidable rewrites".into(),
+        ));
+    }
 
     // Resolve owner/repo and the github remote name.
     let remote_output = runner
@@ -1006,7 +1066,12 @@ fn check_pr_open(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, pr_nu
 }
 
 /// Fetch the current head SHA of `branch` from GitHub (authoritative source).
-fn fetch_github_sha(runner: &dyn CommandRunner, cwd: &Path, owner_repo: &str, branch: &str) -> Result<String> {
+pub(super) fn fetch_github_sha(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    owner_repo: &str,
+    branch: &str,
+) -> Result<String> {
     let api_path = format!("repos/{owner_repo}/branches/{branch}");
     runner
         .run(&RealCommandRunner::invocation(
