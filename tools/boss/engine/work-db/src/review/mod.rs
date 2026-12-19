@@ -6,6 +6,7 @@ pub(crate) mod review_badge;
 pub(crate) mod review_batch_member_lookup;
 pub(crate) mod review_batch_quota;
 pub(crate) mod review_batch_solo;
+pub(crate) mod review_batch_supersession;
 pub(crate) mod review_batches;
 pub(crate) mod review_driver_completion;
 pub(crate) mod review_driver_recovery;
@@ -27,6 +28,7 @@ pub(crate) mod single_review_pass;
 
 pub use review_batch_quota::ReviewBatchQuotaReconcileOutcome;
 pub use review_batch_solo::SOLO_PRE_MERGE_BATCH_RESERVATION_UNITS;
+pub use review_batch_supersession::ReviewHeadCheck;
 pub use review_batches::{
     MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS, PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND,
     PR_REVIEW_BATCH_STALE_ATTENTION_KIND, PR_REVIEW_REPORTED_MEMBER_LIVE_ATTENTION_KIND,

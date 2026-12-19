@@ -925,7 +925,14 @@ pub trait CompletionRequests: Send + Sync {
         true
     }
     /// Reconcile missed review admission after persisting an open PR's head.
-    async fn reconcile_observed_head_review(&self, _root: &str, _pr_url: &str, _head: &str) {}
+    async fn reconcile_observed_head_review(
+        &self,
+        _root: &str,
+        _pr_url: &str,
+        _head: &str,
+        _observed_generation: Option<i64>,
+    ) {
+    }
     fn speculative_conflict_prediction_enabled(&self) -> bool;
     fn stacked_pr_auto_structuring_enabled(&self) -> bool;
     fn mechanical_rebase_enabled(&self) -> bool;
@@ -1131,8 +1138,14 @@ impl<T: CompletionRequests + ?Sized> CompletionRequests for std::sync::Arc<T> {
         T::review_guide_conflicting_ready_enabled(self.as_ref())
     }
 
-    async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
-        T::reconcile_observed_head_review(self.as_ref(), root, pr_url, head).await;
+    async fn reconcile_observed_head_review(
+        &self,
+        root: &str,
+        pr_url: &str,
+        head: &str,
+        observed_generation: Option<i64>,
+    ) {
+        T::reconcile_observed_head_review(self.as_ref(), root, pr_url, head, observed_generation).await;
     }
 
     fn speculative_conflict_prediction_enabled(&self) -> bool {

@@ -497,6 +497,18 @@ fn create_review_batch_in_tx(
         members.push(insert_batch_member_in_tx(tx, &batch_id, input_member, &now)?);
     }
 
+    if input.phase == ReviewBatchPhase::PreMerge {
+        // Advance the cycle root's head-observation generation so any in-flight
+        // poll probe that predates this admission is recognised as stale and
+        // cannot overwrite `pr_head_sha` or supersede this newer batch.
+        tx.execute(
+            "UPDATE tasks
+             SET pr_head_observation_generation = pr_head_observation_generation + 1
+             WHERE id = ?1",
+            params![input.cycle_root_id],
+        )?;
+    }
+
     Ok((
         ReviewBatch::builder()
             .id(batch_id)
@@ -914,7 +926,11 @@ pub(crate) fn file_admission_deferred_attention_in_tx(
 /// that run stamps its own head at its Stop, and the older run before it is
 /// not the push under review. The column's other readers gate a live run on
 /// it and never read a finished one.
-fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, target_sha: &str) -> Result<()> {
+pub(crate) fn record_awaited_review_head_in_tx(
+    tx: &Transaction<'_>,
+    revision_id: &str,
+    target_sha: &str,
+) -> Result<()> {
     let changed = tx.execute(
         "UPDATE work_executions
          SET revision_stop_contributed_head = ?2
@@ -2853,6 +2869,23 @@ impl WorkDb {
                  WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
                    AND status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')",
                 params![batch_id, now],
+            )?;
+            tx.execute(
+                "UPDATE work_runs
+                 SET status = 'cancelled',
+                     finished_at = COALESCE(finished_at, ?2),
+                     result_summary = COALESCE(result_summary, ?3)
+                 WHERE execution_id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+                   AND (status = 'active' OR finished_at IS NULL)",
+                params![
+                    batch_id,
+                    now,
+                    if pr_ended {
+                        "PR merged or closed before review completed"
+                    } else {
+                        "Review batch reaped"
+                    }
+                ],
             )?;
             for execution_id in &member_execution_ids {
                 stage_execution_terminal(&mut pending, &tx, execution_id, &cycle_root_id)?;

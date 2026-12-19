@@ -121,6 +121,11 @@ pub(crate) mod abandon_cause {
         "fail_pre_merge_review_batches_for_ended_pr",
         "review batch's PR merged or closed; member executions retired with the batch",
     );
+    pub(crate) const REVIEW_BATCH_SUPERSEDED: AbandonCause<'static> = AbandonCause::engine(
+        "review_batch_superseded",
+        "supersede_review_batches_for_head",
+        "PR head moved; stale review members cancelled and current-head admission queued",
+    );
     pub(crate) const RUN_FINISHED_ABANDONED: AbandonCause<'static> = AbandonCause::engine(
         "run_finished_abandoned",
         "finish_execution_run",

@@ -73,6 +73,14 @@ pub(crate) fn accept_observation(work_db: &WorkDb, pr_url: &str, sequences: &Has
     true
 }
 
+/// Pre-probe freshness tokens carried into [`sweep_one`] so stale probes
+/// cannot outrank newer observations or supersede newer review batches.
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeObservationContext<'a> {
+    pub(crate) source_observation_sequences: &'a HashMap<String, i64>,
+    pub(crate) head_observation_generations: &'a HashMap<String, i64>,
+}
+
 /// The engine services one sweep step may call. Each is absent when the sweep
 /// runs bare — a pass that only observes and promotes.
 #[derive(Clone, Copy)]
@@ -307,6 +315,15 @@ pub(crate) async fn reconcile_batch_unlocked(
         return (outcome, pr_urls.iter().map(|url| (url.clone(), None)).collect());
     }
     let source_observation_sequences = allocate_source_observation_sequences(work_db, &probe_urls);
+    let head_observation_generations = crate::pass::snapshot_head_observation_generations(
+        work_db,
+        in_review
+            .iter()
+            .chain(blocked_conflict.iter())
+            .chain(blocked_ci.iter())
+            .chain(blocked_other.iter())
+            .chain(held_active.iter()),
+    );
     let probe_results = crate::shared_ci::probe_full_batch_with_lifecycle(probe, &probe_urls, &lifecycle_urls).await;
     if let Some(state) = pass_state {
         let now = tokio::time::Instant::now();
@@ -346,7 +363,10 @@ pub(crate) async fn reconcile_batch_unlocked(
         sweep_one(
             work_db,
             &probe_results,
-            &source_observation_sequences,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
             (publisher, caller),
             SweepHandlers {
                 cube_client,
@@ -371,7 +391,10 @@ pub(crate) async fn reconcile_batch_unlocked(
         sweep_one(
             work_db,
             &probe_results,
-            &source_observation_sequences,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
             (publisher, caller),
             SweepHandlers {
                 cube_client,
@@ -530,6 +553,8 @@ async fn reconcile_pr_on_demand_inner(
     let mut outcome = SweepOutcome::default();
     let urls = std::slice::from_ref(&candidate.pr_url);
     let source_observation_sequences = allocate_source_observation_sequences(work_db, urls);
+    let head_observation_generations =
+        crate::pass::snapshot_head_observation_generations(work_db, std::iter::once(candidate));
     let probe_results = probe.probe_batch(urls).await;
     match probe_results.get(&candidate.pr_url) {
         Some(Err(err)) => return Err(err.clone()),
@@ -562,7 +587,10 @@ async fn reconcile_pr_on_demand_inner(
         sweep_one(
             work_db,
             &probe_results,
-            &source_observation_sequences,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
             (publisher, "requested_pr_recheck"),
             SweepHandlers {
                 cube_client: None,
@@ -589,7 +617,10 @@ async fn reconcile_pr_on_demand_inner(
         sweep_one(
             work_db,
             &probe_results,
-            &source_observation_sequences,
+            ProbeObservationContext {
+                source_observation_sequences: &source_observation_sequences,
+                head_observation_generations: &head_observation_generations,
+            },
             (publisher, "requested_pr_recheck"),
             SweepHandlers {
                 cube_client: None,
@@ -1182,7 +1213,7 @@ pub(crate) async fn sweep_late_pr(
 pub(crate) async fn sweep_one(
     work_db: &WorkDb,
     probe_results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
-    source_observation_sequences: &HashMap<String, i64>,
+    observation: ProbeObservationContext<'_>,
     publication: (&dyn ExecutionPublisher, &'static str),
     handlers: SweepHandlers<'_>,
     candidate: &PendingMergeCheck,
@@ -1191,15 +1222,15 @@ pub(crate) async fn sweep_one(
     if publication.1 == "full_sweep" {
         with_pr_apply_locks(work_db, std::slice::from_ref(&candidate.pr_url), async {
             let terminal = matches!(probe_results.get(&candidate.pr_url), Some(Ok(probe)) if !matches!(probe.state, PrLifecycleState::Open(_)));
-            if terminal || accept_observation(work_db, &candidate.pr_url, source_observation_sequences) {
-                sweep_one_inner(work_db, probe_results, source_observation_sequences, publication, handlers, candidate, outcome).await;
+            if terminal || accept_observation(work_db, &candidate.pr_url, observation.source_observation_sequences) {
+                sweep_one_inner(work_db, probe_results, observation, publication, handlers, candidate, outcome).await;
             }
         }).await;
     } else {
         sweep_one_inner(
             work_db,
             probe_results,
-            source_observation_sequences,
+            observation,
             publication,
             handlers,
             candidate,
@@ -1212,12 +1243,17 @@ pub(crate) async fn sweep_one(
 async fn sweep_one_inner(
     work_db: &WorkDb,
     probe_results: &HashMap<String, std::result::Result<PrLifecycleProbe, String>>,
-    source_observation_sequences: &HashMap<String, i64>,
+    observation: ProbeObservationContext<'_>,
     publication: (&dyn ExecutionPublisher, &'static str),
     handlers: SweepHandlers<'_>,
     candidate: &PendingMergeCheck,
     outcome: &mut SweepOutcome,
 ) {
+    let source_observation_sequences = observation.source_observation_sequences;
+    let expected_head_observation_generation = observation
+        .head_observation_generations
+        .get(&candidate.work_item_id)
+        .copied();
     let (publisher, caller) = publication;
     let SweepHandlers {
         cube_client,
@@ -1583,18 +1619,25 @@ async fn sweep_one_inner(
             );
         }
         retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await;
-        update_pr_poll_state(
+        let observed_generation = update_pr_poll_state_with_generation(
             work_db,
             publisher,
             candidate,
             &probe_result,
             known_active_queue_failure.as_ref().map(|inner| inner.as_ref()),
             caller,
+            expected_head_observation_generation,
         )
         .await;
-        if !parked && let (Some(handler), Some(head)) = (completion_handler, probe_result.head_ref_oid.as_deref()) {
+        if !parked
+            && let (Some(handler), Some(head), Some(generation)) = (
+                completion_handler,
+                probe_result.head_ref_oid.as_deref(),
+                observed_generation,
+            )
+        {
             handler
-                .reconcile_observed_head_review(&candidate.work_item_id, &candidate.pr_url, head)
+                .reconcile_observed_head_review(&candidate.work_item_id, &candidate.pr_url, head, Some(generation))
                 .await;
         }
         if open.mergeability == OpenPrMergeability::Clean
@@ -1713,10 +1756,14 @@ pub(crate) async fn sweep_stranded_blocked_remediation(
         // Stranded-blocked rows (`status = 'blocked'`, `blocked_reason IS NULL`)
         // appear on no other candidate list, so retire merged/closed PRs here
         // rather than leaving them in `always_full` forever.
+        let empty = HashMap::new();
         sweep_one_inner(
             work_db,
             probe_results,
-            &HashMap::new(),
+            ProbeObservationContext {
+                source_observation_sequences: &empty,
+                head_observation_generations: &empty,
+            },
             (publisher, "stranded_blocked_terminal"),
             SweepHandlers {
                 cube_client: None,
@@ -2205,8 +2252,33 @@ pub async fn update_pr_poll_state(
     known_active_queue_failure: Option<Option<&CiRemediation>>,
     caller: &str,
 ) {
+    let _ = update_pr_poll_state_with_generation(
+        work_db,
+        publisher,
+        candidate,
+        probe,
+        known_active_queue_failure,
+        caller,
+        None,
+    )
+    .await;
+}
+
+/// Like [`update_pr_poll_state`], but validates `expected_head_observation_generation`
+/// against `tasks.pr_head_observation_generation` before writing and returns the
+/// post-write generation when the observation was fresh (`None` when stale, non-open,
+/// or failed).
+pub(crate) async fn update_pr_poll_state_with_generation(
+    work_db: &WorkDb,
+    publisher: &dyn ExecutionPublisher,
+    candidate: &PendingMergeCheck,
+    probe: &PrLifecycleProbe,
+    known_active_queue_failure: Option<Option<&CiRemediation>>,
+    caller: &str,
+    expected_head_observation_generation: Option<i64>,
+) -> Option<i64> {
     let PrLifecycleState::Open(open) = &probe.state else {
-        return;
+        return None;
     };
 
     let fetched_active;
@@ -2414,7 +2486,7 @@ pub async fn update_pr_poll_state(
     }
     let preserve_merge_queue_state = preserve_trunk_merge_queue_state || preserve_github_merge_queue_state;
 
-    let outcome = match work_db.update_task_pr_poll_state_with_raw_ci(
+    let outcome = match work_db.update_task_pr_poll_state_with_raw_ci_and_generation(
         &candidate.work_item_id,
         PrPollStateInput {
             caller,
@@ -2432,6 +2504,7 @@ pub async fn update_pr_poll_state(
             pr_updated_at: probe.updated_at.as_deref(),
         },
         Some(raw_ci_state),
+        expected_head_observation_generation,
     ) {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -2440,9 +2513,20 @@ pub async fn update_pr_poll_state(
                 ?err,
                 "merge poller: failed to update PR poll state",
             );
-            return;
+            return None;
         }
     };
+    if outcome.head_observation_stale {
+        tracing::debug!(
+            work_item_id = %candidate.work_item_id,
+            pr_url = %candidate.pr_url,
+            caller,
+            expected_generation = ?expected_head_observation_generation,
+            current_generation = ?outcome.head_observation_generation,
+            "merge poller: skipping stale PR poll state write because head observation generation advanced",
+        );
+        return None;
+    }
 
     if outcome.changed {
         // State changed — emit event so the macOS kanban refreshes the
@@ -2624,6 +2708,7 @@ pub async fn update_pr_poll_state(
              broadcast CiFailureCleared to clear any stale ci-failing badge",
         );
     }
+    outcome.head_observation_generation
 }
 
 /// Open `pr_base_refused` attentions for the item, or `None` when they could
@@ -2809,133 +2894,8 @@ pub(crate) async fn mark_merged(
     true
 }
 
-/// On-close counterpart to [`mark_merged`]: retire a chore whose bound PR
-/// was closed **without** merging. Parallel structure, deliberately much
-/// thinner — a closed-unmerged PR has no base ref to auto-populate a doc
-/// pointer from and no dependent Populator enqueue, since nothing shipped.
-///
-/// `chore-lifecycle-pr-closed-unmerged.md` — PR closure is a definitive
-/// human signal that this attempt is over; the engine must NOT spawn a redo
-/// execution here (that would contradict the human's decision to close
-/// without merging). If the work should be redone, a human moves the row
-/// back to `todo`/`active` manually.
-pub(crate) async fn mark_closed_unmerged(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    candidate: &PendingMergeCheck,
-) -> bool {
-    if let Err(err) = work_db.clear_main_red_waits_for_parent(&candidate.work_item_id, false) {
-        tracing::warn!(
-            work_item_id = %candidate.work_item_id,
-            pr_url = %candidate.pr_url,
-            ?err,
-            "merge poller: failed to clear main-red waits on closed-unmerged PR",
-        );
-    }
-    let updated = match work_db.mark_chore_pr_closed_unmerged(&candidate.work_item_id, &candidate.pr_url) {
-        Ok(Some(task)) => task,
-        Ok(None) => return false,
-        Err(err) => {
-            tracing::warn!(
-                work_item_id = %candidate.work_item_id,
-                pr_url = %candidate.pr_url,
-                ?err,
-                "merge poller: failed to mark work item closed-unmerged",
-            );
-            return false;
-        }
-    };
-    publisher
-        .publish_work_item_changed(&candidate.product_id, &updated.id, "pr_closed_unmerged")
-        .await;
-    publisher.kick_scheduler();
-    tracing::info!(
-        work_item_id = %updated.id,
-        kind = %updated.kind,
-        pr_url = %candidate.pr_url,
-        "merge poller: PR closed without merge; work item retired to done \
-         (closed-unmerged — not a merge)",
-    );
-    true
-}
-
-/// Settle the `in_review` revisions of a chain whose root is terminal or
-/// deleted, once a probe reports their PR merged or closed. A no-op while the
-/// PR is open.
-///
-/// The root's own merged or closed transition is what settles a chain's
-/// revisions; this is that step for a chain whose root will never make it.
-/// A merge into a branch other than the default did not land the work, so it
-/// is recorded as a close: the root that would have carried a base refusal
-/// is not there to carry it.
-pub(crate) async fn settle_orphaned_revision_chain(
-    work_db: &WorkDb,
-    publisher: &dyn ExecutionPublisher,
-    completion_handler: Option<&dyn CompletionRequests>,
-    chain: &crate::work::OrphanedRevisionChain,
-    probe: &PrLifecycleProbe,
-    outcome: &mut SweepOutcome,
-) {
-    let (close, reason, guide_reason, disposition) = match &probe.state {
-        PrLifecycleState::Open(_) => return,
-        PrLifecycleState::Merged if probe.base_branch_error.is_none() => (
-            crate::work::PrClose::Merged,
-            "pr_merged",
-            "parent PR merged",
-            crate::work::PrTerminalDisposition::Merged,
-        ),
-        PrLifecycleState::Merged => (
-            crate::work::PrClose::ClosedUnmerged,
-            "pr_closed_unmerged",
-            "PR closed unmerged",
-            crate::work::PrTerminalDisposition::MergedUnlanded,
-        ),
-        PrLifecycleState::ClosedUnmerged => (
-            crate::work::PrClose::ClosedUnmerged,
-            "pr_closed_unmerged",
-            "PR closed unmerged",
-            crate::work::PrTerminalDisposition::ClosedUnmerged,
-        ),
-    };
-    let settled = match work_db.settle_orphaned_revisions_after_pr_close(&chain.chain_root_id, &chain.pr_url, close) {
-        Ok(settled) => settled,
-        Err(err) => {
-            tracing::warn!(
-                chain_root_id = %chain.chain_root_id,
-                pr_url = %chain.pr_url,
-                ?err,
-                "merge poller: failed to settle revisions left in review by a closed PR",
-            );
-            return;
-        }
-    };
-    stop_live_review_guides(
-        work_db,
-        completion_handler,
-        &chain.chain_root_id,
-        &chain.pr_url,
-        disposition,
-        guide_reason,
-    )
-    .await;
-    if settled.is_empty() {
-        return;
-    }
-    tracing::info!(
-        chain_root_id = %chain.chain_root_id,
-        pr_url = %chain.pr_url,
-        basis = close.orphaned_revision_basis(),
-        revisions = ?settled,
-        "merge poller: PR ended with its owning row already terminal or deleted; revisions in review moved to done",
-    );
-    for revision_id in &settled {
-        publisher
-            .publish_work_item_changed(&chain.product_id, revision_id, reason)
-            .await;
-    }
-    publisher.kick_scheduler();
-    outcome.orphaned_revisions_settled += settled.len();
-}
+mod terminal;
+pub(crate) use terminal::{mark_closed_unmerged, settle_orphaned_revision_chain};
 
 /// Extract the PR number from a GitHub PR URL as an `i64` for DB storage.
 ///

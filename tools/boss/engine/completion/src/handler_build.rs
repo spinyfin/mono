@@ -765,8 +765,14 @@ impl CompletionRequests for WorkerCompletionHandler {
         WorkerCompletionHandler::review_guide_conflicting_ready_enabled(self)
     }
 
-    async fn reconcile_observed_head_review(&self, root: &str, pr_url: &str, head: &str) {
-        WorkerCompletionHandler::reconcile_observed_head_review(self, root, pr_url, head).await;
+    async fn reconcile_observed_head_review(
+        &self,
+        root: &str,
+        pr_url: &str,
+        head: &str,
+        observed_generation: Option<i64>,
+    ) {
+        WorkerCompletionHandler::reconcile_observed_head_review(self, root, pr_url, head, observed_generation).await;
     }
 
     fn speculative_conflict_prediction_enabled(&self) -> bool {

@@ -1116,11 +1116,16 @@ async fn full_sweep_cannot_overwrite_newer_click_with_older_failed_snapshot() {
             .scope(std::collections::HashMap::new(), async {
                 let urls = vec![candidate_old.pr_url.clone()];
                 let sequences = crate::pass::allocate_source_observation_sequences(&db_old, &urls);
+                let head_generations =
+                    crate::pass::snapshot_head_observation_generations(&db_old, std::iter::once(&candidate_old));
                 let results = old_probe.probe_batch(&urls).await;
                 crate::sweep::sweep_one(
                     &db_old,
                     &results,
-                    &sequences,
+                    crate::sweep::ProbeObservationContext {
+                        source_observation_sequences: &sequences,
+                        head_observation_generations: &head_generations,
+                    },
                     (&publisher_old, "full_sweep"),
                     crate::sweep::SweepHandlers {
                         cube_client: None,
