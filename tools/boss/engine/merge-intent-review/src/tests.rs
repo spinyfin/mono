@@ -471,7 +471,7 @@ async fn structural_reconciliation_reviews_both_actual_pr_patches() {
         &[
             "tools/boss/engine/feature-flags/src/experiments.rs",
             "tools/boss/engine/core/src/cost_report/outcomes.rs",
-            "tools/boss/engine/rpc-reporting/src/cost.rs",
+            "tools/boss/engine/app/src/app/cost.rs",
         ],
     );
     let decision = assess_comparison(&comparison, &model).await.unwrap();
