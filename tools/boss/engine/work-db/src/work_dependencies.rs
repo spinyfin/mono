@@ -10,12 +10,14 @@
 //! callers can compose them inside an in-flight transaction (cycle
 //! check + insert, edge cleanup on prereq delete, etc.).
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{Context, Result};
 
 pub(crate) mod cycle;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use boss_protocol::WorkItemDependency;
+use boss_protocol::{TaskKind, WorkItemDependency};
 
 /// The edge type that gates dispatch. Storage permits other values
 /// for forward compatibility (`relates-to`, `duplicates`, …) but the
@@ -642,6 +644,75 @@ pub fn gating_prereqs_for(conn: &Connection, work_item_id: &str) -> Result<Vec<S
         }
     }
     Ok(gating)
+}
+
+/// Batched counterpart to [`gating_prereqs_for`] for board/card projection.
+///
+/// Returns each dependent id in `items` that has at least one currently unmet
+/// `blocks` prerequisite, mapped to its unmet prerequisite ids in creation
+/// order. Non-revision, non-cyclic items are resolved in a single indexed SQL
+/// statement so large boards avoid N+1 queries; revision and cyclic items with
+/// candidate edges delegate to [`gating_prereqs_for`] so same-chain `in_review`,
+/// dead-writer, and cycle semantics stay single-source-of-truth.
+pub(crate) fn unmet_blocks_prereqs_batch(
+    conn: &Connection,
+    items: &[(&str, &TaskKind)],
+) -> Result<HashMap<String, Vec<String>>> {
+    if items.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let kind_by_id: HashMap<&str, &TaskKind> = items.iter().copied().collect();
+    let ids: Vec<&str> = items.iter().map(|(id, _)| *id).collect();
+    let ids_json = serde_json::to_string(&ids)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT d.dependent_id,
+                d.prerequisite_id,
+                EXISTS(SELECT 1 FROM dependency_cycle_members m WHERE m.work_item_id = d.dependent_id) AS is_cyclic
+         FROM (SELECT value AS id FROM json_each(?1)) o
+         JOIN work_item_dependencies d INDEXED BY work_item_dependencies_dependent_idx
+           ON d.dependent_id = o.id AND d.relation = 'blocks'
+         LEFT JOIN tasks pre_t ON pre_t.id = d.prerequisite_id
+         LEFT JOIN projects pre_p ON pre_p.id = d.prerequisite_id
+         WHERE COALESCE(pre_t.status, pre_p.status, '') NOT IN ('done', 'archived')
+         ORDER BY d.dependent_id ASC, d.created_at ASC, d.prerequisite_id ASC",
+    )?;
+    let rows = stmt.query_map([ids_json], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
+
+    let mut by_dependent: HashMap<String, Vec<String>> = HashMap::new();
+    let mut needs_full_eval: BTreeSet<String> = BTreeSet::new();
+    for row in rows {
+        let (dependent_id, prerequisite_id, is_cyclic) = row?;
+        let is_revision = kind_by_id
+            .get(dependent_id.as_str())
+            .is_some_and(|kind| **kind == TaskKind::Revision);
+        if is_revision || is_cyclic {
+            needs_full_eval.insert(dependent_id);
+        } else {
+            let entry = by_dependent.entry(dependent_id).or_default();
+            if !entry.contains(&prerequisite_id) {
+                entry.push(prerequisite_id);
+            }
+        }
+    }
+    drop(stmt);
+
+    for dependent_id in needs_full_eval {
+        let prereqs = gating_prereqs_for(conn, &dependent_id)?;
+        if prereqs.is_empty() {
+            by_dependent.remove(&dependent_id);
+        } else {
+            by_dependent.insert(dependent_id, prereqs);
+        }
+    }
+
+    Ok(by_dependent)
 }
 
 /// A `merge_order` sibling that has already merged — the "first" side of a

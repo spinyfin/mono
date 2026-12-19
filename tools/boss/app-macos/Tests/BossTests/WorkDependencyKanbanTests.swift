@@ -444,6 +444,174 @@ final class WorkDependencyKanbanTests: XCTestCase {
         XCTAssertNil(model.dragRefusalNotice)
     }
 
+    // MARK: - Engine-projected unmetPrerequisites on cards
+
+    /// Every card carrying engine-projected `unmetPrerequisites` surfaces the
+    /// dependency indicator in its snapshot and badge strip regardless of its
+    /// own status (backlog, parked, queued, blocked), without turning a
+    /// non-blocked card into `blocked`, and clears once all prerequisites are done.
+    func testBacklogParkedQueuedAndBlockedCardsSurfaceEngineUnmetPrerequisites() {
+        let prereq = WaitBlockerRef(
+            workItemID: "task_prereq",
+            productID: "prod_1",
+            shortID: 488,
+            kind: "task",
+            title: "Ship schema migration",
+            status: "in_review",
+            prURL: "https://github.com/spinyfin/mono/pull/4120",
+            prLabel: "mono#4120",
+            stateLabel: "in review"
+        )
+        func makeItem(
+            id: String,
+            status: String = "todo",
+            autostart: Bool = false,
+            parked: Bool = false,
+            blockedReason: String? = nil,
+            unmet: [WaitBlockerRef] = [prereq]
+        ) -> WorkTask {
+            var task = WorkTask(
+                id: id,
+                productID: "prod_1",
+                projectID: nil,
+                kind: "chore",
+                name: "Migrate legacy audit rows",
+                description: "",
+                status: status,
+                priority: "medium",
+                ordinal: nil,
+                prURL: nil,
+                deletedAt: nil,
+                createdAt: "2026-12-14T12:00:00Z",
+                updatedAt: "2026-12-14T12:00:00Z"
+            )
+            task.autostart = autostart
+            task.deferred = false
+            task.blockedReason = blockedReason
+            if parked {
+                task.parkedAt = "1765700000"
+                task.parkedBy = "human"
+                task.parkedVia = "direct"
+            }
+            task.unmetPrerequisites = unmet
+            return task
+        }
+
+        // 1. Backlog (`todo`, autostart off, not deferred)
+        var backlogTask = makeItem(id: "task_backlog_dep")
+        let backlogSnap = WorkCardSnapshot.build(task: backlogTask, context: WorkCardSnapshotContext(column: .backlog))
+        let backlogSlice = WorkBoardCardBadgeStripSlice(snapshot: backlogSnap)
+        XCTAssertEqual(backlogSnap.unmetPrerequisites, [prereq])
+        XCTAssertEqual(backlogSlice.unmetPrerequisites, [prereq])
+        XCTAssertFalse(backlogSnap.showsBlockedChrome)
+        XCTAssertFalse(backlogSnap.showsBlockedLock)
+        XCTAssertFalse(backlogSlice.isDependencyBlockedBadge)
+        XCTAssertNil(backlogSlice.blockedBadgeText)
+
+        // 2. Parked
+        let parkedSnap = WorkCardSnapshot.build(
+            task: makeItem(id: "task_parked_dep", parked: true),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        XCTAssertEqual(WorkBoardCardBadgeStripSlice(snapshot: parkedSnap).unmetPrerequisites, [prereq])
+        XCTAssertFalse(parkedSnap.showsBlockedChrome)
+
+        // 3. Queued (`todo`, autostart on)
+        let queuedSnap = WorkCardSnapshot.build(
+            task: makeItem(id: "task_queued_dep", autostart: true),
+            context: WorkCardSnapshotContext(column: .doing, liveStatus: "Queued")
+        )
+        XCTAssertEqual(WorkBoardCardBadgeStripSlice(snapshot: queuedSnap).unmetPrerequisites, [prereq])
+        XCTAssertFalse(queuedSnap.showsBlockedChrome)
+
+        // 4. Blocked (`blocked`, `blockedReason == "dependency"`)
+        let blockedSnap = WorkCardSnapshot.build(
+            task: makeItem(id: "task_blocked_dep", status: "blocked", blockedReason: "dependency"),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        let blockedSlice = WorkBoardCardBadgeStripSlice(snapshot: blockedSnap)
+        XCTAssertEqual(blockedSlice.unmetPrerequisites, [prereq])
+        XCTAssertTrue(blockedSnap.showsBlockedChrome)
+        XCTAssertTrue(blockedSnap.showsBlockedLock)
+        XCTAssertTrue(blockedSlice.isDependencyBlockedBadge)
+
+        // 5. Once all prerequisites are done, the engine emits an empty list
+        //    and the badge strip clears and flips equality.
+        backlogTask.unmetPrerequisites = []
+        let clearedSnap = WorkCardSnapshot.build(task: backlogTask, context: WorkCardSnapshotContext(column: .backlog))
+        let clearedSlice = WorkBoardCardBadgeStripSlice(snapshot: clearedSnap)
+        XCTAssertTrue(clearedSlice.unmetPrerequisites.isEmpty)
+        XCTAssertNotEqual(backlogSlice, clearedSlice)
+    }
+
+    func testUnmetPrerequisitesWireParsingAndFormatting() throws {
+        let client = EngineClient(socketPath: "/tmp/nonexistent-unmet-prereqs.sock")
+        let parsed = try XCTUnwrap(client.parseTask([
+            "id": "task_wire_dep",
+            "product_id": "prod_1",
+            "kind": "chore",
+            "name": "Backlog chore",
+            "description": "",
+            "status": "todo",
+            "priority": "medium",
+            "created_at": "2026-12-14T12:00:00Z",
+            "updated_at": "2026-12-14T12:00:00Z",
+            "unmet_prerequisites": [
+                [
+                    "work_item_id": "task_p1",
+                    "product_id": "prod_1",
+                    "short_id": 488,
+                    "kind": "task",
+                    "title": "Ship schema migration",
+                    "status": "in_review",
+                    "pr_url": "https://github.com/spinyfin/mono/pull/4120",
+                    "pr_label": "mono#4120",
+                    "state_label": "in review",
+                ],
+                [
+                    "work_item_id": "task_p2",
+                    "product_id": "prod_1",
+                    "kind": "task",
+                    "title": "Backfill indexes",
+                    "status": "active",
+                ],
+            ],
+        ]))
+        XCTAssertEqual(parsed.unmetPrerequisites.count, 2)
+        XCTAssertEqual(parsed.unmetPrerequisites[0].title, "Ship schema migration")
+        XCTAssertEqual(parsed.unmetPrerequisites[0].status, "in_review")
+        XCTAssertEqual(parsed.unmetPrerequisites[0].stateLabel, "in review")
+        XCTAssertEqual(UnmetPrerequisitesPresentation.badgeLabel(count: 1), "1 prerequisite")
+        XCTAssertEqual(UnmetPrerequisitesPresentation.badgeLabel(count: 2), "2 prerequisites")
+        XCTAssertEqual(
+            UnmetPrerequisitesPresentation.tooltip(for: parsed.unmetPrerequisites),
+            "Waiting on: Ship schema migration (in review), Backfill indexes (active)"
+        )
+
+        // Popover dependency list merges engine unmet prerequisites even when
+        // the product edge cache is empty or unresolved (e.g. cross-product).
+        let merged = WorkDependenciesSection.mergedPrereqs(
+            cached: [WorkDependencyRow(id: "task_p1", title: "task_p1", status: "unknown", kind: .unknown)],
+            unmet: parsed.unmetPrerequisites
+        )
+        XCTAssertEqual(merged.map(\.title), ["Ship schema migration", "Backfill indexes"])
+        XCTAssertEqual(merged.map(\.status), ["in_review", "active"])
+
+        // Absent field decodes cleanly as empty.
+        let bare = try XCTUnwrap(client.parseTask([
+            "id": "task_wire_bare",
+            "product_id": "prod_1",
+            "kind": "chore",
+            "name": "No deps",
+            "description": "",
+            "status": "todo",
+            "priority": "medium",
+            "created_at": "2026-12-14T12:00:00Z",
+            "updated_at": "2026-12-14T12:00:00Z",
+        ]))
+        XCTAssertTrue(bare.unmetPrerequisites.isEmpty)
+    }
+
     // MARK: - Dependency badge frontier
 
     /// Phase 4 is blocked by Phase 2 (active, no gating prereqs).

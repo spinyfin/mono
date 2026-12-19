@@ -879,3 +879,52 @@ fn queued_revision_dispatch_pause_has_an_action_that_clears_its_wait() {
         assert_eq!(popover.action.as_deref(), expected_action, "{reason}");
     }
 }
+
+#[test]
+fn board_projection_incremental_refresh_updates_unmet_prerequisites_on_prereq_transition() {
+    let db = WorkDb::open(temp_db_path("projection-unmet-prereqs")).unwrap();
+    let product = make_revision_product(&db, "unmet-prereqs");
+    let prereq = create_test_chore_manual(&db, product.clone(), "Prerequisite in review").id;
+    let dependent = create_test_chore_manual(&db, product.clone(), "Backlog dependent").id;
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("UPDATE tasks SET status = 'in_review' WHERE id = ?1", [&prereq])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO work_item_dependencies(dependent_id, prerequisite_id, relation, created_at) VALUES (?1, ?2, 'blocks', '1')",
+            params![&dependent, &prereq],
+        )
+        .unwrap();
+    }
+
+    let mut model = None;
+    check(&db, &product, &mut model, 100);
+    let card = model
+        .as_ref()
+        .unwrap()
+        .tree()
+        .chores
+        .iter()
+        .find(|c| c.id == dependent)
+        .unwrap();
+    assert_eq!(card.unmet_prerequisites.len(), 1);
+    assert_eq!(card.unmet_prerequisites[0].work_item_id, prereq);
+    assert_eq!(card.unmet_prerequisites[0].status, "in_review");
+
+    // Completing the prerequisite must refresh the backlog dependent
+    // incrementally (without requiring a full snapshot or an execution).
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&prereq])
+        .unwrap();
+    assert!(matches!(check(&db, &product, &mut model, 100), Refresh::Incremental(_)));
+    let cleared = model
+        .as_ref()
+        .unwrap()
+        .tree()
+        .chores
+        .iter()
+        .find(|c| c.id == dependent)
+        .unwrap();
+    assert!(cleared.unmet_prerequisites.is_empty());
+}

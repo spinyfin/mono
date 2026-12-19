@@ -266,6 +266,8 @@ extension EngineClient {
             inRevisionBlockedOnly: (payload["in_revision_blocked_only"] as? Bool) ?? false,
             inProgressRevisionStatus: StatusReasonSummary.parse(payload["in_progress_revision_status"]),
             blockedStatusSummary: StatusReasonSummary.parse(payload["blocked_status_summary"]),
+            unmetPrerequisites: (payload["unmet_prerequisites"] as? [[String: Any]] ?? [])
+                .compactMap(WaitBlockerRef.init(payload:)),
             hasInProgressCiFixRevision: (payload["has_in_progress_ci_fix_revision"] as? Bool) ?? false,
             hasAttachments: (payload["has_attachments"] as? Bool) ?? false,
             effortLevel: EffortChipMapping.normalized(payload["effort_level"] as? String),
