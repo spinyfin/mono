@@ -56,7 +56,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        self.conflict_delivery_decision_with_mode(execution, pr_url, false)
+        self.conflict_delivery_decision_with_mode(execution, pr_url, false, None)
             .await
     }
 
@@ -65,7 +65,20 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        self.conflict_delivery_decision_with_mode(execution, pr_url, true).await
+        self.conflict_delivery_decision_with_mode(execution, pr_url, true, None)
+            .await
+    }
+
+    /// Reuse the contribution gate's accepted evidence rather than applying a
+    /// second, narrower publication check to Stop-path completions.
+    pub(super) async fn conflict_delivery_decision_after_contribution(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: Option<&str>,
+        contribution: Option<&RevisionContributionReason>,
+    ) -> ConflictDeliveryDecision {
+        self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution)
+            .await
     }
 
     async fn conflict_delivery_decision_with_mode(
@@ -73,6 +86,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
         is_no_op: bool,
+        contribution: Option<&RevisionContributionReason>,
     ) -> ConflictDeliveryDecision {
         if execution.kind != ExecutionKind::RevisionImplementation {
             return ConflictDeliveryDecision::Proceed { verified_head: None };
@@ -96,7 +110,7 @@ impl WorkerCompletionHandler {
                 .is_enabled(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG)
         {
             return self
-                .ordinary_revision_delivery_decision(execution, pr_url, is_no_op)
+                .ordinary_revision_delivery_decision(execution, pr_url, is_no_op, contribution)
                 .await;
         }
         // A conflict revision's verdict must describe the head the worker
@@ -242,12 +256,14 @@ impl WorkerCompletionHandler {
     /// metadata-fix confirmation, merge-queue acceptance, a Stop-attributed
     /// contributed head, or an explicit `no-changes-needed`. A missing baseline
     /// or unreadable head stays Indeterminate (allowed), matching the
-    /// contribution gate.
+    /// contribution gate. Stop completions reuse the contribution reason already
+    /// accepted by that gate; declared deliveries must establish it here.
     async fn ordinary_revision_delivery_decision(
         &self,
         execution: &crate::work::WorkExecution,
         pr_url: &str,
         is_no_op: bool,
+        contribution: Option<&RevisionContributionReason>,
     ) -> ConflictDeliveryDecision {
         let probe = HeadRecordingProbe {
             inner: self.merge_probe.as_ref(),
@@ -288,6 +304,7 @@ impl WorkerCompletionHandler {
             })) => ConflictDeliveryDecision::ClosedUnmerged,
             _ => {
                 if !is_no_op
+                    && contribution.is_none()
                     && let Some(detail) = self.ordinary_revision_unpublished_detail(
                         execution,
                         pr_url,

@@ -643,6 +643,7 @@ impl WorkerCompletionHandler {
             }
         }
 
+        let mut accepted_contribution = None;
         // incident-004 AI-3: a revision may terminalize to PendingReview /
         // InReview only with an explicit associated change (head SHA moved
         // attributably, or observed PR metadata mutation) or an explicit
@@ -660,6 +661,7 @@ impl WorkerCompletionHandler {
                 .await
             {
                 RevisionReviewGate::Allow(reason) => {
+                    accepted_contribution = Some(reason.clone());
                     if reason == RevisionContributionReason::Indeterminate {
                         tracing::warn!(
                             execution_id,
@@ -723,7 +725,14 @@ impl WorkerCompletionHandler {
 
         let mut verified_head = None;
         if !merged {
-            match self.conflict_delivery_decision(&execution, Some(&pr_url)).await {
+            match self
+                .conflict_delivery_decision_after_contribution(
+                    &execution,
+                    Some(&pr_url),
+                    accepted_contribution.as_ref(),
+                )
+                .await
+            {
                 ConflictDeliveryDecision::Failed(outcome) | ConflictDeliveryDecision::Unsettled(outcome) => {
                     return outcome;
                 }
