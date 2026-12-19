@@ -14,6 +14,11 @@ use crate::{CanonicalPrId, GhPrFileSource, PrDiffApiError, PrDiffError, PrDiffSe
 /// Survey of mono#4984, #5144, #5141, #5139 and #5136: peak side 197,609
 /// bytes, peak combined old/new set 2,436,148 bytes. These bounds leave over
 /// 5x per-side and 6x per-snapshot headroom; the cache also caps small entries.
+/// Natural client demand on a 30-file cold open is 30 in-flight when uncapped;
+/// the production cap of 6 is a throttle below that peak so a jump and a
+/// neighbour viewport fit without waiting on a full snapshot. Six concurrent
+/// 1 MiB files are 6 MiB, well under this 16 MiB bound. Live #4984 old sides
+/// peaked at 196 KiB (`Cargo.lock`).
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_CONTENTS_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 512;

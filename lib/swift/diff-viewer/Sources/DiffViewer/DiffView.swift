@@ -45,6 +45,10 @@ public struct DiffView: NSViewRepresentable {
         update(view, coordinator: context.coordinator)
     }
 
+    public static func dismantleNSView(_ view: DiffNSView, coordinator: Coordinator) {
+        view.cancelContents()
+    }
+
     package func makeView(coordinator: Coordinator) -> DiffNSView {
         let view = DiffNSView(theme: theme, mode: mode)
         view.onVisibleFileChange = { [weak coordinator] file in

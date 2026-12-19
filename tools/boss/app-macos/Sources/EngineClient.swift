@@ -1482,6 +1482,13 @@ final class EngineClient: @unchecked Sendable {
             } catch {
                 emit(.workError(message: "The engine returned an invalid diff. Refresh to try again.", requestId: envelopeRequestId))
             }
+        case "pr_file_contents_result":
+            do {
+                let contents = try PRFileContents.decode(payload["contents"] ?? payload)
+                emit(.prFileContentsResult(contents: contents, requestID: envelopeRequestId))
+            } catch {
+                emit(.workError(message: "The engine returned invalid file contents.", requestId: envelopeRequestId))
+            }
         case "project_design_doc_resolved":
             guard let outputPayload = payload["output"] as? [String: Any],
                   let outputData = try? JSONSerialization.data(withJSONObject: outputPayload),

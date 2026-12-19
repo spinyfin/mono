@@ -41,6 +41,8 @@ private actor FakeProvider: DiffContentProvider {
         held = false
     }
 
+    nonisolated func prefer(_ files: [DiffFileID]) { _ = files }
+
     func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents {
         let path = file.newPath ?? file.oldPath ?? ""
         requests.append(Request(path: path, sides: sides))
@@ -215,6 +217,31 @@ final class DiffContentsTests: XCTestCase {
         view.document = diffDocument(addedFile("g.swift", lines: ["new"]))
         try await wait { await provider.cancelled == 1 }
         try await settle(view)
+    }
+
+    func testScrollingAwayCancelsContentsForFilesThatLeft() async throws {
+        let inputs = [
+            DiffFileInput(oldPath: "near.swift", newPath: "near.swift", status: .modified,
+                          source: .patch(hunks(modifiedFile("near.swift", old: "a", new: "b")))),
+            DiffFileInput(oldPath: nil, newPath: "filler", status: .added, source: .patch(hunks(Self.filler))),
+            DiffFileInput(oldPath: "far.swift", newPath: "far.swift", status: .modified,
+                          source: .patch(hunks(modifiedFile("far.swift", old: "a", new: "b")))),
+        ]
+        let provider = FakeProvider(["near.swift": base, "far.swift": base], held: true)
+        let view = makeView(DiffDocument(files: inputs), contents: provider)
+        try await wait { await provider.requests.contains { $0.path == "near.swift" } }
+        view.scroll(to: try XCTUnwrap(view.document?.files.last?.id))
+        try await wait { await provider.cancelled >= 1 }
+        view.cancelContents()
+        try await wait { await provider.cancelled >= 1 }
+    }
+
+    func testDismantleCancelsOutstandingContents() async throws {
+        let provider = FakeProvider(["f.swift": base], held: true)
+        let view = makeView(patched, contents: provider)
+        try await wait { await !provider.requests.isEmpty }
+        view.cancelContents()
+        try await wait { await provider.cancelled == 1 }
     }
 
     func testSpansInUTF8ColourTheSameCharactersInUTF16() {

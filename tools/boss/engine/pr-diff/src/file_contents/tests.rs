@@ -286,3 +286,35 @@ fn lru_is_bounded_by_bytes_and_entry_count_including_missing_values() {
     tiny.insert(key(0), Arc::new(Value::File(text(""))));
     assert!(tiny.entries.is_empty());
 }
+
+#[test]
+fn thirty_large_sides_fit_under_the_contents_cache_bound() {
+    // Live #4984 old sides peaked at 196 KiB. Thirty such files, both sides,
+    // is the worst snapshot the client cap of 6 can still feed into the cache
+    // if the user jumps around; 16 MiB leaves more than 5x headroom.
+    let payload = "x".repeat(200 * 1024);
+    let mut cache = Cache {
+        entries: VecDeque::new(),
+        bytes: 0,
+        max_bytes: MAX_CONTENTS_CACHE_BYTES,
+    };
+    for i in 0..30 {
+        for commit in ["merge-base", "head"] {
+            cache.insert(
+                Key::File {
+                    pr: URL.into(),
+                    commit: commit.into(),
+                    path: format!("f{i:02}.rs"),
+                },
+                Arc::new(Value::File(text(&payload))),
+            );
+        }
+    }
+    assert_eq!(cache.entries.len(), 60);
+    assert!(
+        cache.bytes < MAX_CONTENTS_CACHE_BYTES,
+        "60 × 200 KiB sides plus keys must stay under 16 MiB, got {}",
+        cache.bytes
+    );
+    assert!(cache.bytes > 30 * 200 * 1024);
+}

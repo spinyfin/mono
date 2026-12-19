@@ -43,6 +43,9 @@ final class SyntaxStore {
         var job: Job?
         /// The request or job in flight.
         var task: Task<Void, Never>?
+        /// Sides a cancelled contents fetch should ask for again if the file
+        /// returns to the viewport.
+        var fetchingSides: DiffSides?
     }
 
     /// Jobs running at once. Requests to the host are not limited here.
@@ -83,6 +86,11 @@ final class SyntaxStore {
     func need(_ files: [Int]) {
         wanted = files
         colors.need(files)
+        let keep = Set(files)
+        for (index, record) in records where !keep.contains(index) && record.fetchingSides != nil {
+            record.task?.cancel()
+            records[index]?.task = nil
+        }
         for file in files {
             if records[file] == nil {
                 plan(file)
@@ -92,6 +100,9 @@ final class SyntaxStore {
                 // diffs keep their geometry and do not request contents again.
                 records[file]?.colored = false
                 records[file]?.job = record.document.files[0].hasCompleteContents ? .complete : .hunks
+            } else if let record = records[file], record.task == nil, record.job == nil,
+                      let sides = record.fetchingSides {
+                request(sides, forFile: file)
             }
         }
         startJobs()
@@ -119,6 +130,7 @@ final class SyntaxStore {
 
     private func request(_ sides: DiffSides, forFile file: Int) {
         guard let contents, let id = records[file]?.document.files[0].id else { return }
+        records[file]?.fetchingSides = sides
         records[file]?.task = Task { [weak self] in
             let supplied = try? await contents.contents(for: id, needing: sides)
             guard !Task.isCancelled else { return }
@@ -128,6 +140,7 @@ final class SyntaxStore {
 
     private func received(_ supplied: DiffFileContents?, sides: DiffSides, forFile file: Int) {
         records[file]?.task = nil
+        records[file]?.fetchingSides = nil
         if let supplied, let id = records[file]?.document.files[0].id {
             switch sides {
             case .old:
