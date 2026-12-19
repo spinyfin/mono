@@ -143,9 +143,10 @@ pub(crate) enum ReviewAction {
     /// Read or change the two-driver pre-merge code-review pair.
     ///
     /// Changes take effect for newly dispatched two-reviewer pre-merge batches;
-    /// batches already collecting keep their persisted members. Light
-    /// single-reviewer batches ignore the pair: they use Claude, with an agy
-    /// light-model quota fallback controlled by light_review_agy_fallback.
+    /// existing members keep their report slots. Unavailable unstarted reviewers,
+    /// including light single-reviewer batches, can move to the current pair or
+    /// eligible funded fallbacks with review_current_pair_fallback enabled.
+    /// Disabling it restores the legacy light_review_agy_fallback routing.
     Drivers {
         #[command(subcommand)]
         action: Option<ReviewDriversAction>,

@@ -1,7 +1,9 @@
 //! Recover unstarted reviewers from long provider holds without changing their
 //! logical role, accepted reports, or the batch's immutable review target.
 use anyhow::Result;
-use boss_protocol::{CancelSource, ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus};
+use boss_protocol::{
+    CancelSource, ExecutionStatus, ReviewBatch, ReviewBatchMember, ReviewBatchMemberStatus, ReviewBatchPhase,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::driver_exhaustion::{DriverAllocationWait, available_drivers_for_review_pool, effective_exhaustion};
@@ -51,6 +53,17 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [KEY], |r| r.get(0))
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+fn current_pair_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key='review_current_pair_fallback'",
+            [],
+            |r| r.get(0),
+        )
         .optional()?;
     Ok(value.as_deref() != Some("false"))
 }
@@ -160,19 +173,55 @@ pub(super) fn long_hold(conn: &Connection, driver: &str, wait: &DriverAllocation
         .is_none_or(|reset| reset - boss_engine_utils::epoch_time::now_epoch_secs() > HOLD_THRESHOLD_SECS))
 }
 
-fn replacement(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<Option<String>> {
+fn replacement(
+    conn: &Connection,
+    member: &ReviewBatchMember,
+    execution_id: &str,
+    current_pair: bool,
+    wait: &mut DriverAllocationWait,
+) -> Result<Option<String>> {
     let split = crate::driver_allocation::load_driver_traffic_split_conn(conn)?;
-    let candidates = crate::review_drivers::eligible_review_drivers();
+    let pair = crate::review_drivers::load_review_drivers_conn(conn)?;
+    let mut candidates = if current_pair {
+        pair.drivers.to_vec()
+    } else {
+        Vec::new()
+    };
+    for driver in crate::review_drivers::eligible_review_drivers() {
+        if !candidates.contains(&driver) {
+            candidates.push(driver);
+        }
+    }
     let funded: Vec<&str> = candidates
         .iter()
         .map(String::as_str)
-        .filter(|d| *d != member.requested_driver && split.driver_for_bucket_among(0, &[*d]).is_ok())
+        .filter(|d| {
+            *d != member.requested_driver
+                && ((current_pair && pair.drivers.iter().any(|p| p == d))
+                    || split.driver_for_bucket_among(0, &[*d]).is_ok())
+        })
         .collect();
     let available = match available_drivers_for_review_pool(conn, &funded, Some(execution_id)) {
         Ok(available) => available.available,
-        Err(error) if error.is::<DriverAllocationWait>() || error.is::<crate::DriverPacingSlotWait>() => {
+        Err(error) if error.is::<DriverAllocationWait>() => {
+            let fallback = error.downcast::<DriverAllocationWait>().expect("checked wait");
+            wait.drivers.extend(fallback.drivers);
+            wait.until_epoch_s = wait.until_epoch_s.min(fallback.until_epoch_s);
+            wait.credentials |= fallback.credentials;
+            wait.kiro_concurrency |= fallback.kiro_concurrency;
+            wait.bedrock_concurrency |= fallback.bedrock_concurrency;
+            if let Some(admission) = fallback.admission {
+                if let Some(existing) = &mut wait.admission {
+                    existing.drivers.extend(admission.drivers);
+                    existing.refusal.push_str("; ");
+                    existing.refusal.push_str(&admission.refusal);
+                } else {
+                    wait.admission = Some(admission);
+                }
+            }
             return Ok(None);
         }
+        Err(error) if error.is::<crate::DriverPacingSlotWait>() => return Ok(None),
         Err(error) => return Err(error),
     };
     let members = crate::review_batches::review_batch_members_in(conn, &member.batch_id)?;
@@ -183,14 +232,21 @@ fn replacement(conn: &Connection, member: &ReviewBatchMember, execution_id: &str
         .collect();
     // Insertion allocates each execution before the next member is inserted.
     // Include the configured pair so creation preserves diversity too.
-    let pair = crate::review_drivers::load_review_drivers_conn(conn)?;
-    if members.len() == 1 {
+    if members.len() == 1
+        && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
+            .is_some_and(|batch| !current_pair || !batch.single_reviewer)
+    {
         used.extend(pair.drivers.iter().map(String::as_str));
     }
     let diverse: Vec<&str> = available.iter().copied().filter(|d| !used.contains(d)).collect();
     let choices = if diverse.is_empty() { &available } else { &diverse };
     if choices.is_empty() {
         return Ok(None);
+    }
+    // Configured reviewers are explicit selections, independent of mainline
+    // traffic shares. Prefer the current pair, then the funded fallback set.
+    if current_pair {
+        return Ok(Some(choices[0].to_owned()));
     }
     Ok(Some(
         split
@@ -202,15 +258,18 @@ fn replacement(conn: &Connection, member: &ReviewBatchMember, execution_id: &str
 /// Called by the same allocation path on creation, dispatch and parked-batch
 /// re-evaluation. Roles identify report slots, not the driver after a move.
 pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_id: &str) -> Result<String> {
+    let current_pair = current_pair_enabled(conn)?
+        && crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?
+            .is_some_and(|batch| batch.phase == ReviewBatchPhase::PreMerge);
     // A completed move is permanent, including when the switch is disabled.
     let reassigned = has_event(conn, member, "reassigned")?;
-    if !reassigned && !enabled(conn)? {
+    if !current_pair && !reassigned && !enabled(conn)? {
         return super::light_review_fallback::resolve(conn, member, execution_id);
     }
     // The pool check can consume a one-shot probe for this execution, so run
     // it exactly once and reuse its verdict below.
     let mut checked = None;
-    if !reassigned && super::light_review_fallback::applies(conn, member, execution_id)? {
+    if !current_pair && !reassigned && super::light_review_fallback::applies(conn, member, execution_id)? {
         // Solo light pre-merge reviews keep their immediate Claude-to-agy
         // fallback (which also restores Claude when it is switched off).
         // Long-hold reassignment covers every other unstarted member, and a
@@ -237,20 +296,28 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
     let mutable = member.status == ReviewBatchMemberStatus::Pending
         && query_execution(conn, execution_id)?
             .is_some_and(|e| e.status == ExecutionStatus::Ready && e.started_at.is_none());
-    if !enabled(conn)? || !mutable || !long_hold(conn, &member.requested_driver, wait)? {
+    if !mutable || (!current_pair && (!enabled(conn)? || !long_hold(conn, &member.requested_driver, wait)?)) {
         return Err(error);
     }
-    let Some(driver) = replacement(conn, member, execution_id)? else {
-        return Err(error);
+    let mut combined_wait = wait.clone();
+    let Some(driver) = replacement(conn, member, execution_id, current_pair, &mut combined_wait)? else {
+        return Err(combined_wait.into());
     };
     let batch = crate::review_batches::review_batch_by_id_in(conn, &member.batch_id)?.expect("member batch");
     let registry = boss_engine_driver::DriverRegistry::default();
+    let tier = if current_pair && batch.single_reviewer {
+        boss_engine_effort::review_role_defaults(boss_engine_effort::ReviewSpawnRole::Solo)
+            .model_tier
+            .ok_or_else(|| anyhow::anyhow!("solo role defines a review model tier"))?
+    } else {
+        batch.classification.profile.model_tier()
+    };
     let model = (registry
         .get(&driver)
         .expect("eligible driver")
         .descriptor()
         .model_menu
-        .review_model_for_tier)(batch.classification.profile.model_tier());
+        .review_model_for_tier)(tier);
     let summary = format!(
         "Reviewer moved from {} to {driver}: {} {}",
         member.requested_driver,

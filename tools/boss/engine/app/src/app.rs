@@ -1559,6 +1559,12 @@ impl ServerState {
         work_db.record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)?;
         work_db
             .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;
+        work_db.set_metadata(
+            boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG)
+                .to_string(),
+        )?;
         work_db.set_light_review_agy_fallback(
             feature_flags.is_enabled(boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG),
         )?;
