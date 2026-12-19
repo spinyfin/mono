@@ -277,6 +277,48 @@ async fn new_session_is_detached_private_and_carries_environment_atomically() {
     );
 }
 
+struct ManagedHostRunner {
+    inner: Arc<StubRunner>,
+}
+
+#[async_trait]
+impl CommandRunner for ManagedHostRunner {
+    fn manages_host_processes(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, program: &Path, args: &[OsString], cwd: Option<&Path>) -> std::io::Result<CommandOutput> {
+        self.inner.run(program, args, cwd).await
+    }
+}
+
+#[tokio::test]
+async fn new_session_exec_wrapper_is_opt_in_for_managed_host_launches() {
+    let inner = StubRunner::replies([success(""), success("")]);
+    let runner = Arc::new(ManagedHostRunner { inner: inner.clone() });
+    let tmux = Tmux::with_runner_and_socket("/opt/homebrew/bin/tmux", runner, PathBuf::from(TEST_SOCKET_PATH)).unwrap();
+    let session = NewSession {
+        name: "boss-6-example".to_owned(),
+        environment: Default::default(),
+        working_directory: PathBuf::from("/workspace/lease"),
+        command: "exec codex".to_owned(),
+    };
+    tmux.new_session(&session).await.unwrap();
+    tmux.new_session_with_exec_wrapper(&session, true).await.unwrap();
+    let calls = inner.calls();
+    assert_eq!(calls.len(), 2);
+    let default_cmd = calls[0].last().unwrap();
+    let exec_cmd = calls[1].last().unwrap();
+    assert!(
+        default_cmd.starts_with("python3 "),
+        "default managed launch must keep python3 wrapper without exec: {default_cmd}"
+    );
+    assert!(
+        exec_cmd.starts_with("exec python3 "),
+        "opt-in exec wrapper must prefix exec before python3: {exec_cmd}"
+    );
+}
+
 #[tokio::test]
 async fn server_bootstrap_can_set_global_options_before_the_first_window() {
     let (tmux, runner) = tmux([success("")]);

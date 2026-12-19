@@ -328,13 +328,13 @@ pub fn drive_handoff_command(
     let guard = materialize_fail_closed_guard(
         &home,
         SPAWN_AGENT_GUARD_NAME,
-        spawn_agent_guard_script(),
+        spawn_agent_guard_script(super::CodexLaunchPolicy::ReadOnly),
         SPAWN_AGENT_GUARD_MATCHER,
     )
     .unwrap();
     fs::write(
         home.join("rules").join(EXECPOLICY_RULES_NAME),
-        render_coordinator_codex_execpolicy(),
+        render_coordinator_codex_execpolicy(super::CodexLaunchPolicy::ReadOnly),
     )
     .unwrap();
     fs::write(

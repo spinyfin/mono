@@ -1,12 +1,33 @@
 //! One generation's Codex policy, shared by config, adapter startup and ACP setup.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use boss_engine_driver::codex::toml_basic_string;
 use boss_engine_driver::scoped_home::trust_path_variants;
 
 /// Flag-off fallback for newly provisioned coordinator generations.
 pub const SANDBOX_MODE: &str = "read-only";
+
+/// Well-known local credential files/directories under the user's HOME that
+/// sandboxed coordinator tools should not read once outbound network is enabled.
+/// Tooling config required for routine coordinator reads (such as `~/.config/gh`
+/// for `gh pr view`) is intentionally not listed here; see
+/// `tools/boss/docs/coordinator-codex-launch-policy.md`.
+pub const DENIED_USER_CREDENTIAL_PATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".docker/config.json",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CodexLaunchPolicy {
@@ -35,6 +56,11 @@ impl CodexLaunchPolicy {
     }
 
     pub fn tables(self, codex_home: &Path) -> String {
+        let user_home = std::env::var_os("HOME").map(PathBuf::from);
+        self.tables_with_user_home(codex_home, user_home.as_deref())
+    }
+
+    pub fn tables_with_user_home(self, codex_home: &Path, user_home: Option<&Path>) -> String {
         match self {
             Self::ReadOnly => String::new(),
             Self::RoutineAccess => {
@@ -46,14 +72,23 @@ impl CodexLaunchPolicy {
                  enabled = true\n",
                 );
                 // The CLI reads its credentials before launching sandboxed tools.
-                // Deny both logical and physical spellings to those tools and children.
+                // Deny both logical and physical spellings of isolated auth.json
+                // and well-known user credential paths to those tools and children.
                 tables.push_str("[permissions.boss-coordinator.filesystem]\n");
+                let mut denied = BTreeSet::new();
                 for home in trust_path_variants(codex_home) {
                     let auth = Path::new(&home).join("auth.json");
-                    tables.push_str(&format!(
-                        "{} = \"deny\"\n",
-                        toml_basic_string(&auth.display().to_string())
-                    ));
+                    denied.insert(auth.display().to_string());
+                }
+                if let Some(user_home) = user_home.filter(|path| path.is_absolute()) {
+                    for home in trust_path_variants(user_home) {
+                        for rel in DENIED_USER_CREDENTIAL_PATHS {
+                            denied.insert(Path::new(&home).join(rel).display().to_string());
+                        }
+                    }
+                }
+                for path in denied {
+                    tables.push_str(&format!("{} = \"deny\"\n", toml_basic_string(&path)));
                 }
                 tables
             }
@@ -107,5 +142,35 @@ mod tests {
             legacy["cli_auth_credentials_store"]
         );
         assert_eq!(routine["shell_environment_policy"], legacy["shell_environment_policy"]);
+    }
+
+    #[test]
+    fn routine_access_denies_well_known_user_credential_paths() {
+        let user_home = Path::new("/tmp/test-user-home");
+        let codex_home = Path::new("/tmp/coordinator-home");
+        let rendered = CodexLaunchPolicy::RoutineAccess.tables_with_user_home(codex_home, Some(user_home));
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        let fs_table = parsed["permissions"]["boss-coordinator"]["filesystem"]
+            .as_table()
+            .expect("filesystem deny table");
+        assert_eq!(
+            fs_table
+                .get("/tmp/coordinator-home/auth.json")
+                .and_then(toml::Value::as_str),
+            Some("deny")
+        );
+        for rel in DENIED_USER_CREDENTIAL_PATHS {
+            let expected = user_home.join(rel).display().to_string();
+            assert_eq!(
+                fs_table.get(&expected).and_then(toml::Value::as_str),
+                Some("deny"),
+                "expected deny for {expected}"
+            );
+        }
+        assert!(
+            CodexLaunchPolicy::ReadOnly
+                .tables_with_user_home(codex_home, Some(user_home))
+                .is_empty()
+        );
     }
 }
