@@ -20,6 +20,7 @@ mod fs_util;
 mod gc;
 mod gh_pr;
 mod health;
+mod idle_catchup;
 mod jj;
 mod jj_registrations;
 mod lease_reclaim;
@@ -57,7 +58,7 @@ pub(crate) mod workspace_status;
 #[cfg(test)]
 mod test_fs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use dispatch::run;
 pub use errors::{CubeError, RunResult};

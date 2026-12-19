@@ -12,6 +12,7 @@ mod gc_tests;
 mod gh_pr_tests;
 mod goto_tests;
 mod health_recovery_tests;
+mod idle_catchup_tests;
 mod jj_registrations_tests;
 mod jj_tests;
 mod lease_reclaim_tests;
@@ -43,6 +44,6 @@ mod store_gc_integrity_tests;
 mod store_gc_marker_tests;
 mod store_gc_tests;
 mod stuck_prune_tests;
-mod support;
+pub(crate) mod support;
 
 mod cleanup_source_tests;

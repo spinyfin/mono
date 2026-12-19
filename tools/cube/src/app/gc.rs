@@ -514,6 +514,15 @@ fn run_pool_gc_background(
         }
     }
 
+    // Launch background op-log catch-up for idle free workspaces if due, in an
+    // independent low-priority process so this bounded GC pass never waits on
+    // multi-thousand-operation walks.
+    if let Ok(now) = current_epoch_s()
+        && let Err(error) = crate::app::idle_catchup::maybe_trigger(&store, database_path.as_deref(), now)
+    {
+        eprintln!("cube: auto gc: cannot check idle workspace catch-up trigger: {error}");
+    }
+
     // Repo commands have their own timeout and can take minutes. Launch them
     // independently so lease dispatch never waits for shutdown or removal.
     // Stuck prune shares this process: it must not run on the lease path.

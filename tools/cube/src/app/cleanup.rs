@@ -364,6 +364,12 @@ fn collect_candidates(
                 }
                 (CleanupReason::RetryFailed, true)
             }
+            Some(CleanupStatus::Catchup) => {
+                // Idle catch-up's reservation, including a leftover from a
+                // killed worker. Catch-up recovers those; repo cleanup must
+                // not run the repo's cleanup command on them.
+                continue;
+            }
             None => {
                 let cleaned = state.and_then(|s| s.last_cleaned_at_epoch_s);
                 let activity = record.last_activity_at_epoch_s.unwrap_or(i64::MIN);
@@ -783,7 +789,9 @@ pub(super) fn any_volume_below_low_water(store: &Store) -> bool {
 /// Whether any workspace is withheld from leases by a failed (or dead)
 /// cleanup. DB-only.
 pub(super) fn any_cleanup_awaiting_retry(store: &Store) -> bool {
-    store
-        .list_workspace_cleanup_states(None)
-        .is_ok_and(|states| states.iter().any(|state| state.status.is_some()))
+    store.list_workspace_cleanup_states(None).is_ok_and(|states| {
+        states
+            .iter()
+            .any(|state| state.status.is_some_and(CleanupStatus::is_repo_cleanup))
+    })
 }

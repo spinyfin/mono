@@ -768,10 +768,24 @@ cleanup-headroom-bytes = 17179869184   # 16 GiB: how far above the floor cleanup
 prune-stuck-workspaces = true
 stuck-prune-unhealthy-hours = 48
 stuck-prune-probe-fail-hours = 6
+catchup-idle-workspaces = true # background op-log catch-up (CUBE_POOL_CATCHUP_IDLE_WORKSPACES=0 disables)
+probe-timeout-backoff = true   # skip timed-out lease probes until catch-up (CUBE_POOL_PROBE_TIMEOUT_BACKOFF=0 disables)
+catchup-interval-secs = 1800   # routine catch-up cadence (30m)
+catchup-min-idle-secs = 1800   # minimum idle age before routine catch-up (30m)
+catchup-stagger-ms = 500       # pause between workspaces in a catch-up pass
+probe-backoff-initial-secs = 600 # initial backoff after a pre-lease probe timeout (10m, capped at 1h)
 
 [pool.repos.flunge]
 max-free-workspaces = 6
 ```
+
+Idle catch-up (`cube periodic-catchup`) advances free workspaces whose
+`.jj/working_copy/checkout` has fallen behind the shared store's operation
+head. Dirty, conflicted and quarantined free workspaces are excluded: they
+hold recoverable work that a recovery lease (`--allow-dirty`) must still be
+able to claim, and `jj workspace update-stale` would rewrite their working
+copy. Cached-dirty rows are still probed by the lease scan's rotating
+revalidation window; catch-up does not try to make those probes cheaper.
 
 Leases held by a worker that no longer exists are honoured like any other: an
 orphan-held workspace is `leased`, so it is invisible to both passes and its
