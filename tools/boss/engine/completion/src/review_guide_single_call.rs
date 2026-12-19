@@ -263,7 +263,7 @@ impl SingleCallContext {
                 .iter()
                 .any(boss_review_guide::GuideValidationIssue::earns_wording_retry)
         {
-            prompt.push_str(&format!("\n\nThe previous reply was rejected: {}. Rewrite the entire guide. Cite commits as short-hash Markdown links; do not paste 40-character hashes or capture wording. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}", describe(issues)));
+            prompt.push_str(&format!("\n\nThe previous reply was rejected: {}. Rewrite the entire guide. Cite commits as Markdown links whose text is the first 7 characters of the hash plus a few words on what the commit did; do not paste 40-character hashes or capture wording. Do not strip or mechanically rewrite the labels.\n\nRejected reply:\n{reply}", describe(issues)));
             generated = self.generate(attempt, packet, format, &prompt, &mut usage).await;
         }
         let (validated, completion) = match generated {

@@ -33,7 +33,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v11";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v12";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no

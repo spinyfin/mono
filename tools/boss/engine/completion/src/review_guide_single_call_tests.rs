@@ -395,3 +395,51 @@ async fn a_concrete_regeneration_is_published_with_both_calls_usage() {
     assert_eq!(usage["input_tokens"], 2400);
     assert_eq!(usage["output_tokens"], 680);
 }
+
+const BARE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct HashRegeneratingModel(AtomicUsize);
+
+#[async_trait]
+impl GuideModel for HashRegeneratingModel {
+    async fn complete(&self, _system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst);
+        let text = if call == 0 {
+            VALID_GUIDE.replace(
+                "This change adds the widget.",
+                &format!("Commit {BARE_HASH} adds the widget."),
+            )
+        } else {
+            assert!(prompt.contains("previous reply was rejected"), "{prompt}");
+            assert!(prompt.contains("first 7 characters"), "{prompt}");
+            assert!(prompt.contains(BARE_HASH), "{prompt}");
+            VALID_GUIDE.replace(
+                "This change adds the widget.",
+                "Commit [aaaaaaa adds the widget](https://github.com/acme/widget/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) on the head.",
+            )
+        };
+        Ok(GuideCompletion {
+            text,
+            input_tokens: 1200,
+            output_tokens: 340,
+            model: "fake-model".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_bare_hash_reply_is_regenerated_with_short_commit_links() {
+    let f = Fixture::new();
+    let attempt = f.started_attempt();
+    let model = Arc::new(HashRegeneratingModel(AtomicUsize::new(0)));
+    let (handler, _) = harness(&f, model.clone());
+    run_to_completion(&handler).await;
+    assert_eq!(model.0.load(Ordering::SeqCst), 2);
+    let stored = f.attempt(&attempt.id);
+    assert_eq!(stored.status, "succeeded", "{:?}", stored.error);
+    let summary = f.db.get_pr_review_guide_summary_for_root(&f.root).unwrap().unwrap();
+    assert!(
+        summary.readable_version_id.is_some(),
+        "the rewritten guide must be readable"
+    );
+}

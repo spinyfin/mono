@@ -44,21 +44,26 @@ fn bare_hashes(raw: &str) -> Vec<GuideValidationIssue> {
         .collect()
 }
 
-const CAPTURE_TERMS: &[&str] = &[
-    "observed comparison",
-    "observed head",
-    "merge base",
-    "not established",
-    "additive sequence",
+/// Case-insensitive regex fragments for capture wording that must not appear
+/// in reader-facing text. Word gaps are `\s+` so a wrapped phrase still
+/// matches; generic English is scoped to the leaked shapes.
+pub const CAPTURE_TERMS: &[&str] = &[
+    r"not\s+established\s+as\s+an\s+additive\s+sequence",
+    r"relationship\b[\s\S]{0,80}?\bis\s+not\s+established",
+    r"against\s+merge\s+base",
+    r"observed\s+comparisons?",
+    r"observed\s+heads?",
+    r"additive\s+sequence",
 ];
 
 fn capture_wording(raw: &str) -> Vec<GuideValidationIssue> {
-    let lower = raw.to_ascii_lowercase();
+    let masked = mask_quoted(raw);
     CAPTURE_TERMS
         .iter()
         .filter_map(|term| {
-            lower.find(term).map(|start| GuideValidationIssue::CaptureWording {
-                phrase: raw[start..start + term.len()].to_owned(),
+            let pattern = Regex::new(&format!("(?i){term}")).expect("static regex");
+            pattern.find(&masked).map(|found| GuideValidationIssue::CaptureWording {
+                phrase: raw[found.range()].to_owned(),
             })
         })
         .collect()
@@ -368,21 +373,63 @@ mod tests {
         assert!(
             heads
                 .iter()
-                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("observed head"))),
+                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("observed heads"))),
             "{heads:?}"
         );
         assert!(
-            heads
-                .iter()
-                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("not established"))),
+            heads.iter().any(|issue| matches!(
+                issue,
+                GuideValidationIssue::CaptureWording { phrase }
+                    if phrase.to_ascii_lowercase().contains("not established as an additive sequence")
+            )),
             "{heads:?}"
         );
         assert!(
-            heads
-                .iter()
-                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("additive sequence"))),
+            heads.iter().any(|issue| matches!(
+                issue,
+                GuideValidationIssue::CaptureWording { phrase }
+                    if phrase.eq_ignore_ascii_case("additive sequence")
+            )),
             "{heads:?}"
         );
+    }
+
+    #[test]
+    fn capture_wording_matches_wrapped_leaked_phrases() {
+        let wrapped = "The original change (observed\ncomparison abc1234..def5678) landed first.";
+        assert!(
+            validate(wrapped).iter().any(|issue| matches!(
+                issue,
+                GuideValidationIssue::CaptureWording { phrase }
+                    if phrase.to_ascii_lowercase().contains("observed")
+            )),
+            "{:?}",
+            validate(wrapped)
+        );
+        let sequence = "Heads are not\nestablished as an additive\nsequence.";
+        assert!(
+            validate(sequence).iter().any(|issue| matches!(
+                issue,
+                GuideValidationIssue::CaptureWording { phrase }
+                    if phrase.to_ascii_lowercase().contains("additive")
+            )),
+            "{:?}",
+            validate(sequence)
+        );
+    }
+
+    #[test]
+    fn capture_wording_ignores_quoted_merge_base_and_ordinary_not_established() {
+        for text in [
+            "```\nmerge base\n```",
+            "The helper takes the `merge base` SHA.",
+            "The trigger is not established by the PR commits.",
+            "This PR updates merge base computation.",
+        ] {
+            assert!(validate(text).is_empty(), "{text}: {:?}", validate(text));
+        }
+        assert!(!validate("Checked against merge base abc1234.").is_empty());
+        assert!(!validate("The relationship to the previous head is not established.").is_empty());
     }
 
     #[test]

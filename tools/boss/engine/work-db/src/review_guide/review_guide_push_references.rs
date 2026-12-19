@@ -141,17 +141,14 @@ mod tests {
     }
 
     fn assert_reader_facing(text: &str) {
-        let lower = text.to_ascii_lowercase();
-        for term in [
-            "observed comparison",
-            "observed head",
-            "merge base",
-            "not established",
-            "additive sequence",
-            "unattributed push",
-        ] {
-            assert!(!lower.contains(term), "{term} leaked into {text}");
+        for term in boss_review_guide::CAPTURE_TERMS {
+            let pattern = regex::Regex::new(&format!("(?i){term}")).expect("capture term");
+            assert!(!pattern.is_match(text), "{term} leaked into {text}");
         }
+        assert!(
+            !text.to_ascii_lowercase().contains("unattributed push"),
+            "unattributed push leaked into {text}"
+        );
         let mut rest = text;
         loop {
             let (before, after) = match rest.find("https://") {

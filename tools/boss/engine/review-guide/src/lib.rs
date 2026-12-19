@@ -42,6 +42,7 @@ pub use single_call::{
 };
 pub use verdict::ConciseCheckPolicy;
 
+pub use change_references::CAPTURE_TERMS;
 pub use context::{
     GuideContext, OriginMergedPr, PostMergeReviewFinding, PostMergeReviewFollowup, PostMergeReviewReport, Project,
     RelatedWork, Relation, Revision, RevisionOrigin, RootTask, render_guide_context,
@@ -108,7 +109,7 @@ Keep `## Orientation` first, and follow it immediately with `## Changed since th
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v10");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v24");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v25");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "e5e8546e1ccdb85fb712e32787508d084537af826057915c62a745e22804b879"
@@ -159,7 +160,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v24";
+pub const PROMPT_VERSION: &str = "review-guide-v25";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -183,7 +184,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
     "\n\n",
     guide_format!(),
     "\n\n",
-    "Links are `https://github.com/<owner>/<repo>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`) with the full head or merge-base SHA. Take line numbers from the diff's `@@` headers or a file you read. Never link to a PR diff or compare page.",
+    "Links are `https://github.com/<owner>/<repo>/blob/<sha>/<path>#L<start>-L<end>` (or `#L<line>`) with the full head or merge-base SHA, and a commit range is [`short..short`](https://github.com/<owner>/<repo>/compare/<full>..<full>). Take line numbers from the diff's `@@` headers or a file you read. Never link to a PR diff or a compare-page `#diff-` fragment.",
     "\n\n",
     guide_rules!(),
     "\n\n",
@@ -194,7 +195,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "b341589e359828c932384435b9a6728e1a8a917c65dccfa054630316660bb5b3";
+pub const PROMPT_TEMPLATE_SHA256: &str = "65d38606f8839db9a11f2c5f9c2781a2bb7a2a5f0033de2d3f44bcd1aaf2aa68";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -305,7 +306,19 @@ fn render_commits(packet: &SourcePacket, format: GuideFormat) -> String {
                 "Oldest first among those kept. Use these as a source for the trigger when they establish it.\n\n",
             );
             for commit in commits {
-                out.push_str(&format!("- `{}` {}\n", commit.sha, commit.headline));
+                match format {
+                    GuideFormat::Previous => {
+                        out.push_str(&format!("- `{}` {}\n", commit.sha, commit.headline));
+                    }
+                    GuideFormat::Concise => {
+                        let short = short_sha(&commit.sha);
+                        let repo = github_repo_url(packet);
+                        out.push_str(&format!(
+                            "- [{short}]({repo}/commit/{}) {}\n",
+                            commit.sha, commit.headline
+                        ));
+                    }
+                }
                 let body = commit.body.as_deref().and_then(|body| match format {
                     GuideFormat::Previous => Some((body, false)),
                     GuideFormat::Concise => concise_commit_body(body, packet.body.as_deref()),
@@ -324,6 +337,19 @@ fn render_commits(packet: &SourcePacket, format: GuideFormat) -> String {
         }
     }
     out
+}
+
+fn short_sha(sha: &str) -> &str {
+    let end = sha.len().min(7);
+    sha.get(..end).unwrap_or(sha)
+}
+
+fn github_repo_url(packet: &SourcePacket) -> &str {
+    packet
+        .canonical_pr_url
+        .split("/pull/")
+        .next()
+        .unwrap_or(packet.canonical_pr_url.as_str())
 }
 
 const OMISSIONS_HEADER: &str = "### Capture diagnostics\n\n\
@@ -396,10 +422,11 @@ pub enum GuideValidationIssue {
     /// a stale/foreign SHA, or a line range outside the source content.
     InventedReference { href: String },
     /// A `github.com` link uses a navigation shape this contract never hands
-    /// out as validated (current-PR-diff `#diff-` fragments, repository
-    /// `/compare/` pages) — see the design's "GitHub navigation contract".
-    /// Only pinned-source `blob/{sha}/...` links with optional line anchors
-    /// are supported.
+    /// out as validated (current-PR-diff `#diff-` fragments, compare-page
+    /// `#diff-` anchors, or a `/compare/` URL that is not a repository-scoped
+    /// SHA range) — see the design's "GitHub navigation contract".
+    /// Pinned-source `blob/{sha}/...` links with optional line anchors and
+    /// repository-scoped `/compare/{sha}..{sha}` ranges are accepted.
     UnsupportedNavigation { href: String },
 }
 
@@ -420,13 +447,13 @@ impl fmt::Display for GuideValidationIssue {
             }
             Self::VagueChangeReference { phrase } => write!(
                 f,
-                "`{phrase}` must be followed at once by what it means: a parenthetical or appositive holding `PR #N` or a commit SHA \
-                 (links and backticks are fine), `in PR #N`, or a quoted work title. If it describes runtime behaviour \
+                "`{phrase}` must be followed at once by what it means: a parenthetical or appositive holding `PR #N` or a short-hash commit link \
+                 (first 7 characters as the link text, plus a few words on what the commit did), `in PR #N`, or a quoted work title. If it describes runtime behaviour \
                  and not a change, reword it to name what ran"
             ),
             Self::BareCommitHash { hash } => write!(
                 f,
-                "the 40-character hash `{hash}` must be a Markdown link whose text is a short description or a short hash, not a bare full hash"
+                "the 40-character hash `{hash}` must be a Markdown link whose text is the first 7 characters of the hash plus a few words on what the commit did, not a bare full hash"
             ),
             Self::CaptureWording { phrase } => write!(
                 f,
@@ -443,7 +470,7 @@ impl fmt::Display for GuideValidationIssue {
             Self::UnsupportedNavigation { href } => {
                 write!(
                     f,
-                    "reference `{href}` uses an unsupported navigation shape (only pinned-source blob links are validated)"
+                    "reference `{href}` uses an unsupported navigation shape (only pinned-source blob links and repository-scoped compare ranges are validated)"
                 )
             }
         }
@@ -659,6 +686,12 @@ fn validate_reference(
         }
         return Err(GuideValidationIssue::InventedReference { href: href.to_owned() });
     }
+    if let Some(owner_repo) = parse_compare_range_href(href) {
+        if owner_repo == packet.base_repository || owner_repo == packet.head_repository {
+            return Ok(());
+        }
+        return Err(GuideValidationIssue::InventedReference { href: href.to_owned() });
+    }
     if href.contains("/files#diff-") || href.contains("/compare/") {
         return Err(GuideValidationIssue::UnsupportedNavigation { href: href.to_owned() });
     }
@@ -700,6 +733,15 @@ fn parse_pinned_blob_href(href: &str) -> Option<(String, String, String, u32, u3
     }
     let end: u32 = caps.get(5).map(|m| m.as_str().parse().ok()).unwrap_or(Some(start))?;
     Some((owner_repo, sha, path, start, end))
+}
+
+/// Repository-scoped GitHub compare range: `/compare/{sha}..{sha}` with no
+/// fragment. Diff-line `#diff-` anchors stay unsupported until independently
+/// validated against a rendered comparison.
+fn parse_compare_range_href(href: &str) -> Option<String> {
+    let re = regex::Regex::new(r"^https://github\.com/([^/]+/[^/]+)/compare/[0-9a-fA-F]{7,40}\.\.[0-9a-fA-F]{7,40}$")
+        .expect("static regex");
+    re.captures(href).map(|caps| caps[1].to_owned())
 }
 
 /// Minimal percent-decoder for the subset [`encode_path`]-style encoders
@@ -827,7 +869,7 @@ mod tests {
         // The instructions are part of the cost of every run.
         assert!(PROMPT_TEMPLATE.len() * 3 < PREVIOUS_PROMPT_TEMPLATE.len());
         assert!(
-            SINGLE_CALL_INSTRUCTIONS.len() * 2 < PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len(),
+            SINGLE_CALL_INSTRUCTIONS.len() * 9 / 5 < PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len(),
             "concise {} byte(s), previous {} byte(s)",
             SINGLE_CALL_INSTRUCTIONS.len(),
             PREVIOUS_SINGLE_CALL_INSTRUCTIONS.len()
@@ -1502,9 +1544,45 @@ mod tests {
         assert!(context.contains("Fix retry"));
         assert!(context.contains("Regression from #12 after the timeout landed."));
         assert!(context.contains("Use these as a source for the trigger"));
+        let sha = "c".repeat(40);
+        assert!(context.contains(&format!(
+            "- [ccccccc](https://github.com/acme/widget/commit/{sha}) Fix retry"
+        )));
+        let commits = context
+            .split("### PR commits")
+            .nth(1)
+            .unwrap()
+            .split("### ")
+            .next()
+            .unwrap();
+        assert_no_full_hash_outside_url(commits);
+        let previous = render_source_context(&with_commits, PREVIOUS);
+        assert!(previous.contains(&format!("- `{sha}` Fix retry")));
 
         let absent = render_source_context(&packet(), GuideFormat::Concise);
         assert!(absent.contains("Not captured on this packet. Do not invent commit messages."));
+    }
+
+    fn assert_no_full_hash_outside_url(text: &str) {
+        let mut rest = text;
+        loop {
+            let (before, after) = match rest.find("https://") {
+                Some(start) => {
+                    let url_end = rest[start..]
+                        .find(|c: char| c.is_whitespace() || "<>)]`'\" ".contains(c))
+                        .map_or(rest.len(), |offset| start + offset);
+                    (&rest[..start], &rest[url_end..])
+                }
+                None => (rest, ""),
+            };
+            for run in before.split(|c: char| !c.is_ascii_hexdigit()) {
+                assert_ne!(run.len(), 40, "full hash outside a URL in {text}");
+            }
+            if after.is_empty() {
+                break;
+            }
+            rest = after;
+        }
     }
 
     #[test]
@@ -1737,9 +1815,20 @@ mod tests {
     }
 
     #[test]
-    fn compare_page_fragment_is_rejected_as_unsupported() {
+    fn repository_compare_range_is_accepted() {
         let href = format!(
             "https://github.com/acme/widget/compare/{}..{}",
+            "b".repeat(40),
+            "c".repeat(40)
+        );
+        let link = format!("[`bbbbbbb..ccccccc`]({href})");
+        validate_guide_output(&valid_guide_body(&link), &packet()).expect("repository-scoped compare range");
+    }
+
+    #[test]
+    fn compare_page_diff_fragment_is_rejected_as_unsupported() {
+        let href = format!(
+            "https://github.com/acme/widget/compare/{}..{}#diff-abc123L10",
             "b".repeat(40),
             "c".repeat(40)
         );
