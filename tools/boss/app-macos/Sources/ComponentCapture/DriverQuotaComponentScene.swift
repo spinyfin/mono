@@ -1,16 +1,17 @@
 import SwiftUI
 
-/// The Settings quota row with outcomes from the Claude probe lifecycle
-/// plus Antigravity credit-hold states used for dispatch-authority screenshots.
+/// The Settings quota row with Claude probe lifecycle outcomes plus
+/// Antigravity at an exhausted weekly window with fresh and stale credit readings.
 @MainActor
 enum DriverQuotaComponentScene {
     static let scene = ComponentCaptureScene(
         name: "driver-quota",
-        summary: "Claude timeout phases, recovered quota/credits, and Antigravity credit holds",
+        summary: "Claude timeout phases, recovered quota/credits, Antigravity credit holds, and engine dispatch holds",
         defaultSize: CGSize(width: 880, height: 260),
         states: [
             "timeout-before", "timeout-silent", "timeout-incomplete", "recovered", "credits-unreadable",
             "exhausted-credits", "stale-credits",
+            "cli-admission", "pacing-held", "unknown-hold", "cap-zero-fallback",
         ],
         makeView: { context in
             let creditHold = context.state == "exhausted-credits" || context.state == "stale-credits"
@@ -30,6 +31,9 @@ enum DriverQuotaComponentScene {
     private static func row(state: String?, now: Date) -> DriverQuotaRow {
         if state == "exhausted-credits" || state == "stale-credits" {
             return antigravityCreditRow(stale: state == "stale-credits", now: now)
+        }
+        if let hold = holdRow(state: state, now: now) {
+            return hold
         }
         let entry = DriverQuotaEntry(
             driver: "claude", observedAtEpochS: Int(now.timeIntervalSince1970),
@@ -69,6 +73,44 @@ enum DriverQuotaComponentScene {
             pacing: DriverPacingStatus(driver: "agy-3p", cap: nil, activeWorkers: 2,
                 reason: "No short-window quota reading"),
             dispatch: dispatch)
+    }
+
+    /// Engine-projected holds that the card must keep visible, plus the older-engine
+    /// cap-0 fallback that still reads as paused when `dispatch` is absent.
+    private static func holdRow(state: String?, now: Date) -> DriverQuotaRow? {
+        let reset = Int(now.timeIntervalSince1970) + 3600
+        let reading = DriverQuotaReading(
+            usedPercent: 40, window: .weekly, resetsAtEpochS: reset, source: "claude -p /usage")
+        let entry = DriverQuotaEntry(
+            driver: "claude", observedAtEpochS: Int(now.timeIntervalSince1970), outcome: .reading(reading))
+        switch state {
+        case "cli-admission":
+            return DriverQuotaRow(entry: entry, now: now, checking: false,
+                dispatch: DriverDispatchStatus(
+                    driver: "claude", state: .cliAdmission,
+                    explanation: "CLI admission refused: observed CLI 2; only CLI 1 admitted.",
+                    untilEpochS: nil))
+        case "pacing-held":
+            return DriverQuotaRow(entry: entry, now: now, checking: false,
+                pacing: DriverPacingStatus(driver: "claude", cap: 0, activeWorkers: 0,
+                    reason: "Short-window allowance has no capacity"),
+                dispatch: DriverDispatchStatus(
+                    driver: "claude", state: .pacingHeld,
+                    explanation: "Paused: the short-window allowance has no capacity for new work.",
+                    untilEpochS: reset))
+        case "unknown-hold":
+            return DriverQuotaRow(entry: entry, now: now, checking: false,
+                dispatch: DriverDispatchStatus(
+                    driver: "claude", state: .unknown,
+                    explanation: "Held until the provider window resumes.",
+                    untilEpochS: reset))
+        case "cap-zero-fallback":
+            return DriverQuotaRow(entry: entry, now: now, checking: false,
+                pacing: DriverPacingStatus(driver: "claude", cap: 0, activeWorkers: 0,
+                    reason: "Short-window allowance has no capacity"))
+        default:
+            return nil
+        }
     }
 
     private static func outcome(state: String?, now: Date) -> DriverQuotaOutcome {
