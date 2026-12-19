@@ -206,6 +206,12 @@ pub fn discover_local_driver_capabilities() -> Vec<String> {
 }
 
 /// Whether a local launch of `slug` can exec the binary its driver declared.
+pub fn local_driver_slug_available(slug: &str) -> bool {
+    let registry = crate::driver::DriverRegistry::default();
+    local_slug_available(&registry, slug)
+}
+
+/// Whether a local launch of `slug` can exec the binary its driver declared.
 fn local_slug_available(registry: &crate::driver::DriverRegistry, slug: &str) -> bool {
     let Some(driver) = registry.get(slug) else {
         return false;
@@ -537,9 +543,15 @@ mod tests {
         let _guard = crate::driver::test_support::bedrock_opencode_override(false);
         let registry = crate::driver::DriverRegistry::default();
         let driver = registry.get("bedrock").expect("bedrock is registered");
-        assert_eq!(
-            driver.local_binary_lookup(),
-            crate::driver::LocalBinaryLookup::Path("codex")
+        let lookup = driver.local_binary_lookup();
+        assert_eq!(lookup, crate::driver::LocalBinaryLookup::Path("codex"));
+        assert!(
+            lookup.is_available_with(|name| name == "codex", |_| true),
+            "harness-off Bedrock is available when only Codex is on PATH"
+        );
+        assert!(
+            !lookup.is_available_with(|name| name == "opencode", |_| true),
+            "harness-off Bedrock must not treat a PATH opencode copy as Codex"
         );
         let pairs = registered_driver_binaries_in(&registry);
         assert_eq!(
@@ -548,6 +560,21 @@ mod tests {
                 .find(|(slug, _)| *slug == "bedrock")
                 .map(|(_, binary)| *binary),
             Some("codex")
+        );
+    }
+
+    #[test]
+    fn harness_on_bedrock_ignores_a_path_copy_of_either_harness() {
+        let _guard = crate::driver::test_support::bedrock_opencode_override(true);
+        let registry = crate::driver::DriverRegistry::default();
+        let lookup = registry
+            .get("bedrock")
+            .expect("bedrock is registered")
+            .local_binary_lookup();
+        assert!(matches!(lookup, crate::driver::LocalBinaryLookup::Bundled { .. }));
+        assert!(
+            !lookup.is_available_with(|_| true, |_| false),
+            "harness-on Bedrock must not treat a PATH copy as the bundled runtime"
         );
     }
 

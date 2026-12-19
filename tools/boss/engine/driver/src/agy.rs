@@ -191,10 +191,7 @@ impl AgentDriver for AgyDriver {
     }
 
     fn local_binary_lookup(&self) -> crate::LocalBinaryLookup {
-        crate::LocalBinaryLookup::OverrideThenPath {
-            binary: self.descriptor().binary,
-            env: AGY_BIN_ENV,
-        }
+        environment::agy_local_binary_lookup()
     }
 
     fn model_api_base_url(&self, _env: &dyn Fn(&str) -> Option<String>) -> Option<String> {

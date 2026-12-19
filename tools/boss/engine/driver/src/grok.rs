@@ -233,7 +233,11 @@ pub fn build_grok_pane_command(request: &SpawnRequest<'_>, workspace: &Path, ses
         run_id: _,
     } = request;
 
-    let mut cmd = String::from("grok");
+    let binary = GrokDriver::default()
+        .local_binary_lookup()
+        .path_spawn_token()
+        .unwrap_or("grok");
+    let mut cmd = String::from(binary);
     cmd.push_str(" --model ");
     cmd.push_str(&shell_quote(model));
     if let Some(e) = effort {

@@ -962,12 +962,23 @@ fn allocate_from_task_kind(
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
         );
     }
+    let mut host_capability_dropped = Vec::new();
     if traffic_split_host_capability_enabled(conn)?
         && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
+        host_capability_dropped = eligible
+            .iter()
+            .copied()
+            .filter(|driver| !hosted.contains(*driver))
+            .collect();
         eligible.retain(|driver| hosted.contains(*driver));
     }
     let split = load_driver_traffic_split_conn(conn)?;
+    let host_capability_exclusions: Vec<String> = host_capability_dropped
+        .into_iter()
+        .filter(|driver| split.share_for(driver).is_some_and(|share| share > 0))
+        .map(host_capability_exclusion)
+        .collect();
     let funded: Vec<_> = eligible
         .iter()
         .copied()
@@ -1022,12 +1033,14 @@ fn allocate_from_task_kind(
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
     let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
-        let message = if exclusions.is_empty() {
-            err.to_string()
-        } else {
-            format!("{err}; {}", exclusions.join("; "))
-        };
-        allocation_refused_with_split(message, split)
+        let mut parts = vec![err.to_string()];
+        if !exclusions.is_empty() {
+            parts.push(exclusions.join("; "));
+        }
+        if !host_capability_exclusions.is_empty() {
+            parts.push(host_capability_exclusions.join("; "));
+        }
+        allocation_refused_with_split(parts.join("; "), split)
     })?;
     enforce_concurrency_limit(
         conn,

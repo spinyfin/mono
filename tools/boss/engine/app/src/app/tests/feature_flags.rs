@@ -70,6 +70,51 @@ async fn bedrock_startup_loads_the_persisted_harness_switch() {
 }
 
 #[tokio::test]
+async fn bedrock_harness_flip_refreshes_local_driver_capability() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    state
+        .work_db
+        .replace_auto_host_capabilities(
+            "local",
+            &[
+                "os=Darwin".to_owned(),
+                "driver=claude".to_owned(),
+                "driver=bedrock".to_owned(),
+                "drivers-probed=true".to_owned(),
+            ],
+        )
+        .unwrap();
+    let flag = boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG;
+    set(&state, &sink, "harness-off", flag, false, None).await;
+    let after_off = state.work_db.list_host_capabilities("local").unwrap();
+    assert!(after_off.iter().any(|cap| cap.capability == "driver=claude"));
+    assert_eq!(
+        after_off.iter().any(|cap| cap.capability == "driver=bedrock"),
+        boss_engine_runtime::host_capability_probe::local_driver_slug_available("bedrock"),
+        "harness-off must persist the live Bedrock probe"
+    );
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "harness-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.to_owned(),
+            source: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "harness-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    let after_on = state.work_db.list_host_capabilities("local").unwrap();
+    assert_eq!(
+        after_on.iter().any(|cap| cap.capability == "driver=bedrock"),
+        boss_engine_runtime::host_capability_probe::local_driver_slug_available("bedrock"),
+        "harness-on must persist the live Bedrock probe"
+    );
+}
+
+#[tokio::test]
 async fn bedrock_live_toggle_preserves_recorded_acp_controls_and_transcripts() {
     use boss_engine_driver::{DriverRegistry, HARNESS_CODEX, HARNESS_OPENCODE, StopDelivery};
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
