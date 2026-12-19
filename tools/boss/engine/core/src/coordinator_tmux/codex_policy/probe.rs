@@ -304,14 +304,20 @@ pub fn adversarial_handoff(min_bytes: usize) -> String {
     body
 }
 
-/// Execute a real CLI command with the coordinator's production policy.
-/// Only the model endpoint is simulated; the shell, CLI and engine transport
-/// are real. `codex exec` has no interactive approval responder.
-pub fn drive_handoff_command(
+/// Execute `command_text` as the coordinator's first shell call under the real
+/// coordinator config, execpolicy, and fail-closed PreToolUse guard, with
+/// Codex's read-only sandbox and approval policy in force (no bypass flag).
+/// `codex exec` has no interactive approval responder, so commands run outside
+/// the sandbox only when matched by the execpolicy.
+///
+/// `setup_bin` populates the temp `bin/` directory prepended to `PATH` (for
+/// example, symlinking the real `boss` binary or writing a stub). `extra_env`
+/// sets additional environment variables on the `codex` process.
+pub fn drive_coordinator_exec_command(
     codex: &std::path::Path,
-    boss: &std::path::Path,
-    socket: &std::path::Path,
     command_text: &str,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    setup_bin: impl FnOnce(&std::path::Path),
 ) -> (String, String) {
     use super::*;
     let root = tempfile::tempdir().unwrap();
@@ -339,12 +345,14 @@ pub fn drive_handoff_command(
         render_coordinator_codex_config(&workspace, &guard.command_path),
     )
     .unwrap();
-    std::os::unix::fs::symlink(boss, bin.join("boss")).unwrap();
-    let api = ResponsesLoopback::spawn(FirstCall::ExecCommand(command_text.to_owned())).unwrap();
+    setup_bin(&bin);
+    let api =
+        ResponsesLoopback::spawn(FirstCall::ExecCommand(command_text.to_owned())).expect("bind Responses loopback");
     let provider = format!(
         r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
         api.base_url()
     );
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
     let mut command = Command::new(codex);
     command
         .current_dir(&workspace)
@@ -354,20 +362,45 @@ pub fn drive_handoff_command(
         .env("TMPDIR", &tmp)
         .env("SHELL", "/bin/zsh")
         .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
-        .env("BOSS_SOCKET_PATH", socket)
-        .env("BOSS_ENGINE_AUTOSTART", "0")
-        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
-        .args([
-            "exec",
-            "--json",
-            "--strict-config",
-            "--skip-git-repo-check",
-            "--dangerously-bypass-hook-trust",
-            "-c",
-            "model_provider=boss_coord_probe",
-            "-c",
-            &provider,
-            "Execute the handoff command and end the turn.",
-        ]);
+        // The temp `bin/` shadows any real `boss`; the rest of PATH is the
+        // test runtime, which supplies the `python3` the guard runs.
+        .env("PATH", format!("{}:{}", bin.display(), base_path));
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.args([
+        "exec",
+        "--json",
+        "--strict-config",
+        "--skip-git-repo-check",
+        "--dangerously-bypass-hook-trust",
+        "-c",
+        "model_provider=boss_coord_probe",
+        "-c",
+        provider.as_str(),
+        "Execute the handoff command and end the turn.",
+    ]);
     run_codex_exec(command)
+}
+
+/// Execute a real CLI command with the coordinator's production policy.
+/// Only the model endpoint is simulated; the shell, CLI and engine transport
+/// are real. `codex exec` has no interactive approval responder.
+pub fn drive_handoff_command(
+    codex: &std::path::Path,
+    boss: &std::path::Path,
+    socket: &std::path::Path,
+    command_text: &str,
+) -> (String, String) {
+    drive_coordinator_exec_command(
+        codex,
+        command_text,
+        &[
+            ("BOSS_SOCKET_PATH", socket.as_os_str()),
+            ("BOSS_ENGINE_AUTOSTART", std::ffi::OsStr::new("0")),
+        ],
+        |bin| {
+            std::os::unix::fs::symlink(boss, bin.join("boss")).unwrap();
+        },
+    )
 }

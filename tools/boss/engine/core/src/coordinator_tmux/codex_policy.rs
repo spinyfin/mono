@@ -535,7 +535,9 @@ mod tests {
     use boss_engine_codex_hook_trust::{ObservedHook, TrustGateError};
     use serde_json::json;
 
-    use super::probe::{FirstCall, ResponsesLoopback, adversarial_handoff, run_codex_exec};
+    use super::probe::{
+        FirstCall, ResponsesLoopback, adversarial_handoff, drive_coordinator_exec_command, run_codex_exec,
+    };
     use super::*;
 
     struct FakeObserver {
@@ -1390,82 +1392,20 @@ mod tests {
     /// `codex exec` cannot answer an approval request, so the stub records
     /// only when Codex ran the command outside the sandbox without asking.
     fn drive_qualified_handoff_write(codex_bin: &Path, cmd: &str) -> QualifiedHandoffWrite {
-        let tmp = tempfile::tempdir().unwrap();
-        let workspace = tmp.path().join("ws");
-        let codex_home = tmp.path().join("codex-home");
-        let stub_bin = tmp.path().join("bin");
-        let record = tmp.path().join("record");
-        let shell_tmp = tmp.path().join("tmp");
-        for dir in [
-            &workspace,
-            &codex_home.join("guards"),
-            &codex_home.join("rules"),
-            &stub_bin,
-            &record,
-            &shell_tmp,
-        ] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        let wrapper = materialize_guard_wrapper(&codex_home);
-        fs::write(
-            codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(),
-        )
-        .unwrap();
-        fs::write(
-            codex_home.join("config.toml"),
-            render_coordinator_codex_config(&workspace, &wrapper),
-        )
-        .unwrap();
-        let argv_path = record.join("argv");
-        let stub = stub_bin.join("boss");
-        fs::write(
-            &stub,
-            format!(
-                "#!/bin/bash\nprintf '%s\\0' \"$@\" > {argv} || exit 9\necho handoff-stub-ok\n",
-                argv = shlex_single(&argv_path.to_string_lossy()),
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let api = ResponsesLoopback::spawn(FirstCall::ExecCommand(cmd.to_owned())).expect("bind Responses loopback");
-        let provider = format!(
-            r#"model_providers.boss_coord_probe={{name="probe",base_url="{}",wire_api="responses"}}"#,
-            api.base_url()
-        );
-        let mut command = Command::new(codex_bin);
-        command
-            .current_dir(&workspace)
-            .env_clear()
-            .env("CODEX_HOME", &codex_home)
-            .env("OPENAI_API_KEY", "sk-boss-coord-loopback")
-            .env("HOME", tmp.path())
-            .env("TMPDIR", &shell_tmp)
-            .env("SHELL", "/bin/zsh")
-            // The stub shadows any real `boss`; the rest of PATH is the
-            // test runtime, which supplies the `python3` the guard runs.
-            .env(
-                "PATH",
+        let record = tempfile::tempdir().unwrap();
+        let argv_path = record.path().join("argv");
+        let (stdout, stderr) = drive_coordinator_exec_command(codex_bin, cmd, &[], |stub_bin| {
+            let stub = stub_bin.join("boss");
+            fs::write(
+                &stub,
                 format!(
-                    "{}:{}",
-                    stub_bin.display(),
-                    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+                    "#!/bin/bash\nprintf '%s\\0' \"$@\" > {argv} || exit 9\necho handoff-stub-ok\n",
+                    argv = shlex_single(&argv_path.to_string_lossy()),
                 ),
             )
-            .args([
-                "exec",
-                "--json",
-                "--strict-config",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-hook-trust",
-                "-c",
-                "model_provider=boss_coord_probe",
-                "-c",
-                provider.as_str(),
-                "Write the coordinator handoff and end the turn.",
-            ]);
-        let (stdout, stderr) = run_codex_exec(command);
+            .unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        });
         let argv = fs::read(&argv_path).ok().map(|raw| {
             String::from_utf8(raw)
                 .expect("stub argv is UTF-8")
