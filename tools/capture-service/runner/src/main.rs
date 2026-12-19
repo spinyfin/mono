@@ -22,7 +22,7 @@ struct Cli {
 enum Action {
     /// Internal gated exec; no command may run before its identity is durable.
     #[command(hide = true)]
-    ExecOwned { spec: PathBuf },
+    ExecOwned { spec: PathBuf, supervisor: i32 },
     /// Internal: supervise one job a controller publishes to this process.
     #[command(hide = true)]
     RunJob {
@@ -189,7 +189,7 @@ fn run_once(args: RunOnce) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Action::ExecOwned { spec } => capture_runner::command::exec_owned(&spec),
+        Action::ExecOwned { spec, supervisor } => capture_runner::command::exec_owned(&spec, supervisor),
         Action::RunJob { job } => {
             let table = SystemWorkspaceProcessTable;
             let me = Identity::from(&table.snapshot(table.own_pid())?);

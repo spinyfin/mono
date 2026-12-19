@@ -161,6 +161,22 @@ fn scan_with_nothing_inside_is_clean() {
 }
 
 #[test]
+fn scan_reports_uninspectable_stub_as_unknown_cwd() {
+    let stub = LiveProcess {
+        pid: 10,
+        ppid: 0,
+        start_micros: 0,
+        command: "uninspectable: permission denied".into(),
+        argv: Vec::new(),
+        cwd: None,
+    };
+    let table = StaticProcessTable::new(vec![stub], 900);
+    let scan = scan(&table, &Scope::for_workspace("/ws/job")).unwrap();
+    assert!(!scan.is_clean());
+    assert_eq!(scan.unknown_cwd, vec![10]);
+}
+
+#[test]
 fn reap_terms_then_kills_what_ignores_term_and_reports_survivors() {
     let table = incident_table();
     // The fork loop shrugs off SIGTERM; the test binary cannot be signalled
