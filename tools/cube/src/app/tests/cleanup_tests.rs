@@ -1088,3 +1088,34 @@ fn a_failed_cleanup_is_visible_in_the_list_and_can_be_cleared() {
     assert_eq!(pool.store.clear_failed_cleanup_marks(None).expect("clear"), 1);
     assert_eq!(pool.cleanup_status(0), None);
 }
+
+#[test]
+fn idle_catchup_reservation_is_never_run_as_repo_cleanup() {
+    let (low, _) = marks();
+    let pool = Pool::seed(2);
+    assert!(
+        pool.store
+            .begin_catchup_reservation("mono", &pool.id(0), 1, 0)
+            .expect("reserve catchup")
+    );
+    let start = low - GIB;
+    let _volume = testing::with_reading(volume_with_free(start));
+    let runner = CleanupRunner::new(start, 30 * GIB);
+
+    pool.pass(&runner, false);
+
+    assert_eq!(
+        runner.ran_in(),
+        ["mono-agent-002"],
+        "catch-up reservation must not run the repo cleanup command"
+    );
+    assert_eq!(
+        pool.cleanup_status(0),
+        Some(CleanupStatus::Catchup),
+        "catch-up mark must survive a cleanup pass"
+    );
+    assert!(
+        !crate::app::cleanup::any_cleanup_awaiting_retry(&pool.store),
+        "catch-up reservation must not accelerate pool-GC cleanup retry"
+    );
+}

@@ -21,6 +21,7 @@ mod gc;
 mod gh_pr;
 mod git_transport_lock;
 mod health;
+mod idle_catchup;
 mod jj;
 mod jj_registrations;
 mod lease_reclaim;

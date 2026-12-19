@@ -806,6 +806,12 @@ stuck-prune-unhealthy-hours = 48
 stuck-prune-probe-fail-hours = 6
 reclaim-orphan-bazel-bases = true      # CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES=0 to disable
 # bazel-output-roots = ["/custom/bazel/root"]  # CUBE_POOL_BAZEL_OUTPUT_ROOTS overrides
+catchup-idle-workspaces = true # background op-log catch-up (CUBE_POOL_CATCHUP_IDLE_WORKSPACES=0 disables)
+probe-timeout-backoff = true   # skip timed-out lease probes until catch-up (CUBE_POOL_PROBE_TIMEOUT_BACKOFF=0 disables)
+catchup-interval-secs = 1800   # routine catch-up cadence (30m)
+catchup-min-idle-secs = 1800   # minimum idle age before routine catch-up (30m)
+catchup-stagger-ms = 500       # pause between workspaces in a catch-up pass
+probe-backoff-initial-secs = 600 # initial backoff after a pre-lease probe timeout (10m, capped at 1h)
 
 [pool.repos.flunge]
 max-free-workspaces = 6

@@ -68,6 +68,9 @@ pub(super) fn with_database_path() -> (TempDir, std::path::PathBuf) {
     store
         .set_pool_metadata_i(gc::POOL_GC_LAST_AT_KEY, now)
         .expect("stamp pool gc");
+    store
+        .set_pool_metadata_i(crate::app::idle_catchup::IDLE_CATCHUP_LAST_AT_KEY, now)
+        .expect("stamp idle catchup");
     (tempdir, database_path)
 }
 
