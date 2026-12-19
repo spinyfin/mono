@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import XCTest
 @testable import Boss
@@ -204,6 +205,86 @@ final class PRDiffNativeViewTests: XCTestCase {
         try await waitUntil {
             self.spokenHeaders(in: window).contains { $0.contains("Computed from file contents") }
         }
+    }
+
+    func testOversizedFileComputesFromTheRealContentsProvider() async throws {
+        let file = PRDiffFile(path: "Sources/Greeting.swift", additions: 1, deletions: 1,
+                              status: "modified", omissionReason: "oversized", patch: nil, previousPath: nil)
+        let diff = snapshot([file])
+        let provider = PRFileContentsProvider(limits: .init(
+            inFlight: 6, deadline: .seconds(5), maxAttempts: 1, backoff: .milliseconds(1)
+        ))
+        var requestedSides: [String] = []
+        provider.send = { query, id in
+            requestedSides.append(query.sides)
+            provider.receive(
+                PRFileContents(prUrl: diff.prUrl, baseSha: diff.baseSha, headSha: diff.headSha,
+                               path: query.path, mergeBaseSha: "merge",
+                               old: .text("struct Greeting {\n    let message = \"Hello\"\n}\n"),
+                               new: .text("struct Greeting {\n    let message = \"Welcome\"\n}\n")),
+                requestID: id
+            )
+            return id
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView:
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+                          contents: provider, refresh: {}))
+        defer { window.close() }
+        try await waitUntil {
+            self.spokenHeaders(in: window).contains { $0.contains("Computed from file contents") }
+        }
+        XCTAssertEqual(requestedSides, ["both"])
+    }
+
+    func testRefreshAndClosingTheWindowCancelOutstandingContents() async throws {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.engine.simulateConnectedForTesting = true
+        model.featureFlags = [flag(true)]
+        model.executionsInFlightTaskIDs = ["task_viewer"]
+        let file = PRDiffFile(path: "src/mod.swift", additions: 1, deletions: 1, status: "modified",
+                              omissionReason: nil, patch: "@@ -1 +1 @@\n-a\n+b", previousPath: nil)
+        let diff = snapshot([file])
+        let reader = model.prDiffs.reader(for: diff.prUrl)
+        let ids = OSAllocatedUnfairLock(initialState: [String]())
+        model.prDiffs.contents.send = { _, id in
+            ids.withLock { $0.append(id) }
+            return id
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
+        try await waitUntil { reader.requestID != nil }
+        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
+        try await waitUntil { self.nativeView(window.contentView) != nil && !ids.withLock { $0.isEmpty } }
+        let firstIDs = ids.withLock { $0 }
+        reader.load(refresh: true) { _, _ in "refresh" }
+        try await waitUntil {
+            if case .loading = reader.state { return true }
+            return false
+        }
+        try await waitUntil { model.prDiffs.contents.pendingCount == 0 }
+        for id in firstIDs {
+            XCTAssertTrue(model.prDiffs.contents.fail("late work_error", requestID: id))
+        }
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
+
+        reader.receive(diff, requestID: "refresh")
+        try await waitUntil { self.nativeView(window.contentView) != nil }
+        try await waitUntil { ids.withLock { $0.count > firstIDs.count } }
+        let live = ids.withLock { $0 }
+        window.contentView = nil
+        window.close()
+        try await waitUntil { model.prDiffs.contents.pendingCount == 0 }
+        for id in live {
+            _ = model.prDiffs.contents.fail("late work_error", requestID: id)
+        }
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
     }
 
     private func flag(_ enabled: Bool) -> FeatureFlag {

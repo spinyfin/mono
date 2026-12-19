@@ -93,7 +93,13 @@ final class PRDiffStore {
             reader.fail("Connection lost while loading the diff. Reconnect and refresh.", requestID: reader.requestID)
         }
         #if canImport(DiffModel)
-        contents.disconnect()
+        contents.pause()
+        #endif
+    }
+
+    func resumeContents() {
+        #if canImport(DiffModel)
+        contents.resume()
         #endif
     }
 }
