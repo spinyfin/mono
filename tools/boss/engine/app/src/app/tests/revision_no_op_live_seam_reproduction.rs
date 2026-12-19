@@ -203,6 +203,10 @@ async fn stop_hook_through_the_events_socket(
 #[tokio::test]
 async fn revision_no_op_declaration_fails_closed_through_the_real_dispatch_path() {
     let (server_state, _dir) = test_server_state_with_fakes_and_branch_verifier(Arc::new(UnreachableBranchVerifier));
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG, false)
+        .unwrap();
 
     let pr = "https://github.com/spinyfin/mono/pull/1613";
     let slot_id = 5;
@@ -508,6 +512,10 @@ async fn stop_dispatch_reaches_github_within_its_stack_budget() {
         },
     )
     .unwrap();
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG, false)
+        .unwrap();
     let slot_id = 7;
     let (execution_id, _workspace) =
         seed_parked_revision(&server_state, "https://github.com/spinyfin/mono/pull/1613", slot_id);
