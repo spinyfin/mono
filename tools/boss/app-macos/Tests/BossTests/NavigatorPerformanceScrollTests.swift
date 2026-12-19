@@ -8,9 +8,12 @@ final class NavigatorPerformanceScrollTests: NavigatorPerformanceFixture {
     func testScrollingOnALargeBoardPublishesOnlyAfterSettling() async throws {
         let model = largeBoard()
         let probe = NavigatorScrollProbe()
+        let settler = ManualNavigatorScrollSettler()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
                               styleMask: [.titled], backing: .buffered, defer: false)
-        let host = NSHostingView(rootView: WorkAreaProbe(model: model).environment(\.navigatorScrollProbe, probe))
+        let host = NSHostingView(rootView: WorkAreaProbe(model: model)
+            .environment(\.navigatorScrollProbe, probe)
+            .environment(\.navigatorScrollSettler, settler.settler))
         window.contentView = host
         defer { window.contentView = nil }
         model.setWorkViewMode(.navigator)
@@ -22,6 +25,8 @@ final class NavigatorPerformanceScrollTests: NavigatorPerformanceFixture {
         let anchor = try XCTUnwrap(probe.anchors[scope])
         let ids = Array(model.navigatorVisibleRows.prefix(12).map(\.id))
         XCTAssertEqual(ids.count, 12)
+        // Persist is held until `settler.fire()` so a slow layout of one step
+        // cannot look like a mid-scroll model publish.
         let scrolling = try await measure("scroll_anchor", model, host, ids.map { id in
             { anchor.wrappedValue = id }
         })
@@ -30,7 +35,7 @@ final class NavigatorPerformanceScrollTests: NavigatorPerformanceFixture {
             XCTAssertEqual(scrolling[kind, default: 0], 0, "scroll_anchor: \(kind)")
         }
 
-        try await Task.sleep(for: .milliseconds(450))
+        await settler.fire()
         try await settle(model, host)
         let settled = NavigatorWorkCounters.shared.drain()
         XCTAssertEqual(settled[.modelPublish, default: 0], 1)
@@ -62,7 +67,31 @@ final class NavigatorPerformanceScrollTests: NavigatorPerformanceFixture {
         XCTAssertEqual(try XCTUnwrap(probe.anchors[scope]).wrappedValue, ids[4])
         try XCTUnwrap(probe.anchors[scope]).wrappedValue = ids[5]
         window.contentView = nil
-        try await Task.sleep(for: .milliseconds(450))
         XCTAssertEqual(model.navigator.scrollByScope[scope], ids[5])
+    }
+
+    func testImmediateScrollPersistStillFailsTheDuringScrollBudget() async throws {
+        let model = largeBoard()
+        let probe = NavigatorScrollProbe()
+        let immediate = NavigatorScrollSettler(delay: .zero, sleep: { try await Task.sleep(for: $0) })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: WorkAreaProbe(model: model)
+            .environment(\.navigatorScrollProbe, probe)
+            .environment(\.navigatorScrollSettler, immediate))
+        window.contentView = host
+        defer { window.contentView = nil }
+        model.setWorkViewMode(.navigator)
+        try await settle(model, host)
+        let scope = model.navigatorScopeKey
+        let anchor = try XCTUnwrap(probe.anchors[scope])
+        let ids = Array(model.navigatorVisibleRows.prefix(12).map(\.id))
+        XCTAssertEqual(ids.count, 12)
+        let scrolling = try await measure("scroll_anchor_immediate", model, host, ids.map { id in
+            { anchor.wrappedValue = id }
+        })
+        XCTAssertGreaterThan(scrolling[.modelPublish, default: 0], 0, "scroll_anchor_immediate: modelPublish")
+        XCTAssertGreaterThan(scrolling[.presentationFlush, default: 0], 0, "scroll_anchor_immediate: presentationFlush")
+        XCTAssertGreaterThan(scrolling[.chromeComparison, default: 0], 0, "scroll_anchor_immediate: chromeComparison")
     }
 }

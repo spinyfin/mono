@@ -1,5 +1,20 @@
 import SwiftUI
 
+/// Trailing wait before writing the navigator scroll anchor into published
+/// model state. The app uses the continuous clock; tests replace `sleep` so
+/// persist cannot fire just because laying out one scroll step took longer
+/// than this delay.
+struct NavigatorScrollSettler: Sendable {
+    static let settleDelay: Duration = .milliseconds(300)
+    var delay: Duration
+    var sleep: @MainActor @Sendable (Duration) async throws -> Void
+
+    static let automatic = NavigatorScrollSettler(
+        delay: settleDelay,
+        sleep: { try await Task.sleep(for: $0) }
+    )
+}
+
 /// Row crossings invalidate only the scroll view. Persist the trailing anchor
 /// after scrolling settles, or synchronously before this scope leaves the view.
 struct WorkNavigatorScrollPosition: ViewModifier {
@@ -7,6 +22,7 @@ struct WorkNavigatorScrollPosition: ViewModifier {
     let scope: String
     @State private var anchor: String?
     @Environment(\.navigatorScrollProbe) private var probe
+    @Environment(\.navigatorScrollSettler) private var settler
 
     init(model: ChatViewModel, scope: String) {
         self.model = model
@@ -18,7 +34,7 @@ struct WorkNavigatorScrollPosition: ViewModifier {
         content
             .scrollPosition(id: $anchor, anchor: .top)
             .task(id: anchor) {
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                do { try await settler.sleep(settler.delay) } catch { return }
                 persist()
             }
             .onAppear { probe?.anchors[scope] = $anchor }
@@ -44,9 +60,18 @@ private struct NavigatorScrollProbeKey: EnvironmentKey {
     static var defaultValue: NavigatorScrollProbe? { nil }
 }
 
+private struct NavigatorScrollSettlerKey: EnvironmentKey {
+    static let defaultValue = NavigatorScrollSettler.automatic
+}
+
 extension EnvironmentValues {
     var navigatorScrollProbe: NavigatorScrollProbe? {
         get { self[NavigatorScrollProbeKey.self] }
         set { self[NavigatorScrollProbeKey.self] = newValue }
+    }
+
+    var navigatorScrollSettler: NavigatorScrollSettler {
+        get { self[NavigatorScrollSettlerKey.self] }
+        set { self[NavigatorScrollSettlerKey.self] = newValue }
     }
 }
