@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-test-support = []
+test-support = ["boss-worker-settings/test-support"]
 
 [dependencies]
+boss-worker-settings = { path = "../worker-settings" }
 boss-pane-summary = { path = "../pane-summary" }
 boss-ci-log-reader = { path = "../ci-log-reader" }
 boss-conflict-diagnosis = { path = "../conflict-diagnosis" }

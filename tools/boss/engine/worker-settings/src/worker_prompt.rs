@@ -3,11 +3,10 @@
 use crate::{ci_failure, operator_question, worker_rules_sections};
 use std::path::PathBuf;
 
-#[path = "worker_terminal.rs"]
 mod terminal;
 pub use terminal::WorkerTerminalProtocol;
 
-pub use boss_execution_contracts::{WorkerKind, worker_kind_for_execution};
+pub use boss_engine_storage_values::worker_kind::{WorkerKind, worker_kind_for_execution};
 
 /// All the inputs a worker-config render needs. The shape is
 /// deliberately minimal — anything more (project-specific guidance,
@@ -150,7 +149,7 @@ pub fn render_claude_md(input: &WorkerSetupInput, preamble: &str, config_dir: &s
 /// Short effort-escalation section appended to worker rules and specialized
 /// spawn prompts so every worker kind and driver is taught the synchronous
 /// `propose effort-escalation` command rather than a text marker.
-pub(crate) fn effort_escalation_directive(boss: &str) -> String {
+pub fn effort_escalation_directive(boss: &str) -> String {
     format!(
         "\n## If the work is bigger than estimated\n\
          \n\

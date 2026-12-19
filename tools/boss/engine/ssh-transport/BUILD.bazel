@@ -14,6 +14,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/driver:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
+        "//tools/boss/engine/worker-settings:__pkg__",
     ],
     deps = ["//tools/boss/shell-quote"] + all_crate_deps(
         cargo_only = True,

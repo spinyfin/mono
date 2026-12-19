@@ -739,9 +739,9 @@ Likely changed files:
 - `tools/boss/engine/driver/src/lib.rs`
 - `tools/boss/engine/driver/src/claude.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
-- `tools/boss/engine/execution-runner/src/worker_setup.rs`
+- `tools/boss/engine/worker-settings/src/worker_prompt.rs`
 - `tools/boss/engine/execution-runner/src/host.rs`
-- `tools/boss/engine/core/src/worker_setup.rs`
+- `tools/boss/engine/worker-settings/src/workspace_files.rs`
 - `tools/boss/engine/core/src/conformance/claude_goldens.rs`
 - `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/engine/feature-flags/src/experiments.rs`
@@ -827,9 +827,9 @@ Likely changed files:
 - `tools/boss/engine/execution-runner/src/runner/prompt.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/design.rs`
-- `tools/boss/engine/execution-runner/src/prompt_fragments.rs`
-- `tools/boss/engine/execution-runner/src/worker_setup.rs`
-- `tools/boss/engine/execution-runner/src/operator_question.rs`
+- `tools/boss/engine/worker-settings/src/prompt_fragments.rs`
+- `tools/boss/engine/worker-settings/src/worker_prompt.rs`
+- `tools/boss/engine/worker-settings/src/operator_question.rs`
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/execution-runner/src/host.rs`
@@ -861,7 +861,7 @@ Likely changed files:
 
 - `tools/boss/engine/execution-runner/src/runner/prompt.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests.rs`
-- `tools/boss/engine/execution-runner/src/prompt_fragments.rs`
+- `tools/boss/engine/worker-settings/src/prompt_fragments.rs`
 - `tools/boss/engine/execution-runner/src/runner/worker_spawn.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/driver/src/lib.rs`
@@ -898,10 +898,10 @@ Likely changed files:
 - `tools/boss/engine/driver/src/claude.rs`
 - `tools/boss/engine/driver/src/read_range_guard.py` (new)
 - `tools/boss/engine/driver/src/ci_watch_guard.py` (new)
-- `tools/boss/engine/core/src/worker_setup.rs`
-- `tools/boss/engine/core/src/worker_setup_tests/read_range_guard.rs` (new)
-- `tools/boss/engine/core/src/worker_setup_tests/ci_watch_guard.rs` (new)
-- `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs`
+- `tools/boss/engine/worker-settings/src/workspace_files.rs`
+- `tools/boss/engine/worker-settings/src/workspace_files/tests/read_range_guard.rs` (new)
+- `tools/boss/engine/worker-settings/src/workspace_files/tests/ci_watch_guard.rs` (new)
+- `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/engine/feature-flags/src/experiments.rs`
@@ -1266,7 +1266,7 @@ Likely changed files:
 
 - `tools/boss/engine/execution-runner/src/runner/prompt.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests.rs`
-- `tools/boss/engine/core/src/worker_setup.rs`
+- `tools/boss/engine/worker-settings/src/workspace_files.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/feature-flags/src/lib.rs`
 - `tools/boss/engine/feature-flags/src/experiments.rs`

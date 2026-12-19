@@ -1621,6 +1621,7 @@ dependencies = [
  "boss-usage-report",
  "boss-work-db",
  "boss-worker-processes",
+ "boss-worker-settings",
  "chrono",
  "clap",
  "git-utils",
@@ -1852,6 +1853,7 @@ dependencies = [
  "boss-review-guide",
  "boss-tmux",
  "boss-work-db",
+ "boss-worker-settings",
  "chrono",
  "git-utils",
  "libc",
@@ -2779,6 +2781,32 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "boss-worker-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bazel-support",
+ "bon",
+ "boss-engine-driver",
+ "boss-engine-storage-values",
+ "boss-engine-structured-output",
+ "boss-engine-utils",
+ "boss-engine-worker-bin",
+ "boss-feature-flags",
+ "boss-pr-review",
+ "boss-prose-vocabulary",
+ "boss-protocol",
+ "boss-ssh-transport",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

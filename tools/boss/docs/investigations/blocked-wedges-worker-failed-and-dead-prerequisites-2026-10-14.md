@@ -111,7 +111,7 @@ Note that `autostart=0` is set here deliberately, not merely consumed at run sta
 
 ### 3.4 What workers are told
 
-The run-done directive says `blocked` "fails the execution, releases its resources, and records the explanation on the task; it does not park a live worker or automatically retry the same attempt. Fix recoverable failures first." (`engine/core/src/runner/prompt.rs:1130-1134`). It never defines what counts as recoverable, and the worker CLAUDE.md fragment tells workers a failing `$BOSS_BIN` command "is a finding, not noise" (`engine/core/src/worker_setup.rs:445-449`) without saying to retry it. A worker that hits an engine-side refusal has no instruction that would lead it anywhere but `blocked`.
+The run-done directive says `blocked` "fails the execution, releases its resources, and records the explanation on the task; it does not park a live worker or automatically retry the same attempt. Fix recoverable failures first." (`engine/core/src/runner/prompt.rs:1130-1134`). It never defines what counts as recoverable, and the worker CLAUDE.md fragment tells workers a failing `$BOSS_BIN` command "is a finding, not noise" (`engine/worker-settings/src/workspace_files.rs:445-449`) without saying to retry it. A worker that hits an engine-side refusal has no instruction that would lead it anywhere but `blocked`.
 
 ### 3.5 Classifying blocked declarations
 

@@ -102,7 +102,7 @@ pub(crate) use crate::driver::claude::{
 #[cfg(test)]
 pub(crate) use crate::driver::ProgressObservationWiring;
 
-pub use boss_execution_runner::worker_setup::{
+pub use crate::worker_prompt::{
     COMPACT_INSTRUCTIONS_HEADING, WorkerKind, WorkerSetupInput, WorkerTerminalProtocol, render_claude_md,
     render_claude_md_with_invocation, with_compact_instructions, with_compact_instructions_for_driver,
     worker_boss_invocation, worker_kind_for_execution,
@@ -701,7 +701,7 @@ const GUARD_SCRIPT_PRUNE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60)
 /// hook for every tool call.
 ///
 /// The `deny` globs in [`deny_rules`] catch the obvious literal-path
-/// shapes, and the engine-side audit in [`crate::worker_sandbox_audit`]
+/// shapes, and the engine-side audit in the runtime worker sandbox audit
 /// observes attempts — but both depend on the path *appearing literally*
 /// in the tool input. This script is the layer that does not: it
 /// canonicalises the working directory and every candidate path
@@ -1400,7 +1400,7 @@ pub fn write_workspace_files_with_options(
         ),
         descriptor.name,
     );
-    let rules = boss_execution_runner::turn_end_wording::apply(&rules, options);
+    let rules = crate::turn_end_wording::apply(&rules, options);
     std::fs::write(&agent_rules_path, rules)?;
     driver.attest_worker_rules(&input.run_id)?;
     std::fs::write(&gitignore_path, driver.config_dir_gitignore())?;
@@ -1429,7 +1429,7 @@ pub fn write_workspace_files_with_options(
     })
 }
 
-pub use boss_execution_runner::host::WrittenFiles;
+pub use crate::WrittenFiles;
 
 /// Convenience: absolute path to the per-lease `.claude/` dir.
 pub fn claude_dir_for(workspace: &Path) -> PathBuf {
@@ -1613,5 +1613,4 @@ fn heal_single_settings_json(settings_path: &Path, new_boss_event_path: &Path) -
 }
 
 #[cfg(test)]
-#[path = "worker_setup_tests/mod.rs"]
 mod tests;

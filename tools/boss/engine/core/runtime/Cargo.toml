@@ -8,6 +8,7 @@ path = "../src/lib.rs"
 
 [features]
 test-support = [
+  "boss-worker-settings/test-support",
   "boss-deterministic-resolvers/test-support",
   "boss-engine-completion/test-support",
   "boss-engine-dispatch/test-support",
@@ -20,6 +21,7 @@ test-support = [
 ]
 
 [dependencies]
+boss-worker-settings = { path = "../../worker-settings" }
 bazel-support = { path = "../../../../../lib/rust/bazel_support" }
 tempfile = { workspace = true, optional = true }
 boss-execution-runner = { path = "../../execution-runner" }

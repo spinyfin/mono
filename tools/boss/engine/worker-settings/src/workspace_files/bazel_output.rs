@@ -161,5 +161,4 @@ fn resolve_rc_path(raw: &str, workspace: &Path, home: Option<&str>) -> Option<Pa
 }
 
 #[cfg(test)]
-#[path = "bazel_output_tests.rs"]
 mod tests;

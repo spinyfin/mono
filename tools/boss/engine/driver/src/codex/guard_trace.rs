@@ -107,7 +107,7 @@ pub fn guard_trace_path(codex_home: &Path) -> PathBuf {
 /// writes the guard's decision to stdout.
 ///
 /// Public (not `pub(super)`) only so `engine/core`'s cross-build
-/// guard-isolation conformance test (`worker_setup_tests/guard_script_isolation.rs`)
+/// guard-isolation conformance test (`worker-settings/src/workspace_files/tests/guard_script_isolation.rs`)
 /// can run the real production shim against both builds' guard bytes —
 /// `driver` cannot depend back on `core`, so the test lives in `core` and
 /// needs this constant from here. Not intended as a general-purpose export.

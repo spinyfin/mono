@@ -7,7 +7,7 @@ use crate::prompt_fragments::{
 
 /// Prompt section listing open owner questions on the same PR or parent chain
 /// that this run may reuse with `--same-as`. Empty when there are none.
-pub(crate) fn related_open_questions_block(questions: &[boss_protocol::OperatorQuestionRecord]) -> String {
+pub fn related_open_questions_block(questions: &[boss_protocol::OperatorQuestionRecord]) -> String {
     if questions.is_empty() {
         return String::new();
     }
@@ -32,7 +32,7 @@ pub(crate) fn related_open_questions_block(questions: &[boss_protocol::OperatorQ
 /// Kind-gated question-writing contract and command templates. Holds the single long form of every question type the
 /// execution kind can use so the brief's done-declaration section only carries
 /// concise pointers.
-pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
+pub fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
     let supports_multiple_choice = execution_kind_supports_multiple_choice_questions(execution_kind);
     let supports_prerequisites = execution_kind_supports_prerequisite_questions(execution_kind);
     let supports_file_count = execution_kind_supports_file_count_protocol(execution_kind);

@@ -43,7 +43,7 @@ The repository already has examples of each replacement this document suggests:
 
 - **A generated list of variants.** The macro at `tools/boss/protocol/src/types/task.rs:592` emits `TaskKind::ALL` from the enum definition.
 - **A loop over the registry.** `tools/boss/engine/driver/src/tests.rs:952` iterates `DriverRegistry::slugs()`, and its comment says why.
-- **A compile-time exhaustive match.** `tools/boss/engine/core/src/worker_setup_tests/driver_mirrors.rs:12` does not compile until a new variant is handled.
+- **A compile-time exhaustive match.** `tools/boss/engine/worker-settings/src/workspace_files/tests/driver_mirrors.rs:12` does not compile until a new variant is handled.
 - **A cross-language parity test that reads both sides.** `tools/boss/engine/work-db/src/lib.rs:295` reads the Swift source with `include_str!`. `tools/boss/protocol/tests/worker_roster_parity_test.py` parses the Rust roster and the Swift grid.
 
 ## Method and limits
@@ -147,9 +147,9 @@ A location written as `:123` is a line in the file named just before it.
   - `tools/boss/protocol/src/live_worker_state.rs:918` `agent_type_maps_all_twelve_execution_kinds` (table `KIND_TYPES` at `:902` has 12 of 13 and is shared with the tests at `:926` and `:939`)
   - `tools/boss/engine/app/src/app/doing_sections_tests.rs:26` `every_execution_kind_and_activity_has_a_section` (12 of 13 kinds, and 6 of 8 `WorkerActivity`)
   - `tools/boss/engine/core/src/live_worker_metadata_tests.rs:393` `every_execution_kind_resolves_a_badge_type` (12 of 13, plus `expected.len() == 12`, a count of its own list)
-  - `tools/boss/engine/core/src/worker_setup_tests/answer_agent.rs:16` `worker_kind_for_execution_maps_every_kind` (12 of 13)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/answer_agent.rs:16` `worker_kind_for_execution_maps_every_kind` (12 of 13)
   - `tools/boss/engine/core/src/live_worker_metadata_tests.rs:199` `every_pane_kind_carries_product_project_short_id_and_pr` (4 of 13)
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:235` `every_worker_blocks_launching_boss_in_pre_tool_use` (2 of 13 kind strings)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:235` `every_worker_blocks_launching_boss_in_pre_tool_use` (2 of 13 kind strings)
   - `tools/boss/engine/core/src/runner/pane_spawn/pane_spawn_tests.rs:1708` `every_execution_kind_yields_worker_pane_alive` (2 of 13)
   - `tools/boss/engine/live-worker-state/src/tests.rs:170` `agent_type_agrees_with_attributed_pool_label_for_every_kind` (13 of 13; its guard `match` iterates the same list, so it cannot force membership)
   - `tools/boss/engine/execution-runner/src/runner/prompt/conflict_prompt_tests.rs:157` `every_worker_kind_and_driver_teaches_effort_proposals_without_retired_markers` (13 of 13)
@@ -164,11 +164,11 @@ A location written as `:123` is a line in the file named just before it.
 ### M08: Hand-typed engine `WorkerKind` lists in worker-setup tests
 
 - **Tests:**
-  - `tools/boss/engine/core/src/worker_setup_tests/claude_md.rs:446` `every_worker_kind_claude_md_carries_the_absolute_paths_instruction` (4 of 6; `ReviewGuide` and `Progression` missing, under a comment at `:443` saying a new kind that forgets the fragment fails here)
-  - `tools/boss/engine/core/src/worker_setup_tests/claude_md.rs:734` `compact_instructions_apply_to_every_worker_kind` (6 of 6)
-  - `tools/boss/engine/core/src/worker_setup_tests/claude_md.rs:759` `worker_rules_teach_effort_escalation_command_for_every_kind_and_driver` (nine hand rows for the kind axis; the driver axis is derived from the registry at `:773`)
-  - `tools/boss/engine/core/src/worker_setup_tests/settings_hooks.rs:282` `git_store_guard_is_armed_for_every_local_worker_kind` (seven hand pairs of kind and kind string)
-  - `tools/boss/engine/core/src/worker_setup_tests/driver_mirrors.rs:33` `drivers_mirror_forced_permission_mode_for_every_kind` (`ALL_KINDS` at `:23` sits beside an exhaustive `match` at `:12` that could keep it honest)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/claude_md.rs:446` `every_worker_kind_claude_md_carries_the_absolute_paths_instruction` (4 of 6; `ReviewGuide` and `Progression` missing, under a comment at `:443` saying a new kind that forgets the fragment fails here)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/claude_md.rs:734` `compact_instructions_apply_to_every_worker_kind` (6 of 6)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/claude_md.rs:759` `worker_rules_teach_effort_escalation_command_for_every_kind_and_driver` (nine hand rows for the kind axis; the driver axis is derived from the registry at `:773`)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/settings_hooks.rs:282` `git_store_guard_is_armed_for_every_local_worker_kind` (seven hand pairs of kind and kind string)
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/driver_mirrors.rs:33` `drivers_mirror_forced_permission_mode_for_every_kind` (`ALL_KINDS` at `:23` sits beside an exhaustive `match` at `:12` that could keep it honest)
 - **Mirrors:** The variants of the engine's `WorkerKind` (`tools/boss/engine/execution-contracts/src/worker_kind.rs:10`, six variants, no `ALL`).
 - **Fails how:** Missed bug. One list is already short, and it is the one whose comment promises to catch a new kind. A seventh kind is skipped by all five.
 - **History:** Not checked.
@@ -421,12 +421,12 @@ A location written as `:123` is a line in the file named just before it.
 ### M31: Pre-tool-use hook counts
 
 - **Tests:**
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:5` `revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use`
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:151` `chore_implementation_has_pr_redirect_guard_but_no_revision_guard`
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:282` `revision_task_kind_adds_gh_pr_create_guard_even_with_wrong_execution_kind`
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:338` `experiment_guards_append_after_every_existing_hook_and_leave_them_untouched`
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:372` `each_experiment_guard_is_added_alone_by_its_own_option`
-  - `tools/boss/engine/core/src/worker_setup_tests/pre_tool_use_composition.rs:393` `experiment_guards_compose_with_the_revision_guards`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:5` `revision_implementation_adds_gh_pr_create_guard_to_pre_tool_use`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:151` `chore_implementation_has_pr_redirect_guard_but_no_revision_guard`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:282` `revision_task_kind_adds_gh_pr_create_guard_even_with_wrong_execution_kind`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:338` `experiment_guards_append_after_every_existing_hook_and_leave_them_untouched`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:372` `each_experiment_guard_is_added_alone_by_its_own_option`
+  - `tools/boss/engine/worker-settings/src/workspace_files/tests/pre_tool_use_composition.rs:393` `experiment_guards_compose_with_the_revision_guards`
 - **Mirrors:** The number of hooks `tool_use_interception_wiring` (`tools/boss/engine/driver/src/claude.rs:1196`) produces for each worker shape, typed as 7, 6, 7, 6, 7 and 9.
 - **Fails how:** Both. Adding any guard fails all six tests. A count does not say which guard is present, so swapping one guard for another passes.
 - **History:** The count lines last changed in mono#4018, which added two guards.
@@ -806,9 +806,9 @@ These have a mirror's shape, and a reason to exist that a plain mirror lacks. Th
 
 A reviewed second copy is the point of these tests: widening an allow list or adding a request should take a deliberate edit in two places that a reviewer can see. They have a mirror's failure modes all the same. None is recommended for removal. Where a change is suggested, it is to discover the population and keep only the decision typed by hand.
 
-- **B01** `tools/boss/engine/core/src/worker_setup_tests/answer_agent.rs:75` `answer_agent_allow_list_is_exactly_the_reduced_table`; `tools/boss/engine/core/src/worker_setup_tests/progression.rs:48` `progression_allow_list_is_exactly_the_reduced_table`; `:74` `progression_deny_belt_is_exactly_this_set`. Allow and deny tables for restricted workers (7, 13 and 55 entries), re-typed against `tools/boss/engine/driver/src/capability_rules.rs:42`, `:81` and `:100`. Keep: an exact second copy makes any widening of a permission visible in review. **Size if changed:** small.
+- **B01** `tools/boss/engine/worker-settings/src/workspace_files/tests/answer_agent.rs:75` `answer_agent_allow_list_is_exactly_the_reduced_table`; `tools/boss/engine/worker-settings/src/workspace_files/tests/progression.rs:48` `progression_allow_list_is_exactly_the_reduced_table`; `:74` `progression_deny_belt_is_exactly_this_set`. Allow and deny tables for restricted workers (7, 13 and 55 entries), re-typed against `tools/boss/engine/driver/src/capability_rules.rs:42`, `:81` and `:100`. Keep: an exact second copy makes any widening of a permission visible in review. **Size if changed:** small.
 
-- **B02** `tools/boss/engine/core/src/conformance/claude_goldens.rs:335` `golden_deny_rules_standard_worker`. 17 deny rules for a standard worker, against `tools/boss/engine/core/src/worker_setup.rs:532`. Same reasoning. **Size if changed:** small.
+- **B02** `tools/boss/engine/core/src/conformance/claude_goldens.rs:335` `golden_deny_rules_standard_worker`. 17 deny rules for a standard worker, against `tools/boss/engine/worker-settings/src/workspace_files.rs:532`. Same reasoning. **Size if changed:** small.
 
 - **B03** `tools/boss/engine/driver/src/agy/permissions_tests.rs:354` `progression_grants_are_the_shared_table_with_no_vcs_or_cube`. Asserts that the progression grants are the shared table (`tools/boss/engine/driver/src/capability_rules.rs:81`) and contain no version-control or cube command. The exclusion half is policy; the equality half is a copy. **Size if changed:** small.
 
@@ -926,7 +926,7 @@ A test that keeps a document true is worth having. These compare the document or
 
 - **B52** `tools/boss/app-macos/Tests/BossTests/CoordinatorChatToolRowTests.swift:32` `testEachStatusHasItsOwnLabelIconAndTone`. Label, icon and tone per tool status, against `tools/boss/app-macos/Sources/CoordinatorChat/CoordinatorChatModel.swift:193`. **Size if changed:** trivial.
 
-- **B53** `tools/boss/engine/execution-runner/src/progression_agent.rs:163` `claude_md_teaches_every_verb_and_the_required_declaration`. Ten fragments the worker instructions must contain, although the verb list exists (`tools/boss/protocol/src/types/proposal.rs:104`, nine verbs). Iterate the verb list. **Size if changed:** small.
+- **B53** `tools/boss/engine/worker-settings/src/progression_agent.rs:163` `claude_md_teaches_every_verb_and_the_required_declaration`. Ten fragments the worker instructions must contain, although the verb list exists (`tools/boss/protocol/src/types/proposal.rs:104`, nine verbs). Iterate the verb list. **Size if changed:** small.
 
 - **B54** `tools/remote-execution/tests/macho_uuid_test.py:192` `test_release_readme_documents_uuid_uniqueness`. A keyword list for one README section (`tools/remote-execution/nativelink/release/README.md:7`). It restates no production data; it has the same maintenance shape. **Size if changed:** trivial.
 
