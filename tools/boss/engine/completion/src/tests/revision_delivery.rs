@@ -317,6 +317,36 @@ async fn ordinary_revision_delivers_with_recorded_head_when_mergeability_times_o
 }
 
 #[tokio::test]
+async fn ordinary_revision_stop_ci_cleared_completes_without_head_movement() {
+    let workspace = tempdir().unwrap();
+    let pr = "https://github.com/spinyfin/mono/pull/2070";
+    let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), pr, "old-head");
+    let verifier = StubBranchVerifier::ok("my-feature");
+    verifier.set_head_oid(Ok("old-head".into())).await;
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_branch_verifier(verifier)
+        .with_merge_probe(conflict_delivery::published_probe(
+            Arc::new(FixedMergeabilityProbe {
+                mergeability: OpenPrMergeability::Conflict,
+            }),
+            "old-head",
+        ));
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution_id,
+            pr.into(),
+            WorkerPrCompletionTarget::InReview,
+            "stop_ci_cleared",
+        )
+        .await;
+    assert!(matches!(outcome, StopOutcome::PrDetected { .. }), "{outcome:?}");
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Completed);
+    assert_eq!(execution.pr_head_after.as_deref(), Some("old-head"));
+}
+
+#[tokio::test]
 async fn ordinary_revision_stop_with_nothing_published_still_fails() {
     let workspace = tempdir().unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/2070";
