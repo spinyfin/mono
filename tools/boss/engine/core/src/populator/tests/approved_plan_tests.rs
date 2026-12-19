@@ -5,9 +5,7 @@ use boss_protocol::{
     ListDependenciesInput, ProjectPlan, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, WorkItem,
 };
 
-struct OfflineSteps {
-    allow_existing: bool,
-}
+struct OfflineSteps;
 
 #[async_trait]
 impl PopulatorSteps for OfflineSteps {
@@ -21,10 +19,6 @@ impl PopulatorSteps for OfflineSteps {
 
     fn background_coordinator_enabled(&self) -> bool {
         true
-    }
-
-    fn approved_plan_existing_tasks_enabled(&self) -> bool {
-        self.allow_existing
     }
 }
 
@@ -146,19 +140,10 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
             notes: "Three implementation rows and two deferred rows.".into(),
         };
         store_project_plan_with_review(&db, &design, plan.clone(), true);
-        approve(&db, &design);
-        let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
         let context = ctx(&product, &project, &design);
         let publisher = RecordingPublisher::default();
         if recover {
-            let skipped = Populator::run(
-                &db,
-                &OfflineSteps { allow_existing: false },
-                &context,
-                DEFAULT_MAX_TASKS,
-                &publisher,
-            )
-            .await;
+            let skipped = Populator::run(&db, &OfflineSteps, &context, DEFAULT_MAX_TASKS, &publisher).await;
             assert!(
                 matches!(
                     &skipped,
@@ -175,7 +160,9 @@ async fn approved_plan_materialises_five_rows_beside_existing_prerequisites_and_
                 "{message}"
             );
         }
-        let steps = OfflineSteps { allow_existing: true };
+        approve(&db, &design);
+        let stored = db.project_plan_for_design_task(&design).unwrap().unwrap();
+        let steps = OfflineSteps;
         assert!(matches!(
             Populator::preview(&db, &steps, &project, DEFAULT_MAX_TASKS, false)
                 .await
@@ -264,7 +251,7 @@ async fn approved_plan_deduplicates_existing_row_without_force() {
         .unwrap();
     let outcome = Populator::run(
         &db,
-        &OfflineSteps { allow_existing: true },
+        &OfflineSteps,
         &ctx(&product, &project, &design),
         DEFAULT_MAX_TASKS,
         &RecordingPublisher::default(),
@@ -321,7 +308,7 @@ async fn approved_plan_rejects_conflicting_existing_graph_with_task_names() {
         relation: None,
     })
     .unwrap();
-    let steps = OfflineSteps { allow_existing: true };
+    let steps = OfflineSteps;
     let preview = Populator::preview(&db, &steps, &project, DEFAULT_MAX_TASKS, false)
         .await
         .unwrap();
@@ -370,7 +357,7 @@ async fn unapproved_stored_plan_does_not_enable_merging_existing_tasks() {
             .build(),
     )
     .unwrap();
-    let steps = OfflineSteps { allow_existing: true };
+    let steps = OfflineSteps;
     assert!(matches!(
         Populator::preview(&db, &steps, &project, DEFAULT_MAX_TASKS, false)
             .await
