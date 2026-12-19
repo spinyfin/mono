@@ -15,7 +15,7 @@ workers of every operating system offer: an action that asks for more than any
 worker has fails after `unsatisfiable_action_timeout_s`. Because it is a
 minimum, a value above 2 also keeps the action off `diziet` (2 slots), and a
 value above 3 off `zoologist` (3 slots). tools/remote-execution/tests/
-release_test.py checks the value against tools/remote-execution/nativelink/
+rust_compile_reservation_test.py checks the value against tools/remote-execution/nativelink/
 release/hosts.json.
 
 The property is ignored by local execution, so a local build is unchanged. It
@@ -37,8 +37,9 @@ LARGE_RUST_COMPILE_EXEC_PROPERTIES = {"cpu_count": LARGE_RUST_COMPILE_CPUS}
 
 # For a rust_test. A property without a prefix applies to every exec group of
 # the target, so on its own it would also reserve CPUs for each test shard (the
-# TestRunner actions). Naming the `test` exec group puts the shards back at one
-# CPU, the same as the rest of the build, and leaves the compile reserved.
+# TestRunner actions). Naming the `test` exec group overrides the inherited
+# value, so the shards are not held to the 4-CPU reservation and stay eligible on
+# every worker, and leaves the compile reserved.
 LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES = LARGE_RUST_COMPILE_EXEC_PROPERTIES | {
     "test.cpu_count": "1",
 }
