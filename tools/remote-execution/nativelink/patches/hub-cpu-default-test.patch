@@ -27,10 +27,10 @@ index 14067ba..6791aac 100644
          "@crates//:parking_lot",
 diff --git a/nativelink-service/tests/hub_cpu_default_test.rs b/nativelink-service/tests/hub_cpu_default_test.rs
 new file mode 100644
-index 0000000..ee2cf03
+index 0000000..5956f72
 --- /dev/null
 +++ b/nativelink-service/tests/hub_cpu_default_test.rs
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,718 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -77,6 +77,13 @@ index 0000000..ee2cf03
 +    scheduler: PropertyModifierScheduler,
 +    inner: Arc<SimpleScheduler>,
 +    workers: Arc<dyn WorkerScheduler>,
++}
++
++struct PoolCase {
++    pool: &'static str,
++    host: &'static str,
++    ordinary_props: &'static [(&'static str, &'static str)],
++    heavy_props: &'static [(&'static str, &'static str)],
 +}
 +
 +fn load_hub_modifier_spec() -> Result<PropertyModifierSpec, Error> {
@@ -281,16 +288,27 @@ index 0000000..ee2cf03
 +
 +#[nativelink_test]
 +async fn default_cpu_count_and_four_cpu_displacement_on_both_pools() -> Result<(), Error> {
-+    let cases: [(&str, &str, &[(&str, &str)], &[(&str, &str)]); 2] = [
-+        (
-+            "linux",
-+            "linux-pool",
-+            &[("OSFamily", "linux")],
-+            &[("OSFamily", "linux"), ("cpu_count", "4")],
-+        ),
-+        ("macos", "macos-pool", &[], &[("cpu_count", "4")]),
++    let cases = [
++        PoolCase {
++            pool: "linux",
++            host: "linux-pool",
++            ordinary_props: &[("OSFamily", "linux")],
++            heavy_props: &[("OSFamily", "linux"), ("cpu_count", "4")],
++        },
++        PoolCase {
++            pool: "macos",
++            host: "macos-pool",
++            ordinary_props: &[],
++            heavy_props: &[("cpu_count", "4")],
++        },
 +    ];
-+    for (pool, host, ordinary_props, heavy_props) in cases {
++    for PoolCase {
++        pool,
++        host,
++        ordinary_props,
++        heavy_props,
++    } in cases
++    {
 +        let fixture = make_hub_fixture(None)?;
 +        let (worker_id, mut rx) = add_test_worker(&fixture, host, pool, 6).await?;
 +        assert_eq!(available_cpus(&fixture, &worker_id).await, 6);
@@ -663,7 +681,7 @@ index 0000000..ee2cf03
 +    assert_eq!(stage_of(stranded_mac.as_ref()).await?, ActionStage::Queued);
 +    assert_eq!(stage_of(unknown_os.as_ref()).await?, ActionStage::Queued);
 +
-+    MockClock::advance(Duration::from_secs(300));
++    MockClock::advance(Duration::from_mins(5));
 +    fixture.inner.do_try_match_for_test().await?;
 +    for listener in [stranded_mac, unknown_os] {
 +        let stage = stage_of(listener.as_ref()).await?;
