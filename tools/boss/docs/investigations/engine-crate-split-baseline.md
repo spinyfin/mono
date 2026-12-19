@@ -1409,23 +1409,23 @@ Additional contract/caller paths to inspect and budget: `app/src/app/{session_wr
 #### rpc-reporting
 
 ```text
-app/src/app/attention_report.rs
-app/src/app/cost.rs
-app/src/app/cost_guide_tests.rs
-app/src/app/cost_scale_tests.rs
-app/src/app/history.rs
+rpc-reporting/src/attention_report.rs
+rpc-reporting/src/cost.rs
+rpc-reporting/src/cost_guide_tests.rs
+rpc-reporting/src/cost_scale_tests.rs
+rpc-reporting/src/history.rs
 ```
 
 #### rpc-work-catalog
 
 ```text
-app/src/app/dependencies.rs
-app/src/app/design_docs.rs
-app/src/app/design_docs/tests.rs
+rpc-work-catalog/src/dependencies.rs
+rpc-work-catalog/src/design_docs.rs
+rpc-work-catalog/src/design_docs/tests.rs
+rpc-work-catalog/src/ideas.rs
+rpc-work-catalog/src/products.rs
+rpc-work-catalog/src/projects.rs
 app/src/app/design_docs/tests/socket_tests.rs
-app/src/app/ideas.rs
-app/src/app/products.rs
-app/src/app/projects.rs
 ```
 
 ### Source-declared test-module ledger

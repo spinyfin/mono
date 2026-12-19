@@ -2,7 +2,7 @@
 //! kind, with the tokens the run recorded, and against the task that owns the
 //! PR the guide explains. Runs of an execution with no task are reported too.
 
-use super::super::tests::{make_session_sink, test_server_state};
+use super::super::tests::{make_session_sink, test_services};
 use super::*;
 use boss_protocol::{RunCoverage, UsageDimension};
 
@@ -41,27 +41,25 @@ const SEED: &str = "
              ('r_answer', 'e_answer', 'w', 'completed', '2900', 'claude-sonnet-5-5', 7, 3, 0, 0);
 ";
 
-fn seeded_state() -> (Arc<ServerState>, impl Sized) {
-    let (state, dir) = test_server_state();
+fn seeded_state() -> (Arc<TestServices>, impl Sized) {
+    let (state, dir) = test_services();
     state.work_db.connect().unwrap().execute_batch(SEED).unwrap();
     (state, dir)
 }
 
 /// Runs one request through `handler` and returns its single reply.
-async fn reply<F, Fut>(state: &Arc<ServerState>, handler: F, request: FrontendRequest) -> FrontendEvent
+async fn reply<F, Fut>(state: &Arc<TestServices>, handler: F, request: FrontendRequest) -> FrontendEvent
 where
     F: FnOnce(Dispatch, FrontendRequest) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let sink = make_session_sink();
     let dispatch = Dispatch::builder()
-        .server_state(state.clone())
+        .services(state.clone())
         .work_db(state.work_db.clone())
         .sink(sink.clone())
         .session_id("session-cost-guide")
         .request_id("req-cost-guide")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
         .build();
     handler(dispatch, request).await;
     sink.close();
@@ -394,7 +392,7 @@ async fn a_ranked_run_with_a_null_launch_tuple_carries_the_resolved_driver() {
 
 #[tokio::test]
 async fn a_work_item_cost_report_folds_in_revision_runs_only_when_asked() {
-    let (state, _dir) = test_server_state();
+    let (state, _dir) = test_services();
     state
         .work_db
         .connect()

@@ -174,9 +174,9 @@ async fn writable_bulk_read_handlers_do_not_reserve_the_writer() {
         let ctx = context(&state, &sink, id);
         ctx.work_db.connect().unwrap().busy_timeout(Duration::ZERO).unwrap();
         match request {
-            r @ FrontendRequest::ListProducts => products::handle_list_products(ctx, r).await,
-            r @ FrontendRequest::ListProjects { .. } => projects::handle_list_projects(ctx, r).await,
-            r @ FrontendRequest::ListIdeas { .. } => ideas::handle_list_ideas(ctx, r).await,
+            r @ FrontendRequest::ListProducts => products::handle_list_products(ctx.into_catalog(), r).await,
+            r @ FrontendRequest::ListProjects { .. } => projects::handle_list_projects(ctx.into_catalog(), r).await,
+            r @ FrontendRequest::ListIdeas { .. } => ideas::handle_list_ideas(ctx.into_catalog(), r).await,
             _ => unreachable!(),
         }
         let reply = sink.next().await.unwrap();

@@ -4,7 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 filegroup(
     name = "experiment_comparison_seed",
     srcs = ["fixtures/experiment-comparison-scale.sql"],
-    visibility = ["//tools/boss/engine/app:__pkg__"],
+    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
 )
 
 exports_files(["Cargo.toml"])
@@ -29,6 +29,9 @@ rust_library(
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
+        "//tools/boss/engine/rpc-handler-context:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-custody:__pkg__",
@@ -97,6 +100,9 @@ rust_library(
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/rpc-handler-context:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-custody:__pkg__",
         "//tools/boss/engine/spoke-hub:__pkg__",

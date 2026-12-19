@@ -623,7 +623,7 @@ Likely changed files:
 - `tools/boss/protocol/src/types.rs`
 - `tools/boss/engine/core/src/cost_report.rs`
 - `tools/boss/engine/core/src/cost_report/outcomes.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/engine/work-db/src/cost_report_guide_tests.rs`
 - `tools/boss/engine/work-db/src/run_rows.rs`
 

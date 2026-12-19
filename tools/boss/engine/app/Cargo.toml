@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
+boss-rpc-reporting = { path = "../rpc-reporting" }
 boss-rpc-session-queue = { path = "../rpc-session-queue" }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
@@ -15,7 +18,6 @@ boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-work-db = { path = "../work-db" }
-boss-work-item-history = { path = "../work-item-history" }
 boss-task-scope = { path = "../task-scope" }
 boss-usage-report = { path = "../usage-report" }
 anyhow = { workspace = true }
@@ -24,7 +26,6 @@ boss-ci-log-reader = { path = "../ci-log-reader" }
 boss-engine-comment-classifier = { path = "../comment-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
-boss-http-retry = { path = "../../http_retry" }
 boss-credential-store = { path = "../../credential-store" }
 boss-trunk-auth = { path = "../../trunk_auth" }
 boss-trunk-client = { path = "../../trunk_client" }
@@ -84,8 +85,11 @@ rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
+boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
 rcgen = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }

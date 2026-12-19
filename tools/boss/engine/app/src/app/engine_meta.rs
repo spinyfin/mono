@@ -1659,26 +1659,7 @@ pub(super) fn apply_quota_availability(server_state: &Arc<ServerState>, snapshot
     }
 }
 
-pub(super) async fn load_quota_history(
-    work_db: &WorkDb,
-    since_epoch_s: Option<i64>,
-    until_epoch_s: Option<i64>,
-) -> anyhow::Result<Option<boss_protocol::DriverQuotaHistory>> {
-    let Some(since_epoch_s) = since_epoch_s else {
-        return Ok(None);
-    };
-    let until_epoch_s = until_epoch_s.unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs);
-    let reader = work_db.reader()?;
-    boss_work_db::db_diagnostics::spawn_blocking(move || {
-        let samples = reader.driver_quota_samples_with_ids_in_range(since_epoch_s, until_epoch_s)?;
-        let captures = reader.quota_token_captures(since_epoch_s, until_epoch_s)?;
-        Ok(Some(boss_engine_runtime::cost_report::build_quota_history(
-            &samples, &captures,
-        )))
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("quota history load task failed: {err}"))?
-}
+pub(super) use boss_rpc_reporting::cost::load_quota_history;
 
 /// Persist adapter: the quota cache never depends on the work DB.
 pub(super) struct WorkDbQuotaSink {
