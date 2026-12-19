@@ -87,7 +87,7 @@ pub(super) async fn handle_request_escalation(ctx: Dispatch, req: FrontendReques
         return;
     }
 
-    let live_conditions = match conditions::build_registry_conditions(&ctx.server_state) {
+    let live_conditions = match conditions::build_fleet_registry_conditions(&ctx.server_state) {
         Ok(conditions) => conditions,
         Err(error) => {
             send_work_error(&ctx.sink, &ctx.request_id, &error);
@@ -152,7 +152,7 @@ pub(super) async fn handle_verify_escalation(ctx: Dispatch, req: FrontendRequest
         return;
     }
 
-    let live_conditions = match conditions::build_registry_conditions(&ctx.server_state) {
+    let live_conditions = match conditions::build_fleet_registry_conditions(&ctx.server_state) {
         Ok(conditions) => conditions,
         Err(error) => {
             send_work_error(&ctx.sink, &ctx.request_id, &error);
