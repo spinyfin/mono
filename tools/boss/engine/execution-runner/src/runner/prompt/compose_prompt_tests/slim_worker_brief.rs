@@ -694,7 +694,7 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
         );
         assert_eq!(
             rules.contains(
-                "A revision of a mechanical extraction that already carries a valid `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: ...` directive keeps that directive while the revision stays within the move"
+                "A revision of a mechanical extraction that already carries a valid mechanical-refactor directive keeps that directive while the revision stays within the move"
             ),
             expects_revision_recheck,
             "[{}] revision mechanical-extraction exception expected={expects_revision_recheck}",
