@@ -206,15 +206,38 @@ struct WorkBoardCardItem: View {
                     model.setDepBadgeHover(hovering ? task.id : nil)
                 },
                 onOpenAutomation: { model.openSourceAutomation(for: task) },
-                onRevisionBadgeHover: { hovering in
+                onRevisionBadgeHover: task.hasInProgressRevision ? { hovering in
                     model.setRevisionBadgeHover(hovering ? task.id : nil)
-                },
-                onRevisionBadgeTap: revealActiveRevision,
+                } : nil,
+                onRevisionBadgeTap: task.hasInProgressRevision ? {
+                    guard let revision = model.mostRecentActiveRevision(forParentID: task.id) else {
+                        model.workErrorMessage = "Couldn't find the in-progress revision for \(task.name) — it may have just finished or been deleted."
+                        return
+                    }
+                    switch model.revealWorkCard(revision.id, productID: revision.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal the in-progress revision for \(task.name): \(reason)"
+                    }
+                } : nil,
                 onGrantCiFixAttempt: popover.onGrantCiFixAttempt,
                 onStartAIReview: { target in
                     model.startAIReview(target: target)
                 },
                 mergeActions: mergeActions,
+                onRevealPrerequisite: { prereq in
+                    if prereq.workItemID.hasPrefix("proj_") {
+                        model.revealProject(prereq.workItemID, productID: prereq.productID)
+                        return
+                    }
+                    switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
+                    case .revealed, .deferred:
+                        break
+                    case .unreachable(let reason):
+                        model.workErrorMessage = "Couldn't reveal prerequisite: \(reason)"
+                    }
+                },
                 onOpenTerminal: onOpenTerminal,
                 onPresentMergeConfirmation: { model.presentInitialMergeConfirmation(for: task.id) },
                 onMergeWhenReady: onMergeWhenReady,
@@ -526,6 +549,9 @@ struct WorkBoardCardView: View, @MainActor Equatable {
     var onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)? = nil
     /// The steps the merge status popover can offer on this card.
     var mergeActions = WorkMergeActionHandlers()
+    /// Invoked when the user taps "Show card" on an unmet prerequisite in a
+    /// status popover.
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
     /// Invoked when the user taps the terminal icon. `nil` hides the
     /// button (also gated by `snapshot.showsTerminalButton`).
     var onOpenTerminal: (() -> Void)? = nil
@@ -643,6 +669,7 @@ struct WorkBoardCardView: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent,
                 onRevealFindings: onRevealAIReviewFindings,
                 onRevealRevision: onRevisionBadgeTap,
+                onRevealPrerequisite: onRevealPrerequisite,
                 onRevisionHover: onRevisionBadgeHover,
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,

@@ -30,6 +30,7 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
     var onFocusAgent: ((String) -> Void)? = nil
     var onRevealFindings: (() -> Void)? = nil
     var onRevealRevision: (() -> Void)? = nil
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
     var onRevisionHover: ((Bool) -> Void)? = nil
     /// Grant one extra CI-fix attempt from the exhausted popover.
     var onGrantCiFixAttempt: ((String) -> Void)? = nil
@@ -61,7 +62,8 @@ struct WorkBoardCardStatusRow: View, @MainActor Equatable {
                     WorkBoardCardStatusButton(
                         status: status, style: style, onRequestMerge: onRequestMerge, repairReviewActions: repairReviewActions, isPresented: presented == status.id, presented: $presented,
                         onCheckWorker: onCheckWorker, onFocusAgent: onFocusAgent, onRevealFindings: onRevealFindings,
-                        onRevealRevision: onRevealRevision, onRevisionHover: onRevisionHover,
+                        onRevealRevision: onRevealRevision, onRevealPrerequisite: onRevealPrerequisite,
+                        onRevisionHover: onRevisionHover,
                         onGrantCiFixAttempt: onGrantCiFixAttempt,
                         onStartAIReview: onStartAIReview,
                         mergeActions: mergeActions,
@@ -148,6 +150,18 @@ extension WorkBoardCardStatusRow {
                 model.selectNavigatorRoot(task.id, askID: revision?.id)
                 model.navigator.tab = revision != nil ? .activity : .history
             },
+            onRevealPrerequisite: { prereq in
+                if prereq.workItemID.hasPrefix("proj_") {
+                    model.revealProject(prereq.workItemID, productID: prereq.productID)
+                    return
+                }
+                switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
+                case .revealed, .deferred:
+                    break
+                case .unreachable(let reason):
+                    model.workErrorMessage = "Couldn't reveal prerequisite: \(reason)"
+                }
+            },
             onGrantCiFixAttempt: actions.onGrantCiFixAttempt
         )
     }
@@ -168,6 +182,7 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onFocusAgent: ((String) -> Void)?
     let onRevealFindings: (() -> Void)?
     let onRevealRevision: (() -> Void)?
+    let onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)?
     let onRevisionHover: ((Bool) -> Void)?
     let onGrantCiFixAttempt: ((String) -> Void)?
     let onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)?
@@ -224,7 +239,8 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,
-                mergeActions: mergeActions.preceded { presented = nil }
+                mergeActions: mergeActions.preceded { presented = nil },
+                onRevealPrerequisite: onRevealPrerequisite.map { action in { prereq in presented = nil; action(prereq) } }
             )
         }
         .onHover { hovering in
@@ -259,6 +275,7 @@ struct WorkCardStatusPopoverContent: View {
     var mergeActions = WorkMergeActionHandlers()
     /// Opens the merge-request confirmation; the capture fixture renders it.
     var confirmingMergeRequest: Bool = false
+    var onRevealPrerequisite: ((WorkBlockedPrerequisite) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -288,6 +305,36 @@ struct WorkCardStatusPopoverContent: View {
             }
             ForEach(status.blockerLinks, id: \.url) { blocker in
                 Link(blocker.name, destination: blocker.url)
+            }
+            if !status.prerequisites.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(status.prerequisites) { prereq in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(prereq.summary)
+                                .font(.caption)
+                                .textSelection(.enabled)
+                            HStack(spacing: 8) {
+                                if let actionLabel = prereq.humanActionLabel, !actionLabel.isEmpty {
+                                    Text(actionLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(prereq.needsHumanAction ? Color.red : Color.secondary)
+                                }
+                                if let rawPR = prereq.prURL, let prURL = URL(string: rawPR),
+                                   ["https", "http"].contains(prURL.scheme?.lowercased() ?? "") {
+                                    Link("Open PR", destination: prURL)
+                                        .font(.caption2)
+                                }
+                                if let onRevealPrerequisite {
+                                    Button(prereq.workItemID.hasPrefix("proj_") ? "Show project" : "Show card") {
+                                        onRevealPrerequisite(prereq)
+                                    }
+                                    .font(.caption2)
+                                    .buttonStyle(.link)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if status.checks.isEmpty {
                 ForEach(status.builds, id: \.url) { build in

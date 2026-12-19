@@ -13,7 +13,7 @@
 //! lane predicates and [`attach_board_derivations`], so a patched card is
 //! the card the tree would have produced.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use super::board_review_cache::BoardReviewCache;
@@ -186,9 +186,13 @@ pub(super) fn attach_board_derivations(
         tracing::warn!(?err, "{caller}: failed to load revision writers; using task status");
         attach_in_progress_revision_flag(&mut tasks, chores);
     }
-    if let Err(err) = super::status_reason::attach(conn, &mut tasks, chores, runtimes, Some(trace)) {
-        tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
-    }
+    let gating_by_item = match super::status_reason::attach(conn, &mut tasks, chores, runtimes, Some(trace)) {
+        Ok(gating) => gating,
+        Err(err) => {
+            tracing::warn!(?err, "{caller}: failed to attach status_reason summaries; ignoring");
+            HashMap::new()
+        }
+    };
     attach_conflict_deferral(conn, &mut tasks, chores, caller);
     crate::file_count_allowance::attach(conn, &mut tasks, chores, caller);
     crate::work_provenance::attach(conn, &mut tasks, chores, caller);
@@ -243,6 +247,10 @@ pub(super) fn attach_board_derivations(
     // ai_review_state, so it must run after all three attaches above.
     // merge_popover::attach must run first: the card summary reads merge_popover_status.
     attach_review_section(conn, &mut tasks, chores);
+    // Derive unmet prerequisite summaries and block states after revision
+    // projections, merge-blocking, ready_for_review, AI review state, and
+    // merge-conflict-merging projections are all attached.
+    crate::blocked_prerequisites::attach(conn, &mut tasks, chores, &gating_by_item, caller);
     if let Err(err) = attach_pr_updated_at(conn, &mut tasks, chores) {
         tracing::warn!(?err, "{caller}: failed to attach pr_updated_at; ignoring");
     }
