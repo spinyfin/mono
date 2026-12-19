@@ -1,4 +1,6 @@
-//! All revisions may finish only after GitHub verifies mergeability.
+//! Conflict revisions may finish only after GitHub verifies mergeability;
+//! ordinary revisions finish once published on the PR when
+//! `ordinary_revision_skip_mergeability_gate` is enabled.
 use super::*;
 
 /// What the conflict-delivery gate decided for a declared or Stop completion.
@@ -86,10 +88,19 @@ impl WorkerCompletionHandler {
             }
             return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
         };
+        let conflict_revision = self.is_merge_conflict_revision(execution);
+        if !conflict_revision
+            && self
+                .feature_flags
+                .is_enabled(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG)
+        {
+            return self
+                .ordinary_revision_delivery_decision(execution, pr_url, is_no_op)
+                .await;
+        }
         // A conflict revision's verdict must describe the head the worker
         // published: pin the probe to the attempt's remote branch head, read
         // via git rather than the eventually consistent GitHub PR record.
-        let conflict_revision = self.is_merge_conflict_revision(execution);
         let attempt = if conflict_revision {
             let root = self.work_db.review_cycle_root_id(&execution.work_item_id);
             self.work_db
@@ -203,7 +214,7 @@ impl WorkerCompletionHandler {
             .revision_conflicting_files(&execution.work_item_id)
             .unwrap_or_default();
         let files = if files.is_empty() {
-            "Conflicting files were not captured; inspect the rebased branch with jj resolve --list.".to_owned()
+            "Conflicting files were not captured; check the pull request on GitHub for details.".to_owned()
         } else {
             format!("Known conflicting files: {}.", files.join(", "))
         };
@@ -218,6 +229,56 @@ impl WorkerCompletionHandler {
         }
         self.nudge_breaker.forget(&retry_key);
         ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail))
+    }
+
+    /// For an ordinary revision (not a merge-conflict resolution), mergeability
+    /// does not block completion: the merge flow rebases a conflicting PR when
+    /// it is merged. Perform one bounded probe so `Merged` / `ClosedUnmerged`
+    /// and the observed PR head are still captured, without retrying `UNKNOWN`
+    /// or failing on `CONFLICTING`, probe errors, or timeouts.
+    async fn ordinary_revision_delivery_decision(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: &str,
+        is_no_op: bool,
+    ) -> ConflictDeliveryDecision {
+        let probe = HeadRecordingProbe {
+            inner: self.merge_probe.as_ref(),
+            head: std::sync::Mutex::new(None),
+            base: std::sync::Mutex::new(None),
+        };
+        let probe_result = tokio::time::timeout(
+            super::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET,
+            probe.probe(pr_url),
+        )
+        .await;
+        let observed_head = probe.head.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let delivered_head = if is_no_op {
+            observed_head.clone()
+        } else {
+            self.delivered_revision_head(execution, pr_url, observed_head.clone())
+                .await
+        };
+        if !is_no_op
+            && let Some(head) = delivered_head.as_deref()
+            && let Err(err) = self.work_db.record_execution_pr_head_after(&execution.id, head)
+        {
+            tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
+            return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
+        }
+        match probe_result {
+            Ok(Ok(PrLifecycleProbe {
+                state: PrLifecycleState::Merged,
+                ..
+            })) => ConflictDeliveryDecision::Merged,
+            Ok(Ok(PrLifecycleProbe {
+                state: PrLifecycleState::ClosedUnmerged,
+                ..
+            })) => ConflictDeliveryDecision::ClosedUnmerged,
+            _ => ConflictDeliveryDecision::Proceed {
+                verified_head: delivered_head,
+            },
+        }
     }
 
     /// A conflict revision's refusal is reachable from every completion path
