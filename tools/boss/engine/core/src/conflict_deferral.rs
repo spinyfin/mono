@@ -13,8 +13,7 @@
 //!
 //! Only when all of these hold:
 //!
-//! - the PR is in the rollout's treatment arm
-//!   ([`ConflictDeferralArm::defers`]);
+//! - deferral is on ([`ConflictDeferralArm::defers`]);
 //! - no merge has been requested for it ([`merge_requested`]);
 //! - its work item is `in_review`, with no resolution already in flight or
 //!   owed (no live attempt, no live conflict revision, no `merge_conflict`
@@ -161,9 +160,9 @@ pub(crate) async fn gate(
     arm: ConflictDeferralArm,
 ) -> Gate {
     if !arm.defers() {
-        // Deferral is off for this PR (flag off, or the control arm). The
-        // only thing left to do is release a conflict deferred earlier, so
-        // switching the flag off drains every held conflict within a pass.
+        // Deferral is off (flag off). The only thing left to do is release
+        // a conflict deferred earlier, so switching the flag off drains every
+        // held conflict within a pass.
         let held = work_db
             .open_conflict_deferral(&candidate.work_item_id)
             .unwrap_or_else(|err| {
@@ -275,8 +274,8 @@ pub(crate) async fn gate(
     }
 }
 
-/// Label a freshly inserted resolution attempt with the arm its PR is in, so
-/// the two arms of the rollout can be compared from the ledger alone.
+/// Label a freshly inserted resolution attempt with whether the conflict was
+/// deferred at detection time.
 pub(crate) fn label_attempt(work_db: &WorkDb, attempt: &ConflictResolution, arm: ConflictDeferralArm) {
     let Some(label) = arm.ledger_label() else {
         return;
@@ -285,7 +284,7 @@ pub(crate) fn label_attempt(work_db: &WorkDb, attempt: &ConflictResolution, arm:
         tracing::warn!(
             attempt_id = %attempt.id,
             ?err,
-            "conflict_deferral: failed to label the attempt with its rollout arm",
+            "conflict_deferral: failed to label the attempt with its deferral state",
         );
     }
 }
@@ -345,12 +344,4 @@ async fn end(
             "conflict_deferral: failed to end the deferral; the conflict is resolved regardless",
         ),
     }
-}
-
-/// The arm `candidate`'s PR is in under the live deferral flag.
-pub(crate) fn arm_for(
-    flags: &boss_feature_flags::FeatureFlagsStore,
-    _candidate: &PendingMergeCheck,
-) -> ConflictDeferralArm {
-    flags.conflict_deferral_arm()
 }

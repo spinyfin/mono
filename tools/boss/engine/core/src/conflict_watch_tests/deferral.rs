@@ -515,51 +515,67 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
 /// one deferred earlier is released.
 #[tokio::test]
 async fn deferral_off_resolves_on_detection() {
-    for (arm, label) in [(ConflictDeferralArm::Off, None::<&str>)] {
-        let dir = tempdir().unwrap();
-        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-        let pr = "https://github.com/foo/bar/pull/3559";
-        let (product, chore) = make_in_review(&db, &format!("C-{arm:?}"), pr);
-        let publisher = RecordingPublisher::default();
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/3559";
+    let (product, chore) = make_in_review(&db, "C-Off", pr);
+    let publisher = RecordingPublisher::default();
 
-        // Deferred while the PR was in the deferring arm …
-        assert!(
-            detect(
-                &db,
-                &publisher,
-                &product,
-                &chore,
-                &conflicting(pr),
-                ConflictDeferralArm::Deferred
-            )
-            .await
-        );
-        poller_records_mergeability(&db, &chore, "conflicting");
+    // Deferred while deferral was on …
+    assert!(
+        detect(
+            &db,
+            &publisher,
+            &product,
+            &chore,
+            &conflicting(pr),
+            ConflictDeferralArm::Deferred
+        )
+        .await
+    );
+    poller_records_mergeability(&db, &chore, "conflicting");
 
-        // … and released on the first pass after it no longer is.
-        assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr), arm).await);
-        let rows = ledger(&db, &chore);
-        assert_eq!(rows.len(), 2, "{arm:?}: {rows:?}");
-        assert_eq!(rows[0].status, CONFLICT_STATUS_DEFERRAL_ENDED);
-        assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("deferral_disabled"));
-        assert_eq!(rows[1].status, "pending");
-        assert!(rows[1].revision_task_id.is_some());
-        assert_eq!(rows[1].deferral_arm.as_deref(), label, "{arm:?}");
-    }
+    // … and released on the first pass after it is switched off.
+    assert!(
+        detect(
+            &db,
+            &publisher,
+            &product,
+            &chore,
+            &conflicting(pr),
+            ConflictDeferralArm::Off
+        )
+        .await
+    );
+    let rows = ledger(&db, &chore);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].status, CONFLICT_STATUS_DEFERRAL_ENDED);
+    assert_eq!(rows[0].deferral_end_reason.as_deref(), Some("deferral_disabled"));
+    assert_eq!(rows[1].status, "pending");
+    assert!(rows[1].revision_task_id.is_some());
+    assert_eq!(rows[1].deferral_arm.as_deref(), None);
 
     // A PR that was never deferred behaves exactly as before.
-    for (arm, label) in [(ConflictDeferralArm::Off, None::<&str>)] {
-        let dir = tempdir().unwrap();
-        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
-        let pr = "https://github.com/foo/bar/pull/3560";
-        let (product, chore) = make_in_review(&db, &format!("C-fresh-{arm:?}"), pr);
-        let publisher = RecordingPublisher::default();
-        assert!(detect(&db, &publisher, &product, &chore, &conflicting(pr), arm).await);
-        let rows = ledger(&db, &chore);
-        assert_eq!(rows.len(), 1, "{arm:?}: {rows:?}");
-        assert_eq!(rows[0].status, "pending");
-        assert_eq!(rows[0].deferral_arm.as_deref(), label, "{arm:?}");
-    }
+    let dir = tempdir().unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let pr = "https://github.com/foo/bar/pull/3560";
+    let (product, chore) = make_in_review(&db, "C-fresh-Off", pr);
+    let publisher = RecordingPublisher::default();
+    assert!(
+        detect(
+            &db,
+            &publisher,
+            &product,
+            &chore,
+            &conflicting(pr),
+            ConflictDeferralArm::Off
+        )
+        .await
+    );
+    let rows = ledger(&db, &chore);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, "pending");
+    assert_eq!(rows[0].deferral_arm.as_deref(), None);
 }
 
 /// A fix that is already running is never pulled back into a deferral, and a
