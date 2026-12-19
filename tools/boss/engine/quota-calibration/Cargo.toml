@@ -7,3 +7,8 @@ workspace = "../../../.."
 [dependencies]
 bon = { workspace = true }
 boss-protocol = { path = "../../protocol" }
+
+[dev-dependencies]
+boss-cost-report = { path = "../cost-report" }
+boss-work-db = { path = "../work-db" }
+tempfile = { workspace = true }

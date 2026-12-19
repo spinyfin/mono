@@ -20,20 +20,24 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use boss_engine_utils::iso8601::format_epoch_iso8601;
 use boss_protocol::{
-    COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, ExecutionUsageNode, ModelUsage, RunCoverage,
-    RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats, UsageCaveatCount, UsageCoverage,
-    UsageDimension, UsageDimensionValue, UsageDimensionValues, UsageFilter, UsageGroup, UsageGroupKey, UsageNote,
-    coordinator_session_label_for, is_coordinator_usage_kind, reported_effort_value,
+    COORDINATOR_USAGE_KIND, CallStats, CostBucket, CostMeasurement, DriverUsageCoverage, ExecutionUsageNode,
+    ModelUsage, RunCoverage, RunUsageRow, SpendClass, TaskUsageNode, TokenUsageRowsReport, ToolCallStats,
+    UsageCaveatCount, UsageCoverage, UsageDimension, UsageDimensionValue, UsageDimensionValues, UsageFilter,
+    UsageGroup, UsageGroupKey, UsageNote, coordinator_session_label_for, is_coordinator_usage_kind,
+    reported_effort_value,
 };
 
 use crate::classify::{
     ClassifyContext, RunFacts, UsdEstimator, classify, dimension_value, finalize_kept, mark_overlapping_executions,
+    price_run, run_tokens,
 };
-use crate::classify::{known_total, model_label, token_classes};
+use crate::classify::{gap_label, known_total, token_classes};
 use crate::coordinator_context::{
     bg_coordinator_context, coordinator_context, coordinator_context_for, coordinator_days,
 };
+use crate::driver_coverage::{DriverCoverageFold, DriverRun};
 use crate::fold::{CallFold, RunFold, ToolCallFold, UsdOutcome};
+use crate::measurement::{LaunchEvidence, never_launched};
 use crate::record::{UsageRunRecord, UsageTaskRecord, UsageWindowRecords};
 use crate::tool_class::run_tool_class;
 
@@ -143,6 +147,18 @@ pub fn build_usage_rows_report(
     records: &UsageWindowRecords,
     pricer: Option<&dyn UsdEstimator>,
 ) -> TokenUsageRowsReport {
+    build_usage_rows_report_with_coverage(query, records, pricer, pricer)
+}
+
+/// [`build_usage_rows_report`] with the per-driver priced share counted
+/// through `coverage_pricer`, so it is known even when the caller asked for no
+/// USD amounts. Without one the per-driver breakdown is left empty.
+pub fn build_usage_rows_report_with_coverage(
+    query: &UsageRowsQuery,
+    records: &UsageWindowRecords,
+    pricer: Option<&dyn UsdEstimator>,
+    coverage_pricer: Option<&dyn UsdEstimator>,
+) -> TokenUsageRowsReport {
     let want_usd = pricer.is_some();
     let tasks: HashMap<&str, &UsageTaskRecord> =
         records.tasks.iter().map(|task| (task.task_id.as_str(), task)).collect();
@@ -205,6 +221,9 @@ pub fn build_usage_rows_report(
     let bg_coordinator_context = bg_coordinator_context(&kept);
     let gaps = pricing_gaps(&kept);
     let mut coverage = coverage(query, &kept, &gaps, want_usd);
+    if let Some(coverage_pricer) = coverage_pricer {
+        coverage.by_driver = driver_coverage(query, &kept, coverage_pricer);
+    }
     if truncated {
         coverage.notes.push(UsageNote {
             code: note::LISTING_CAPPED.to_owned(),
@@ -429,16 +448,52 @@ fn dimension_values(
 /// tokens to price and are not pricing gaps.
 pub(crate) fn pricing_gaps(runs: &[&RunFacts<'_>]) -> BTreeSet<String> {
     runs.iter()
-        .filter(|facts| {
-            facts.coverage != RunCoverage::Unmeasured
-                && matches!(
-                    facts.usd,
-                    UsdOutcome::Unpriceable(c) if !crate::classify::is_driver_unpriced_cause(c)
-                        && c != crate::classify::cause::UNMEASURED
-                )
+        .filter(|facts| facts.coverage != RunCoverage::Unmeasured)
+        .filter_map(|facts| match facts.usd {
+            UsdOutcome::Unpriceable(why)
+                if !crate::classify::is_driver_unpriced_cause(why) && why != crate::classify::cause::UNMEASURED =>
+            {
+                Some(gap_label(facts.rec, why))
+            }
+            _ => None,
         })
-        .map(|facts| model_label(facts.rec))
         .collect()
+}
+
+/// Priced share and measured classes per driver. Event-only coordinator slices
+/// carry no usage of their own and are skipped, as in the token coverage.
+fn driver_coverage(
+    query: &UsageRowsQuery,
+    runs: &[&RunFacts<'_>],
+    pricer: &dyn UsdEstimator,
+) -> Vec<DriverUsageCoverage> {
+    let mut fold = DriverCoverageFold::default();
+    for facts in runs {
+        let credit_billed = facts.is_credit_billed();
+        if !credit_billed && !facts.contributes_token_coverage() {
+            continue;
+        }
+        let rec = facts.rec;
+        let evidence = LaunchEvidence::builder()
+            .execution_kind(&rec.execution_kind)
+            .execution_status(&rec.execution_status)
+            .maybe_execution_model(rec.execution_model.as_deref())
+            .maybe_run_model(rec.run_model.as_deref())
+            .has_usage(credit_billed || run_tokens(rec).is_measured())
+            .created_at_epoch_s(rec.run_created_at_epoch_s)
+            .capture_start_epoch_s(query.capture_start_epoch_s)
+            .build();
+        fold.add(
+            &DriverRun::builder()
+                .maybe_driver(facts.driver)
+                .tokens(run_tokens(rec))
+                .credit_billed(credit_billed)
+                .never_launched(never_launched(evidence))
+                .usd(price_run(rec, facts.driver, Some(pricer)))
+                .build(),
+        );
+    }
+    fold.finish()
 }
 
 pub(crate) fn coverage(

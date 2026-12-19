@@ -4,7 +4,7 @@
 //! are the independent units, including when a family has many runs.
 use std::collections::BTreeSet;
 
-use super::cost::{cost_comparable, fold_family_cost, fold_run_costs};
+use super::cost::{CostGap, cost_comparable, fold_family_cost, fold_run_costs, has_launched_run};
 use super::measurement::{
     ClassCoverage, family_has_settled_execution, measure_family_runs, measure_run, run_is_settled,
 };
@@ -112,6 +112,9 @@ struct Sample {
     unpriced_runs: u64,
     #[builder(default)]
     unpriced_families: u64,
+    /// Merged families kept out of the cost mean by credit billing alone.
+    #[builder(default)]
+    credit_billed_families: u64,
     #[builder(default)]
     merged_families: u64,
 }
@@ -135,13 +138,8 @@ impl Sample {
         n / (n - 1.0) * residuals / weight.powi(2)
     }
 
-    fn note_coverage(
-        &mut self,
-        present: BTreeSet<&'static str>,
-        missing: BTreeSet<&'static str>,
-        driver: Option<&str>,
-    ) {
-        self.classes.note(present, missing, driver);
+    fn note_coverage(&mut self, present: BTreeSet<&'static str>, missing: BTreeSet<&'static str>) {
+        self.classes.note(present, missing);
     }
 
     fn blocking_partial_runs(&self) -> u64 {
@@ -154,7 +152,10 @@ impl Sample {
 
     fn usd_mean(&self, per_run: bool) -> Option<f64> {
         let weight: f64 = self.priced_usd.iter().map(|v| v.1).sum();
-        let merged = (!per_run).then_some((self.merged_families, self.unpriced_families));
+        let merged = (!per_run).then_some((
+            self.merged_families.saturating_sub(self.credit_billed_families),
+            self.unpriced_families,
+        ));
         if !cost_comparable(self.priced_runs, self.unpriced_runs, merged, weight > 0.0) {
             return None;
         }
@@ -191,19 +192,19 @@ impl Sample {
 /// they do not contribute to the headline.
 fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage: Option<&str>) {
     sample.merged_families += 1;
-    if family.runs.is_empty() {
+    if !has_launched_run(family) {
         sample.unmeasured_families += 1;
         return;
     }
     let stage_runs: Vec<_> = family
         .runs
         .iter()
-        .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage))
+        .filter(|run| stage.is_none_or(|stage| run_stage(run) == stage) && !crate::is_never_launched(run))
         .collect();
     let (tokens, unmeasured) = measure_family_runs(stage_runs.iter().copied(), &mut sample.classes);
     // A measured family with no runs in this stage contributes a real zero.
     let tokens = if stage_runs.is_empty() { Some(0) } else { tokens };
-    let family_cost = fold_family_cost(!family.runs.is_empty(), stage_runs.iter().copied());
+    let family_cost = fold_family_cost(true, stage_runs.iter().copied());
     sample.priced_runs += family_cost.priced_runs;
     sample.unpriced_runs += family_cost.unpriced_runs;
     sample.unmeasured_runs += unmeasured;
@@ -214,8 +215,10 @@ fn add_finished_family(sample: &mut Sample, family: &FamilyOutcomeRecord, stage:
     }
     if let Some(usd) = family_cost.total_usd {
         sample.priced_usd.push((usd, 1.0));
-    } else if family_cost.excluded_unpriced {
+    } else if family_cost.gap == Some(CostGap::Unpriced) {
         sample.unpriced_families += 1;
+    } else if family_cost.gap == Some(CostGap::CreditBilled) {
+        sample.credit_billed_families += 1;
     }
 }
 
@@ -272,14 +275,14 @@ fn sample(
                 let (mut tokens, mut runs) = (0i64, 0u64);
                 let settled_runs: Vec<_> = contributing
                     .into_iter()
-                    .filter(|run| options.legacy_live_verdict || settled(run))
+                    .filter(|run| (options.legacy_live_verdict || settled(run)) && !crate::is_never_launched(run))
                     .collect();
                 for run in &settled_runs {
                     match measure_run(run) {
                         Some(measured) => {
                             tokens += measured.tokens;
                             runs += 1;
-                            sample.note_coverage(measured.present, measured.missing, run.driver.as_deref());
+                            sample.note_coverage(measured.present, measured.missing);
                         }
                         None => sample.unmeasured_runs += 1,
                     }
@@ -1074,11 +1077,8 @@ mod tests {
         let mut t = observations(10.0, 30);
         let mut c = observations(100.0, 30);
         for sample in [&mut t, &mut c] {
-            sample.note_coverage(
-                ["input", "output", "cache_read"].into_iter().collect(),
-                ["cache_creation"].into_iter().collect(),
-                Some("agy"),
-            );
+            let measured = measure_run(&agy_run("run", "implementation", 10)).unwrap();
+            sample.note_coverage(measured.present, measured.missing);
         }
         let verdict = summarize(
             &t,

@@ -130,6 +130,11 @@ async fn cost_window_reports_measured_and_unmeasured_counts_per_driver() -> Resu
             "{driver} unmeasured: {window_json}"
         );
     }
+    for coverage in window_json["driver_coverage"].as_array().expect("driver coverage") {
+        assert_eq!(coverage["runs_total"], 2, "{coverage}");
+        assert_eq!(coverage["runs_measured"], 1, "{coverage}");
+        assert_eq!(coverage["runs_unmeasured"], 1, "{coverage}");
+    }
     for (value, count) in [("high", 2), ("xhigh", 2), ("medium", 2), ("none", 2)] {
         let bucket = dimension_bucket(window_json, "by_effort_value", value);
         assert_eq!(bucket["measurement"]["runs_total"], count, "{value}: {window_json}");
@@ -207,6 +212,8 @@ async fn cost_window_reports_measured_and_unmeasured_counts_per_driver() -> Resu
     assert!(human.contains("BY DRIVER"), "{human}");
     assert!(human.contains("BY DRIVER EFFORT"), "{human}");
     assert!(human.contains("BY DRIVER EFFORT SOURCE"), "{human}");
+    assert!(human.contains("COVERAGE BY DRIVER"), "{human}");
+    assert!(human.contains("not provided"), "{human}");
     assert!(human.contains("MEASURED"), "{human}");
     assert!(human.contains("UNMEASURED"), "{human}");
     for driver in [DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_AGY] {

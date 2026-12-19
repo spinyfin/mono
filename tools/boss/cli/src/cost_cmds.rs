@@ -1318,6 +1318,7 @@ fn print_usage_coverage(coverage: &boss_protocol::UsageCoverage) {
     for note in &coverage.notes {
         println!("  NOTE ({}): {}", note.code, note.detail);
     }
+    driver_coverage::print_driver_coverage(&coverage.by_driver);
 }
 
 fn print_usage_groups(groups: &[boss_protocol::UsageGroup], depth: UsageDepth, usd: bool, level: usize) {
@@ -2225,6 +2226,9 @@ mod duration_tests;
 
 #[path = "cost_credits.rs"]
 mod credits;
+
+#[path = "cost_driver_coverage.rs"]
+mod driver_coverage;
 
 #[path = "cost_reports.rs"]
 mod reports;

@@ -302,6 +302,11 @@ pub struct WindowCostReport {
     #[serde(default)]
     #[builder(default)]
     pub by_driver: Vec<CostBucket>,
+    /// Priced share and measured token classes per driver. Counted whether or
+    /// not a USD estimate was requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub driver_coverage: Vec<super::DriverUsageCoverage>,
     pub by_effort_level: Vec<CostBucket>,
     /// Spend by effort provenance (`effort_level`, `review_profile`,
     /// `driver_default`, `no_effort_knob`, `unknown`, ...).
@@ -715,8 +720,8 @@ pub struct AffectedStageRunStats {
     pub runs: u64,
     /// Of [`Self::runs`], those with at least one recorded token category.
     pub runs_measured: u64,
-    /// Of [`Self::runs`], those with no recorded token data (excluded from
-    /// mean and median, never priced as zero).
+    /// Of [`Self::runs`], launched token-billed runs with no recorded token
+    /// data (excluded from mean and median, never priced as zero).
     pub runs_unmeasured: u64,
     /// Mean total tokens per measured affected run; `None` when
     /// `runs_measured == 0`.
@@ -735,6 +740,16 @@ pub struct AffectedStageRunStats {
     #[serde(default)]
     #[builder(default)]
     pub runs_unpriced: u64,
+    /// Of [`Self::runs`], runs billed in provider credits. They have neither
+    /// tokens nor a dollar price, and are in no token or cost figure.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_credit_billed: u64,
+    /// Of [`Self::runs`], runs that ended before an agent launched, so they
+    /// called no model.
+    #[serde(default)]
+    #[builder(default)]
+    pub runs_never_launched: u64,
     /// Of [`Self::runs`], measured runs that produced a pricing-table estimate.
     #[serde(default)]
     #[builder(default)]
@@ -996,10 +1011,19 @@ pub struct FamilyOutcomeMetrics {
     #[builder(default)]
     pub review_round_tokens: Vec<ReviewRoundTokens>,
     /// Merged families left out of `tokens_per_merged_family` because at least
-    /// one of their runs has no token measurement.
+    /// one of their launched, token-billed runs has no token measurement.
+    /// Families left out only because they used a credit-billed driver are in
+    /// [`Self::merged_families_credit_billed`].
     #[serde(default)]
     #[builder(default)]
     pub merged_families_tokens_unmeasured: u64,
+    /// Merged families whose only obstacle to a token total and a dollar cost
+    /// is a run billed in provider credits (Kiro). Credits are never converted,
+    /// so these families are in no token or cost mean, and they count neither
+    /// for nor against the priced share.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_credit_billed: u64,
     /// Mean output tokens over merged families whose every run was measured
     /// and reported `output_tokens`; `None` when none did (NULL is never zero).
     #[serde(default)]
@@ -1032,10 +1056,16 @@ pub struct FamilyOutcomeMetrics {
     /// measured and reported `cache_creation_tokens`; `None` when none did.
     #[serde(default)]
     pub cache_creation_tokens_per_merged_family: Option<f64>,
-    /// Merged families left out of `cache_creation_tokens_per_merged_family`.
+    /// Merged families left out of `cache_creation_tokens_per_merged_family`
+    /// because a driver that reports the class did not record it.
     #[serde(default)]
     #[builder(default)]
     pub merged_families_cache_creation_tokens_unmeasured: u64,
+    /// Merged families left out of `cache_creation_tokens_per_merged_family`
+    /// only because a driver they ran on does not report the class at all.
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_cache_creation_tokens_not_provided: u64,
     /// Mean estimated USD over merged families whose every run was priced
     /// from that run's model and four token classes. `None` when no merged
     /// family is fully priced. API-equivalent list price, not billing.
@@ -1062,10 +1092,20 @@ pub struct FamilyOutcomeMetrics {
     #[builder(default)]
     pub priced_runs: u64,
     /// Measured runs in this cohort whose model has no pricing-table entry
-    /// (or is otherwise unpriceable). Never priced as zero.
+    /// (or is otherwise unpriceable). Never priced as zero. Credit-billed runs
+    /// are in [`Self::credit_billed_runs`] instead.
     #[serde(default)]
     #[builder(default)]
     pub unpriced_runs: u64,
+    /// Runs in this cohort billed in provider credits, outside the priced share.
+    #[serde(default)]
+    #[builder(default)]
+    pub credit_billed_runs: u64,
+    /// Runs in this cohort that ended before an agent launched. They called no
+    /// model, so they neither block nor add to any figure.
+    #[serde(default)]
+    #[builder(default)]
+    pub never_launched_runs: u64,
     /// Mean tokens per measured CI-fix run (CI-fix revision runs and
     /// `ci_remediation` executions); `None` when no such run is measured.
     #[serde(default)]

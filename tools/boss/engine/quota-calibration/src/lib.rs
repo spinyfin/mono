@@ -33,7 +33,7 @@ use boss_protocol::{
     CostMeasurement, DRIVER_QUOTA_ORDER, DRIVER_SLUG_KIRO, DriverQuotaHistory, DriverQuotaHistoryInterval,
     DriverQuotaOutcome, DriverQuotaWindow, QUOTA_BACKGROUND_TERM, QuotaCalibrationRefusal, QuotaCalibrationStatus,
     QuotaClassWeight, QuotaClassWeightStatus, QuotaDriverGap, QuotaFitQuality, QuotaIntervalCounts, QuotaModelTokens,
-    QuotaRefusalKind, QuotaSeriesCalibration, QuotaTokenClass, QuotaWeightCovariance,
+    QuotaRefusalKind, QuotaSeriesCalibration, QuotaTokenClass, QuotaWeightCovariance, driver_reports_cache_writes,
 };
 
 use crate::fit::{FitOutput, Observation};
@@ -219,7 +219,13 @@ fn class_figures(tokens: &CostMeasurement) -> [Option<i64>; 4] {
 /// never record cache writes, and treating that as a gap in every interval
 /// would leave nothing to fit. A share, not "ever recorded", so that a few
 /// stray figures do not turn every other interval into a gap.
-fn reported_classes(intervals: &[&DriverQuotaHistoryInterval]) -> ReportedClasses {
+///
+/// Cache writes of a driver that does not reliably provide them
+/// ([`driver_reports_cache_writes`]) count only when no measured interval
+/// lacks them: the intervals without the figure are complete as far as the
+/// driver goes, and a weight fitted from the rest would rest on a partial
+/// count.
+fn reported_classes(driver: &str, intervals: &[&DriverQuotaHistoryInterval]) -> ReportedClasses {
     let mut measured = 0_u32;
     let mut present = [0_u32; 4];
     for interval in intervals.iter().filter(|interval| interval.tokens.runs_measured > 0) {
@@ -228,7 +234,12 @@ fn reported_classes(intervals: &[&DriverQuotaHistoryInterval]) -> ReportedClasse
             *count += u32::from(figure.is_some());
         }
     }
-    present.map(|count| measured == 0 || f64::from(count) >= MIN_REPORTED_SHARE * f64::from(measured))
+    std::array::from_fn(|index| {
+        let unreliable =
+            QuotaTokenClass::ALL[index] == QuotaTokenClass::CacheCreation && !driver_reports_cache_writes(driver);
+        let least_share = if unreliable { 1.0 } else { MIN_REPORTED_SHARE };
+        measured == 0 || f64::from(present[index]) >= least_share * f64::from(measured)
+    })
 }
 
 /// Token totals the fit uses, in [`QuotaTokenClass::ALL`] order. A class the
@@ -270,7 +281,7 @@ fn calibrate_series(driver: &str, intervals: &[&DriverQuotaHistoryInterval]) -> 
     // One allowance id per series. Its label and model group are the
     // provider's wording, which can change, so the latest interval's is kept.
     let allowance = intervals[intervals.len() - 1];
-    let reported = reported_classes(intervals);
+    let reported = reported_classes(driver, intervals);
     let uses: Vec<IntervalUse> = intervals
         .iter()
         .map(|interval| IntervalUse::of(interval, &reported))

@@ -72,6 +72,30 @@ pub const MODEL_PRICING: &[ModelPricing] = &[
         openai_cache: false,
         proxy: false,
     },
+    // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-16.
+    ModelPricing {
+        model: "claude-opus-5",
+        base: price(5., 25., Some(6.25), Some(10.), 0.50),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-16.
+    ModelPricing {
+        model: "claude-opus-4-8",
+        base: price(5., 25., Some(6.25), Some(10.), 0.50),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
+    // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-16.
+    ModelPricing {
+        model: "claude-sonnet-5",
+        base: price(2., 10., Some(2.5), Some(4.), 0.20),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
     // https://platform.claude.com/docs/en/about-claude/pricing — retrieved 2026-12-06.
     ModelPricing {
         model: "claude-haiku-5-5",

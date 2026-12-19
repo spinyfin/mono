@@ -6,6 +6,7 @@ use boss_protocol::{RoundTokens, ToolClassBreakdown};
 use super::credits::{
     format_credit_totals_line, format_measurement_credits_cell, format_unpriced_causes, measurement_has_credits,
 };
+use super::driver_coverage::print_driver_coverage;
 use super::{
     CostBucket, CostMeasurement, DisplayTz, TaskCostReport, WindowCostReport, format_epoch, format_measurement_tokens,
     format_optional_tokens, format_tokens, new_dynamic_table, print_pricing_gaps, print_table,
@@ -265,6 +266,7 @@ pub(super) fn print_window_cost_report(report: &WindowCostReport, tz: &DisplayTz
         Some("current stored PR state; open means a live task with no recorded terminal observation"),
     );
     print_cost_buckets("BY DRIVER", &report.by_driver, None);
+    print_driver_coverage(&report.driver_coverage);
     print_cost_buckets("BY EXECUTION KIND", &report.by_kind, None);
     print_cost_buckets("BY MODEL", &report.by_model, None);
     print_cost_buckets(

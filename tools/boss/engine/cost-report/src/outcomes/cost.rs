@@ -1,12 +1,17 @@
 //! Estimated USD for experiment arms, priced per run from that run's model
 //! and four token classes against the engine rate table.
 //!
-//! Unpriced runs (no table entry, subscription driver, incomplete classes)
-//! are counted and never treated as zero. A family is in the cost mean only
-//! when every one of its merged-family runs priced. If an arm's unpriced
+//! Unpriced runs (no table entry, no recorded model, incomplete classes) are
+//! counted and never treated as zero. A family is in the cost mean only when
+//! every one of its launched merged-family runs priced. If an arm's unpriced
 //! share of measured runs or unpriced share of merged families exceeds
 //! [`MAX_UNPRICED_SHARE_FOR_COST_DELTA`], the cost delta is withheld as not
 //! comparable.
+//!
+//! Runs billed in provider credits (Kiro) have no dollar price by design:
+//! credits are never converted. They are counted on their own, their families
+//! stay out of the cost mean, and neither is in the priced share. A family
+//! that also has an unpriced run still counts as unpriced.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +19,7 @@ use boss_engine_storage_values::{CostRunRecord, FamilyOutcomeRecord};
 use boss_protocol::{AffectedStageRunStats, FamilyOutcomeMetrics};
 use boss_usage_report::{UsdOutcome, cause, median, trimmed_mean};
 
-use super::{TRIM_EACH_SIDE, run_stage};
+use super::{StageScope, TRIM_EACH_SIDE, measurement, ratio, run_stage};
 
 /// Maximum share of measured runs (or merged families excluded from the cost
 /// mean) that may be unpriced in either arm before the estimated-cost delta is
@@ -27,25 +32,47 @@ pub const MAX_UNPRICED_SHARE_FOR_COST_DELTA: f64 = 0.05;
 pub(super) enum RunPrice {
     Priced(f64),
     Unpriced,
+    /// Billed in provider credits, which are never converted to dollars.
+    CreditBilled,
     Unmeasured,
+    /// Ended before an agent launched: it called no model.
+    NeverLaunched,
+}
+
+/// Whether any run of the family launched an agent. A family with none has
+/// nothing to price, and is never `$0.00`.
+pub(super) fn has_launched_run(family: &FamilyOutcomeRecord) -> bool {
+    family.runs.iter().any(|run| !crate::is_never_launched(run))
 }
 
 /// Per-arm estimated-cost fold: run counts over the whole cohort, family
 /// estimates only over fully priced merged families.
 #[derive(Debug, Default)]
 pub(super) struct ArmCostFold {
-    pub priced_runs: u64,
-    pub unpriced_runs: u64,
+    pub runs: RunCostFold,
     pub family_usd: Vec<f64>,
     pub family_stage_usd: Vec<BTreeMap<&'static str, f64>>,
     pub merged_families_cost_unpriced: u64,
+    pub merged_families_credit_billed: u64,
 }
 
-/// Per-run estimated-cost fold for an affected stage.
+/// Estimated-cost fold over individual runs.
 #[derive(Debug, Default)]
 pub(super) struct RunCostFold {
     pub priced: Vec<f64>,
     pub unpriced: u64,
+    pub credit_billed: u64,
+    pub never_launched: u64,
+}
+
+/// Why a family that launched an agent has no total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CostGap {
+    /// At least one run should have a price and does not.
+    Unpriced,
+    Unmeasured,
+    /// Credit billing alone kept the family out.
+    CreditBilled,
 }
 
 /// Pricing fold over one family's runs (either all runs or one stage's runs).
@@ -54,25 +81,29 @@ pub(super) struct FamilyCostFold {
     pub priced_runs: u64,
     pub unpriced_runs: u64,
     /// Total USD when every considered run priced (`None` when any considered
-    /// run was unpriced or unmeasured, or when the family had no runs at all).
+    /// run was unpriced, credit-billed or unmeasured, or when the family
+    /// launched no run at all).
     pub total_usd: Option<f64>,
     pub by_stage: BTreeMap<&'static str, f64>,
-    /// True when the family was excluded from `total_usd` and at least one
-    /// considered run was unpriced.
-    pub excluded_unpriced: bool,
+    /// Set when `total_usd` is absent and the family launched an agent.
+    pub gap: Option<CostGap>,
 }
 
 pub(super) fn price_run(run: &CostRunRecord) -> RunPrice {
+    if crate::is_never_launched(run) {
+        return RunPrice::NeverLaunched;
+    }
     match crate::price_cost_run(run) {
         UsdOutcome::Estimate { usd, .. } => RunPrice::Priced(usd),
         UsdOutcome::Unpriceable(why) if why == cause::UNMEASURED => RunPrice::Unmeasured,
+        UsdOutcome::Unpriceable(why) if why == cause::CREDIT_BILLED_UNPRICED => RunPrice::CreditBilled,
         UsdOutcome::Unpriceable(_) | UsdOutcome::NotRequested => RunPrice::Unpriced,
     }
 }
 
 /// Fold the pricing of one family's contributing runs. Pass `has_runs =
-/// !family.runs.is_empty()` so an empty family is never priced as `$0.00`,
-/// while a non-empty family with zero runs in a filtered stage is `$0.00`.
+/// has_launched_run(family)` so a family that launched nothing is never priced
+/// as `$0.00`, while a launched family with zero runs in a filtered stage is.
 pub(super) fn fold_family_cost<'a>(
     has_runs: bool,
     runs: impl IntoIterator<Item = &'a CostRunRecord>,
@@ -84,8 +115,7 @@ pub(super) fn fold_family_cost<'a>(
     let mut unpriced_runs = 0u64;
     let mut usd = 0.0;
     let mut by_stage: BTreeMap<&'static str, f64> = BTreeMap::new();
-    let mut all_priced = true;
-    let mut saw_unpriced = false;
+    let (mut saw_credit_billed, mut saw_unmeasured) = (false, false);
     for run in runs {
         match price_run(run) {
             RunPrice::Priced(value) => {
@@ -93,37 +123,41 @@ pub(super) fn fold_family_cost<'a>(
                 usd += value;
                 *by_stage.entry(run_stage(run)).or_default() += value;
             }
-            RunPrice::Unpriced => {
-                unpriced_runs += 1;
-                all_priced = false;
-                saw_unpriced = true;
-            }
-            RunPrice::Unmeasured => {
-                all_priced = false;
-            }
+            RunPrice::Unpriced => unpriced_runs += 1,
+            RunPrice::CreditBilled => saw_credit_billed = true,
+            RunPrice::Unmeasured => saw_unmeasured = true,
+            RunPrice::NeverLaunched => {}
         }
     }
+    let gap = if unpriced_runs > 0 {
+        Some(CostGap::Unpriced)
+    } else if saw_unmeasured {
+        Some(CostGap::Unmeasured)
+    } else {
+        saw_credit_billed.then_some(CostGap::CreditBilled)
+    };
     FamilyCostFold {
         priced_runs,
         unpriced_runs,
-        total_usd: all_priced.then_some(usd),
+        total_usd: gap.is_none().then_some(usd),
         by_stage,
-        excluded_unpriced: !all_priced && saw_unpriced,
+        gap,
     }
 }
 
 pub(super) fn fold_arm_cost(cohort: &[&FamilyOutcomeRecord], merged: &[&FamilyOutcomeRecord]) -> ArmCostFold {
-    let mut fold = ArmCostFold::default();
-    let cohort_runs = fold_run_costs(cohort.iter().flat_map(|family| family.runs.iter()));
-    fold.priced_runs = cohort_runs.priced.len() as u64;
-    fold.unpriced_runs = cohort_runs.unpriced;
+    let mut fold = ArmCostFold {
+        runs: fold_run_costs(cohort.iter().flat_map(|family| family.runs.iter())),
+        ..Default::default()
+    };
     for family in merged {
-        let family_cost = fold_family_cost(!family.runs.is_empty(), &family.runs);
+        let family_cost = fold_family_cost(has_launched_run(family), &family.runs);
         if let Some(usd) = family_cost.total_usd {
             fold.family_usd.push(usd);
             fold.family_stage_usd.push(family_cost.by_stage);
-        } else if family_cost.excluded_unpriced {
-            fold.merged_families_cost_unpriced += 1;
+        } else {
+            fold.merged_families_cost_unpriced += u64::from(family_cost.gap == Some(CostGap::Unpriced));
+            fold.merged_families_credit_billed += u64::from(family_cost.gap == Some(CostGap::CreditBilled));
         }
     }
     fold
@@ -135,10 +169,69 @@ pub(super) fn fold_run_costs<'a>(runs: impl IntoIterator<Item = &'a CostRunRecor
         match price_run(run) {
             RunPrice::Priced(usd) => fold.priced.push(usd),
             RunPrice::Unpriced => fold.unpriced += 1,
+            RunPrice::CreditBilled => fold.credit_billed += 1,
+            RunPrice::NeverLaunched => fold.never_launched += 1,
             RunPrice::Unmeasured => {}
         }
     }
     fold
+}
+
+/// Per-run figures for an experiment's affected stage (or run-level predicate)
+/// across all qualifying families in one arm or driver cohort. Runs without
+/// tokens are counted in `runs` and under the reason they have none, and are
+/// excluded from mean/median (never priced as zero).
+pub(super) fn affected_stage_run_stats(
+    qualifying: &[&FamilyOutcomeRecord],
+    scope: StageScope<'_>,
+) -> AffectedStageRunStats {
+    let mut runs = 0u64;
+    let mut measured_tokens: Vec<i64> = Vec::new();
+    for family in qualifying {
+        for run in scope.matching_runs(family) {
+            runs += 1;
+            if let Some(measured) = measurement::measure_run(run) {
+                measured_tokens.push(measured.tokens);
+            }
+        }
+    }
+    let runs_measured = measured_tokens.len() as u64;
+    let total_measured_tokens: u64 = measured_tokens
+        .iter()
+        .map(|&tokens| u64::try_from(tokens).unwrap_or(0))
+        .sum();
+    let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
+    let median_tokens_per_run = median(&mut measured_tokens);
+    let run_costs = fold_run_costs(qualifying.iter().flat_map(|family| scope.matching_runs(family)));
+    let priced_usd = run_costs.priced;
+    let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
+    AffectedStageRunStats::builder()
+        .stage(scope.primary_stage)
+        .runs(runs)
+        .runs_measured(runs_measured)
+        .runs_unmeasured(runs - runs_measured - run_costs.credit_billed - run_costs.never_launched)
+        .runs_credit_billed(run_costs.credit_billed)
+        .runs_never_launched(run_costs.never_launched)
+        .maybe_mean_tokens_per_run(mean_tokens_per_run)
+        .maybe_median_tokens_per_run(median_tokens_per_run)
+        .maybe_runs_per_qualifying_family(runs_per_qualifying_family)
+        .runs_unpriced(run_costs.unpriced)
+        .runs_priced(priced_usd.len() as u64)
+        .maybe_mean_estimated_usd_per_run(mean(&priced_usd))
+        .maybe_median_estimated_usd_per_run(median_f64(&priced_usd))
+        .build()
+}
+
+/// States what the priced share leaves out, for readers that show the report's
+/// notes and not these counts. `None` when it leaves nothing out.
+pub(super) fn left_out_note(arm: &str, outcomes: &FamilyOutcomeMetrics) -> Option<String> {
+    (outcomes.credit_billed_runs + outcomes.never_launched_runs > 0).then(|| {
+        format!(
+            "{arm}: {} credit-billed runs ({} merged families) have no dollar price and {} runs never launched; \
+             neither counts as unpriced.",
+            outcomes.credit_billed_runs, outcomes.merged_families_credit_billed, outcomes.never_launched_runs
+        )
+    })
 }
 
 pub(super) fn mean(values: &[f64]) -> Option<f64> {
@@ -179,6 +272,8 @@ enum ArmCostShortfall {
     NoPricedEstimate,
 }
 
+/// `merged_families` is the token-billed merged families and how many of them
+/// are unpriced: families excluded only by credit billing are in neither.
 fn check_arm_cost_comparability(
     priced_runs: u64,
     unpriced_runs: u64,
@@ -230,7 +325,12 @@ fn arm_cost_shortfall(arm: &str, metrics: &FamilyOutcomeMetrics) -> Option<Strin
     match check_arm_cost_comparability(
         metrics.priced_runs,
         metrics.unpriced_runs,
-        Some((metrics.merged_families, metrics.merged_families_cost_unpriced)),
+        Some((
+            metrics
+                .merged_families
+                .saturating_sub(metrics.merged_families_credit_billed),
+            metrics.merged_families_cost_unpriced,
+        )),
         metrics.estimated_usd_per_merged_family.is_some(),
     )? {
         ArmCostShortfall::NoPricedRuns => Some(format!("{arm} has no priced runs")),
@@ -346,6 +446,35 @@ mod tests {
             .build()
     }
 
+    fn credit_billed_run() -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id("run")
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("completed")
+            .run_status("completed")
+            .created_at_epoch_s(1)
+            .driver("kiro")
+            .model("claude-sonnet-5-5")
+            .build()
+    }
+
+    /// Failed before its agent launched: no launch marker, model or usage.
+    fn never_launched_run() -> CostRunRecord {
+        CostRunRecord::builder()
+            .run_id("run")
+            .execution_id("execution")
+            .work_item_id("item")
+            .execution_kind("task_implementation")
+            .execution_status("failed")
+            .run_status("failed")
+            .created_at_epoch_s(crate::TOKEN_CAPTURE_START_EPOCH_S)
+            .driver("claude")
+            .usage_unavailable("No provider token usage observed")
+            .build()
+    }
+
     fn family_with(runs: Vec<CostRunRecord>) -> FamilyOutcomeRecord {
         FamilyOutcomeRecord::builder()
             .family_root("root")
@@ -404,8 +533,8 @@ mod tests {
         assert_eq!(price_run(&unpriced_run()), RunPrice::Unpriced);
         let family = family_with(vec![unpriced_run()]);
         let fold = fold_arm_cost(&[&family], &[&family]);
-        assert_eq!(fold.priced_runs, 0);
-        assert_eq!(fold.unpriced_runs, 1);
+        assert_eq!(fold.runs.priced.len(), 0);
+        assert_eq!(fold.runs.unpriced, 1);
         assert!(fold.family_usd.is_empty());
         assert_eq!(fold.merged_families_cost_unpriced, 1);
     }
@@ -414,8 +543,8 @@ mod tests {
     fn mixed_priced_and_unpriced_runs_exclude_the_family_from_the_mean() {
         let family = family_with(vec![priced_run(1_000_000, 0, 0, 0), unpriced_run()]);
         let fold = fold_arm_cost(&[&family], &[&family]);
-        assert_eq!(fold.priced_runs, 1);
-        assert_eq!(fold.unpriced_runs, 1);
+        assert_eq!(fold.runs.priced.len(), 1);
+        assert_eq!(fold.runs.unpriced, 1);
         assert!(fold.family_usd.is_empty());
         assert_eq!(fold.merged_families_cost_unpriced, 1);
     }
@@ -424,11 +553,81 @@ mod tests {
     fn fully_priced_family_enters_the_mean() {
         let family = family_with(vec![priced_run(1_000_000, 0, 0, 0), priced_run(0, 1_000_000, 0, 0)]);
         let fold = fold_arm_cost(&[&family], &[&family]);
-        assert_eq!(fold.priced_runs, 2);
-        assert_eq!(fold.unpriced_runs, 0);
+        assert_eq!(fold.runs.priced.len(), 2);
+        assert_eq!(fold.runs.unpriced, 0);
         assert_eq!(fold.family_usd.len(), 1);
         assert!((fold.family_usd[0] - 12.0).abs() < 1e-9);
         assert_eq!(fold.merged_families_cost_unpriced, 0);
+    }
+
+    #[test]
+    fn credit_billed_work_is_counted_on_its_own_and_outside_the_priced_share() {
+        let token_billed = family_with(vec![priced_run(1_000_000, 0, 0, 0)]);
+        let credits = family_with(vec![priced_run(1_000_000, 0, 0, 0), credit_billed_run()]);
+        let both = [&token_billed, &credits];
+        let fold = fold_arm_cost(&both, &both);
+        assert_eq!(
+            (
+                fold.runs.priced.len() as u64,
+                fold.runs.unpriced,
+                fold.runs.credit_billed
+            ),
+            (2, 0, 1)
+        );
+        assert_eq!(
+            (fold.merged_families_cost_unpriced, fold.merged_families_credit_billed),
+            (0, 1)
+        );
+        assert_eq!(fold.family_usd, [2.0], "a credit-billed family is in no dollar mean");
+
+        let mut metrics = metrics_with(
+            fold.runs.priced.len() as u64,
+            fold.runs.unpriced,
+            mean(&fold.family_usd),
+        );
+        metrics.merged_families = 2;
+        metrics.merged_families_credit_billed = fold.merged_families_credit_billed;
+        assert!(cost_delta_shortfall(&metrics, &metrics).is_none());
+    }
+
+    #[test]
+    fn credit_billing_never_hides_an_unpriced_or_unpriceable_arm() {
+        // An unpriced run in the same family keeps it in the gate.
+        let family = family_with(vec![unpriced_run(), credit_billed_run()]);
+        let fold = fold_arm_cost(&[&family], &[&family]);
+        assert_eq!(
+            (fold.merged_families_cost_unpriced, fold.merged_families_credit_billed),
+            (1, 0)
+        );
+
+        // An arm with nothing but credits has no dollar figure to compare.
+        let family = family_with(vec![credit_billed_run()]);
+        let fold = fold_arm_cost(&[&family], &[&family]);
+        let mut credits_only = metrics_with(
+            fold.runs.priced.len() as u64,
+            fold.runs.unpriced,
+            mean(&fold.family_usd),
+        );
+        credits_only.merged_families_credit_billed = fold.merged_families_credit_billed;
+        let reason = cost_delta_shortfall(&credits_only, &metrics_with(10, 0, Some(1.0))).unwrap();
+        assert!(reason.contains("treatment has no priced runs"), "{reason}");
+    }
+
+    #[test]
+    fn a_run_that_never_launched_does_not_block_its_familys_cost() {
+        let family = family_with(vec![never_launched_run(), priced_run(1_000_000, 0, 0, 0)]);
+        let fold = fold_arm_cost(&[&family], &[&family]);
+        assert_eq!(fold.family_usd, [2.0]);
+        assert_eq!(fold.runs.never_launched, 1);
+
+        // A launched run without counters is a real gap, and a family that
+        // launched nothing is unknown, not free.
+        let mut unmeasured = never_launched_run();
+        unmeasured.execution_model = Some("claude-sonnet-5-5".into());
+        let family = family_with(vec![unmeasured, priced_run(1_000_000, 0, 0, 0)]);
+        assert!(fold_arm_cost(&[&family], &[&family]).family_usd.is_empty());
+        let family = family_with(vec![never_launched_run()]);
+        assert!(fold_arm_cost(&[&family], &[&family]).family_usd.is_empty());
     }
 
     #[test]
@@ -476,12 +675,16 @@ mod tests {
             .collect();
         let refs: Vec<&FamilyOutcomeRecord> = families.iter().collect();
         let fold = fold_arm_cost(&refs, &refs);
-        assert_eq!(fold.priced_runs, 240);
-        assert_eq!(fold.unpriced_runs, 10);
+        assert_eq!(fold.runs.priced.len(), 240);
+        assert_eq!(fold.runs.unpriced, 10);
         assert_eq!(fold.merged_families_cost_unpriced, 10);
         assert!(fold.family_usd.is_empty());
 
-        let mut treatment = metrics_with(fold.priced_runs, fold.unpriced_runs, mean(&fold.family_usd));
+        let mut treatment = metrics_with(
+            fold.runs.priced.len() as u64,
+            fold.runs.unpriced,
+            mean(&fold.family_usd),
+        );
         treatment.merged_families = 10;
         treatment.merged_families_cost_unpriced = fold.merged_families_cost_unpriced;
         let control = metrics_with(250, 0, Some(2.0));
