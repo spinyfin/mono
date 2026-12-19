@@ -520,10 +520,12 @@ final class NavigatorRowTests: XCTestCase {
         XCTAssertEqual(model.navigatorDocument(for: root.id), .historical)
         XCTAssertEqual(model.navigatorDocumentTask(for: root).id, "rev-2")
 
-        // Unrelated live worker ticks must not republish NavigatorDetailState,
-        // while a hung worker for the selected root must update the worker status to red.
+        // Unrelated live worker ticks publish neither the header nor its status row.
+        // A hung selected worker updates the row independently of the header.
         var publications = 0
+        var statusPublications = 0
         let subscription = detailState.objectWillChange.sink { publications += 1 }
+        let statusSubscription = detailState.status.objectWillChange.sink { statusPublications += 1 }
         model.liveWorkerStates.update(states: [WorkerLiveState(
             slotId: 9, runId: "unrelated-run", model: "fixture", shellPid: 0, lastEventAt: nil,
             currentTool: nil, lastToolEndedAt: nil, activity: .working, liveStatus: "tick",
@@ -531,6 +533,7 @@ final class NavigatorRowTests: XCTestCase {
         )])
         model.presentationUpdates.flush()
         XCTAssertEqual(publications, 0, "Unrelated worker ticks must not invalidate detail header")
+        XCTAssertEqual(statusPublications, 0, "Unrelated worker ticks must not invalidate status icons")
 
         model.taskRuntimesByID[root.id] = WorkTaskRuntime(
             workItemID: root.id, executionStatus: "running", runStatus: "running",
@@ -543,9 +546,10 @@ final class NavigatorRowTests: XCTestCase {
             hungSince: "2026-12-09T00:00:00Z", workItemId: root.id
         )])
         model.presentationUpdates.flush()
-        XCTAssertGreaterThanOrEqual(publications, 1)
+        XCTAssertEqual(publications, 0, "Worker status changes must not rebuild the surrounding header")
+        XCTAssertGreaterThanOrEqual(statusPublications, 1)
         XCTAssertEqual(detailState.value.statuses.first(where: { $0.id == .worker })?.tone, .attention)
-        withExtendedLifetime(subscription) {}
+        withExtendedLifetime((subscription, statusSubscription)) {}
 
         // The header shows the shared status row and revisions list from this value.
         XCTAssertTrue(detailState.value.showsStatusRow)

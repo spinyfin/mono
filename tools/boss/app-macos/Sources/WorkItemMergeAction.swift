@@ -56,7 +56,12 @@ struct WorkItemMergeAction: View {
         self.isReadOnly = isReadOnly
         self.showsFeedback = showsFeedback
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
-            Value(task: model.task(withID: task.id) ?? task, connected: model.isConnected,
+            // Merge controls do not display prose, and confirmation reads the
+            // current task by id. Brief edits must not invalidate this subtree.
+            var current = model.task(withID: task.id) ?? task
+            current.description = ""
+            current.updatedAt = ""
+            return Value(task: current, connected: model.isConnected,
                   requesting: model.mergingWhenReadyIDs.contains(task.id), exists: model.task(withID: task.id) != nil,
                   feedback: model.mergeFeedbackNotice.flatMap { $0.taskID == task.id ? $0.message : nil },
                   error: model.mergeErrorNoticesByTaskID[task.id])

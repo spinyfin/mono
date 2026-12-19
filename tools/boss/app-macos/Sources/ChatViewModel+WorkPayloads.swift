@@ -30,6 +30,15 @@ extension ChatViewModel {
     /// Layout carries only membership/header data; mounted cards read by id.
     func patchWorkPayloads(_ tasks: [WorkTask]) {
         guard !tasks.isEmpty else { return }
+        // Cached navigator rows compare rendered data, excluding prose.
+        // Search-sensitive edits take the full invalidation path; retain the
+        // list for other brief-only edits instead of deriving every row again.
+        let changesNavigator = tasks.contains { task in
+            var previous = taskIndexByID?[task.id]
+            previous?.description = task.description
+            previous?.updatedAt = task.updatedAt
+            return previous != task
+        }
         let byID = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, next in next })
         func replace(_ items: [WorkTask]) -> [WorkTask] {
             let changed = items.indices.filter { byID[items[$0].id] != nil }
@@ -50,8 +59,10 @@ extension ChatViewModel {
                     expandedOverride: section.expandedOverride, totalCount: section.totalCount)
             }
         }
-        cachedNavigatorSnapshot = nil
-        cachedNavigatorCompatibility = nil
+        if changesNavigator {
+            cachedNavigatorSnapshot = nil
+            cachedNavigatorCompatibility = nil
+        }
         cachedInReviewRevisionsByParentID = cachedInReviewRevisionsByParentID?.mapValues(replace)
         cachedDoneRevisionsByParentID = cachedDoneRevisionsByParentID?.mapValues(replace)
         let parents = tasks.filter { $0.kind == "revision" }.compactMap(\.parentTaskId)

@@ -1016,6 +1016,27 @@ sh_test(
     ],
 )
 
+# Full-window idle, event replay, and composer latency budgets on every PR.
+macos_unit_test(
+    name = "AppIdleTests",
+    size = "medium",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":app_idle_tests_lib"],
+)
+
+swift_library(
+    name = "app_idle_tests_lib",
+    testonly = True,
+    srcs = [
+        "Tests/EngineIntegration/AppIdleModelTests.swift",
+        "Tests/EngineIntegration/AppIdleTests.swift",
+    ],
+    module_name = "AppIdleTests",
+    deps = [":boss_mac_app_lib"],
+)
+
 # A real socket workload and offscreen AppKit input probe; never starts workers.
 macos_unit_test(
     name = "BoardResponsivenessTests",

@@ -139,7 +139,6 @@ struct WorkNavigatorRow: View {
     /// Non-observing; popover action dispatch only.
     var model: ChatViewModel? = nil
     @Environment(\.dynamicTypeSize) private var textSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let resolvedAttention = attentionStatuses
@@ -152,9 +151,7 @@ struct WorkNavigatorRow: View {
             // share one left edge across every section.
             ZStack {
                 if isWorkerActive {
-                    Image(systemName: "circle.fill").font(.system(size: 5))
-                        .foregroundStyle(Color.green)
-                        .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                    ProgressSymbol(name: "circle.fill", size: 5, weight: .regular, color: .green)
                 }
             }
             .frame(width: 8)

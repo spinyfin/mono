@@ -350,6 +350,16 @@ disable the surface — attachments are still stored, but no link is minted.
   `~/Library/Application Support/Boss/engine-audit.log`)
 - `RUST_LOG`: tracing filter for engine logs (default `info`)
 
+## Idle CPU regression guard
+
+`bazel test //tools/boss/app-macos:AppIdleTests` hosts the real `ContentView` with 500 tasks, 50 local workers, and a long coordinator conversation. It exercises kanban, navigator, agents, and coordinator views while quiet, receiving unchanged events, and receiving changing events. An independent producer offers worker snapshots, task updates, and chat state through the production main-thread event drain. It replays decoded events; it does not start an engine or worker, or measure socket decoding.
+
+The test measures main-thread Mach CPU time, run-loop awake time, actual hosting-view layouts, and presentation counters. It also checks individual event costs and composer input-to-layout latency under traffic. All acceptance budgets and their rationale live in `Tests/EngineIntegration/AppIdleTests.swift`. The macOS CI target wildcard includes this test. Body counters alone are insufficient: a repeating rendering effect can consume a core without evaluating a view body.
+
+For a real-app Instruments trace, build `//tools/boss/app-macos:Boss` with `--remote_download_outputs=toplevel`, extract its `Boss.zip` into a temporary directory, then run `scripts/idle-profile.py` with the extracted bundle's absolute path and an absolute output prefix. The script directly executes that exact binary and attaches Instruments to its PID; do not use `xctrace --launch`, which can resolve the bundle identity to an installed copy. No production engine or defaults are used.
+
+One app launch covers every surface and produces a `.trace`, per-phase counters in `.json`, a `.log`, and screenshots suffixed with the surface name. The trace includes Time Profiler and public `PointsOfInterest` phase intervals, with SwiftUI layout tracing requested. Check Instruments' warnings: an empty SwiftUI instrument is not evidence. Correlate the phase intervals with the Time Profiler stacks and `UIUpdateCounters`, `NavigatorWorkCounters`, and stall-monitor results. Keep the same fixture, workload, instrumentation, and budgets when comparing before and after. Register screenshots with the review artifact tooling; do not commit trace bundles or images.
+
 ## Forensic / audit log
 
 Every engine process appends one JSON line per lifecycle transition to

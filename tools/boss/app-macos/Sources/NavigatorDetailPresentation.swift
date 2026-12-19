@@ -22,7 +22,12 @@ struct NavigatorDetailValue: Equatable {
 
     @MainActor init(model: ChatViewModel) {
         NavigatorWorkCounters.shared.record(.detailValueBuild)
-        root = model.navigatorSelectedTask
+        var headerRoot = model.navigatorSelectedTask
+        // The header never displays brief text; the Brief tab observes it
+        // independently. Keep a prose edit out of the header's layout graph.
+        headerRoot?.description = ""
+        headerRoot?.updatedAt = ""
+        root = headerRoot
         let family = root.map { model.navigatorFamily(of: $0) } ?? []
         familyIDs = family.map(\.id)
         projectName = root.flatMap { model.projectName(for: $0.projectID) }
@@ -66,15 +71,27 @@ struct NavigatorDetailValue: Equatable {
 /// unrelated model updates.
 @MainActor
 final class NavigatorDetailState: ObservableObject {
-    @Published private(set) var value: NavigatorDetailValue
+    @Published private var header: NavigatorDetailValue
+    let status: NavigatorHeaderStatusState
+    var value: NavigatorDetailValue {
+        var value = header
+        value.statuses = status.statuses
+        return value
+    }
     private var subscriptions: Set<AnyCancellable> = []
 
     init(model: ChatViewModel) {
-        value = NavigatorDetailValue(model: model)
+        let initial = NavigatorDetailValue(model: model)
+        header = initial
+        status = NavigatorHeaderStatusState(statuses: initial.statuses)
         let refresh = { [weak self, weak model] in
             guard let self, let model else { return }
-            let next = NavigatorDetailValue(model: model)
-            if next != value { value = next }
+            var next = NavigatorDetailValue(model: model)
+            updateStatuses(next.statuses)
+            // Only status-row presence affects the surrounding header.
+            // The row observes tooltip/icon changes independently.
+            next.statuses = header.statuses
+            if next != header { header = next }
         }
         // Live worker state can only change the status icons, so ticks
         // recompute those alone and reuse the rest of the current value.
@@ -86,19 +103,30 @@ final class NavigatorDetailState: ObservableObject {
             }
             guard let root = value.root else { return }
             let statuses = model.workCardStatuses(for: root)
-            if statuses != value.statuses { value.statuses = statuses }
+            updateStatuses(statuses)
             let revisions = NavigatorDetailValue.buildRevisions(
                 root: root,
                 family: model.navigatorFamily(of: root),
                 model: model
             )
-            if revisions != value.revisions { value.revisions = revisions }
+            if revisions != header.revisions { header.revisions = revisions }
         }
         model.presentationUpdates.chrome.sink { refresh() }.store(in: &subscriptions)
         model.presentationUpdates.cards.sink { mode in
             if mode == .liveOnly || mode == .clockTick { refreshStatuses() }
         }.store(in: &subscriptions)
     }
+
+    private func updateStatuses(_ statuses: [WorkCardStatus]) {
+        if status.statuses != statuses { status.statuses = statuses }
+        if header.statuses.isEmpty != statuses.isEmpty { header.statuses = statuses }
+    }
+}
+
+@MainActor
+final class NavigatorHeaderStatusState: ObservableObject {
+    @Published var statuses: [WorkCardStatus]
+    init(statuses: [WorkCardStatus]) { self.statuses = statuses }
 }
 
 /// Selected-item inputs used by the tab bodies. Live worker text is reduced
@@ -112,8 +140,8 @@ struct NavigatorTabValue: Equatable {
         let remote: Bool
         let host: String?
     }
-    let root: WorkTask
-    let ask: WorkTask?
+    var root: WorkTask
+    var ask: WorkTask?
     let readOnly: Bool
     let exists: Bool
     var active: Bool
@@ -157,11 +185,28 @@ struct NavigatorTabValue: Equatable {
             }
             runtimes = family.map { model.taskRuntimesByID[$0.id] }
             executions = family.map { model.executionsByTaskID[$0.id] }
-            let doc = model.navigatorDocumentTask(for: root)
-            document = doc
-            documentChoice = model.navigatorDocument(for: root.id)
-            historicalDocument = model.navigator.historicalDocumentByRoot[root.id].flatMap { model.task(withID: $0) }
-            draft = model.navigatorBriefDraft(for: doc.id)
+            if slot == .activity {
+                let doc = model.navigatorDocumentTask(for: root)
+                document = doc
+                documentChoice = model.navigatorDocument(for: root.id)
+                historicalDocument = model.navigator.historicalDocumentByRoot[root.id].flatMap { model.task(withID: $0) }
+                draft = model.navigatorBriefDraft(for: doc.id)
+            } else {
+                // Agent renders run identity/status, not prose. Tab activation
+                // builds a fresh Brief value from the authoritative model.
+                self.root.description = ""
+                self.root.updatedAt = ""
+                ask?.description = ""
+                ask?.updatedAt = ""
+                currentAsk?.description = ""
+                currentAsk?.updatedAt = ""
+                family = family.map { task in
+                    var task = task
+                    task.description = ""
+                    task.updatedAt = ""
+                    return task
+                }
+            }
             blocker = root.navigator?.root?.reason.wait?.blocker.flatMap { model.task(withID: $0) }
         case .attention:
             attention = WorkNavigatorAttention.entries(model: model, root: root)

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Shared Origin presentation for details, card popovers and History's creation event.
-struct WorkOriginView: View {
+struct WorkOriginView: View, @MainActor Equatable {
     let provenance: WorkProvenance?
     let createdAt: String
     let productID: String
@@ -12,6 +12,11 @@ struct WorkOriginView: View {
     @State private var digest: DigestSelection?
 
     private struct DigestSelection: Identifiable { let id: String }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.provenance == rhs.provenance && lhs.createdAt == rhs.createdAt
+            && lhs.productID == rhs.productID && lhs.model === rhs.model && lhs.showsLabel == rhs.showsLabel
+    }
 
     var presentation: WorkOriginPresentation {
         WorkOriginPresentation(provenance: provenance, createdAt: createdAt)

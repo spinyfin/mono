@@ -237,6 +237,7 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func buildTranscriptItems() -> [CoordinatorChatItem] {
+        AppIdleMeasurement.active?.work["transcript_build", default: 0] += 1
         transcriptBuildCount += 1
         let agents = items.compactMap(\.agent)
         let agentIds = Set(agents.map(\.sessionId))
@@ -1404,7 +1405,7 @@ final class CoordinatorChatModel: ObservableObject {
             // Unlike a delta (only ever sent by a live chat backend), an item can
             // be replayed without a generation, so it only proves the chat
             // backend is live when it carries one.
-            if !event.generation.isEmpty {
+            if !event.generation.isEmpty, !isBackendActive {
                 isBackendActive = true
             }
             applyItem(item)
@@ -1412,7 +1413,7 @@ final class CoordinatorChatModel: ObservableObject {
             if generation == nil, !event.generation.isEmpty {
                 generation = event.generation
             }
-            isBackendActive = true
+            if !isBackendActive { isBackendActive = true }
             applyDelta(delta)
         case let .state(state):
             applyState(state, generation: event.generation)
@@ -2055,18 +2056,18 @@ final class CoordinatorChatModel: ObservableObject {
         if generation == nil, !eventGeneration.isEmpty {
             generation = eventGeneration
         }
-        connectionState = state
+        if connectionState != state { connectionState = state }
         updateSyntheticLiveDividerDriverIfNeeded(forGeneration: generation ?? eventGeneration, state: state)
         if pendingFetchRequestId != nil { statePushedSinceFetchRequest = true }
         if let reason = state.phase.failedReason {
-            failureReason = reason
-            isSwitchingToTerminal = false
-            isRecoveringDriverFailure = false
+            if failureReason != reason { failureReason = reason }
+            if isSwitchingToTerminal { isSwitchingToTerminal = false }
+            if isRecoveringDriverFailure { isRecoveringDriverFailure = false }
             pendingSwitchRequestId = nil
             clearStreaming()
         } else {
-            failureReason = nil
-            isRecoveringDriverFailure = false
+            if failureReason != nil { failureReason = nil }
+            if isRecoveringDriverFailure { isRecoveringDriverFailure = false }
             if !eventGeneration.isEmpty, !isBackendActive {
                 isBackendActive = true
                 requestFetch(afterSeq: 0)
@@ -2088,8 +2089,8 @@ final class CoordinatorChatModel: ObservableObject {
                 updated.sort(by: Self.itemOrder)
             }
         }
-        items = updated
-        lastSeq = max(lastSeq, item.updatedSeq)
+        if items != updated { items = updated }
+        if item.updatedSeq > lastSeq { lastSeq = item.updatedSeq }
         reconcileDeliveredSends()
         reconcilePermissionAnswers()
 

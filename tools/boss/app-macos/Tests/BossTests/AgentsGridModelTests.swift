@@ -5,6 +5,31 @@ import XCTest
 
 @MainActor
 final class AgentsGridModelTests: XCTestCase {
+    func testStartDateReuseStillAcceptsCorrectionsAndHiddenMembershipChanges() throws {
+        let grid = AgentsGridModel(isVisible: false)
+        func apply(_ states: [WorkerLiveState]) {
+            grid.apply(isVisible: false, states: states, viewers: [:],
+                interactivePoolSize: 16, automationPoolSize: 8, reviewPoolSize: 16)
+        }
+        let first = makeState(runId: "a")
+        apply([first])
+        let probe = try AppIdleMeasurement()
+        apply([makeState(runId: "a", activity: .waitingForInput)])
+        XCTAssertEqual(grid.layout.waitingCount, 1)
+        XCTAssertEqual(try probe.finish()["grid_date_parse", default: 0], 0)
+        let changed = makeState(runId: "a", startedAt: "2026-10-10T00:00:00Z")
+        let second = makeState(runId: "b", slotId: 2, startedAt: "2026-10-09T12:00:00Z")
+        apply([changed, second])
+        grid.setVisible(true)
+        XCTAssertEqual(grid.layout.logicalCellIndex(ofRun: "b"), 0)
+        XCTAssertEqual(grid.layout.logicalCellIndex(ofRun: "a"), 1)
+        apply([second])
+        XCTAssertNil(grid.layout.logicalCellIndex(ofRun: "a"))
+        apply([first, second])
+        grid.setVisible(true)
+        XCTAssertEqual(grid.layout.logicalCellIndex(ofRun: "a"), 0)
+    }
+
     func testRemoteWorkersAreExcludedFromMembership() {
         let grid = AgentsGridModel(isVisible: true)
         grid.apply(

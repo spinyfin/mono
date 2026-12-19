@@ -175,6 +175,7 @@ struct CoordinatorChatComposerTextView: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {
+        AppIdleMeasurement.active?.work["composer_measure", default: 0] += 1
         let width = max(proposal.width ?? 280, 40)
         return context.coordinator.measurement.size(for: text, width: width)
     }

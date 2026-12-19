@@ -82,8 +82,17 @@ final class WorkCardRenderState: ObservableObject {
             isSelected: model.navigator.mode == .kanban && model.selectedWorkCardID == id,
             isFrontierHighlighted: model.depFrontierHighlightIDs.contains(id) || model.selectedRevisionParentID == id,
             boardStyle: style, liveState: live, attachedWorkers: attached)
+        // Only the selection popover renders the brief. Selection refreshes
+        // from the authoritative model before mounting that popover; carrying
+        // hidden prose here would invalidate the card's AppKit layout anyway,
+        // even when its equatable card body correctly skips evaluation.
+        var renderedTask = task
+        if !snapshot.isSelected {
+            renderedTask.description = ""
+            renderedTask.updatedAt = ""
+        }
         let next = WorkCardRenderValue(
-            task: task, snapshot: snapshot,
+            task: renderedTask, snapshot: snapshot,
             isRevealed: model.revealHighlightID == id,
             dragRefusal: model.dragRefusalNotice?.taskID == id ? model.dragRefusalNotice : nil,
             mergeFeedbackMessage: model.mergeFeedbackNotice?.taskID == id ? model.mergeFeedbackNotice?.message : nil,

@@ -2,9 +2,8 @@ import AppKit
 import PaneLayout
 import SwiftUI
 
-/// Agents-tab shell. Observes the workspace (viewer map) and the live-state
-/// store (engine membership) — the two objects whose publishes change pane
-/// chrome — and receives live-status flags and tab visibility as values from
+/// Agents-tab shell. Observes the workspace (viewer map), ingests live-state
+/// membership without a broad view subscription, and receives tab visibility from
 /// `ContentView`. It does **not** observe `ChatViewModel`. Closures stay
 /// outside `==` so a parent rebuild of the toggle handler cannot defeat
 /// `.equatable()` at the call site.
@@ -13,24 +12,29 @@ import SwiftUI
 /// filter — no `dismantleNSView`, no libghostty surface teardown. Off-page
 /// and unplaced attached surfaces stay mounted at zero opacity.
 ///
-/// Pane state is derived, never cached: each body pass builds every slot's
-/// `WorkerSlotSnapshot` from the current layout cell, viewer map and
-/// live-state store (`WorkerSlotSnapshot.render`). A run the engine has
+/// Each run observes its own live value and derives its `WorkerSlotSnapshot`
+/// from that value and the current viewer map (`WorkerSlotSnapshot.render`). A run the engine has
 /// released is therefore the finished placeholder — or gone — the moment
 /// the inputs say so, whether or not Agents was visible when the release,
 /// detach, or slot reuse arrived. `.equatable()` on `WorkerSlotView` still
 /// skips unchanged slot bodies because the snapshot is a value.
 struct WorkersDetailView: View, @MainActor Equatable {
     @ObservedObject var workspace: WorkersWorkspaceModel
-    @ObservedObject var liveStates: LiveWorkerStateStore
+    let liveStates: LiveWorkerStateStore
     // Deliberately not observed: only `RemoteWorkersPanel` reads it, so a
     // snapshot must not invalidate the rest of the Agents tab.
     let remotePanes: RemotePaneViewerModel
     let isVisible: Bool
     let onRevealWorkItem: (String, String) -> Void
 
+    // Hosted regression tests can inspect the rendered snapshot and substitute
+    // a native terminal probe without starting a real terminal surface.
+    var onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
+    var terminalContent: WorkerSlotView.WorkerTerminalContent?
+
     @StateObject private var grid = AgentsGridModel()
     @State private var emptyFlavorCycle = Int.random(in: 0...10_000)
+    @State private var remoteWorkers: [WorkerLiveState] = []
 
     init(
         workspace: WorkersWorkspaceModel,
@@ -54,6 +58,7 @@ struct WorkersDetailView: View, @MainActor Equatable {
     }
 
     var body: some View {
+        let _ = AppIdleMeasurement.active?.work["agents_body", default: 0] += 1
         VStack(spacing: 0) {
             agentsHeader
             Divider()
@@ -81,8 +86,19 @@ struct WorkersDetailView: View, @MainActor Equatable {
                 workspace.refreshExecutionLabels(forReleasedRuns: releasedRunIds)
             }
         }
-        .onChange(of: liveStates.byRunID) { _, _ in syncGrid() }
-        .onChange(of: liveStates.feedUnavailable) { _, _ in syncGrid() }
+        .onReceive(liveStates.$byRunID.combineLatest(liveStates.$feedUnavailable)) { states, unavailable in
+            // Ingest membership even while hidden, without invalidating the
+            // whole native layout for one worker's status text. Published
+            // values arrive before the store changes, so use the supplied data.
+            grid.sync(isVisible: isVisible, workspace: workspace, liveStates: liveStates,
+                states: states, feedUnavailable: unavailable)
+            workspace.requestExecutionLabels(forReleasedRuns:
+                grid.renderRunIds(attached: workspace.viewersByRunId.keys).filter { states[$0] == nil })
+            let remote = states.values
+                .filter { $0.isSpokeHosted && $0.activity != .terminated && $0.activity != .errored }
+                .sorted { ($0.startedAt ?? "", $0.runId) < ($1.startedAt ?? "", $1.runId) }
+            if remoteWorkers != remote { remoteWorkers = remote }
+        }
         .onChange(of: workspace.viewersByRunId) { _, _ in syncGrid() }
         .onChange(of: workspace.viewerAttachFailuresByRunId) { _, _ in syncGrid() }
         .onChange(of: workspace.interactivePoolSize) { _, _ in syncGrid() }
@@ -96,16 +112,8 @@ struct WorkersDetailView: View, @MainActor Equatable {
         }
     }
 
-    /// Workers on other hosts. They have no terminal here, so they are not in
-    /// the grid; the panel below it shows a read-only text view of one.
-    private var remoteWorkers: [WorkerLiveState] {
-        liveStates.byRunID.values
-            .filter { $0.isSpokeHosted && $0.activity != .terminated && $0.activity != .errored }
-            .sorted { ($0.startedAt ?? "", $0.runId) < ($1.startedAt ?? "", $1.runId) }
-    }
-
     private var agentsHeader: some View {
-        AgentsToolbar(grid: grid, feedUnavailable: liveStates.feedUnavailable)
+        AgentsToolbar(grid: grid, feedUnavailable: grid.feedUnavailable)
     }
 
     // A single flat collection owns surfaces for their entire attached lifetime.
@@ -118,10 +126,12 @@ struct WorkersDetailView: View, @MainActor Equatable {
                     layout: layout,
                     area: geo.size
                 ) { runId, isOnSelectedPage in
-                    let snapshot = renderSnapshot(runId: runId)
-                    WorkerSlotView(
-                        runtime: workspace.runtime,
-                        snapshot: snapshot,
+                    AgentSurfaceSlot(
+                        workspace: workspace, liveStates: liveStates, runId: runId,
+                        viewer: workspace.viewersByRunId[runId],
+                        viewerAttachFailure: workspace.viewerAttachFailuresByRunId[runId],
+                        finishedLabel: workspace.executionLabelsByRunId[runId],
+                        cachedPersona: grid.personaName(for: runId),
                         // `isVisible` is false whenever another screen is
                         // showing: this view stays mounted under it at
                         // opacity 0, so its surfaces must be told to stop.
@@ -129,28 +139,15 @@ struct WorkersDetailView: View, @MainActor Equatable {
                             screenVisible: isVisible, onSelectedPage: isOnSelectedPage
                         ),
                         isHighlighted: grid.highlightedRunId == runId,
-                        focusCoordinator: workspace.agentFocus,
-                        focusRunId: runId,
-                        onRevealWorkItem: onRevealWorkItem
+                        onRevealWorkItem: onRevealWorkItem,
+                        onSlotRender: onSlotRender, terminalContent: terminalContent
                     )
-                    .equatable()
                 }
                 idleCells(area: geo.size)
                 if grid.layout.isEmpty { emptyState }
             }
         }
         .background(paneSizeReader)
-    }
-
-    /// Current render state for one mounted surface. The engine's live
-    /// state decides live versus finished; the layout only decides where
-    /// (and whether) the surface is visible.
-    private func renderSnapshot(runId: String) -> WorkerSlotSnapshot {
-        grid.renderSnapshot(
-            runId: runId,
-            workspace: workspace,
-            liveStates: liveStates
-        )
     }
 
     private func cellFrame(page: PaneLayoutPage, localIndex: Int, area: CGSize) -> CGRect {
@@ -250,6 +247,62 @@ struct WorkersDetailView: View, @MainActor Equatable {
         isVisible: Bool
     ) {
         grid.sync(isVisible: isVisible, workspace: workspace, liveStates: liveStates)
+    }
+}
+
+/// A live-status publication changes only its run's subtree. Native surfaces
+/// retain the collection's run identity across paging and membership changes.
+// Workspace/grid data is passed as values by the observing parent. Holding
+// only their object identities here would let SwiftUI skip an attach or label
+// change while the per-run live value stays equal.
+private struct AgentSurfaceSlot: View {
+    let workspace: WorkersWorkspaceModel
+    let liveStates: LiveWorkerStateStore
+    let viewer: WorkerSlot?
+    let viewerAttachFailure: String?
+    let finishedLabel: ExecutionWorkLabel?
+    let cachedPersona: String?
+    let runId: String
+    let isCellVisible: Bool
+    let isHighlighted: Bool
+    let onRevealWorkItem: (String, String) -> Void
+    let onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?
+    let terminalContent: WorkerSlotView.WorkerTerminalContent?
+    @State private var live: WorkerLiveState?
+
+    init(workspace: WorkersWorkspaceModel, liveStates: LiveWorkerStateStore,
+         runId: String, viewer: WorkerSlot?, viewerAttachFailure: String?,
+         finishedLabel: ExecutionWorkLabel?, cachedPersona: String?,
+         isCellVisible: Bool, isHighlighted: Bool,
+         onRevealWorkItem: @escaping (String, String) -> Void,
+         onSlotRender: ((String, WorkerSlotSnapshot) -> Void)?,
+         terminalContent: WorkerSlotView.WorkerTerminalContent?) {
+        self.workspace = workspace
+        self.liveStates = liveStates
+        self.viewer = viewer
+        self.viewerAttachFailure = viewerAttachFailure
+        self.finishedLabel = finishedLabel
+        self.cachedPersona = cachedPersona
+        self.runId = runId
+        self.isCellVisible = isCellVisible
+        self.isHighlighted = isHighlighted
+        self.onRevealWorkItem = onRevealWorkItem
+        self.onSlotRender = onSlotRender
+        self.terminalContent = terminalContent
+        _live = State(initialValue: liveStates.byRunID[runId])
+    }
+
+    var body: some View {
+        let _ = AppIdleMeasurement.active?.work["agent_slot_body", default: 0] += 1
+        let snapshot = WorkerSlotSnapshot.render(runId: runId, viewer: viewer,
+            liveState: live, cachedPersona: cachedPersona,
+            viewerAttachFailure: viewerAttachFailure, finishedLabel: finishedLabel)
+        let _ = onSlotRender?(runId, snapshot)
+        WorkerSlotView(runtime: workspace.runtime, snapshot: snapshot, isCellVisible: isCellVisible,
+            isHighlighted: isHighlighted, focusCoordinator: workspace.agentFocus, focusRunId: runId,
+            onRevealWorkItem: onRevealWorkItem, terminalContent: terminalContent)
+            .equatable()
+            .onReceive(liveStates.$byRunID.map { $0[runId] }.removeDuplicates()) { live = $0 }
     }
 }
 

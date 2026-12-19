@@ -133,7 +133,16 @@ struct NavigatorRow: Identifiable, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         NavigatorWorkCounters.shared.record(.rowComparison)
-        return lhs.task == rhs.task && lhs.projection == rhs.projection && lhs.matchingAskID == rhs.matchingAskID && lhs.section == rhs.section
+        // Rows do not render the brief. Search derives membership from fresh
+        // model tasks before this comparison, and the selected detail reads
+        // its task by id, so a prose edit need not invalidate the whole list.
+        var left = lhs.task
+        var right = rhs.task
+        left.description = ""
+        left.updatedAt = ""
+        right.description = ""
+        right.updatedAt = ""
+        return left == right && lhs.projection == rhs.projection && lhs.matchingAskID == rhs.matchingAskID && lhs.section == rhs.section
     }
 }
 

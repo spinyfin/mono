@@ -11,9 +11,25 @@ private let workBossPanelCollapsedWidth: CGFloat = 88
 private let workBossPanelDividerHitWidth: CGFloat = 12
 
 struct ContentView: View {
+    // Production windows pass the stable identity explicitly. Observing the
+    // entire model at this root schedules AppKit layout for every task payload,
+    // even when the equatable window body does not run.
+    var model: ChatViewModel? = nil
+    var body: some View {
+        if let model {
+            WindowContentView(model: model).equatable()
+        } else {
+            EnvironmentContentView()
+        }
+    }
+}
+
+/// Compatibility entry for existing capture harnesses that supply only an
+/// environment object. The app and performance harness use explicit identity.
+private struct EnvironmentContentView: View {
     @EnvironmentObject private var model: ChatViewModel
     var body: some View {
-        WindowContentView(model: model).equatable()
+        ContentView(model: model)
     }
 }
 
@@ -724,7 +740,7 @@ private struct WindowContentView: View, @MainActor Equatable {
         // through the safe area covers that strip so the Work sidebar's
         // top sliver doesn't show through when Agents is active.
         #if canImport(GhosttyKit)
-        WorkersDetailView(
+        ParentSizedPanel(content: WorkersDetailView(
             workspace: workersWorkspace,
             liveStates: model.liveWorkerStates,
             remotePanes: model.remotePaneViewer,
@@ -732,8 +748,7 @@ private struct WindowContentView: View, @MainActor Equatable {
             onRevealWorkItem: { workItemId, productId in
                 model.revealWorkCard(workItemId, productID: productId)
             }
-        )
-            .equatable()
+        ))
             .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
         #else
         VStack(alignment: .leading, spacing: 12) {
@@ -1109,7 +1124,7 @@ private struct BoardLoadPresentation: Equatable {
 /// scrolling must not remeasure the board, and board rows must not remeasure
 /// the chat. The parent supplies the panel size; content has no intrinsic-size
 /// feedback into the window's split view.
-struct HostedCoordinatorChatPanel: NSViewRepresentable {
+struct HostedCoordinatorChatPanel: View {
     let model: CoordinatorChatModel
     @Environment(\.coordinatorChatRenderProbe) private var renderProbe
     @Environment(\.colorScheme) private var colorScheme
@@ -1121,19 +1136,44 @@ struct HostedCoordinatorChatPanel: NSViewRepresentable {
             isEnabled: isEnabled, detailsExpanded: detailsExpanded, renderProbe: renderProbe)
     }
 
-    func makeNSView(context: Context) -> NSHostingView<HostedCoordinatorChatContent> {
-        let host = NSHostingView(rootView: content)
+    var body: some View { ParentSizedPanel(content: content) }
+}
+
+/// A parent-sized surface owns its layout graph. Reuse the chat isolation
+/// boundary for Agents so status text cannot remeasure sibling surfaces.
+struct ParentSizedPanel<Content: View & Equatable>: NSViewRepresentable {
+    let content: Content
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var root: ParentSizedPanelContent<Content> {
+        ParentSizedPanelContent(content: content, colorScheme: colorScheme,
+            isEnabled: isEnabled)
+    }
+
+    func makeNSView(context: Context) -> AppIdleHostingView<ParentSizedPanelContent<Content>> {
+        let host = AppIdleHostingView(rootView: root)
         host.sizingOptions = []
         return host
     }
 
-    func updateNSView(_ host: NSHostingView<HostedCoordinatorChatContent>, context: Context) {
-        if host.rootView != content { host.rootView = content }
+    func updateNSView(_ host: AppIdleHostingView<ParentSizedPanelContent<Content>>, context: Context) {
+        if host.rootView != root { host.rootView = root }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSHostingView<HostedCoordinatorChatContent>, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: AppIdleHostingView<ParentSizedPanelContent<Content>>, context: Context) -> CGSize? {
         guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
         return CGSize(width: width, height: height)
+    }
+}
+
+struct ParentSizedPanelContent<Content: View & Equatable>: View, @MainActor Equatable {
+    let content: Content
+    let colorScheme: ColorScheme
+    let isEnabled: Bool
+
+    var body: some View {
+        content.environment(\.colorScheme, colorScheme).environment(\.isEnabled, isEnabled)
     }
 }
 

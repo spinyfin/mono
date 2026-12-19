@@ -173,7 +173,6 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
     let onStartAIReview: ((WorkCardStatus.StartAIReviewTarget) -> Void)?
     let mergeActions: WorkMergeActionHandlers
     let didEvaluateStatus: ((WorkCardStatus.Kind) -> Void)?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.status == rhs.status
@@ -190,12 +189,15 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
             presented = status.id
             if status.id == .worker || status.id == .ci { onCheckWorker?(status) }
         } label: {
-            Image(systemName: status.symbol)
-                .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
-                .foregroundStyle(status.tone.color)
-                // The default layer pulse leaves filled enclosed glyphs visually static.
-                // Pulse the whole symbol consistently for every progress status.
-                .symbolEffect(.pulse.wholeSymbol, options: .repeating, isActive: status.tone == .progress && !reduceMotion)
+            Group {
+                if status.tone == .progress {
+                    ProgressSymbol(name: status.symbol, size: isCompact ? 11 : 13, color: status.tone.color)
+                } else {
+                    Image(systemName: status.symbol)
+                        .font(.system(size: isCompact ? 11 : 13, weight: .semibold))
+                        .foregroundStyle(status.tone.color)
+                }
+            }
                 .overlay(alignment: .topTrailing) {
                     if let badge = status.iconBadgeText {
                         Text(badge).font(.system(size: isCompact ? 7 : 8, weight: .bold))

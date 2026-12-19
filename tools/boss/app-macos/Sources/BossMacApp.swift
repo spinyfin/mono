@@ -25,7 +25,7 @@ struct BossMacApp: App {
     var body: some Scene {
         let _ = BossTooltipCapture.recordSceneBody()
         WindowGroup {
-            ContentView()
+            ContentView(model: chatModel)
                 .background(MainWindowTagger())
                 .task {
                     appDelegate.liveWorkerStates = chatModel.liveWorkerStates

@@ -1298,6 +1298,12 @@ final class ChatViewModel: ObservableObject {
 
     func startIfNeeded() {
         guard startupEnabled, !didStart else { return }
+        // Replayed clients are already connected and must not start a socket
+        // reconnect loop that overwrites the fixture's connection state.
+        if engine.simulateConnectedForTesting {
+            didStart = true
+            return
+        }
 
         // Swap-on-startup fallback (design doc §4): if a staged update is ready and
         // the user is in automatic mode, replace the bundle *before* the engine
@@ -1630,7 +1636,13 @@ final class ChatViewModel: ObservableObject {
     /// the index has not been built yet (lazy rebuild will pick up the new
     /// row). Call only when bucket membership is unchanged.
     func patchTaskIndex(with task: WorkTask) {
-        cachedDeferredWorkIndex = nil
+        // DeferredWorkIndex stores ancestry/relationship ids, never prose.
+        // Its consumers read current text from taskIndexByID. A brief-only
+        // edit must not make the next visible card rebuild the entire graph.
+        var previous = taskIndexByID?[task.id]
+        previous?.description = task.description
+        previous?.updatedAt = task.updatedAt
+        if previous != task { cachedDeferredWorkIndex = nil }
         guard taskIndexByID != nil else { return }
         taskIndexByID?[task.id] = task
     }
