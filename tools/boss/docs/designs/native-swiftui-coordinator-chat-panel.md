@@ -715,7 +715,7 @@ Likely changed files:
 - `engine/app/src/app.rs`
 - `engine/app/src/app/dispatch.rs`
 - `engine/app/src/app/coordinator_chat.rs` (new)
-- `engine/app/src/app/frontend_event_kind.rs`
+- `engine/rpc-session-queue/src/frontend_event_kind.rs`
 - `engine/app/src/app/read_admission/lane.rs`
 - `engine/app/src/app/tests.rs`
 - `engine/app/src/app/tests/coordinator_chat.rs` (new)

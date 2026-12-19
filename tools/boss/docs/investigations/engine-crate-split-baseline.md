@@ -1387,24 +1387,33 @@ core/src/worker_refresh_liveness.rs
 #### rpc-read-admission
 
 ```text
-app/src/app/read_admission.rs
+rpc-read-admission/src/lib.rs
+rpc-read-admission/src/read_admission.rs
+rpc-read-admission/src/read_admission/diagnostics.rs
+rpc-read-admission/src/read_admission/tests.rs
 app/src/app/read_admission/burst_tests.rs
 app/src/app/read_admission/contention_tests.rs
-app/src/app/read_admission/diagnostics.rs
 app/src/app/read_admission/lane.rs
-app/src/app/read_admission/tests.rs
 app/src/app/read_admission/view.rs
 ```
 
 #### rpc-session-queue
 
 ```text
-app/src/app/session_queue.rs
-app/src/app/tests/session_sink_queue.rs
-app/src/app/tests/session_snapshot_queue.rs
+rpc-session-queue/src/lib.rs
+rpc-session-queue/src/session_queue.rs
+rpc-session-queue/src/session_write.rs
+rpc-session-queue/src/session_end.rs
+rpc-session-queue/src/read_freshness.rs
+rpc-session-queue/src/frontend_event_kind.rs
+rpc-session-queue/src/frontend_metrics.rs
+rpc-session-queue/src/session_flow.rs
+rpc-session-queue/src/tests.rs
+rpc-session-queue/src/tests/session_sink_queue.rs
+rpc-session-queue/src/tests/session_snapshot_queue.rs
 ```
 
-Additional contract/caller paths to inspect and budget: `app/src/app/{session_write,session_end,read_freshness,frontend_event_kind,frontend_metrics,decision_notifications,frontend_connection}.rs`, plus `read_freshness_tests.rs` and `session_end_tests.rs` for private-value coverage. Extract only the value/pure helper portions; these whole modules are not assigned to the queue crate.
+Additional contract/caller paths that stayed in app: `app/src/app/{decision_notifications,frontend_connection}.rs`, plus app-owned `tests/read_freshness.rs`, `tests/frontend_metrics.rs`, and `session_end_tests.rs`.
 
 #### rpc-reporting
 

@@ -46,10 +46,8 @@ pub(super) fn make_session_sink() -> Arc<SessionSink> {
     Arc::new(SessionSink::new(shutdown_tx, crate::frontend_metrics::test_registry()))
 }
 
-#[path = "../../app/src/app/tests/session_sink_queue.rs"]
 mod session_sink_queue;
 
-#[path = "../../app/src/app/tests/session_snapshot_queue.rs"]
 mod session_snapshot_queue;
 
 #[test]
