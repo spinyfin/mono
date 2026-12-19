@@ -476,6 +476,7 @@ mod tests {
                 .unwrap(),
             0
         );
+        drop(conn);
         assert_eq!(
             state
                 .work_db
