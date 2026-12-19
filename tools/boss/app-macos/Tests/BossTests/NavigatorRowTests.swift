@@ -217,6 +217,39 @@ final class NavigatorRowTests: XCTestCase {
         withExtendedLifetime(subscriptions) {}
     }
 
+    func testReviewerLiveTickStillRefreshesAReviewRow() throws {
+        var task = NavigatorTestFixture.task("review-root", section: "ready")
+        task.status = "in_review"
+        let model = NavigatorTestFixture.model([task])
+        let row = NavigatorRow(
+            task: task, projection: try XCTUnwrap(task.navigator?.root),
+            matchingAskID: nil, section: .ready
+        )
+        let rowState = NavigatorRowLiveState(model: model, row: row)
+        var rowChanges = 0
+        let subscription = rowState.objectWillChange.sink { rowChanges += 1 }
+        func worker(_ run: String, slot: Int, kind: String? = nil, prURL: String? = nil, hung: Bool = false) -> WorkerLiveState {
+            WorkerLiveState(
+                slotId: slot, runId: run, model: "fixture", shellPid: 0, lastEventAt: nil,
+                currentTool: nil, lastToolEndedAt: nil, activity: .working, liveStatus: "reviewing",
+                liveStatusAt: nil, recoveryStatus: nil, tmuxHosted: true, executionKind: kind,
+                hungSince: hung ? "2026-12-09T00:00:00Z" : nil, prURL: prURL
+            )
+        }
+        model.liveWorkerStates.update(states: [worker("unrelated", slot: 1)])
+        model.presentationUpdates.flush()
+        XCTAssertEqual(rowChanges, 0, "A row without extra attached workers must ignore unrelated live ticks")
+        XCTAssertTrue(rowState.attentionStatuses.isEmpty)
+        model.liveWorkerStates.update(states: [
+            worker("unrelated", slot: 1),
+            worker("review-run", slot: 2, kind: "pr_review", prURL: task.prURL, hung: true),
+        ])
+        model.presentationUpdates.flush()
+        XCTAssertEqual(rowChanges, 1, "A newly attached hung reviewer must refresh the review row")
+        XCTAssertTrue(rowState.attentionStatuses.contains { $0.id == .worker && $0.needsHumanAttention })
+        withExtendedLifetime(subscription) {}
+    }
+
     func testActiveDetectionMapsLiveWorkerStateToRow() throws {
         let task = NavigatorTestFixture.task(section: "working")
         let row = NavigatorRow(task: task, projection: try XCTUnwrap(task.navigator?.root), matchingAskID: nil, section: .working)

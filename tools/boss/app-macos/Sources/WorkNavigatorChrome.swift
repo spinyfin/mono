@@ -112,6 +112,14 @@ final class NavigatorRowLiveState: ObservableObject {
             return
         }
         let nextActive = NavigatorRowPresentation.isWorkerActive(row: row, liveStates: model.liveWorkerStates.byRunID)
+        // Unrelated live-only ticks must not call attachedWorkersForStatus.
+        // Own live/check/activity cover this row's worker; reviewers and
+        // revision-chain tasks are the only other live sources that can
+        // attach. Consult those sources here so a newly arrived reviewer
+        // still takes the full path.
+        if mode == .liveOnly, liveOnlyAttachedScanIsUnchanged(task: task, model: model, nextActive: nextActive) {
+            return
+        }
         let column = task.boardColumn
         let resolved = model.attachedWorkersForStatus(for: task, column: column)
         if mode == .liveOnly
@@ -133,5 +141,28 @@ final class NavigatorRowLiveState: ObservableObject {
         ).filter(\.needsHumanAttention)
         if nextActive != isWorkerActive { isWorkerActive = nextActive }
         if nextAttention != attentionStatuses { attentionStatuses = nextAttention }
+    }
+
+    /// True when a live-only tick cannot change this row's attached workers
+    /// or published activity bit, so `attachedWorkersForStatus` is wasted.
+    private func liveOnlyAttachedScanIsUnchanged(
+        task: WorkTask, model: ChatViewModel, nextActive: Bool
+    ) -> Bool {
+        let live = model.workerLiveState(forTaskID: row.id)
+        let check = (live ?? lastLiveState).flatMap { model.liveWorkerStates.checksByRunID[$0.runId] }
+        guard live == lastLiveState, check == lastWorkerCheck, nextActive == isWorkerActive else {
+            return false
+        }
+        if !WorkBoardSectionItemsView.reviewWorkers(
+            for: task, index: model.presentationUpdates.reviewersByPR
+        ).isEmpty {
+            return false
+        }
+        if !model.inReviewRevisions(forParentTaskID: row.id).isEmpty
+            || !model.activeRevisions(forParentID: row.id).isEmpty {
+            return false
+        }
+        return lastAttached.isEmpty
+            || (lastAttached.count == 1 && lastAttached[0].runId == live?.runId)
     }
 }
