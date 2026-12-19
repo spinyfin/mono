@@ -81,6 +81,7 @@ PATCHES=(
   "cache-events-stores.patch - Linux hub"
   "cache-events-tests.patch - Linux hub"
   "store-lookups.patch store-lookups Linux hub"
+  "hub-cpu-default-test.patch - Linux hub"
 )
 
 die() {
@@ -175,6 +176,7 @@ case "${role}-${platform}" in
       //nativelink-store:integration_tests/cache_events_test_test
       //nativelink-store:integration_tests/filesystem_store_test_test
       //nativelink-store:integration_tests/completeness_checking_store_test_test
+      //nativelink-service:integration_tests/hub_cpu_default_test_test
       //nativelink-service:integration_tests/hub_store_lookups_test_test
     )
     ;;

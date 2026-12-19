@@ -103,9 +103,10 @@
         max_action_timeout_s: 1200,
         max_upload_timeout_s: 600,
 
-        // Slots. cpu_count only limits clients that request cpu_count=1;
-        // max_inflight_tasks caps every client. Keep the two equal, which is
-        // why both come from one variable.
+        // Slots. The hub gives every action cpu_count=1 unless the client
+        // asks for more, so cpu_count bounds the CPUs reserved and
+        // max_inflight_tasks bounds the number of actions. Keep the two
+        // equal, which is why both come from one variable.
         max_inflight_tasks: "${NL_WORKER_SLOTS}",
         platform_properties: {
           cpu_count: { values: ["${NL_WORKER_SLOTS}"] },

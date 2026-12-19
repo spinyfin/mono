@@ -163,16 +163,50 @@ grep -q -x 'EnvironmentFile=%h/nativelink-macos-hub/hub.env' "$health_unit" ||
 # OSFamily differs from its own.
 settings "$hub" | grep -q -x 'OSFamily: "exact",' ||
   fail "hub.json5 must match OSFamily exactly: it is what keeps a macOS action off a Linux worker"
-# Every action gets an OSFamily before it is scheduled: the client's, or
-# "macos". The order matters. "add" overwrites, so the client's value is moved
-# aside first and put back afterwards; in any other order a Linux action is
-# scheduled as a macOS one, or an untagged action is offered to every worker.
-expected_modifications='{ replace: { name: "OSFamily", new_name: "requested-OSFamily" } },
-{ add: { name: "OSFamily", value: "macos" } },
-{ replace: { name: "requested-OSFamily", new_name: "OSFamily" } },'
-actual_modifications="$(settings "$hub" | sed -n '/^modifications: \[$/,/^\],$/p' | sed '1d;$d')"
-if [[ "$actual_modifications" != "$expected_modifications" ]]; then
-  fail "hub.json5's property_modifier must default OSFamily to macos in three steps (move aside, add, put back); found: ${actual_modifications}"
+settings "$hub" | grep -q -x 'cpu_count: "minimum",' ||
+  fail "hub.json5 must treat cpu_count as a minimum property so reservations subtract from worker capacity"
+# Every action gets an OSFamily (the client's, or "macos") and a cpu_count
+# (the client's, or "1") before it is scheduled. Apply hub.json5's
+# modifications with NativeLink's rules ("add" overwrites; a "replace" whose
+# property is absent does nothing) and check the results the scheduler sees.
+if ! python3 -c '
+import json, re, sys
+
+text = open(sys.argv[1]).read()
+text = re.sub(r"\$\{[A-Z_]+\}", "x", text)
+text = re.sub(r"//[^\n]*", "", text)
+text = re.sub(r"([\{,]\s*)([a-zA-Z_][a-zA-Z_0-9]*)(\s*:)", "\\1\"\\2\"\\3", text)
+cfg = json.loads(re.sub(r",\s*([}\]])", "\\1", text))
+main = next(entry for entry in cfg["schedulers"] if entry["name"] == "MAIN_SCHEDULER")
+mods = main["property_modifier"]["modifications"]
+
+def apply(props):
+    out = dict(props)
+    for modification in mods:
+        if "replace" in modification:
+            name = modification["replace"]["name"]
+            new_name = modification["replace"]["new_name"]
+            if name in out:
+                out[new_name] = out.pop(name)
+        elif "add" in modification:
+            out[modification["add"]["name"]] = modification["add"]["value"]
+        else:
+            raise SystemExit("unknown modification: %s" % (modification,))
+    return out
+
+cases = (
+    ({}, {"OSFamily": "macos", "cpu_count": "1"}),
+    ({"OSFamily": "linux"}, {"OSFamily": "linux", "cpu_count": "1"}),
+    ({"cpu_count": "4"}, {"OSFamily": "macos", "cpu_count": "4"}),
+    ({"OSFamily": "linux", "cpu_count": "4"}, {"OSFamily": "linux", "cpu_count": "4"}),
+)
+for incoming, want in cases:
+    got = apply(incoming)
+    if got != want:
+        raise SystemExit("properties %r became %r, expected %r" % (incoming, got, want))
+' "$hub"
+then
+  fail "hub.json5's property_modifier must default omitted OSFamily to macos and omitted cpu_count to 1, and keep explicit OSFamily=linux and cpu_count=4"
 fi
 # The macOS worker declares the value the default routes to, and a name a
 # build can pin. The key is one the hub does not list, so it restricts only
@@ -183,6 +217,14 @@ settings "$worker" | grep -q -x -F '"worker-host": { values: ["${NL_WORKER_NAME}
   fail "worker-macos.json5 must declare worker-host as its own name: a build pinned to one worker can otherwise land on the worker that declares none"
 grep -q -x '## Routing' "$readme" ||
   fail "README.md must keep its \"Routing\" section: hub.json5, the units and the Linux runbook point at it"
+grep -q -x '### Slots and CPU counts' "$readme" ||
+  fail "README.md must keep its \"Slots and CPU counts\" section: the Linux runbook points at it"
+grep -q 'available_platform_properties' "$health" ||
+  fail "hub-health.sh must read available_platform_properties.cpu_count so a 4-CPU action is not counted as one free slot per leftover inflight task"
+grep -q 'waiting for CPUs' "$readme" ||
+  fail "README.md must say a 4-CPU action waiting beside 1-3 free CPUs is waiting for CPUs, not a stuck scheduler"
+grep -q 'Free slots per worker' "$readme" ||
+  fail "README.md must note that Grafana's Free slots per worker panel still counts actions, not CPUs"
 
 grep -q -x 'Environment=NL_LOG=json' "$hub_unit" ||
   fail "the hub's unit must set NL_LOG=json: hub-health.sh reads that format"
