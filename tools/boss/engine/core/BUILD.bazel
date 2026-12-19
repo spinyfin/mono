@@ -2,6 +2,7 @@ load("@mono_crates_rs//boss-engine:data.bzl", "all_crate_deps")
 load("@mono_crates_rs//boss-engine-runtime:data.bzl", runtime_crate_deps = "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/remote-execution:rust_compile_reservation.bzl", "LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES")
 load("//tools/test-sandbox:defs.bzl", "network_enabled_rust_test", "network_enabled_twin_test", "twin_test")
 load(
     ":bundled_binaries.bzl",
@@ -228,6 +229,9 @@ rust_test(
             "BOSS_TEST_CODEX_ACP_CLI": "",
         },
     }),
+    # Reserve CPUs for the compile, not for its shards. See
+    # tools/remote-execution/rust_compile_reservation.bzl.
+    exec_properties = LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES,
     experimental_enable_sharding = True,
     shard_count = 12,
     deps = CORE_TEST_DEPS + [

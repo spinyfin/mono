@@ -2,6 +2,7 @@ load("@mono_crates_rs//boss-engine-app:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
 load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
+load("//tools/remote-execution:rust_compile_reservation.bzl", "LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES")
 
 exports_files(["Cargo.toml"])
 
@@ -129,6 +130,9 @@ rust_test(
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
         "HOME": "/tmp",
     },
+    # The largest compile on the CI critical path: reserve CPUs for it (and not
+    # for its shards). See tools/remote-execution/rust_compile_reservation.bzl.
+    exec_properties = LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES,
     experimental_enable_sharding = True,
     rustc_env = {
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",

@@ -333,6 +333,17 @@ exports_files(
 )
 
 py_test(
+    name = "rust_compile_reservation_test",
+    size = "small",
+    srcs = ["tests/rust_compile_reservation_test.py"],
+    data = [
+        "nativelink/release/hosts.json",
+        "rust_compile_reservation.bzl",
+    ],
+    main = "tests/rust_compile_reservation_test.py",
+)
+
+py_test(
     name = "port_patches_to_fork_test",
     size = "medium",
     srcs = [
