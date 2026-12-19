@@ -76,6 +76,9 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
+    /// Default-on runtime gate for acknowledged input into an active Codex turn.
+    #[builder(default)]
+    pub steering_gate: crate::turns::RuntimeGate,
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,
@@ -518,7 +521,7 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
     ) -> Result<(), ChatError> {
-        self.send_with_acceptance(text, client_message_id, attachments, None, Box::new(|| {}))
+        self.send_with_acceptance(text, client_message_id, attachments, None, false, Box::new(|| {}))
             .await
     }
 
@@ -528,9 +531,11 @@ impl ChatService {
         client_message_id: String,
         attachments: Vec<boss_protocol::CoordinatorChatSendAttachment>,
         thread_filter: Option<ActiveThreadFilter>,
+        queue_only: bool,
         on_accept: Box<dyn FnOnce() + Send>,
     ) -> Result<(), ChatError> {
         self.ask(|reply| Command::SendOperator {
+            queue_only,
             thread_filter,
             on_accept,
             attachments,
@@ -737,13 +742,21 @@ impl ChatBackend for ChatService {
             text,
             client_message_id,
             attachments,
+            queue_only,
             ..
         } = operation
         else {
             return self.handle(operation).await;
         };
         match self
-            .send_with_acceptance(text, client_message_id.clone(), attachments, thread_filter, on_accept)
+            .send_with_acceptance(
+                text,
+                client_message_id.clone(),
+                attachments,
+                thread_filter,
+                queue_only,
+                on_accept,
+            )
             .await
         {
             Ok(()) => Ok(CoordinatorChatOutcome::Sent { client_message_id }),
@@ -827,10 +840,16 @@ fn load_generation(generation: &Generation, redactor: CredentialRedactor) -> io:
         intent_records = recovery.intent_records_replayed,
         "recovered the coordinator chat generation"
     );
+    let mut client_message_ids = accepted_client_message_ids(&generation.intent_path())?;
+    client_message_ids.extend(recovery.reducer.queue().steering_client_ids().cloned());
+    client_message_ids.extend(recovery.reducer.items().iter().filter_map(|item| match &item.kind {
+        boss_protocol::CoordinatorChatItemKind::Message(message) => message.client_message_id.clone(),
+        _ => None,
+    }));
     Ok(Loaded {
         reducer: recovery.reducer,
         intent,
-        client_message_ids: accepted_client_message_ids(&generation.intent_path())?,
+        client_message_ids,
     })
 }
 

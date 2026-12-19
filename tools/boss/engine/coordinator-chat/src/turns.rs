@@ -79,12 +79,11 @@ pub fn strip_wire_header(text: &str) -> &str {
     if first.ends_with(']') { rest } else { text }
 }
 
-/// Runtime switch consulted when a queued prompt is dispatched, so disabling
-/// threads also stops headers for messages that were queued while enabled.
+/// Runtime switch consulted at dispatch, including for already queued input.
 #[derive(Clone)]
-pub struct ThreadFilterGate(Arc<dyn Fn() -> bool + Send + Sync>);
+pub struct RuntimeGate(Arc<dyn Fn() -> bool + Send + Sync>);
 
-impl ThreadFilterGate {
+impl RuntimeGate {
     pub fn new(enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self(Arc::new(enabled))
     }
@@ -94,17 +93,20 @@ impl ThreadFilterGate {
     }
 }
 
-impl Default for ThreadFilterGate {
+impl Default for RuntimeGate {
     fn default() -> Self {
         Self::new(|| true)
     }
 }
 
-impl fmt::Debug for ThreadFilterGate {
+impl fmt::Debug for RuntimeGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ThreadFilterGate").field(&self.enabled()).finish()
+        f.debug_tuple("RuntimeGate").field(&self.enabled()).finish()
     }
 }
+
+/// Runtime switch for thread-filter headers.
+pub type ThreadFilterGate = RuntimeGate;
 
 /// What a turn span was started by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -53,6 +53,7 @@ compile_binary(
     entry = ":patch_test.ts",
     overlay_entry = True,
     overlay_filename = "patch_test.ts",
+    overlay_sources = ["steering_test.ts"],
     source_repo = "@codex_agent_acp_source",
 )
 
