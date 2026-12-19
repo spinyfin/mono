@@ -181,6 +181,7 @@ final class WorkProvenanceTests: XCTestCase {
         let next = try XCTUnwrap(client.parseTask(payload))
         let model = ChatViewModel(socketPath: "/tmp/origin-row-refresh-test.sock")
         model.navigator.mode = .kanban
+        model.selectedWorkCardID = first.id
         model.choresByProductID = ["product": [first]]
         model.presentationUpdates.flush()
         let row = WorkCardRenderState(model: model, id: first.id, column: .backlog, style: .classic)
