@@ -94,7 +94,46 @@
     {
       "tokens": ["boss", "automation", "delete"],
       "justification": "Deleting an automation is destructive and requires explicit operator confirmation."
-    },
+    }
+  ],
+  "routine_access_gh_read_allow": [
+    ["gh", "pr", "view"],
+    ["gh", "pr", "list"],
+    ["gh", "pr", "status"],
+    ["gh", "pr", "diff"],
+    ["gh", "pr", "checks"],
+    ["gh", "pr", "comments"],
+    ["gh", "issue", "view"],
+    ["gh", "issue", "list"],
+    ["gh", "issue", "status"],
+    ["gh", "repo", "view"],
+    ["gh", "repo", "list"],
+    ["gh", "release", "view"],
+    ["gh", "release", "list"],
+    ["gh", "run", "view"],
+    ["gh", "run", "list"],
+    ["gh", "run", "watch"],
+    ["gh", "workflow", "view"],
+    ["gh", "workflow", "list"],
+    ["gh", "label", "list"],
+    ["gh", "gist", "list"],
+    ["gh", "gist", "view"],
+    ["gh", "secret", "list"],
+    ["gh", "variable", "list"],
+    ["gh", "ssh-key", "list"],
+    ["gh", "gpg-key", "list"],
+    ["gh", "cache", "list"],
+    ["gh", "ruleset", "list"],
+    ["gh", "ruleset", "view"],
+    ["gh", "ruleset", "check"],
+    ["gh", "auth", "status"],
+    ["gh", "search"],
+    ["gh", "status"],
+    ["gh", "version"],
+    ["gh", "help"],
+    ["gh", "api"]
+  ],
+  "routine_access_shell_prompt": [
     {
       "tokens": ["gh", "pr", "merge"],
       "justification": "Changing external state requires explicit approval."
@@ -124,6 +163,26 @@
       "justification": "Changing external state requires explicit approval."
     },
     {
+      "tokens": ["gh", "pr", "reopen"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "lock"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "unlock"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "update-branch"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "revert"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
       "tokens": ["gh", "issue", "create"],
       "justification": "Changing external state requires explicit approval."
     },
@@ -140,11 +199,67 @@
       "justification": "Changing external state requires explicit approval."
     },
     {
+      "tokens": ["gh", "issue", "reopen"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "transfer"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "lock"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "unlock"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "pin"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "unpin"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "develop"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
       "tokens": ["gh", "repo", "delete"],
       "justification": "Changing external state requires explicit approval."
     },
     {
       "tokens": ["gh", "repo", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "archive"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "unarchive"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "rename"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "fork"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "sync"],
       "justification": "Changing external state requires explicit approval."
     },
     {
@@ -154,6 +269,130 @@
     {
       "tokens": ["gh", "release", "delete"],
       "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "release", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "release", "upload"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "workflow", "run"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "workflow", "enable"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "workflow", "disable"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "run", "rerun"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "run", "cancel"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "run", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "secret", "set"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "secret", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "variable", "set"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "variable", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "label", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "label", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "label", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "label", "clone"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gist", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gist", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gist", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gist", "rename"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "ssh-key", "add"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "ssh-key", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gpg-key", "add"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "gpg-key", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "cache", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "login"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "logout"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "refresh"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "setup-git"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "switch"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "auth", "token"],
+      "justification": "Accessing credentials requires explicit approval."
     },
     {
       "tokens": ["git", "push"],
@@ -208,6 +447,10 @@
       "justification": "Requests that can change external state require explicit approval."
     },
     {
+      "tokens": ["curl", "--data-ascii"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
       "tokens": ["curl", "--data-raw"],
       "justification": "Requests that can change external state require explicit approval."
     },
@@ -229,6 +472,10 @@
     },
     {
       "tokens": ["curl", "--form"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--form-string"],
       "justification": "Requests that can change external state require explicit approval."
     },
     {

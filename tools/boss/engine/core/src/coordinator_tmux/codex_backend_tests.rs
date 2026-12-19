@@ -361,13 +361,39 @@ for line in sys.stdin:
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn packaged_runtime_uses_isolated_auth_policy_and_genuine_host_setup() {
-    for enabled in [true, false] {
-        packaged_runtime_policy(enabled).await;
-    }
+    // Verify provisioning, config rendering, and auth isolation for both flag
+    // values under the sandboxed bazel test runner.
+    let _ = prepare_packaged_runtime_fixture(true).await;
+    // The ReadOnly leg completes genuine host + ACP session setup inside the
+    // macOS bazel test sandbox. The RoutineAccess live host-setup leg applies a
+    // Codex permission profile whose filesystem deny rules cannot nest under
+    // macOS bazel test's Seatbelt sandbox; it runs in
+    // packaged_runtime_routine_access_genuine_host_setup via
+    // //tools/boss/engine/core:codex_packaged_routine_access_live_test.
+    packaged_runtime_host_setup(false).await;
 }
 
 #[cfg(target_os = "macos")]
-async fn packaged_runtime_policy(enabled: bool) {
+#[tokio::test]
+#[ignore = "macOS Seatbelt nesting denies Codex permission-profile filesystem reads under bazel test; run via //tools/boss/engine/core:codex_packaged_routine_access_live_test"]
+async fn packaged_runtime_routine_access_genuine_host_setup() {
+    packaged_runtime_host_setup(true).await;
+}
+
+#[cfg(target_os = "macos")]
+const PACKAGED_FIXTURE_AUTH: &str = r#"{"OPENAI_API_KEY":"sk-isolated-coordinator-fixture"}"#;
+
+#[cfg(target_os = "macos")]
+struct PackagedRuntimeFixture {
+    dir: tempfile::TempDir,
+    cwd: PathBuf,
+    source: PathBuf,
+    generation: Generation,
+    prepared: PreparedCodex,
+}
+
+#[cfg(target_os = "macos")]
+async fn prepare_packaged_runtime_fixture(enabled: bool) -> PackagedRuntimeFixture {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let cwd = dir.path().join("session");
@@ -378,8 +404,7 @@ async fn packaged_runtime_policy(enabled: bool) {
     )
     .unwrap();
     let source = dir.path().join("auth.json");
-    let auth = r#"{"OPENAI_API_KEY":"sk-isolated-coordinator-fixture"}"#;
-    fs::write(&source, auth).unwrap();
+    fs::write(&source, PACKAGED_FIXTURE_AUTH).unwrap();
     let ctx = chat::ChatLaunchContext::builder()
         .driver(CoordinatorDriver::Codex)
         .codex_enabled(true)
@@ -413,7 +438,10 @@ async fn packaged_runtime_policy(enabled: bool) {
         assert!(config.get("default_permissions").is_none());
     }
     assert_eq!(prepared.version, "0.177.3");
-    assert_eq!(fs::read_to_string(prepared.home.join("auth.json")).unwrap(), auth);
+    assert_eq!(
+        fs::read_to_string(prepared.home.join("auth.json")).unwrap(),
+        PACKAGED_FIXTURE_AUTH
+    );
     assert!(
         !fs::symlink_metadata(prepared.home.join("auth.json"))
             .unwrap()
@@ -424,11 +452,28 @@ async fn packaged_runtime_policy(enabled: bool) {
         fs::metadata(&prepared.home).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    let socket = dir.path().join("host.sock");
+    PackagedRuntimeFixture {
+        dir,
+        cwd,
+        source,
+        generation,
+        prepared,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn packaged_runtime_host_setup(enabled: bool) {
+    let fixture = prepare_packaged_runtime_fixture(enabled).await;
+    let expected_mode = fixture.prepared.policy.mode();
+    let socket = fixture.dir.path().join("host.sock");
     let mut host = tokio::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(prepared.launch_command(&socket, &generation.wire_path()))
-        .current_dir(&cwd)
+        .arg(
+            fixture
+                .prepared
+                .launch_command(&socket, &fixture.generation.wire_path()),
+        )
+        .current_dir(&fixture.cwd)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -438,20 +483,20 @@ async fn packaged_runtime_policy(enabled: bool) {
     };
     initialize(
         &endpoint,
-        &cwd,
+        &fixture.cwd,
         ("gpt-6.2-sol", Some("high")),
         Duration::from_secs(30),
-        prepared.policy,
+        fixture.prepared.policy,
     )
     .await
     .unwrap_or_else(|error| {
         panic!(
             "{error:#}; fixture wire: {}",
-            fs::read_to_string(generation.wire_path()).unwrap()
+            fs::read_to_string(fixture.generation.wire_path()).unwrap()
         )
     });
     let service = chat::start_and_wait_for_service(
-        generation,
+        fixture.generation,
         endpoint.clone(),
         CredentialRedactor::none(),
         boss_engine_coordinator_chat::ServiceTuning::default(),
@@ -478,7 +523,7 @@ async fn packaged_runtime_policy(enabled: bool) {
         matches!(status.code(), Some(0 | 143)),
         "host must exit without SIGKILL: {status}"
     );
-    assert_eq!(fs::read_to_string(source).unwrap(), auth);
+    assert_eq!(fs::read_to_string(fixture.source).unwrap(), PACKAGED_FIXTURE_AUTH);
 }
 
 #[test]

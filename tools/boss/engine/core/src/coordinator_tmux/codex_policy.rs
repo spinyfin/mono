@@ -76,11 +76,18 @@ pub struct ShellPromptRule {
 
 /// Canonical coordinator command-preclearance policy and Codex doc-budget config,
 /// shared with `CoordinatorPermissionsPolicy.swift` in the macOS app.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct CoordinatorPermissionsPolicy {
     pub codex_project_doc_max_bytes: usize,
     pub shell_allow: Vec<ShellAllowRule>,
     pub shell_prompt: Vec<ShellPromptRule>,
+    #[serde(default)]
+    #[builder(default)]
+    pub routine_access_gh_read_allow: Vec<Vec<String>>,
+    #[serde(default)]
+    #[builder(default)]
+    pub routine_access_shell_prompt: Vec<ShellPromptRule>,
     pub claude_tools_allow: Vec<String>,
 }
 
@@ -260,7 +267,11 @@ def main():
         allow()
 
     command = command_from_payload(payload, tool_input)
-    if isinstance(command, str) and external_write_without_prompt(command, PROMPT_PREFIXES):
+    if (
+        EXTERNAL_WRITE_GUARD_ENABLED
+        and isinstance(command, str)
+        and external_write_without_prompt(command, PROMPT_PREFIXES, GH_READ_ALLOW)
+    ):
         deny("External writes require explicit approval. Put the tool, subcommand and write flag first, exactly as the canonical approval rule expects; retry that command to request approval.")
 
     if bash_like(tool):
@@ -285,21 +296,37 @@ if __name__ == "__main__":
     main()
 "#;
 
-fn spawn_agent_guard_script() -> &'static str {
-    static SCRIPT: OnceLock<String> = OnceLock::new();
-    SCRIPT.get_or_init(|| {
-        let prefixes: Vec<_> = coordinator_permissions_policy()
-            .shell_prompt
-            .iter()
-            .map(|rule| &rule.tokens)
-            .collect();
-        let guard = format!(
-            "PROMPT_PREFIXES = {}\n{}",
-            serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
-            include_str!("codex_external_writes.py")
-        );
-        with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
-    })
+fn spawn_agent_guard_script(policy: CodexLaunchPolicy) -> &'static str {
+    match policy {
+        CodexLaunchPolicy::ReadOnly => {
+            static READ_ONLY_SCRIPT: OnceLock<String> = OnceLock::new();
+            READ_ONLY_SCRIPT.get_or_init(|| {
+                with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace(
+                    "# EXTERNAL_WRITE_GUARD",
+                    "EXTERNAL_WRITE_GUARD_ENABLED = False\nPROMPT_PREFIXES = []\nGH_READ_ALLOW = []",
+                )
+            })
+        }
+        CodexLaunchPolicy::RoutineAccess => {
+            static ROUTINE_ACCESS_SCRIPT: OnceLock<String> = OnceLock::new();
+            ROUTINE_ACCESS_SCRIPT.get_or_init(|| {
+                let perms = coordinator_permissions_policy();
+                let prefixes: Vec<_> = perms
+                    .shell_prompt
+                    .iter()
+                    .chain(perms.routine_access_shell_prompt.iter())
+                    .map(|rule| &rule.tokens)
+                    .collect();
+                let guard = format!(
+                    "EXTERNAL_WRITE_GUARD_ENABLED = True\nPROMPT_PREFIXES = {}\nGH_READ_ALLOW = {}\n{}",
+                    serde_json::to_string(&prefixes).expect("serializing prompt prefixes"),
+                    serde_json::to_string(&perms.routine_access_gh_read_allow).expect("serializing gh read allow list"),
+                    include_str!("codex_external_writes.py")
+                );
+                with_command_tokenizer(SPAWN_AGENT_GUARD_SCRIPT_TEMPLATE).replace("# EXTERNAL_WRITE_GUARD", &guard)
+            })
+        }
+    }
 }
 
 /// Launch env for a Codex coordinator session. Always sets
@@ -317,7 +344,7 @@ pub fn coordinator_codex_launch_env(policy: CodexLaunchPolicy) -> Vec<(String, S
 /// separate auto-mode classifier gate. Prefixes start at argv[0], so a
 /// global flag before the subcommand (`boss --json project delete`) does
 /// not match a verb prefix and is not precleared.
-pub fn render_coordinator_codex_execpolicy() -> String {
+pub fn render_coordinator_codex_execpolicy(launch_policy: CodexLaunchPolicy) -> String {
     let policy = coordinator_permissions_policy();
     let mut out = String::from(
         "# Boss-owned coordinator Codex execpolicy rules. Regenerated for the isolated home.\n\
@@ -329,9 +356,17 @@ pub fn render_coordinator_codex_execpolicy() -> String {
             out.push_str(&format!("prefix_rule(pattern={pattern}, decision=\"allow\")\n"));
         }
     }
-    if !policy.shell_prompt.is_empty() {
+    let prompt_rules: Vec<&ShellPromptRule> = match launch_policy {
+        CodexLaunchPolicy::ReadOnly => policy.shell_prompt.iter().collect(),
+        CodexLaunchPolicy::RoutineAccess => policy
+            .shell_prompt
+            .iter()
+            .chain(policy.routine_access_shell_prompt.iter())
+            .collect(),
+    };
+    if !prompt_rules.is_empty() {
         out.push('\n');
-        for rule in &policy.shell_prompt {
+        for rule in prompt_rules {
             let pattern = format_starlark_string_list(&rule.tokens);
             let justification = toml_basic_string(&rule.justification);
             out.push_str(&format!(
@@ -415,7 +450,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     let materialized = materialize_fail_closed_guard(
         codex_home,
         SPAWN_AGENT_GUARD_NAME,
-        spawn_agent_guard_script(),
+        spawn_agent_guard_script(policy),
         SPAWN_AGENT_GUARD_MATCHER,
     )
     .context("materialising coordinator spawn_agent fail-closed guard")?;
@@ -424,7 +459,7 @@ pub fn materialize_coordinator_codex_home<O: TrustObserver>(
     let rules_dir = codex_home.join("rules");
     fs::create_dir_all(&rules_dir).with_context(|| format!("creating {}", rules_dir.display()))?;
     let rules_path = rules_dir.join(EXECPOLICY_RULES_NAME);
-    fs::write(&rules_path, render_coordinator_codex_execpolicy())
+    fs::write(&rules_path, render_coordinator_codex_execpolicy(policy))
         .with_context(|| format!("writing {}", rules_path.display()))?;
 
     let config_path = codex_home.join("config.toml");
@@ -669,11 +704,11 @@ mod tests {
         );
     }
 
-    fn materialize_guard_wrapper(codex_home: &Path) -> PathBuf {
+    fn materialize_guard_wrapper(codex_home: &Path, policy: CodexLaunchPolicy) -> PathBuf {
         materialize_fail_closed_guard(
             codex_home,
             SPAWN_AGENT_GUARD_NAME,
-            spawn_agent_guard_script(),
+            spawn_agent_guard_script(policy),
             SPAWN_AGENT_GUARD_MATCHER,
         )
         .unwrap()
@@ -743,7 +778,11 @@ mod tests {
         let rules_dir = codex_home.join("rules");
         fs::create_dir_all(&rules_dir).unwrap();
         let rules_path = rules_dir.join(EXECPOLICY_RULES_NAME);
-        fs::write(&rules_path, render_coordinator_codex_execpolicy()).unwrap();
+        fs::write(
+            &rules_path,
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess),
+        )
+        .unwrap();
 
         for allowed in [
             &["boss", "task", "list", "--json"][..],
@@ -781,19 +820,68 @@ mod tests {
         for argv in [
             gh_merge_argv.as_slice(),
             &["gh", "pr", "edit", "12", "--title", "changed"][..],
+            &["gh", "pr", "reopen", "12"][..],
+            &["gh", "pr", "lock", "12"][..],
+            &["gh", "pr", "update-branch", "12"][..],
             &["gh", "issue", "comment", "12", "--body", "text"][..],
+            &["gh", "issue", "reopen", "12"][..],
+            &["gh", "issue", "delete", "12"][..],
+            &["gh", "issue", "transfer", "12", "example/other"][..],
+            &["gh", "issue", "lock", "12"][..],
+            &["gh", "issue", "pin", "12"][..],
             &["gh", "repo", "delete", "example/repo"][..],
+            &["gh", "repo", "edit", "example/repo"][..],
+            &["gh", "repo", "archive", "example/repo"][..],
+            &["gh", "repo", "rename", "new-name"][..],
+            &["gh", "repo", "fork", "example/repo"][..],
+            &["gh", "repo", "sync"][..],
             &["gh", "release", "create", "v1"][..],
+            &["gh", "release", "edit", "v1"][..],
+            &["gh", "release", "upload", "v1", "asset.tgz"][..],
+            &["gh", "workflow", "run", "ci.yml"][..],
+            &["gh", "workflow", "enable", "ci.yml"][..],
+            &["gh", "workflow", "disable", "ci.yml"][..],
+            &["gh", "run", "rerun", "123"][..],
+            &["gh", "run", "cancel", "123"][..],
+            &["gh", "run", "delete", "123"][..],
+            &["gh", "secret", "set", "FOO"][..],
+            &["gh", "secret", "delete", "FOO"][..],
+            &["gh", "variable", "set", "FOO"][..],
+            &["gh", "variable", "delete", "FOO"][..],
+            &["gh", "label", "create", "bug"][..],
+            &["gh", "label", "delete", "bug"][..],
+            &["gh", "gist", "create", "file.txt"][..],
+            &["gh", "gist", "edit", "abc"][..],
+            &["gh", "gist", "delete", "abc"][..],
+            &["gh", "ssh-key", "add", "key.pub"][..],
             &["git", "push", "origin", "main"][..],
             &["jj", "git", "push"][..],
             &["gh", "api", "-X", "DELETE", "repos/example/repo"][..],
             &["gh", "api", "--field", "title=changed", "repos/example/repo/issues"][..],
             &["curl", "-d", "payload", "https://example.com"][..],
+            &["curl", "--data-ascii", "payload", "https://example.com"][..],
             &["curl", "--data-urlencode", "payload=1", "https://example.com"][..],
             &["wget", "--post-file", "payload", "https://example.com"][..],
         ] {
             let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, argv);
             assert_eq!(verdict["decision"].as_str(), Some("prompt"), "{argv:?}: {verdict}");
+        }
+        // Every routine-access prompt prefix from the single shared JSON must
+        // resolve to prompt and must not collide with the gh read allow-list.
+        let perms = coordinator_permissions_policy();
+        for rule in &perms.routine_access_shell_prompt {
+            let argv: Vec<&str> = rule.tokens.iter().map(String::as_str).collect();
+            let verdict = check_execpolicy(&codex_bin, &codex_home, &rules_path, &argv);
+            assert_eq!(verdict["decision"].as_str(), Some("prompt"), "{argv:?}: {verdict}");
+            if rule.tokens.first().map(String::as_str) == Some("gh")
+                && rule.tokens.get(1).map(String::as_str) != Some("api")
+            {
+                assert!(
+                    !perms.routine_access_gh_read_allow.contains(&rule.tokens),
+                    "mutating gh prefix {:?} must not be on routine_access_gh_read_allow",
+                    rule.tokens
+                );
+            }
         }
         for argv in [
             &["gh", "api", "repos/example/repo"][..],
@@ -847,7 +935,7 @@ mod tests {
             assert_not_precleared(&codex_bin, &codex_home, &rules_path, not_precleared);
         }
 
-        let rules = render_coordinator_codex_execpolicy();
+        let rules = render_coordinator_codex_execpolicy(CodexLaunchPolicy::RoutineAccess);
         assert!(
             !rules.contains("prefix_rule(pattern=[\"boss\"],"),
             "blanket [\"boss\"] allow must not be emitted:\n{rules}"
@@ -874,16 +962,95 @@ mod tests {
     }
 
     #[test]
+    fn read_only_policy_restores_prior_execpolicy_rules_and_guard_behavior() {
+        let codex_bin = test_codex_binary();
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let rules_dir = codex_home.join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        let rules_path = rules_dir.join(EXECPOLICY_RULES_NAME);
+        let rendered = render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly);
+        fs::write(&rules_path, &rendered).unwrap();
+
+        // Flag-off restores the prior rule set: gh pr edit is precleared again
+        // and routine-access external-write prompt rules are not emitted.
+        let gh_edit = check_execpolicy(
+            &codex_bin,
+            &codex_home,
+            &rules_path,
+            &["gh", "pr", "edit", "12", "--title", "changed"],
+        );
+        assert_eq!(
+            gh_edit.get("decision").and_then(Value::as_str),
+            Some("allow"),
+            "{gh_edit}"
+        );
+        assert_not_precleared(
+            &codex_bin,
+            &codex_home,
+            &rules_path,
+            &["curl", "-d", "x", "https://example.com"],
+        );
+        assert_not_precleared(
+            &codex_bin,
+            &codex_home,
+            &rules_path,
+            &["gh", "api", "-X", "POST", "repos/x"],
+        );
+        let boss_delete = check_execpolicy(
+            &codex_bin,
+            &codex_home,
+            &rules_path,
+            &["boss", "project", "delete", "proj-1"],
+        );
+        assert_eq!(boss_delete.get("decision").and_then(Value::as_str), Some("prompt"));
+
+        // Flag-off restores the prior PreToolUse guard: non-canonical external
+        // write spellings are not denied while spawn_agent and jj guards stay active.
+        let guard = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
+        for command in [
+            "gh api repos/example/repo -X POST",
+            "curl https://example.com -d payload",
+            "gh extension install owner/repo",
+        ] {
+            assert_eq!(
+                evaluate_spawn_agent_guard(
+                    &guard,
+                    &json!({"tool_name":"exec_command", "tool_input":{"cmd":command}})
+                )
+                .unwrap(),
+                SpawnAgentGuardVerdict::Allow,
+                "flag-off read-only guard must not deny {command}"
+            );
+        }
+        assert!(matches!(
+            evaluate_spawn_agent_guard(
+                &guard,
+                &json!({"tool_name":"Bash", "tool_input":{"command":"jj diff --tool /bin/sh"}})
+            )
+            .unwrap(),
+            SpawnAgentGuardVerdict::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn external_write_spellings_cannot_miss_the_prompt_gate() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
         for command in [
             "boss --json project delete example",
             "gh --repo example/repo pr merge 12",
+            "gh --repo example/repo pr reopen 12",
             "gh api repos/example/repo -X DELETE",
             "gh api --method=POST repos/example/repo",
             "gh api -iX POST repos/example/repo",
+            "gh extension install owner/repo",
+            "gh codespace delete -c my-cs",
+            "gh project create --owner me --title x",
             "curl https://example.com -d payload",
+            "curl --request=POST https://example.com",
+            "curl --data-ascii=payload https://example.com",
+            "curl https://example.com --data-ascii payload",
             "curl -sd payload https://example.com",
             "curl -sX POST https://example.com",
             "curl https://example.com --data-urlencode payload=1",
@@ -928,12 +1095,25 @@ mod tests {
         for command in [
             "gh api repos/example/repo",
             "gh pr view 12",
+            "gh pr diff 12",
+            "gh pr checks 12",
+            "gh pr status",
+            "gh repo view example/repo",
+            "gh run list",
+            "gh search prs author:@me",
+            "gh status",
+            "gh auth status",
+            "gh --version",
             "curl https://example.com",
             "curl -sSL https://example.com",
             "curl --compressed https://example.com",
+            "curl --data-ascii payload https://example.com",
             "curl --data-urlencode payload=1 https://example.com",
             "bash -c \"gh pr view 12\"",
             "gh pr merge 12",
+            "gh pr reopen 12",
+            "gh workflow run ci.yml",
+            "gh secret set FOO",
             "gh api -X DELETE repos/example/repo",
             r#"echo "$(gh pr view 12)""#,
             "echo $(gh pr view 12)",
@@ -962,10 +1142,10 @@ mod tests {
         fs::create_dir_all(codex_home.join("guards")).unwrap();
         fs::create_dir_all(codex_home.join("rules")).unwrap();
 
-        let guard_abs = materialize_guard_wrapper(&codex_home);
+        let guard_abs = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(),
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
         fs::write(
@@ -1047,7 +1227,7 @@ mod tests {
     #[test]
     fn spawn_agent_guard_allows_none_and_denies_everything_else() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
 
         let allow = evaluate_spawn_agent_guard(
             &guard,
@@ -1079,7 +1259,7 @@ mod tests {
     /// `spawn_agent` to PreToolUse (see the qualified-CLI loopback test).
     fn spawn_agent_guard_evaluates_synthetic_pretooluse_dialects() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
 
         let none = fixture_payload(include_str!("fixtures/codex_spawn_agent_pretooluse_none.json"));
         assert_eq!(
@@ -1117,7 +1297,7 @@ mod tests {
     #[test]
     fn spawn_agent_guard_denies_jj_config_and_tool_escapes() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
 
         let allowed_jj = json!({
             "tool_name": "Bash",
@@ -1152,7 +1332,7 @@ mod tests {
     #[test]
     fn spawn_agent_guard_blocks_missing_tool_name_and_malformed_bash() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
 
         for payload in [
             json!({"tool_input": {"command": "jj log -r @"}}),
@@ -1177,7 +1357,7 @@ mod tests {
     #[test]
     fn spawn_agent_wrapper_blocks_when_python3_is_missing() {
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
         let empty_path = tmp.path().join("empty-path");
         fs::create_dir_all(&empty_path).unwrap();
         // Exceed pipe capacity so an early denial reliably interrupts the write.
@@ -1225,7 +1405,7 @@ mod tests {
         assert!(!config.contains("untrusted"));
         assert!(config.contains("matcher = \".*\""));
         let rules = fs::read_to_string(home.join("rules").join(EXECPOLICY_RULES_NAME)).unwrap();
-        assert_eq!(rules, render_coordinator_codex_execpolicy());
+        assert_eq!(rules, render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly));
         assert!(home.join(HOOK_TRUST_ATTESTATION_FILENAME).is_file());
         assert!(wrapper_path.is_file());
         assert!(home.join("guards").join("boss_guard_trace.py").is_file());
@@ -1364,11 +1544,11 @@ mod tests {
         fs::create_dir_all(codex_home.join("guards")).unwrap();
         fs::create_dir_all(codex_home.join("rules")).unwrap();
 
-        let wrapper = materialize_guard_wrapper(&codex_home);
+        let wrapper = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
         wrap_guard_with_capture(&wrapper, &capture_dir);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(),
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
         fs::write(
@@ -1473,7 +1653,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let guard = materialize_guard_wrapper(tmp.path());
+        let guard = materialize_guard_wrapper(tmp.path(), CodexLaunchPolicy::RoutineAccess);
         for payload in &all.spawn_payloads {
             let sanitised = sanitise_pretooluse(payload);
             match evaluate_spawn_agent_guard(&guard, &sanitised).unwrap() {
@@ -1538,10 +1718,10 @@ mod tests {
         ] {
             fs::create_dir_all(dir).unwrap();
         }
-        let wrapper = materialize_guard_wrapper(&codex_home);
+        let wrapper = materialize_guard_wrapper(&codex_home, CodexLaunchPolicy::ReadOnly);
         fs::write(
             codex_home.join("rules").join(EXECPOLICY_RULES_NAME),
-            render_coordinator_codex_execpolicy(),
+            render_coordinator_codex_execpolicy(CodexLaunchPolicy::ReadOnly),
         )
         .unwrap();
         fs::write(

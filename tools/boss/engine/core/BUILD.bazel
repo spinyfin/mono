@@ -341,6 +341,27 @@ twin_test(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
+# Runs the routine-access packaged runtime host-setup leg, which applies a
+# Codex permission profile whose filesystem deny rules cannot nest under
+# macOS bazel test's Seatbelt sandbox. Reuses :engine_lib_test's binary.
+twin_test(
+    name = "codex_packaged_routine_access_live_test",
+    size = "small",
+    timeout = "moderate",
+    args = [
+        "coordinator_tmux::codex_backend::tests::packaged_runtime_routine_access_genuine_host_setup",
+        "--exact",
+        "--ignored",
+    ],
+    binary = ":engine_lib_test",
+    tags = [
+        "manual",
+        "no-remote-exec",
+        "no-sandbox",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+)
+
 # @codex_probe_runtime//codex:login-shell must stay a declared symlink to the
 # host login shell so remote workers execute their own shell rather than a
 # shipped copy of the client's binary.

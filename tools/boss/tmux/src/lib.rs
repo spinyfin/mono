@@ -515,6 +515,13 @@ impl Tmux {
 
     /// Creates a detached, single-command session with environment set atomically.
     pub async fn new_session(&self, session: &NewSession) -> Result<()> {
+        self.new_session_with_exec_wrapper(session, false).await
+    }
+
+    /// Creates a detached, single-command session, optionally replacing the
+    /// outer tmux shell with `exec python3 ...` when host process management
+    /// wraps the command so `pane_pid` resolves to the launched process.
+    pub async fn new_session_with_exec_wrapper(&self, session: &NewSession, exec_host_wrapper: bool) -> Result<()> {
         session.validate()?;
         let mut args = self.server_args();
         args.extend([
@@ -528,8 +535,9 @@ impl Tmux {
         }
         let command = if self.runner.manages_host_processes() {
             let script = quote_for_shell(&boss_worker_processes::install().await?);
+            let prefix = if exec_host_wrapper { "exec " } else { "" };
             format!(
-                "exec python3 {script} --exec-file {}",
+                "{prefix}python3 {script} --exec-file {}",
                 quote_for_shell(&session.command)
             )
         } else {

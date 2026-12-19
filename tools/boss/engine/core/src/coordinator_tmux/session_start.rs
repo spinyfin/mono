@@ -173,12 +173,19 @@ pub(super) async fn start_new(
     crate::tmux_session_options::prepare_server(tmux)
         .await
         .context("preparing Boss tmux server before creating coordinator session")?;
-    tmux.new_session(&NewSession {
-        name: COORDINATOR_SESSION_NAME.to_owned(),
-        environment,
-        working_directory: working_directory.to_path_buf(),
-        command: command.clone(),
-    })
+    let exec_host_wrapper = matches!(
+        chat_plan.as_ref().map(|plan| &plan.runtime),
+        Some(chat_backend::PreparedRuntime::Codex(_))
+    );
+    tmux.new_session_with_exec_wrapper(
+        &NewSession {
+            name: COORDINATOR_SESSION_NAME.to_owned(),
+            environment,
+            working_directory: working_directory.to_path_buf(),
+            command: command.clone(),
+        },
+        exec_host_wrapper,
+    )
     .await
     .context("creating detached coordinator tmux session")?;
     crate::tmux_session_options::apply(tmux, COORDINATOR_SESSION_NAME)

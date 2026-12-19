@@ -83,7 +83,22 @@ def external_write_prefix(tokens, prompt_prefixes):
     return None
 
 
-def external_write_without_prompt(command, prompt_prefixes, nested=False, depth=0):
+def gh_command_is_read_allowed(args, gh_read_allow):
+    if not args or all(arg in ('--version', '-h', '--help') for arg in args):
+        return True
+    sub = skip_global_options(args, ('-R', '--repo', '--hostname'))
+    if not sub:
+        return True
+    if ['gh', sub[0]] in gh_read_allow:
+        return True
+    if len(sub) > 1:
+        action = skip_global_options(sub[1:], ('-R', '--repo', '--hostname'))
+        if action and ['gh', sub[0], action[0]] in gh_read_allow:
+            return True
+    return False
+
+
+def external_write_without_prompt(command, prompt_prefixes, gh_read_allow=(), nested=False, depth=0):
     if depth > MAX_NESTED_DEPTH:
         return False
     try:
@@ -97,16 +112,19 @@ def external_write_without_prompt(command, prompt_prefixes, nested=False, depth=
             prefix = external_write_prefix(tokens, prompt_prefixes)
             if prefix and (nested or raw[:len(prefix)] != prefix):
                 return True
+            if not prefix and os.path.basename(tokens[0]) == 'gh':
+                if not gh_command_is_read_allowed(tokens[1:], gh_read_allow):
+                    return True
             if os.path.basename(tokens[0]) == 'eval' and len(tokens) > 1:
                 if external_write_without_prompt(
-                    ' '.join(tokens[1:]), prompt_prefixes, nested=True, depth=depth + 1
+                    ' '.join(tokens[1:]), prompt_prefixes, gh_read_allow, nested=True, depth=depth + 1
                 ):
                     return True
         bodies, _ = shell_nested_bodies(raw)
         for body in bodies:
-            if external_write_without_prompt(body, prompt_prefixes, nested=True, depth=depth + 1):
+            if external_write_without_prompt(body, prompt_prefixes, gh_read_allow, nested=True, depth=depth + 1):
                 return True
     for sub in scan['subs']:
-        if external_write_without_prompt(sub, prompt_prefixes, nested=True, depth=depth + 1):
+        if external_write_without_prompt(sub, prompt_prefixes, gh_read_allow, nested=True, depth=depth + 1):
             return True
     return False
