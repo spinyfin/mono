@@ -1689,22 +1689,31 @@ fn escalations_section_counts_outcomes_refusal_reasons_weekly_buckets_and_window
     db.reconcile_fleet_episodes(std::slice::from_ref(&infra), true, week_prev_mon + 600)
         .unwrap();
     let ep_id = db.list_fleet_episodes(true).unwrap()[0].id.clone();
+    db.claim_fleet_review(&ep_id, "tok_report").unwrap().unwrap();
+    let binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: ep_id.clone(),
+        spawn_token: "tok_report".into(),
+    };
+    let missing_binding = crate::gatekeeper_guard::GatekeeperBinding {
+        event_id: "fleet_missing".into(),
+        spawn_token: "tok_report".into(),
+    };
 
     // Week 2026-12-07: 1 would-have-fired + 1 persistence refusal + 1 delivered row.
     db.request_fleet_escalation(
+        &binding,
         &ep_id,
         "Too early",
         std::slice::from_ref(&infra),
-        true,
         true,
         week_prev_mon + 1_000,
     )
     .unwrap();
     db.request_fleet_escalation(
+        &binding,
         &ep_id,
         "Persisted 30m",
         std::slice::from_ref(&infra),
-        true,
         true,
         week_prev_mon + 2_000,
     )
@@ -1722,25 +1731,32 @@ fn escalations_section_counts_outcomes_refusal_reasons_weekly_buckets_and_window
 
     // Week 2026-12-14: 1 would-have-fired + 1 dedup refusal + 1 unknown-episode refusal.
     db.request_fleet_escalation(
+        &binding,
         &ep_id,
         "Still active next week",
         std::slice::from_ref(&infra),
-        true,
         true,
         week_curr_mon + 3_600,
     )
     .unwrap();
     db.request_fleet_escalation(
+        &binding,
         &ep_id,
         "Duplicate within 6h",
         std::slice::from_ref(&infra),
         true,
-        true,
         week_curr_mon + 4_000,
     )
     .unwrap();
-    db.request_fleet_escalation("fleet_missing", "Bad id", &[infra], true, true, week_curr_mon + 4_100)
-        .unwrap();
+    db.request_fleet_escalation(
+        &missing_binding,
+        "fleet_missing",
+        "Bad id",
+        &[infra],
+        true,
+        week_curr_mon + 4_100,
+    )
+    .unwrap();
 
     // All-time report checks totals, refusal breakdown, and both UTC week buckets.
     let report = db.attention_report_at(None, week_curr_mon + 86_400).unwrap();

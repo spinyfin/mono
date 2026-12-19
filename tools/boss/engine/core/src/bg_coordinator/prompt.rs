@@ -192,7 +192,7 @@ pub fn compose_turn_prompt(
              Episode opened at {}. Review this active condition using `bossctl conditions --json`. \
              Apply only a remedy already permitted by your CI allowlist, wait, or request an urgent \
              escalation with `boss gatekeeper request-escalation {} --note \"<short note>\"` \
-             (or `--note-file scratch/note.txt`). \
+             (or `--note-file <absolute-scratch-path>`). \
              Do not create an owner card or message the interactive coordinator directly for this event. \
              Close this review with `boss gatekeeper resolve {} --outcome fleet-episode \
              --verdict acted|waited|escalated --summary-file scratch/outcome.json`. \

@@ -197,6 +197,9 @@ impl WorkDb {
             )?;
         }
         sync_review_queue(&tx, review_enabled)?;
+        if review_enabled {
+            requeue_for_escalation_floor(&tx, conditions, now)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -360,6 +363,51 @@ fn sync_review_queue(conn: &Connection, review_enabled: bool) -> Result<()> {
             "UPDATE fleet_episodes SET review_state = 'suppressed'
             WHERE closed_at IS NULL AND review_state IN ('queued', 'evaluating')",
             [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Give the background reviewer one second look when an open, un-escalated,
+/// already-reviewed episode reaches its escalation persistence floor.
+fn requeue_for_escalation_floor(conn: &Connection, conditions: &[EngineCondition], now: i64) -> Result<()> {
+    let reviewed = {
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT} WHERE closed_at IS NULL AND review_state = 'reviewed' AND escalation_requeued_at IS NULL"
+        ))?;
+        stmt.query_map([], map_episode)?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for episode in reviewed {
+        if episode.review_decision == Some(FleetReviewDecision::Escalated) {
+            continue;
+        }
+        let Some(floor) = boss_protocol::escalation_persistence_floor_secs(episode.condition.kind) else {
+            continue;
+        };
+        let Some(live) = conditions
+            .iter()
+            .find(|condition| matches_condition(&episode, condition))
+        else {
+            continue;
+        };
+        if now.saturating_sub(live.since_epoch_s) < floor {
+            continue;
+        }
+        if WorkDb::episode_has_accepted_escalation(conn, &episode.id)? {
+            continue;
+        }
+        conn.execute(
+            "UPDATE fleet_episodes
+             SET review_state = 'queued',
+                 coordinator_spawn_token = NULL,
+                 review_started_at = NULL,
+                 reviewed_at = NULL,
+                 review_decision = NULL,
+                 decision_summary = NULL,
+                 evaluation_attempts = 0,
+                 escalation_requeued_at = ?2
+             WHERE id = ?1",
+            params![episode.id, now],
         )?;
     }
     Ok(())

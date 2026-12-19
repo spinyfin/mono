@@ -1,6 +1,7 @@
 //! Fleet-episode escalation request and read-only verification handlers.
 
-use boss_protocol::{EscalationRequestOutcome, WorkerTierDenial, WorkerTierDenialReason};
+use boss_protocol::{EscalationRequestOutcome, GatekeeperRefusal, WorkerTierDenial, WorkerTierDenialReason};
+use boss_work_db::gatekeeper_guard::GatekeeperError;
 
 use super::*;
 
@@ -35,9 +36,52 @@ pub(super) async fn handle_request_escalation(ctx: Dispatch, req: FrontendReques
             &ctx.request_id,
             FrontendEvent::EscalationRequestResult {
                 outcome: EscalationRequestOutcome::Disabled {
-                    message: "Fleet episode escalation requests are disabled (`fleet_episode_review` is off)."
-                        .to_owned(),
+                    message: boss_work_db::fleet_escalations::DISABLED_MESSAGE.to_owned(),
                 },
+            },
+        );
+        return;
+    }
+
+    let binding = ctx
+        .server_state
+        .background
+        .bg_coordinator_event
+        .lock()
+        .expect("background event mutex poisoned")
+        .clone();
+    let Some(binding) = binding else {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            FrontendEvent::GatekeeperRejected {
+                event_id: None,
+                reason: GatekeeperRefusal::EventRequired,
+                message: "No evaluating fleet-episode turn is bound.".to_owned(),
+            },
+        );
+        return;
+    };
+    if !boss_work_db::fleet_episodes::is_fleet_event(&binding.event_id) {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            FrontendEvent::GatekeeperRejected {
+                event_id: Some(binding.event_id),
+                reason: GatekeeperRefusal::Scope,
+                message: "Escalation requests are permitted only during a fleet-episode review turn.".to_owned(),
+            },
+        );
+        return;
+    }
+    if binding.event_id != episode_id.trim() {
+        send_response(
+            &ctx.sink,
+            &ctx.request_id,
+            FrontendEvent::GatekeeperRejected {
+                event_id: Some(binding.event_id),
+                reason: GatekeeperRefusal::Scope,
+                message: "The escalation request names a different episode from the engine's active turn.".to_owned(),
             },
         );
         return;
@@ -57,10 +101,10 @@ pub(super) async fn handle_request_escalation(ctx: Dispatch, req: FrontendReques
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
 
     match ctx.work_db.request_fleet_escalation(
+        &binding,
         &episode_id,
         &note,
         &live_conditions,
-        true,
         ci_stall_enabled,
         now_epoch_s,
     ) {
@@ -69,7 +113,21 @@ pub(super) async fn handle_request_escalation(ctx: Dispatch, req: FrontendReques
             &ctx.request_id,
             FrontendEvent::EscalationRequestResult { outcome },
         ),
-        Err(error) => send_work_error(&ctx.sink, &ctx.request_id, &error),
+        Err(error) => {
+            if let Some(err) = error.downcast_ref::<GatekeeperError>() {
+                send_response(
+                    &ctx.sink,
+                    &ctx.request_id,
+                    FrontendEvent::GatekeeperRejected {
+                        event_id: Some(binding.event_id),
+                        reason: err.reason,
+                        message: err.message.clone(),
+                    },
+                );
+            } else {
+                send_work_error(&ctx.sink, &ctx.request_id, &error);
+            }
+        }
     }
 }
 
@@ -185,11 +243,22 @@ mod tests {
             );
         }
 
-        // 2. Enable flag -> passes live checks and records would_have_fired.
+        // 2. Enable flag -> sync DB, claim and bind the evaluating fleet episode, then pass live checks.
         state
             .feature_flags
             .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
             .unwrap();
+        state.work_db.set_fleet_episode_review(true).unwrap();
+        conditions::record_fleet_episodes(&state).unwrap();
+        state
+            .work_db
+            .claim_fleet_review(&episode_id, "tok_app")
+            .unwrap()
+            .unwrap();
+        state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: episode_id.clone(),
+            spawn_token: "tok_app".into(),
+        }));
         let accepted = super::super::tests::background_confinement::child_requests(
             state.clone(),
             &[json!({
@@ -284,5 +353,137 @@ mod tests {
         )
         .await;
         assert_eq!(denied[0]["payload"]["type"], "worker_tier_denied");
+    }
+
+    #[tokio::test]
+    async fn request_escalation_requires_matching_evaluating_fleet_turn() {
+        let (state, _dir) = super::super::tests::test_server_state();
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        set_live_merge_stall(&state, now - 40 * 60, 3);
+        state
+            .feature_flags
+            .set(boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG, true)
+            .unwrap();
+        state.work_db.set_fleet_episode_review(true).unwrap();
+        conditions::record_fleet_episodes(&state).unwrap();
+        let episode_id = state.work_db.list_fleet_episodes(true).unwrap()[0].id.clone();
+
+        state.set_bg_coordinator_pid(Some(std::process::id() as libc::pid_t));
+
+        // 1. No turn bound -> GatekeeperRejected (EventRequired), nothing written.
+        let no_turn = super::super::tests::background_confinement::child_requests(
+            state.clone(),
+            &[json!({
+                "type": "request_escalation",
+                "episode_id": episode_id,
+                "note": "No turn bound"
+            })],
+        )
+        .await;
+        assert_eq!(no_turn[0]["payload"]["type"], "gatekeeper_rejected", "{no_turn:?}");
+        assert_eq!(no_turn[0]["payload"]["reason"], "event_required");
+
+        // 2. Non-fleet gatekeeper event bound (e.g. worker question) -> GatekeeperRejected (Scope).
+        state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: "gk_worker_question".into(),
+            spawn_token: "tok_bg".into(),
+        }));
+        let non_fleet = super::super::tests::background_confinement::child_requests(
+            state.clone(),
+            &[json!({
+                "type": "request_escalation",
+                "episode_id": episode_id,
+                "note": "Injected during worker turn"
+            })],
+        )
+        .await;
+        assert_eq!(non_fleet[0]["payload"]["type"], "gatekeeper_rejected", "{non_fleet:?}");
+        assert_eq!(non_fleet[0]["payload"]["reason"], "scope");
+
+        // 3. Different fleet episode bound -> GatekeeperRejected (Scope).
+        state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: "fleet_other".into(),
+            spawn_token: "tok_bg".into(),
+        }));
+        let diff_ep = super::super::tests::background_confinement::child_requests(
+            state.clone(),
+            &[json!({
+                "type": "request_escalation",
+                "episode_id": episode_id,
+                "note": "Wrong episode"
+            })],
+        )
+        .await;
+        assert_eq!(diff_ep[0]["payload"]["type"], "gatekeeper_rejected", "{diff_ep:?}");
+        assert_eq!(diff_ep[0]["payload"]["reason"], "scope");
+
+        // 4. Matching episode id, but episode is still queued / wrong spawn token -> GatekeeperRejected.
+        state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: episode_id.clone(),
+            spawn_token: "tok_wrong".into(),
+        }));
+        let not_evaluating = super::super::tests::background_confinement::child_requests(
+            state.clone(),
+            &[json!({
+                "type": "request_escalation",
+                "episode_id": episode_id,
+                "note": "Not evaluating"
+            })],
+        )
+        .await;
+        assert_eq!(
+            not_evaluating[0]["payload"]["type"], "gatekeeper_rejected",
+            "{not_evaluating:?}"
+        );
+        assert_eq!(not_evaluating[0]["payload"]["reason"], "event_required");
+
+        // 5. DB flag flipped off concurrently after fast-path check -> returns Disabled, zero rows written.
+        state
+            .work_db
+            .claim_fleet_review(&episode_id, "tok_live")
+            .unwrap()
+            .unwrap();
+        state.bind_gatekeeper_event(Some(boss_work_db::gatekeeper_guard::GatekeeperBinding {
+            event_id: episode_id.clone(),
+            spawn_token: "tok_live".into(),
+        }));
+        state.work_db.set_fleet_episode_review(false).unwrap();
+        let db_disabled = super::super::tests::background_confinement::child_requests(
+            state.clone(),
+            &[json!({
+                "type": "request_escalation",
+                "episode_id": episode_id,
+                "note": "Race with flag off"
+            })],
+        )
+        .await;
+        assert_eq!(
+            db_disabled[0]["payload"]["type"], "escalation_request_result",
+            "{db_disabled:?}"
+        );
+        assert_eq!(db_disabled[0]["payload"]["outcome"]["outcome"], "disabled");
+
+        // Verify zero rows written and review_decision untouched across all rejected/disabled attempts.
+        let conn = state.work_db.connect().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM fleet_escalations", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM fleet_escalation_refusals", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            state
+                .work_db
+                .get_fleet_episode(&episode_id)
+                .unwrap()
+                .unwrap()
+                .review_decision,
+            None
+        );
     }
 }

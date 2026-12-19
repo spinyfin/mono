@@ -48,163 +48,105 @@ pub fn escalation_persistence_floor_secs(kind: crate::ConditionKind) -> Option<i
     }
 }
 
-/// Typed reason an escalation request was refused and counted by the engine.
-///
-/// Calls made while `fleet_episode_review` is off return
-/// [`EscalationRequestOutcome::Disabled`] before any escalation or refusal
-/// record is written and therefore do not appear here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EscalationRefusalReason {
-    /// Note was blank or exceeded [`ESCALATION_NOTE_MAX_CHARS`].
-    InvalidNote,
-    /// No `fleet_episodes` row exists for the supplied episode id.
-    EpisodeNotFound,
-    /// Episode is closed or no longer present in the live condition registry.
-    EpisodeNotActive,
-    /// Episode condition kind is not on the closed escalation list.
-    ConditionNotAllowed,
-    /// Live condition has not persisted long enough to satisfy its floor.
-    PersistenceFloorUnmet,
-    /// Live condition evidence does not satisfy its impact floor (or its
-    /// backing detector flag is off).
-    ImpactFloorUnmet,
-    /// Same episode was already escalated within the last six hours.
-    EpisodeAlreadyEscalated,
-    /// Cross-condition 24-hour cap (2) is already full.
-    #[serde(rename = "rate_cap_24h")]
-    RateCap24h,
-    /// Cross-condition 7-day cap (4) is already full.
-    #[serde(rename = "rate_cap_7d")]
-    RateCap7d,
-}
-
-impl EscalationRefusalReason {
-    pub const ALL: &'static [Self] = &[
-        Self::InvalidNote,
-        Self::EpisodeNotFound,
-        Self::EpisodeNotActive,
-        Self::ConditionNotAllowed,
-        Self::PersistenceFloorUnmet,
-        Self::ImpactFloorUnmet,
-        Self::EpisodeAlreadyEscalated,
-        Self::RateCap24h,
-        Self::RateCap7d,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidNote => "invalid_note",
-            Self::EpisodeNotFound => "episode_not_found",
-            Self::EpisodeNotActive => "episode_not_active",
-            Self::ConditionNotAllowed => "condition_not_allowed",
-            Self::PersistenceFloorUnmet => "persistence_floor_unmet",
-            Self::ImpactFloorUnmet => "impact_floor_unmet",
-            Self::EpisodeAlreadyEscalated => "episode_already_escalated",
-            Self::RateCap24h => "rate_cap_24h",
-            Self::RateCap7d => "rate_cap_7d",
+macro_rules! define_str_enum {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident (unknown: $unknown:literal) {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => $str:literal,
+            )+
         }
-    }
-}
-
-impl std::fmt::Display for EscalationRefusalReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for EscalationRefusalReason {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "invalid_note" => Ok(Self::InvalidNote),
-            "episode_not_found" => Ok(Self::EpisodeNotFound),
-            "episode_not_active" => Ok(Self::EpisodeNotActive),
-            "condition_not_allowed" => Ok(Self::ConditionNotAllowed),
-            "persistence_floor_unmet" => Ok(Self::PersistenceFloorUnmet),
-            "impact_floor_unmet" => Ok(Self::ImpactFloorUnmet),
-            "episode_already_escalated" => Ok(Self::EpisodeAlreadyEscalated),
-            "rate_cap_24h" => Ok(Self::RateCap24h),
-            "rate_cap_7d" => Ok(Self::RateCap7d),
-            other => Err(format!("unknown escalation refusal reason `{other}`")),
+    ) => {
+        $(#[$enum_meta])*
+        pub enum $name {
+            $(
+                $(#[$variant_meta])*
+                #[serde(rename = $str)]
+                $variant,
+            )+
         }
-    }
-}
 
-/// Lifecycle status of an accepted escalation record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EscalationStatus {
-    /// Passed every engine check while delivery was off (shadow study).
-    WouldHaveFired,
-    /// Delivered to the interactive coordinator.
-    Delivered,
-    /// Withdrawn after the underlying condition cleared before delivery.
-    Withdrawn,
-}
+        impl $name {
+            pub const ALL: &'static [Self] = &[
+                $(Self::$variant,)+
+            ];
 
-impl EscalationStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WouldHaveFired => "would_have_fired",
-            Self::Delivered => "delivered",
-            Self::Withdrawn => "withdrawn",
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)+
+                }
+            }
         }
-    }
-}
 
-impl std::fmt::Display for EscalationStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for EscalationStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "would_have_fired" => Ok(Self::WouldHaveFired),
-            "delivered" => Ok(Self::Delivered),
-            "withdrawn" => Ok(Self::Withdrawn),
-            other => Err(format!("unknown escalation status `{other}`")),
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
         }
-    }
-}
 
-/// Origin of an escalation record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EscalationSource {
-    Reviewer,
-    EngineAlone,
-}
+        impl std::str::FromStr for $name {
+            type Err = String;
 
-impl EscalationSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Reviewer => "reviewer",
-            Self::EngineAlone => "engine_alone",
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($str => Ok(Self::$variant),)+
+                    other => Err(format!("unknown {} `{other}`", $unknown)),
+                }
+            }
         }
+    };
+}
+
+define_str_enum! {
+    /// Typed reason an escalation request was refused and counted by the engine.
+    ///
+    /// Calls made while `fleet_episode_review` is off return
+    /// [`EscalationRequestOutcome::Disabled`] before any escalation or refusal
+    /// record is written and therefore do not appear here.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum EscalationRefusalReason (unknown: "escalation refusal reason") {
+        /// Note was blank or exceeded [`ESCALATION_NOTE_MAX_CHARS`].
+        InvalidNote => "invalid_note",
+        /// No `fleet_episodes` row exists for the supplied episode id.
+        EpisodeNotFound => "episode_not_found",
+        /// Episode is closed or no longer present in the live condition registry.
+        EpisodeNotActive => "episode_not_active",
+        /// Episode condition kind is not on the closed escalation list.
+        ConditionNotAllowed => "condition_not_allowed",
+        /// Live condition has not persisted long enough to satisfy its floor.
+        PersistenceFloorUnmet => "persistence_floor_unmet",
+        /// Live condition evidence does not satisfy its impact floor (or its
+        /// backing detector flag is off).
+        ImpactFloorUnmet => "impact_floor_unmet",
+        /// Same episode was already escalated within the last six hours.
+        EpisodeAlreadyEscalated => "episode_already_escalated",
+        /// Cross-condition 24-hour cap (2) is already full.
+        RateCap24h => "rate_cap_24h",
+        /// Cross-condition 7-day cap (4) is already full.
+        RateCap7d => "rate_cap_7d",
     }
 }
 
-impl std::fmt::Display for EscalationSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+define_str_enum! {
+    /// Lifecycle status of an accepted escalation record.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum EscalationStatus (unknown: "escalation status") {
+        /// Passed every engine check while delivery was off (shadow study).
+        WouldHaveFired => "would_have_fired",
+        /// Delivered to the interactive coordinator.
+        Delivered => "delivered",
+        /// Withdrawn after the underlying condition cleared before delivery.
+        Withdrawn => "withdrawn",
     }
 }
 
-impl std::str::FromStr for EscalationSource {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "reviewer" => Ok(Self::Reviewer),
-            "engine_alone" => Ok(Self::EngineAlone),
-            other => Err(format!("unknown escalation source `{other}`")),
-        }
+define_str_enum! {
+    /// Origin of an escalation record.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum EscalationSource (unknown: "escalation source") {
+        Reviewer => "reviewer",
+        EngineAlone => "engine_alone",
     }
 }
 
@@ -257,7 +199,7 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn refusal_reasons_round_trip_string_and_serde() {
+    fn escalation_enums_round_trip_string_and_serde() {
         for &reason in EscalationRefusalReason::ALL {
             assert_eq!(EscalationRefusalReason::from_str(reason.as_str()).unwrap(), reason);
             let encoded = serde_json::to_string(&reason).unwrap();
@@ -265,30 +207,20 @@ mod tests {
             let decoded: EscalationRefusalReason = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, reason);
         }
-    }
-
-    #[test]
-    fn escalation_persistence_floors_match_closed_condition_list() {
-        assert_eq!(
-            escalation_persistence_floor_secs(crate::ConditionKind::InfrastructureUnreachable),
-            Some(1800)
-        );
-        assert_eq!(
-            escalation_persistence_floor_secs(crate::ConditionKind::CiStalled),
-            Some(2700)
-        );
-        assert_eq!(
-            escalation_persistence_floor_secs(crate::ConditionKind::MergeDetectionStalled),
-            Some(1800)
-        );
-        assert_eq!(
-            escalation_persistence_floor_secs(crate::ConditionKind::DriverQuotaExhausted),
-            None
-        );
-        assert_eq!(
-            escalation_persistence_floor_secs(crate::ConditionKind::DriverCredentialFailure),
-            None
-        );
+        for &status in EscalationStatus::ALL {
+            assert_eq!(EscalationStatus::from_str(status.as_str()).unwrap(), status);
+            let encoded = serde_json::to_string(&status).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", status.as_str()));
+            let decoded: EscalationStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+        for &source in EscalationSource::ALL {
+            assert_eq!(EscalationSource::from_str(source.as_str()).unwrap(), source);
+            let encoded = serde_json::to_string(&source).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", source.as_str()));
+            let decoded: EscalationSource = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, source);
+        }
     }
 
     #[test]

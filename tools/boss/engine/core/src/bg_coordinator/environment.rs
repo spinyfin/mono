@@ -34,7 +34,7 @@ A fleet_episode event is engine-observed infrastructure, CI or merge-detection s
 with typed evidence and no worker payload or work-item subject. Read bossctl conditions
 --json, apply only a remedy already permitted by the CI allowlist, wait, or request an
 urgent escalation with boss gatekeeper request-escalation <episode-id> --note "<short note>"
-(or --note-file scratch/note.txt). The engine checks the request against live registry state,
+(or --note-file <absolute-scratch-path>). The engine checks the request against live registry state,
 persistence and impact floors, 6-hour episode dedup, and cross-condition rate caps, refusing
 or recording it as would-have-fired. Never raise an owner card or message the interactive
 coordinator directly for a fleet episode. Resolve with boss gatekeeper resolve <episode-id>

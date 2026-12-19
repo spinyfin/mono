@@ -36,5 +36,11 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS fleet_escalation_refusals_by_refused_at
             ON fleet_escalation_refusals(refused_at DESC);",
     )?;
+    if !crate::schema_init::table_has_column(conn, "fleet_episodes", "escalation_requeued_at")? {
+        conn.execute(
+            "ALTER TABLE fleet_episodes ADD COLUMN escalation_requeued_at INTEGER",
+            [],
+        )?;
+    }
     Ok(())
 }

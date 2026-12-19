@@ -265,6 +265,7 @@ with tempfile.TemporaryDirectory() as directory:
         'boss gatekeeper request-escalation fleet_1 --note "a" --unknown',
         'boss gatekeeper request-escalation fleet_1 --note "a" --socket /tmp/other.sock',
         'boss gatekeeper request-escalation fleet_1 --note-file /etc/passwd',
+        'boss gatekeeper request-escalation fleet_1 --note-file scratch/note.txt',
         'boss escalation verify esc_1',
         'boss report attention',
         'bossctl escalation verify esc_1',
