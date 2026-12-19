@@ -7,7 +7,9 @@ use std::process::{Child, Command, Stdio};
 use crate::app::cleanup::{CleanupOptions, CleanupTrigger, run_cleanup_pass};
 use crate::app::disk::human_bytes;
 use crate::app::errors::{Result, RunResult};
-use crate::app::gc::POOL_GC_CLEANUP_PROGRESS_KEY;
+use crate::app::gc::{POOL_GC_CLEANUP_PROGRESS_KEY, POOL_GC_STUCK_PRUNE_PROGRESS_KEY};
+use crate::app::stuck_prune::{has_stuck_prune_candidates, prune_stuck_workspaces};
+use crate::app::util::current_epoch_s;
 use crate::command_runner::RealCommandRunner;
 use crate::store::Store;
 
@@ -77,6 +79,32 @@ pub(super) fn run(database: Option<&Path>) -> Result<RunResult> {
                 pressure.workspace,
                 human_bytes(pressure.low_water_bytes),
                 human_bytes(pressure.high_water_bytes),
+            );
+        }
+    }
+    // Stuck prune is independent of disk pressure: a quarantined or
+    // probe-failing workspace occupies a slot whether or not the volume is
+    // low, and this process is the non-lease path with an adequate budget.
+    if let Ok(now) = current_epoch_s() {
+        let pruned = prune_stuck_workspaces(
+            &RealCommandRunner,
+            &workspace_procs::SystemWorkspaceProcessTable,
+            &store,
+            database,
+            now,
+        );
+        // A pass that found candidates but acted on none must not keep pool
+        // GC on its short retry interval.
+        // Nothing left to prune is not a stall, so only a pass that leaves
+        // candidates behind and acted on none records no progress.
+        let made_progress = pruned.pruned + pruned.recovered > 0 || !has_stuck_prune_candidates(&store, now);
+        if let Err(error) = store.set_pool_metadata_i(POOL_GC_STUCK_PRUNE_PROGRESS_KEY, i64::from(made_progress)) {
+            eprintln!("cube: auto gc: failed to record the stuck-prune outcome: {error}");
+        }
+        if !pruned.is_empty() {
+            eprintln!(
+                "cube: auto gc: stuck prune: {} removed, {} recovered, {} holding unpushed work",
+                pruned.pruned, pruned.recovered, pruned.preserved_unpushed,
             );
         }
     }

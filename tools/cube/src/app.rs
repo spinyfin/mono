@@ -44,6 +44,7 @@ mod squash_bookmark_gc;
 mod stage;
 pub(crate) mod store_gc;
 mod store_gc_integrity;
+mod stuck_prune;
 mod util;
 mod workspace;
 mod workspace_local_rebase;

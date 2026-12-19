@@ -326,6 +326,9 @@ pub(super) fn reconcile_free_workspace_health(
                     "cube: health reconcile: {}: health check failed: {e}",
                     record.workspace_id,
                 );
+                if !dry_run && let Ok(now) = crate::app::util::current_epoch_s() {
+                    let _ = store.record_workspace_probe_failure(&record.repo, &record.workspace_id, now);
+                }
                 report.skipped.push(ReconcileHealthEntry {
                     repo: record.repo,
                     workspace_id: record.workspace_id,

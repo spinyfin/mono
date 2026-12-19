@@ -191,6 +191,32 @@ pub const DEFAULT_MIN_FREE_PERCENT: u64 = 2;
 /// several warm workspaces to buy headroom that one build spends in minutes.
 pub const DEFAULT_CLEANUP_HEADROOM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
+/// Hours a free workspace may stay dirty, conflicted, or quarantined before
+/// background prune removes it — after first trying the normal salvage/reset
+/// recovery with a non-lease time budget.
+///
+/// **48 hours.** Aged-unhealthy GC already tries to salvage and reset at 24h
+/// ([`DEFAULT_UNHEALTHY_GC_MAX_AGE_HOURS`]). The 2026-12-18 pool snapshot
+/// still held 44 free+quarantined and 35 free+dirty because that reset runs
+/// on the lease path with a 20s budget, and quarantine reclaim exhausted its
+/// 5s budget 303 times against 30 clears (fetch never started). Doubling the
+/// retention TTL gives unbounded background recovery a full day after expiry
+/// before the workspace and its Bazel output base go away. Healthy idle
+/// workspaces are never candidates: warm caches are the point of the pool.
+pub const DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS: u64 = 48;
+
+/// Hours a free workspace's `jj status` probe may keep failing before
+/// background prune removes it.
+///
+/// **6 hours.** Repeat offenders in the same snapshot failed the lease health
+/// probe 25–58 times in a week (`jj status --no-pager` killed at 2s; a fresh
+/// workspace ran it in 0.15s at load 56). At ~25 leases/hour that is many
+/// independent timeouts, well above a load-spike. Six hours is also well
+/// inside a working day, so a workspace whose working copy is wedged does not
+/// sit in the free list for the 48h unhealthy window. The clock starts at the
+/// first recorded failure and clears on the next successful probe.
+pub const DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS: u64 = 6;
+
 /// Directory names, relative to a workspace root, treated as regenerable
 /// build output and reclaimed by compaction.
 ///
@@ -269,6 +295,20 @@ pub struct PoolConfig {
     /// workspace accounts for. On unless set to `false`.
     #[serde(rename = "reconcile-jj-workspaces")]
     pub reconcile_jj_workspaces: Option<bool>,
+    /// Kill switch for background pruning of workspaces that stay quarantined,
+    /// dirty, or probe-failing past a threshold. On unless set to `false`.
+    /// `CUBE_POOL_PRUNE_STUCK=0` (or `false`/`off`) turns it off.
+    #[serde(rename = "prune-stuck-workspaces")]
+    pub prune_stuck_workspaces: Option<bool>,
+    /// Hours a free workspace may stay dirty, conflicted, or quarantined
+    /// before the background prune removes it (after trying recovery). See
+    /// [`DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS`].
+    #[serde(rename = "stuck-prune-unhealthy-hours")]
+    pub stuck_prune_unhealthy_hours: Option<u64>,
+    /// Hours a free workspace's health probe may keep failing before the
+    /// background prune removes it. See [`DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS`].
+    #[serde(rename = "stuck-prune-probe-fail-hours")]
+    pub stuck_prune_probe_fail_hours: Option<u64>,
 }
 
 impl PoolConfig {
@@ -280,6 +320,36 @@ impl PoolConfig {
             .ok()
             .and_then(|value| parse_switch(&value));
         from_env.or(self.reconcile_jj_workspaces).unwrap_or(true)
+    }
+
+    /// Whether cube prunes workspaces that stay quarantined, dirty, or
+    /// probe-failing past the configured thresholds. On by default.
+    /// `CUBE_POOL_PRUNE_STUCK=0` (or `false`/`off`) turns it off.
+    pub fn prune_stuck_workspaces(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_PRUNE_STUCK")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env.or(self.prune_stuck_workspaces).unwrap_or(true)
+    }
+
+    /// Unhealthy (dirty/conflicted/quarantined) age, in seconds, before a
+    /// stuck workspace is eligible to prune. `CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS`
+    /// overrides the config file.
+    pub fn stuck_prune_unhealthy_secs(&self) -> i64 {
+        let hours = env_u64("CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS")
+            .or(self.stuck_prune_unhealthy_hours)
+            .unwrap_or(DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS);
+        (hours as i64).saturating_mul(SECS_PER_HOUR)
+    }
+
+    /// Probe-failure age, in seconds, before a stuck workspace is eligible
+    /// to prune. `CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS` overrides the
+    /// config file.
+    pub fn stuck_prune_probe_fail_secs(&self) -> i64 {
+        let hours = env_u64("CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS")
+            .or(self.stuck_prune_probe_fail_hours)
+            .unwrap_or(DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS);
+        (hours as i64).saturating_mul(SECS_PER_HOUR)
     }
 
     /// The free-workspace high-water mark for `repo`: its own override, else
@@ -519,6 +589,26 @@ mod tests {
         assert_eq!(pool.max_free_workspaces("mono"), DEFAULT_MAX_FREE_WORKSPACES);
         assert_eq!(pool.compact_idle_secs(), DEFAULT_COMPACT_IDLE_HOURS as i64 * 3_600);
         assert_eq!(pool.build_artifact_dirs(), vec!["target", ".build"]);
+        assert!(pool.prune_stuck_workspaces());
+        assert_eq!(
+            pool.stuck_prune_unhealthy_secs(),
+            DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS as i64 * 3_600
+        );
+        assert_eq!(
+            pool.stuck_prune_probe_fail_secs(),
+            DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS as i64 * 3_600
+        );
+    }
+
+    #[test]
+    fn stuck_prune_kill_switch_parses_from_toml() {
+        let off: CubeConfig = toml::from_str("[pool]\nprune-stuck-workspaces = false\n").expect("parse");
+        assert!(!off.pool.prune_stuck_workspaces());
+        let hours: CubeConfig =
+            toml::from_str("[pool]\nstuck-prune-unhealthy-hours = 12\nstuck-prune-probe-fail-hours = 2\n")
+                .expect("parse");
+        assert_eq!(hours.pool.stuck_prune_unhealthy_secs(), 12 * 3_600);
+        assert_eq!(hours.pool.stuck_prune_probe_fail_secs(), 2 * 3_600);
     }
 
     #[test]

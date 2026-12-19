@@ -158,6 +158,12 @@ sweep-squash-merged = false
 
 Every pool workspace is registered in its repo's shared jj store, and a registration keeps its working-copy commit visible, so it is never garbage-collected. Cube forgets the registration when it drops a workspace, and the pool GC pass (and `cube workspace gc`) forgets any other registration in the store that no cube workspace accounts for, including jj workspaces added by hand. Unpublished commits are salvaged first. Turn both off with `reconcile-jj-workspaces = false` under `[pool]`, or `CUBE_POOL_RECONCILE_JJ_WORKSPACES=0`.
 
+## Persistently stuck workspaces
+
+A free workspace that stays quarantined, dirty, or conflicted for 48 hours, or whose `jj status` probe keeps failing for 6 hours, is recovered in the background with a 360-second budget (the network layer's total bound — lease-path reclaim is 5–10 seconds and routinely never starts `jj git fetch`). If recovery fails, cube removes the workspace and its Bazel output base. Healthy idle workspaces are never candidates (warm caches are the point of the pool), leased workspaces are never touched, and a workspace marked `unpushed_work_preserved` is left for the retention path. There is no size-based cap.
+
+The pass runs in the detached `periodic-cleanup` process (spawned from pool GC when candidates exist, retried every five minutes while they remain) and from `cube workspace gc`. It is not on the lease path. Turn it off with `prune-stuck-workspaces = false` under `[pool]`, or `CUBE_POOL_PRUNE_STUCK=0` (also `false`/`off`). Thresholds are `stuck-prune-unhealthy-hours` / `CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS` (default 48) and `stuck-prune-probe-fail-hours` / `CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS` (default 6). Every prune is audited as `workspace.stuck_pruned` with the reason and age.
+
 ## Recovering a damaged store
 
 To recover a damaged shared jj store, run `cube repo reclone <repo>` after

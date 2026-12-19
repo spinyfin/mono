@@ -762,6 +762,12 @@ compact-idle-hours = 6
 min-free-bytes = 21474836480   # 20 GiB
 min-free-percent = 2           # floor = max(bytes, percent-of-total)
 cleanup-headroom-bytes = 17179869184   # 16 GiB: how far above the floor cleanup stops
+# Persistently stuck workspaces (quarantined/dirty 48h, or `jj status`
+# failing 6h) are recovered in the background, then removed with their
+# Bazel output base if recovery fails. Off with false or CUBE_POOL_PRUNE_STUCK=0.
+prune-stuck-workspaces = true
+stuck-prune-unhealthy-hours = 48
+stuck-prune-probe-fail-hours = 6
 
 [pool.repos.flunge]
 max-free-workspaces = 6
@@ -772,6 +778,39 @@ orphan-held workspace is `leased`, so it is invisible to both passes and its
 disk stays held. That is deliberate — cube does not adjudicate liveness — and
 the `lease.heartbeat` audit event carries `lease_age_secs` so the population is
 greppable.
+
+### Persistently stuck workspaces
+
+The lease path's reclaim budgets (5s quarantine, 10s unhealthy, 5s health
+scan) routinely expire before `jj git fetch` starts, so a workspace can sit
+`free+quarantined` or `free+dirty` forever while the pool keeps minting. A
+separate background pass recovers those rows with a 360-second budget (the
+network layer's total bound) and, if recovery still fails, removes the
+workspace and its Bazel output base.
+
+Thresholds, chosen from the 2026-12-18 pool snapshot with margin:
+
+- **48 hours** quarantined, dirty, or conflicted — twice the 24-hour
+  aged-unhealthy reset TTL, so unbounded background recovery has a full day
+  after expiry before the checkout goes away.
+- **6 hours** of consecutive `jj status` failures — repeat offenders timed
+  out 25–58 times in a week; six hours is well above a load spike and well
+  inside a working day. The clock starts at the first recorded failure and
+  clears on the next successful probe.
+
+The pass never touches a healthy idle workspace, a leased workspace, or a
+workspace whose last release reason is `unpushed_work_preserved`. There is
+no size-based cap on the pool. It runs in the detached `periodic-cleanup`
+process (pool GC spawns that process when candidates exist, and treats them
+as backlog so the next attempt is five minutes later rather than a day) and
+from `cube workspace gc`. It is not on the lease path.
+
+Kill switch: `prune-stuck-workspaces = false` under `[pool]`, or
+`CUBE_POOL_PRUNE_STUCK=0` (`false`/`off`). Override the hours with
+`stuck-prune-unhealthy-hours` / `CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS` and
+`stuck-prune-probe-fail-hours` / `CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS`.
+Every removal is logged and audited (`workspace.stuck_pruned`: workspace,
+reason, age).
 
 ### Shared-store upkeep (`cube repo gc`)
 
