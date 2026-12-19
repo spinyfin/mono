@@ -2,6 +2,7 @@
 
 load("@mono_crates_rs//boss-engine-runtime:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/remote-execution:rust_compile_reservation.bzl", "LARGE_RUST_COMPILE_EXEC_PROPERTIES")
 load(":codex_cli_version.bzl", "CODEX_CLI_VERSION")
 load(":engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND", "ENGINE_BINARY_TARGET")
 
@@ -251,6 +252,11 @@ def runtime_libraries():
             "//tools/boss/worker-processes",
         ] + all_crate_deps(normal = True, cargo_only = True),
     )
+
+    # The production library and its fixture variant compile the same sources, so
+    # both are among the largest compiles: reserve CPUs for each. See
+    # tools/remote-execution/rust_compile_reservation.bzl.
+    attrs["exec_properties"] = LARGE_RUST_COMPILE_EXEC_PROPERTIES
     rust_library(name = "runtime", **attrs)
     fixture_attrs = dict(attrs)
     fixture_attrs.update(
