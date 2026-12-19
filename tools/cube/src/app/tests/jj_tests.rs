@@ -1,13 +1,17 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::support::{ExpectedCommand, FakeRunner};
 
-use crate::command_runner::RealCommandRunner;
+use crate::command_runner::{CommandInvocation, RealCommandRunner};
 
 use crate::app::errors::CubeError;
+use crate::app::git_transport_lock::is_git_remote_transport_invocation;
 use crate::app::jj::{
-    is_bookkeeping_bookmark, is_retryable_backend_lock_error, is_retryable_network_error, run_jj_push,
+    is_bookkeeping_bookmark, is_retryable_backend_lock_error, is_retryable_network_error, network_cmd_timeout,
+    network_cmd_total_bound, run_jj_push,
 };
+use crate::config::{DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS, DEFAULT_NETWORK_RETRY_BACKOFF_MS, ScopedTestConfigEnv};
 
 #[test]
 fn is_bookkeeping_bookmark_covers_legacy_pr_aliases_and_engine_pointers() {
@@ -41,6 +45,69 @@ fn is_retryable_network_error_classifies_transient_failures() {
         status: Some(1),
         stderr: "fatal: permission denied (publickey)".to_string(),
     }));
+    // Expanded signatures are on by default.
+    assert!(is_retryable_network_error(&CubeError::CommandFailed {
+        program: "jj".to_string(),
+        args: vec![],
+        status: Some(1),
+        stderr: "Error: failed to start SSH session: Failed getting banner; class=Ssh (23)".to_string(),
+    }));
+    let _legacy = ScopedTestConfigEnv::set("CUBE_EXPANDED_NETWORK_RETRY", "0");
+    assert!(
+        !is_retryable_network_error(&CubeError::CommandFailed {
+            program: "jj".to_string(),
+            args: vec![],
+            status: Some(1),
+            stderr: "Error: failed to start SSH session: Failed getting banner; class=Ssh (23)".to_string(),
+        }),
+        "off switch must restore the previous signature list"
+    );
+    assert!(is_retryable_network_error(&CubeError::CommandFailed {
+        program: "jj".to_string(),
+        args: vec![],
+        status: Some(1),
+        stderr: "ssh: connect to host github.com port 22: Connection timed out".to_string(),
+    }));
+}
+
+#[test]
+fn network_cmd_total_bound_includes_lock_wait_and_backoff_when_serialized() {
+    let attempts = 3_u32;
+    let expected = network_cmd_timeout() * attempts
+        + Duration::from_secs(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS) * attempts
+        + Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS)
+        + Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS) * 3;
+    assert_eq!(network_cmd_total_bound(), expected);
+
+    let _off = ScopedTestConfigEnv::set("CUBE_SERIALIZE_GIT_TRANSPORT", "0");
+    let without_lock = network_cmd_timeout() * attempts
+        + Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS)
+        + Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS) * 3;
+    assert_eq!(network_cmd_total_bound(), without_lock);
+}
+
+#[test]
+fn git_remote_transport_invocation_recognises_push_and_fetch_shapes() {
+    let cwd = PathBuf::from("/tmp/ws");
+    let inv = |program: &str, args: &[&str]| CommandInvocation {
+        cwd: cwd.clone(),
+        program: program.to_string(),
+        args: args.iter().map(|a| (*a).to_string()).collect(),
+        env: Vec::new(),
+    };
+    assert!(is_git_remote_transport_invocation(&inv(
+        "git",
+        &["push", "--force-with-lease", "origin", "head"]
+    )));
+    assert!(is_git_remote_transport_invocation(&inv(
+        "jj",
+        &["git", "push", "-b", "head", "--remote", "origin"]
+    )));
+    assert!(is_git_remote_transport_invocation(&inv("jj", &["git", "fetch"])));
+    assert!(!is_git_remote_transport_invocation(&inv(
+        "jj",
+        &["bookmark", "set", "head", "-r", "@"]
+    )));
 }
 
 #[test]

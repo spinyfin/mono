@@ -19,6 +19,7 @@ mod fix_history;
 mod fs_util;
 mod gc;
 mod gh_pr;
+mod git_transport_lock;
 mod health;
 mod jj;
 mod jj_registrations;
