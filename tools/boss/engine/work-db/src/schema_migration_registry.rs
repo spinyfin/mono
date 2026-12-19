@@ -1480,6 +1480,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: work_item_history_timestamps::migrate,
         },
         Migration {
+            id: bg_cross_product_target::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: bg_cross_product_target::migrate,
+        },
+        Migration {
             id: cost_report_db::USAGE_WINDOW_INDEX_MIGRATION_ID.into(),
             legacy_version: None,
             apply: cost_report_db::migrate_usage_window_index,

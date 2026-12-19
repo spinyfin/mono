@@ -1795,12 +1795,11 @@ fn action_followup_falls_back_to_gating_when_live_pr_probe_errors() {
     assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
 }
 
-/// Follow-up acceptance adds no cross-product dependency edge for an item with
-/// an open PR: it must be created with `autostart = false`,
-/// a clear description note referencing the source PR, no edge, and stay held
-/// (not dispatched) when the target product reconciles.
+/// Follow-up acceptance in another product keeps the unfinished source as a
+/// `blocks` prerequisite: the follow-up is born blocked and stays waiting
+/// until the source is satisfied.
 #[test]
-fn action_followup_cross_product_from_open_pr_disables_autostart_and_adds_wait_note() {
+fn action_followup_cross_product_from_open_pr_gates_on_the_source() {
     let (db, _product_id, _project_id, source_task_id) = fixture();
     let pr_url = "https://github.com/spinyfin/mono/pull/3915";
     set_task_pr(&db, &source_task_id, pr_url, "in_review");
@@ -1826,33 +1825,27 @@ fn action_followup_cross_product_from_open_pr_disables_autostart_and_adds_wait_n
 
     let created = read_task(&db, followup_id);
     assert_eq!(created.product_id, other_product.id);
-    assert_eq!(created.status, TaskStatus::Todo);
-    assert!(!created.autostart, "cross-product follow-up must disable autostart");
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
     assert!(
         created.description.contains("do the thing"),
         "original description must be preserved: {}",
         created.description
     );
     assert!(
-        created.description.contains(pr_url) && created.description.contains("merge"),
-        "description must explain that it must wait for the source PR to merge: {}",
+        !created.description.contains("Wait for source PR"),
+        "an edge replaces the wait note: {}",
         created.description
     );
-    assert!(
-        prereqs_of(&db, followup_id).is_empty(),
-        "cross-product follow-up must not attempt a dependency edge"
-    );
+    assert_eq!(prereqs_of(&db, followup_id).len(), 1);
 
-    // Reconciling the target product must hold the item — no execution minted.
     db.reconcile_product_executions(&other_product.id).unwrap();
-    assert!(
-        db.latest_execution_for_work_item(followup_id).unwrap().is_none(),
-        "cross-product follow-up with autostart=false must not dispatch"
-    );
+    let exec = db.latest_execution_for_work_item(followup_id).unwrap().unwrap();
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
 }
 
-/// Cross-product follow-up re-parented into a project in another product also
-/// disables autostart and appends the wait note when the source PR is unmerged.
+/// Cross-product follow-up re-parented into a project in another product
+/// also keeps the unfinished source as a `blocks` prerequisite.
 #[test]
 fn action_followup_cross_product_project_task_from_open_pr_is_held() {
     let (db, _product_id, _project_id, source_task_id) = fixture();
@@ -1893,15 +1886,13 @@ fn action_followup_cross_product_project_task_from_open_pr_is_held() {
     assert_eq!(created.product_id, other_product.id);
     assert_eq!(created.project_id.as_deref(), Some(other_project.id.as_str()));
     assert_eq!(created.kind, TaskKind::ProjectTask);
-    assert!(!created.autostart);
-    assert!(created.description.contains(pr_url));
-    assert!(prereqs_of(&db, followup_id).is_empty());
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(prereqs_of(&db, followup_id).len(), 1);
+    assert!(!created.description.contains("Wait for source PR"));
 
     db.reconcile_product_executions(&other_product.id).unwrap();
-    assert!(
-        db.latest_execution_for_work_item(followup_id).unwrap().is_none(),
-        "cross-product project task with autostart=false must not dispatch"
-    );
+    let exec = db.latest_execution_for_work_item(followup_id).unwrap().unwrap();
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
 }
 
 /// Cross-product follow-up from an item whose PR is already merged keeps
@@ -2016,10 +2007,10 @@ fn set_task_status(db: &WorkDb, task_id: &str, status: &str) {
         .unwrap();
 }
 
-/// Cross-product follow-up with an empty proposed description still receives a
-/// clean wait note without leading blank lines.
+/// Cross-product follow-up with an empty proposed description still keeps the
+/// unfinished source as a `blocks` prerequisite and does not invent a wait note.
 #[test]
-fn action_followup_cross_product_with_empty_description_sets_wait_note_cleanly() {
+fn action_followup_cross_product_with_empty_description_still_gates_on_the_source() {
     let (db, _product_id, _project_id, source_task_id) = fixture();
     let pr_url = "https://github.com/spinyfin/mono/pull/3918";
     set_task_pr(&db, &source_task_id, pr_url, "in_review");
@@ -2041,10 +2032,12 @@ fn action_followup_cross_product_with_empty_description_sets_wait_note_cleanly()
 
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let actioned = db.action_attention_group(&g.id, false, &overrides, &checker).unwrap();
-    let created = read_task(&db, &actioned.produced_work_item_ids[0]);
-    assert!(!created.autostart);
-    assert!(created.description.starts_with("**Wait for source PR:**"));
-    assert!(created.description.contains(pr_url));
+    let followup_id = &actioned.produced_work_item_ids[0];
+    let created = read_task(&db, followup_id);
+    assert_eq!(created.status, TaskStatus::Blocked);
+    assert_eq!(created.blocked_reason.as_deref(), Some("dependency"));
+    assert!(!created.description.contains("Wait for source PR"));
+    assert_eq!(prereqs_of(&db, followup_id).len(), 1);
 }
 
 /// Cross-product follow-up from an archived source whose PR is still unmerged

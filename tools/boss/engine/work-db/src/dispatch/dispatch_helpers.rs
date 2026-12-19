@@ -1716,6 +1716,10 @@ pub(crate) fn request_execution_in_tx_with_pr_checker<F: FnOnce(&str) -> bool>(
     actor: &str,
     pr_checker: &dyn PrStateChecker,
 ) -> Result<WorkExecution> {
+    if let Some(mismatch) = crate::bg_cross_product_target::repo_mismatch(conn, &input.work_item_id)? {
+        crate::bg_cross_product_target::hold_for_repo_mismatch(conn, pending, &input.work_item_id, &mismatch)?;
+        return Err(mismatch.into());
+    }
     // One operation for this request: stale-governing abandonment, status
     // clears, and flag writes share an `operation_id`.
     let operation = crate::task_status_audit::begin_operation_on(conn)?;

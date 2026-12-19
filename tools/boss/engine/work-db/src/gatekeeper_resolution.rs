@@ -1191,16 +1191,11 @@ impl WorkDb {
                         .map_err(|err| refuse(Refusal::InvalidResolution, err.to_string()))?;
                     let shape_summary = normalized.summary;
                     let reason = Some(format!("{}; {shape_summary}", reason.as_deref().unwrap_or("accepted")));
-                    if overrides
-                        .product_id
-                        .as_deref()
-                        .is_some_and(|pid| pid != event.product_id)
-                    {
-                        return Err(refuse(
-                            Refusal::Scope,
-                            "Follow-up acceptance must stay in the event's product.",
-                        ));
-                    }
+                    let routed = crate::bg_cross_product_target::route_followup_acceptance(
+                        tx,
+                        &event.product_id,
+                        &mut overrides,
+                    )?;
                     let unfinished_source = crate::attentions::resolve_unfinished_source_in_tx(
                         tx,
                         &origin,
@@ -1248,6 +1243,17 @@ impl WorkDb {
                         "overrides": overrides,
                         "shape": shape,
                     });
+                    let mut detail = detail;
+                    if let Some(target) = routed.as_ref() {
+                        crate::bg_cross_product_target::record_routed_target(
+                            tx,
+                            &event.id,
+                            &event.work_item_id,
+                            target,
+                            &created.id,
+                            &mut detail,
+                        )?;
+                    }
                     let created_id = created.id.clone();
                     Ok((
                         (updated_group, updated_members, Some(created_id.clone())),
@@ -1741,12 +1747,16 @@ impl WorkDb {
                             AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
                         params![event.work_item_id, event.id], |row| row.get(0))?;
                     let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
+                    let repaired_self = crate::bg_repair_misfiled::repaired_event_item(tx, event)?;
                     if linked {
                         withdraw_unbound_question(tx, event)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
                     } else if retried_ci {
                         withdraw_question_after_ci_retry(tx, event)?;
                         finish_ci_retry_gate(tx, pending, event, &now)?;
+                    } else if repaired_self {
+                        // The repair already withdrew the event's question with
+                        // `gatekeeper_replaced`; the old item is archived.
                     } else if over_limit_split_guard_enabled(tx)? && event.trigger_kind.is_live_signal() {
                         // The live-signal guard above already enforced that no open
                         // `worker_blocked` or `worker_escalation` attention remains on

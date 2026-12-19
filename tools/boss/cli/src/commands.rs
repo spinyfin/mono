@@ -2139,6 +2139,14 @@ pub(crate) struct TaskCreateArgs {
     #[arg(alias = "repo-remote-url")]
     pub(crate) repo_remote_url: Option<String>,
 
+    /// Destination repository (`owner/name` or remote URL) for background
+    /// coordinator routing: the engine files the item in the one active
+    /// product that owns this repository. Distinct from `--repo`, which is
+    /// a per-task override and is refused on a product that already has a
+    /// repository. The two flags cannot be combined.
+    #[arg(long = "target-repo", conflicts_with = "repo_remote_url")]
+    pub(crate) target_repo: Option<String>,
+
     /// Effort estimate (`trivial`/`small`/`medium`/`large`/`max`).
     /// Omitted → no level set; the dispatcher falls through to
     /// product / engine default per the design's Q3 precedence.
@@ -2297,6 +2305,14 @@ pub(crate) struct ChoreCreateArgs {
     #[arg(long = "repo")]
     #[arg(alias = "repo-remote-url")]
     pub(crate) repo_remote_url: Option<String>,
+
+    /// Destination repository (`owner/name` or remote URL) for background
+    /// coordinator routing: the engine files the item in the one active
+    /// product that owns this repository. Distinct from `--repo`, which is
+    /// a per-task override and is refused on a product that already has a
+    /// repository. The two flags cannot be combined.
+    #[arg(long = "target-repo", conflicts_with = "repo_remote_url")]
+    pub(crate) target_repo: Option<String>,
 
     /// Effort estimate (`trivial`/`small`/`medium`/`large`/`max`).
     /// Omitted → no level set; the dispatcher falls through per

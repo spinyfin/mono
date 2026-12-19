@@ -215,6 +215,8 @@ pub(crate) use work_cmds::*;
 pub(crate) use work_update_args::*;
 
 #[cfg(test)]
+mod create_target_repo_tests;
+#[cfg(test)]
 mod set_doc_parse_tests;
 #[cfg(test)]
 mod tests;
