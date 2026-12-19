@@ -28,7 +28,8 @@ use std::sync::LazyLock;
 use boss_ssh_transport::shell_quote;
 
 /// Environment variable naming the engine's `feature-flags.toml` file so the
-/// guard honors runtime toggles of [`GITHUB_REPO_ADMIN_GUARD_FLAG`].
+/// guard honors runtime toggles of
+/// [`boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`].
 pub const FEATURE_FLAGS_PATH_ENV: &str = "BOSS_FEATURE_FLAGS_PATH";
 
 /// Spawn.env payload carrying the current override TOML so a remote host can
@@ -45,17 +46,21 @@ pub const FEATURE_FLAGS_GENERATION_ENV: &str = "BOSS_FEATURE_FLAGS_GENERATION";
 /// Feature-flag key checked in `feature-flags.toml`. Matches
 /// `boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG`.
 pub const GITHUB_REPO_ADMIN_GUARD_FLAG: &str = "github_repo_admin_guard";
-
 /// Stable marker in the rendered guard script so hook-list inspection and
 /// remote launch filtering can recognize this guard unambiguously.
-pub const GUARD_MARKER: &str = "github_repo_admin_guard";
+pub const GUARD_MARKER: &str = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
 
 const TEMPLATE: &str = include_str!("github_repo_admin_guard.py");
 const REVIEW_GUIDE_GUARD_PY: &str = crate::render_review_guide_guard!("", "");
 
 static RENDERED_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     crate::guard_python::with_command_tokenizer(
-        &TEMPLATE.replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY),
+        &TEMPLATE
+            .replace("# REVIEW_GUIDE_GUARD_FRAGMENT", REVIEW_GUIDE_GUARD_PY)
+            .replace(
+                "__GITHUB_REPO_ADMIN_GUARD_FLAG__",
+                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG,
+            ),
     )
 });
 
@@ -186,6 +191,66 @@ pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn jq_query_sources_preserve_bindings_literals_and_pipeline_routing() {
+        let mutation = "mutation { updateRepository(input: {}) { repository { id } } }";
+        for name in ["q", "query"] {
+            let cmd = format!(
+                "{name}='{mutation}'; jq -n --arg {name} \"${name}\" '{{query: ${name}}}' | gh api graphql --input -"
+            );
+            assert_eq!(run_guard_with_flags(&cmd, None, None).0, "block", "{cmd}");
+        }
+        for (filter, bindings) in [
+            (
+                r#"{query: "mutation { updateRepository(input: {repositoryId: \"\($id)\", hasIssuesEnabled: false}) { repository { id } } }"}"#,
+                "--arg id R_123",
+            ),
+            (
+                r#"{query: "mutation { updateRepository(input: {repositoryId: \"" + $id + "\"}) { repository { id } } }"}"#,
+                "--arg id R_123",
+            ),
+            ("{variables: {}} + {query: $q}", "--arg q"),
+            ("$ARGS.named + {variables: {}}", "--arg query"),
+            ("$p", "--argjson p"),
+        ] {
+            let value = if bindings == "--argjson p" {
+                format!(r#" '{{"query":"{mutation}"}}'"#)
+            } else if bindings == "--arg id R_123" {
+                String::new()
+            } else {
+                format!(" '{mutation}'")
+            };
+            let cmd = format!("jq -n {bindings}{value} '{filter}' | gh api graphql --input -");
+            assert_eq!(run_guard_with_flags(&cmd, None, None).0, "block", "{cmd}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("input.txt");
+        std::fs::write(&file, mutation).unwrap();
+        for producer in [
+            format!("cat {}", file.display()),
+            format!("echo '{mutation}'"),
+            format!("printf '%s' '{mutation}'"),
+            format!("cat <<'EOF'\n{mutation}\nEOF\n"),
+        ] {
+            for (filter, expected) in [
+                (
+                    r#"{query: "mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}", variables: {b: .}}"#,
+                    "approve",
+                ),
+                ("{query: .}", "block"),
+            ] {
+                // Put the pipe before the heredoc body, as required by shell syntax.
+                let consumer = format!("jq -Rs '{filter}' | gh api graphql --input -");
+                let cmd = if producer.starts_with("cat <<") {
+                    producer.replacen("\n", &format!(" | {consumer}\n"), 1)
+                } else {
+                    format!("{producer} | {consumer}")
+                };
+                assert_eq!(run_guard_with_flags(&cmd, None, Some(tmp.path())).0, expected, "{cmd}");
+            }
+        }
+    }
 
     pub(crate) fn run_guard_with_flags(
         command: &str,
@@ -478,6 +543,42 @@ pub(crate) mod tests {
                 "graphql via pipe stdin",
                 "echo '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
             ),
+            (
+                "graphql via jq JSON stdin",
+                "jq -n '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq --arg into query object construction",
+                "jq -n --arg q 'mutation { updateRepository(input: {repositoryId: \"R_123\", hasIssuesEnabled: false}) { repository { id } } }' '{query: $q}' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq {$query} shorthand",
+                "jq -n --arg query 'mutation { updateRepository(input: {}) { repository { id } } }' '{$query}' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq $ARGS.named query binding",
+                "jq -n --arg query 'mutation { updateRepository(input: {}) { repository { id } } }' '$ARGS.named' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -Rs query from heredoc",
+                "jq -Rs '{query: .}' <<'EOF' | gh api graphql --input -\nmutation { updateRepository(input: {}) { repository { id } } }\nEOF",
+            ),
+            (
+                "graphql via jq -n input from piped echo",
+                "echo '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | jq -n input | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --args positional",
+                "jq -n '{query: $ARGS.positional[0]}' --args 'mutation { updateRepository(input: {}) { repository { id } } }' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --jsonargs positional string",
+                "jq -n '{query: $ARGS.positional[0]}' --jsonargs '\"mutation { updateRepository(input: {}) { repository { id } } }\"' | gh api graphql --input -",
+            ),
+            (
+                "graphql via jq -n --jsonargs positional payload object",
+                "jq -n '$ARGS.positional[0]' --jsonargs '{\"query\":\"mutation { updateRepository(input: {}) { repository { id } } }\"}' | gh api graphql --input -",
+            ),
             // Mutating `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             ("gh repo edit", "gh repo edit spinyfin/mono --allow-update-branch"),
             (
@@ -621,6 +722,34 @@ pub(crate) mod tests {
                 "graphql JSON stdin comment mentioning blocked mutation",
                 "echo '{\"query\":\"mutation { addComment(input: {subjectId: \\\"PR_1\\\", body: \\\"updateRepository\\\"}) { clientMutationId } }\",\"variables\":{\"note\":\"updateBranchProtectionRule\"}}' | gh api graphql --input -",
             ),
+            (
+                "graphql PR comment mutation with variable mentioning mutation and blocked name",
+                "gh api graphql -f query='mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' -f b='This mutation no longer calls updateRepository'",
+            ),
+            (
+                "graphql PR comment mutation with --field variable mentioning blocked mutation",
+                "gh api graphql --raw-field=query='mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' --field=b='mutation { updateBranchProtectionRule(input: {}) { clientMutationId } }'",
+            ),
+            (
+                "graphql PR comment piped from jq -n --arg body mentioning mutation and blocked name",
+                "jq -n --arg body 'This mutation no longer calls updateRepository' '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: $body}}' | gh api graphql --input -",
+            ),
+            (
+                "graphql PR comment piped from jq -n --arg query and --arg body",
+                "jq -n --arg q 'mutation($b:String!){addComment(input:{subjectId:\"PR_1\",body:$b}){clientMutationId}}' --arg body 'This mutation no longer calls updateBranchProtectionRule' '{query: $q, variables: {b: $body}}' | gh api graphql --input -",
+            ),
+            (
+                "graphql PR comment jq -Rs heredoc body as variable",
+                "jq -Rs '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: .}}' <<'EOF' | gh api graphql --input -\nThis mutation no longer calls updateRepository\nEOF",
+            ),
+            (
+                "graphql PR comment jq -Rs here-string body as variable",
+                "jq -Rs '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: .}}' <<< 'This mutation no longer calls updateRepository' | gh api graphql --input -",
+            ),
+            (
+                "graphql PR comment jq -n --args positional body as variable",
+                "jq -n '{query: \"mutation($b:String!){addComment(input:{subjectId:\\\"PR_1\\\",body:$b}){clientMutationId}}\", variables: {b: $ARGS.positional[0]}}' --args 'This mutation no longer calls updateRepository' | gh api graphql --input -",
+            ),
             // Read-only `gh repo` / `gh ruleset` / `gh secret` / `gh variable`.
             (
                 "gh repo view",
@@ -720,6 +849,8 @@ pub(crate) mod tests {
             r#"{"query":"mutation { addComment(input: {subjectId: \"PR_1\", body: \"mentions updateBranchProtectionRule\"}) { clientMutationId } }"}"#,
         )
         .unwrap();
+        let comment_prose = tmp.path().join("comment.txt");
+        std::fs::write(&comment_prose, "This mutation no longer calls updateRepository").unwrap();
 
         // `-F query=@file` and `-F=query=@file` (short-flag `=` form).
         for cmd in [
@@ -735,6 +866,25 @@ pub(crate) mod tests {
             format!("gh api graphql -f query=\"$(cat {})\"", query_file.display()),
             format!("gh api graphql -f query=\"$(< {})\"", query_file.display()),
             format!("Q=\"$(cat {})\"; gh api graphql -f query=\"$Q\"", query_file.display()),
+            // Raw jq input becomes the GraphQL document when the filter is `{query: .}`.
+            format!(
+                "jq -Rs '{{query: .}}' < {} | gh api graphql --input -",
+                query_file.display()
+            ),
+            // `jq -Rn` still reads stdin and file arguments through `inputs`.
+            format!(
+                r#"cat {} | jq -Rn '{{query: ([inputs] | join("\n"))}}' | gh api graphql --input -"#,
+                query_file.display()
+            ),
+            format!(
+                r#"jq -Rn '{{query: ([inputs] | join("\n"))}}' {} | gh api graphql --input -"#,
+                query_file.display()
+            ),
+            // Positional `--args` values expand shell variables before GraphQL inspection.
+            format!(
+                "Q=\"$(cat {})\"; jq -n '{{query: $ARGS.positional[0]}}' --args \"$Q\" | gh api graphql --input -",
+                query_file.display()
+            ),
         ] {
             let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
             assert_eq!(decision, "block", "expected block for `{cmd}`, got {reason:?}");
@@ -749,6 +899,10 @@ pub(crate) mod tests {
             format!("cat {} | gh api graphql -F query=@-", allowed_file.display()),
             format!("gh api graphql -f query=\"$(cat {})\"", allowed_file.display()),
             format!("gh api graphql -f query=\"$(< {})\"", allowed_file.display()),
+            format!(
+                r#"jq -Rs '{{query: "mutation($b:String!){{addComment(input:{{subjectId:\"PR_1\",body:$b}}){{clientMutationId}}}}", variables: {{b: .}}}}' < {} | gh api graphql --input -"#,
+                comment_prose.display()
+            ),
         ] {
             let (decision, reason) = run_guard_with_flags(&cmd, None, Some(tmp.path()));
             assert_eq!(decision, "approve", "expected approve for `{cmd}`, got {reason:?}");
@@ -783,7 +937,8 @@ pub(crate) mod tests {
         assert_eq!(decision, "block");
 
         // Flag explicitly false -> allows every previously blocked form.
-        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
+        let flag = boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG;
+        std::fs::write(&flags_path, format!("{flag} = false\n")).unwrap();
         for (label, cmd) in blocked_cases() {
             let (decision, reason) = run_guard_with_flags(cmd, Some(&flags_path), None);
             assert_eq!(
@@ -793,7 +948,7 @@ pub(crate) mod tests {
         }
 
         // Flip back to true -> immediately blocks again.
-        std::fs::write(&flags_path, "github_repo_admin_guard = true\n").unwrap();
+        std::fs::write(&flags_path, format!("{flag} = true\n")).unwrap();
         let (decision, _) = run_guard_with_flags(
             "gh repo edit spinyfin/mono --allow-update-branch",
             Some(&flags_path),
@@ -895,11 +1050,14 @@ pub(crate) mod tests {
         let (decision, reason) = decide("gh api repos/spinyfin/mono/branches/main/protection");
         assert_eq!(decision, "approve", "{reason}");
 
-        std::fs::write(&flags_path, "github_repo_admin_guard = false\n").unwrap();
+        std::fs::write(
+            &flags_path,
+            format!("{} = false\n", boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG),
+        )
+        .unwrap();
         let (decision, reason) = decide("gh api -X PUT repos/spinyfin/mono/branches/main/protection -F strict=true");
         assert_eq!(decision, "approve", "{reason}");
     }
-
     #[test]
     fn replica_path_replaces_the_events_socket_extension() {
         let socket = Path::new("/spoke/run/events.sock");
@@ -962,6 +1120,22 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "github_repo_admin_guard = true\n"
+        );
+    }
+
+    #[test]
+    fn rendered_script_binds_flag_name_from_boss_feature_flags() {
+        let rendered = script();
+        assert!(
+            !rendered.contains("__GITHUB_REPO_ADMIN_GUARD_FLAG__"),
+            "rendered script must expand the flag-name placeholder"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "FLAG_NAME = {:?}",
+                boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG
+            )),
+            "rendered script must bind FLAG_NAME from boss_feature_flags::GITHUB_REPO_ADMIN_GUARD_FLAG"
         );
     }
 }

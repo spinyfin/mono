@@ -805,6 +805,7 @@ async fn start_worker_armed<S: WorkerSpawner + ?Sized>(
         .lease_id(input.lease_id.clone())
         .workspace_path(input.workspace_path.clone())
         .events_socket_path(input.events_socket_path.clone())
+        .maybe_feature_flags_path(input.feature_flags_path.clone())
         .boss_event_path(input.boss_event_path.clone())
         .draft_pr_mode(input.draft_pr_mode)
         .execution_kind(input.execution_kind.clone())
