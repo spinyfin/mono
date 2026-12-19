@@ -1413,11 +1413,9 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     let mut depends_on = Vec::new();
     let mut autostart = matches!(mode, FollowupAcceptMode::Human);
     if let Some(source) = unfinished_source {
-        if product_id == source.product_id {
-            if source.can_block_same_product {
-                depends_on.push(source.prerequisite_task_id.clone());
-            }
-        } else {
+        if source.can_block_same_product {
+            depends_on.push(source.prerequisite_task_id.clone());
+        } else if product_id != source.product_id {
             autostart = false;
             let note = format_cross_product_wait_note(&source.task_name, source.pr_url.as_deref());
             description = Some(append_description_note(description, &note));
@@ -1712,9 +1710,9 @@ fn resolve_unfinished_source(
     }))
 }
 
-/// Note appended to a cross-product follow-up's description when its source PR
-/// is unmerged. This path does not create cross-product `blocks` edges, so the
-/// follow-up is created with `autostart = false` and this explicit hold note.
+/// Note appended to a cross-product follow-up's description when its unfinished
+/// source cannot be a `blocks` prerequisite (typically archived). When the
+/// source can gate the follow-up, a cross-product edge is created instead.
 fn format_cross_product_wait_note(source_task_name: &str, pr_url: Option<&str>) -> String {
     let pr_url = pr_url.unwrap_or("its pull request");
     format!(

@@ -212,8 +212,9 @@ closing the event:
   repository, do not create the item here: forward the proposal with
   `followup forward`, saying which repository has no product.
   The same applies to creating a prerequisite or follow-up with a create verb:
-  name the target with `--product` or `--repo`, then link it with an audited
-  dependency edge.
+  name the target with `--product` or `--target-repo`, then link it with an audited
+  dependency edge. `--repo` is a per-task override and is refused on a product
+  that already has a repository; `--target-repo` is the routing destination.
 - An item already filed in the wrong product (work for another product's
   repository, or a placeholder prerequisite) is repaired with
   `boss gatekeeper repair <event-id> <item> --target-repo <owner/name> --reason "..."`

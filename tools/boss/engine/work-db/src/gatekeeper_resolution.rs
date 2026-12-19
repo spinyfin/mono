@@ -1245,7 +1245,7 @@ impl WorkDb {
                     });
                     let mut detail = detail;
                     if let Some(target) = routed.as_ref() {
-                        crate::bg_cross_product_target::record_followup_target(
+                        crate::bg_cross_product_target::record_routed_target(
                             tx,
                             &event.id,
                             &event.work_item_id,
@@ -1747,12 +1747,16 @@ impl WorkDb {
                             AND a.action_kind = 'add_dependency' AND a.target_id = ?1))",
                         params![event.work_item_id, event.id], |row| row.get(0))?;
                     let retried_ci = has_succeeded_ci_retry_in_tx(tx, &event.id)?;
+                    let repaired_self = crate::bg_repair_misfiled::repaired_event_item(tx, event)?;
                     if linked {
                         withdraw_unbound_question(tx, event)?;
                         finish_dependency_gate(tx, pending, event, &now)?;
                     } else if retried_ci {
                         withdraw_question_after_ci_retry(tx, event)?;
                         finish_ci_retry_gate(tx, pending, event, &now)?;
+                    } else if repaired_self {
+                        // The repair already withdrew the event's question with
+                        // `gatekeeper_replaced`; the old item is archived.
                     } else if over_limit_split_guard_enabled(tx)? && event.trigger_kind.is_live_signal() {
                         // The live-signal guard above already enforced that no open
                         // `worker_blocked` or `worker_escalation` attention remains on

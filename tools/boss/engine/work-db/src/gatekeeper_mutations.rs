@@ -96,49 +96,6 @@ fn routed_provenance(
         .build()
 }
 
-/// Record the repository a routed item was declared for and describe the
-/// routing in the audited action detail.
-fn record_routed_target(
-    tx: &Connection,
-    event: &boss_protocol::GatekeeperEvent,
-    target: &crate::bg_cross_product_target::ResolvedTarget,
-    task_id: &str,
-    detail: &mut serde_json::Value,
-) -> Result<()> {
-    let declared = target
-        .named_repo
-        .as_deref()
-        .or(target.product.repo_remote_url.as_deref());
-    if let Some(repo) = declared {
-        crate::bg_cross_product_target::declare_target_repo_in_tx(tx, task_id, repo, ACTOR, Some(&event.id))?;
-    }
-    detail["routed_target"] = serde_json::json!({
-        "product_id": target.product.id,
-        "product_slug": target.product.slug,
-        "repository": declared,
-        "cross_product": target.cross_product,
-        "originating_item": event.work_item_id,
-    });
-    Ok(())
-}
-
-/// A prerequisite in another product is accepted only when this event created
-/// it there through the routed creation path, with the flag on. Any other
-/// cross-product edge stays outside the coordinator's reach.
-fn created_in_this_event(tx: &Connection, event: &boss_protocol::GatekeeperEvent, item_id: &str) -> Result<bool> {
-    if !crate::bg_cross_product_target::creation_allowed(tx)? {
-        return Ok(false);
-    }
-    Ok(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
-          WHERE gatekeeper_event_id = ?1 AND target_id = ?2
-            AND action_kind IN ('create_followup', 'create_prerequisite')
-            AND json_extract(detail_json, '$.routed_target.cross_product') = 1)",
-        params![event.id, item_id],
-        |row| row.get(0),
-    )?)
-}
-
 fn task_id(conn: &Connection, selector: &str) -> Result<String> {
     crate::revision_helpers::resolve_task_id_from_selector(conn, selector)
 }
@@ -239,7 +196,14 @@ impl WorkDb {
                     )?;
                     let id = task.id.clone();
                     if let Some(target) = routed.as_ref() {
-                        record_routed_target(tx, event, target, &id, &mut detail)?;
+                        crate::bg_cross_product_target::record_routed_target(
+                            tx,
+                            &event.id,
+                            &event.work_item_id,
+                            target,
+                            &id,
+                            &mut detail,
+                        )?;
                     }
                     (
                         FrontendEvent::WorkItemCreated {
@@ -278,7 +242,14 @@ impl WorkDb {
                     )?;
                     let id = task.id.clone();
                     if let Some(target) = routed.as_ref() {
-                        record_routed_target(tx, event, target, &id, &mut detail)?;
+                        crate::bg_cross_product_target::record_routed_target(
+                            tx,
+                            &event.id,
+                            &event.work_item_id,
+                            target,
+                            &id,
+                            &mut detail,
+                        )?;
                     }
                     (
                         FrontendEvent::WorkItemCreated {
@@ -351,7 +322,18 @@ impl WorkDb {
                     reason,
                     ..
                 } => {
-                    creation_allowed(tx, event)?;
+                    let old =
+                        crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(tx, event, &item_id, false)?;
+                    let replacing_own_creation: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+                          WHERE gatekeeper_event_id = ?1 AND target_id = ?2
+                            AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision'))",
+                        params![event.id, old.id],
+                        |row| row.get(0),
+                    )?;
+                    if !replacing_own_creation {
+                        creation_allowed(tx, event)?;
+                    }
                     let repaired = self.repair_misfiled_in_tx(
                         tx,
                         pending,
@@ -384,7 +366,7 @@ impl WorkDb {
                     )?;
                     scoped_task(tx, event, &dependent.id)?;
                     if prerequisite.product_id != event.product_id
-                        && !created_in_this_event(tx, event, &prerequisite.id)?
+                        && !crate::bg_cross_product_target::created_in_this_event(tx, event, &prerequisite.id)?
                     {
                         return Err(refuse(
                             Refusal::Scope,

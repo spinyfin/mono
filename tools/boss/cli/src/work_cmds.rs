@@ -790,17 +790,22 @@ pub(crate) async fn run_task_command(command: TaskCommand, ctx: &RunContext) -> 
             let name = required_text(args.name, "Task name", ctx)?;
             let description = optional_text(args.description, "Description", ctx)?;
             let prompt_text = compose_prompt_text(&name, description.as_deref());
-            let resolved_repo = repo_resolution::resolve_repo_at_create_time(
+            let resolved_repo = create_time_repo(
                 &mut client,
                 &product,
                 args.repo_remote_url.as_deref(),
+                args.target_repo.as_deref(),
                 &prompt_text,
                 ctx.allow_input,
             )
             .await?;
             // Only error on unresolved repo for multi-repo products (no product default).
             // Single-repo products return None intentionally; the engine inherits from the product.
-            if product.repo_remote_url.is_none() && resolved_repo.is_none() && !ctx.allow_input {
+            if args.target_repo.is_none()
+                && product.repo_remote_url.is_none()
+                && resolved_repo.is_none()
+                && !ctx.allow_input
+            {
                 return Err(repo_resolution::unresolved_repo_error(&product.slug));
             }
             // Non-blocking: warn on stderr when this name overlaps an active
@@ -941,17 +946,22 @@ pub(crate) async fn run_chore_command(command: ChoreCommand, ctx: &RunContext) -
             let name = required_text(args.name, "Chore name", ctx)?;
             let description = optional_text(args.description, "Description", ctx)?;
             let prompt_text = compose_prompt_text(&name, description.as_deref());
-            let resolved_repo = repo_resolution::resolve_repo_at_create_time(
+            let resolved_repo = create_time_repo(
                 &mut client,
                 &product,
                 args.repo_remote_url.as_deref(),
+                args.target_repo.as_deref(),
                 &prompt_text,
                 ctx.allow_input,
             )
             .await?;
             // Only error on unresolved repo for multi-repo products (no product default).
             // Single-repo products return None intentionally; the engine inherits from the product.
-            if product.repo_remote_url.is_none() && resolved_repo.is_none() && !ctx.allow_input {
+            if args.target_repo.is_none()
+                && product.repo_remote_url.is_none()
+                && resolved_repo.is_none()
+                && !ctx.allow_input
+            {
                 return Err(repo_resolution::unresolved_repo_error(&product.slug));
             }
             // Non-blocking: warn on stderr when this name overlaps an active
@@ -2198,6 +2208,23 @@ pub(crate) async fn run_park_project(
     print_entity(ctx, &serde_json::json!({ "project": project }), || {
         print_project_details(&format!("{verb} project"), &project, None, false);
     })
+}
+
+/// Repo for a new chore/task. `--target-repo` is the coordinator routing
+/// destination and skips the ordinary per-task `--repo` override check so a
+/// single-repository product can still name another product's repository.
+async fn create_time_repo(
+    client: &mut BossClient,
+    product: &Product,
+    repo_override: Option<&str>,
+    target_repo: Option<&str>,
+    prompt_text: &str,
+    interactive: bool,
+) -> Result<Option<String>, CliError> {
+    if let Some(target) = target_repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+        return Ok(Some(target.to_owned()));
+    }
+    repo_resolution::resolve_repo_at_create_time(client, product, repo_override, prompt_text, interactive).await
 }
 
 /// "task" -> "Task". The label set comes from
