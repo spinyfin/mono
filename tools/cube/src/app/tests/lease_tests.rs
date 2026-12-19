@@ -362,6 +362,7 @@ fn workspace_lease_auto_create_recovers_from_interrupted_staging() {
             workspace_root.clone(),
             "jj",
             &[
+                "--ignore-working-copy",
                 "-R",
                 &source.display().to_string(),
                 "workspace",
@@ -439,6 +440,7 @@ fn workspace_lease_auto_create_retries_git_lock_during_workspace_add() {
             workspace_root.clone(),
             "jj",
             &[
+                "--ignore-working-copy",
                 "-R",
                 &source.display().to_string(),
                 "workspace",

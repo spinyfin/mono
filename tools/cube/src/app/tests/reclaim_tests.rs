@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use super::support::{
-    ENV_MUTEX, ExpectedCommand, FakeRunner, audit_events, head_status_command, head_status_output,
-    unpushed_probe_command, with_database_path,
+    ExpectedCommand, FakeRunner, audit_events, head_status_command, head_status_output, unpushed_probe_command,
+    with_database_path,
 };
 
 use crate::app::disk::testing::{AMPLE_TEST_VOLUME, volume_with_free, with_reading, with_readings};
@@ -27,30 +27,26 @@ const NOW: i64 = 1_800_000_000;
 /// Comfortably past the 6h default compaction idle window.
 const LONG_IDLE: i64 = NOW - 48 * 3_600;
 
-/// Point `CUBE_CONFIG_DIR` at a tempdir holding `body` as `cube.toml`, for the
-/// duration of the returned guard. Held together with [`ENV_MUTEX`] because
-/// `set_var` is not thread-safe and the config path is process-global.
+/// Point this thread's config directory at a tempdir holding `body` as
+/// `cube.toml` for the duration of the returned guard, without mutating
+/// process-global `CUBE_CONFIG_DIR` so parallel tests cannot observe it.
 pub(super) struct ConfigGuard {
     _dir: TempDir,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<PathBuf>,
 }
 
 impl ConfigGuard {
     pub(super) fn new(body: &str) -> Self {
-        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().expect("config tempdir");
         std::fs::write(dir.path().join("cube.toml"), body).expect("write cube.toml");
-        // SAFETY: test-only, and ENV_MUTEX serialises every test that reads or
-        // writes the process environment.
-        unsafe { std::env::set_var("CUBE_CONFIG_DIR", dir.path()) };
-        Self { _dir: dir, _lock: lock }
+        let previous = crate::config::set_test_config_dir(Some(dir.path().to_path_buf()));
+        Self { _dir: dir, previous }
     }
 }
 
 impl Drop for ConfigGuard {
     fn drop(&mut self) {
-        // SAFETY: as above; still holding ENV_MUTEX.
-        unsafe { std::env::remove_var("CUBE_CONFIG_DIR") };
+        crate::config::set_test_config_dir(self.previous.take());
     }
 }
 
@@ -502,7 +498,14 @@ fn forget_registration(workspace_root: &Path, source: &Path, workspace_id: &str)
     ExpectedCommand::ok(
         workspace_root.to_path_buf(),
         "jj",
-        &["-R", &source.display().to_string(), "workspace", "forget", workspace_id],
+        &[
+            "--ignore-working-copy",
+            "-R",
+            &source.display().to_string(),
+            "workspace",
+            "forget",
+            workspace_id,
+        ],
         "",
     )
 }
