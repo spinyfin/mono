@@ -414,11 +414,10 @@ def decide(workspace, commits, current_oid, first_parent=None):
 
 
 def upload_pipeline(root, run=subprocess.run):
-    pipeline = os.path.join(str(root), 'tools/remote-execution/grafana/pipeline.yml')
-    # The selector is authoritative. Disable if_changed so the uploaded
-    # publish step runs exactly when this script decided to publish.
-    command = ['buildkite-agent', 'pipeline', 'upload',
-               '--apply-if-changed=false', pipeline]
+    pipeline = os.path.join(str(root), 'tools/remote-execution/grafana/pipeline-force.yml')
+    # The selector is authoritative. pipeline-force.yml has no if_changed, so the
+    # uploaded publish step runs exactly when this script decided to publish.
+    command = ['buildkite-agent', 'pipeline', 'upload', pipeline]
     try:
         result = run(command, cwd=str(root))
     except OSError as error:

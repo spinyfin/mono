@@ -356,7 +356,7 @@ class StatusParsingTest(unittest.TestCase):
 
 
 class SelectTest(unittest.TestCase):
-    def test_publish_uploads_pipeline_with_if_changed_disabled(self):
+    def test_publish_uploads_pipeline_without_if_changed(self):
         run = FakeRun()
         workspace = FakeWorkspace([GRAFANA])
         decision = selector.select(
@@ -368,8 +368,8 @@ class SelectTest(unittest.TestCase):
         upload_calls = [call for call in run.calls if call[0][0] == 'buildkite-agent']
         self.assertEqual(1, len(upload_calls))
         command = upload_calls[0][0]
-        self.assertIn('--apply-if-changed=false', command)
-        self.assertTrue(command[-1].endswith('tools/remote-execution/grafana/pipeline.yml'))
+        self.assertNotIn('--apply-if-changed=false', command)
+        self.assertTrue(command[-1].endswith('tools/remote-execution/grafana/pipeline-force.yml'))
 
     def test_skip_does_not_upload(self):
         run = FakeRun()
