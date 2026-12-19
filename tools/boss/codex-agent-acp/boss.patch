@@ -6,7 +6,7 @@ diff --git a/package.json b/package.json
      "access": "public"
    },
 -  "version": "2.14.1",
-+  "version": "2.14.1-boss.1",
++  "version": "2.14.1-boss.2",
    "description": "",
    "main": "dist/index.js",
    "bin": {
@@ -99,6 +99,15 @@ diff --git a/src/login.ts b/src/login.ts
 diff --git a/src/subagents/CodexSubagentEventRouter.ts b/src/subagents/CodexSubagentEventRouter.ts
 --- a/src/subagents/CodexSubagentEventRouter.ts
 +++ b/src/subagents/CodexSubagentEventRouter.ts
+@@ -207,7 +207,7 @@
+             }
+             let hasNativeRepresentation = this.children.has(item.agentThreadId);
+             if (!hasNativeRepresentation) {
+-                await this.materialize(item.agentThreadId, item.agentPath, item.model);
++                await this.materialize(item.agentThreadId, item.agentPath, item.model, item.kind === "started");
+                 hasNativeRepresentation = this.children.has(item.agentThreadId);
+             }
+             if (hasNativeRepresentation && item.kind === "interrupted") {
 @@ -371,41 +371,9 @@
  
      /** The caller finalizes pending child updates before closing timed-out sessions. */
@@ -143,10 +152,55 @@ diff --git a/src/subagents/CodexSubagentEventRouter.ts b/src/subagents/CodexSuba
          return "settled";
      }
  
+@@ -434,7 +402,7 @@
+             : [];
+     }
+ 
+-    private async materialize(childSessionId: string, path: string, resolvedModel: string | null): Promise<void> {
++    private async materialize(childSessionId: string, path: string, resolvedModel: string | null, started: boolean): Promise<void> {
+         if (this.children.has(childSessionId)) return;
+         const pending = this.pendingSpawns.get(childSessionId);
+         const name = nameFromAgentPath(path, fallbackName(childSessionId));
+@@ -452,6 +420,8 @@
+             name,
+             task,
+             capabilities: {},
++            // Native spawn returns while the child runs; fork_turns only controls inherited context.
++            ...(pending || started ? {launchMode: "background" as const} : {}),
+         }, parentSessionId);
+         this.children.set(childSessionId, {
+             parentThreadId,
+@@ -526,6 +496,8 @@
+                 name: reopened.name,
+                 task: reopened.task,
+                 capabilities: {},
++                // A reopened native child turn runs independently of its caller.
++                launchMode: "background",
+             }, parentSessionId);
+             this.children.set(childThreadId, reopened);
+             this.terminalPendingSpawns.delete(childThreadId);
+@@ -547,6 +519,8 @@
+                 name: child.name,
+                 task: child.task,
+                 capabilities: {},
++                // A reopened native child turn runs independently of its caller.
++                launchMode: "background",
+             }, child.parentSessionId);
+         }
+         catch (error) {
 diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
 --- a/src/CodexAcpServer.ts
 +++ b/src/CodexAcpServer.ts
-@@ -2768,7 +2768,7 @@
+@@ -1091,6 +1091,8 @@
+                 AIR_AGENT_FILE_CHANGE_REPORT_KEY,
+                 AIR_CUSTOM_INSTRUCTIONS_KEY,
+                 AIR_NATIVE_SUBAGENT_SESSIONS_KEY,
++                "nativeSubagentLaunchMode",
++                "backgroundSubagents",
+                 AIR_ASYNC_TASKS_KEY,
+                 AIR_RECOMMENDED_CONFIG_VALUE_KEY,
+                 AIR_RAW_INPUT_RENDERING_KEY,
+@@ -2768,7 +2770,7 @@
              }
              closeGeneration = this.bumpSessionGeneration(params.sessionId);
              if (sessionState) {
@@ -155,7 +209,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                  await sessionState.asyncTasks.finishAll("stopped");
              }
              await this.reportCodexTurnState(params.sessionId, {state: "idle", stopReason: "cancelled"});
-@@ -3141,7 +3141,7 @@
+@@ -3141,7 +3143,7 @@
              // `turn/completed` ever arrives for it.
              const previousClient = this.codexAcpClient;
              for (const session of this.sessions.values()) {
@@ -164,7 +218,9 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
              }
              apply(replacement);
              if (this.initializeRequest === null) {
-@@ -3364,6 +3364,13 @@
+@@ -3363,6 +3365,13 @@
+                         session.subagentTransition = session.subagents.finishOutstanding("disconnected")
+                             .catch(error => logger.error("Failed to report child observability loss", error));
                          session.subagents = this.createSubagentRouter(session.sessionId);
 +                    } else if (!this.activePrompts.has(session.sessionId)) {
 +                        // Active prompts own native-child teardown, including their open tool calls.
@@ -176,9 +232,15 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
                      }
                      session.asyncTasks.finishAll("failed").catch(error => {
                          logger.error("Failed to finish background terminal tasks after the Codex process exited", error);
-                     });
-                 }
-@@ -6064,6 +6071,7 @@
+@@ -4780,6 +4789,7 @@
+                             name,
+                             task: `Delegated task for ${name}`,
+                             capabilities: {},
++                            launchMode: "background",
+                         });
+                         announced.set(item.agentThreadId, {
+                             generation,
+@@ -6064,6 +6074,7 @@
          let agentFileChangeReportTurnId: string | null = null;
          let agentFileChangeReportUnavailableReason: AgentFileChangeReportUnavailableReason = "providerError";
          let promptWasCancelled = false;
@@ -186,15 +248,15 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
          let recoverableSessionFailure = sessionState.sessionFailure;
          // v1 does not report the client's own prompt, so its cursor lies after the entity before it. That
          // entity is taken now, before any output of this prompt.
-@@ -6322,6 +6330,7 @@
+@@ -6321,6 +6332,7 @@
+                 if (activePrompt.inputKind.kind === "localCommand" && activePrompt.signal.aborted) {
                      return cancelledPromptResponse();
                  }
 +                promptSucceeded = commandResult.turnCompleted === undefined || commandResult.turnCompleted.turn.status === "completed";
                  return {
                      stopReason: "end_turn",
                      usage: this.buildPromptUsage(sessionState),
-                     _meta: this.buildQuotaMeta(sessionState),
-@@ -6581,6 +6590,7 @@
+@@ -6581,6 +6593,7 @@
              // A predicted follow-up comes after the answer and is skipped in plan mode.
              if (turnCompleted.turn.status === "completed" && sessionState.collaborationMode !== PLAN_COLLABORATION_MODE) sessionState.promptSuggestions?.onTurnCompleted(sessionState.sessionId, turnCompleted.turn.id);
  
@@ -202,7 +264,7 @@ diff --git a/src/CodexAcpServer.ts b/src/CodexAcpServer.ts
              return {
                  stopReason: "end_turn",
                  usage: this.buildPromptUsage(sessionState),
-@@ -6639,10 +6649,10 @@
+@@ -6639,10 +6652,10 @@
              promptNotificationsActive = false;
              try {
                  await promptClient.waitForSessionNotifications(params.sessionId);
@@ -256,3 +318,14 @@ diff --git a/src/CodexEventHandler.ts b/src/CodexEventHandler.ts
              this.pendingErrors.push(params);
              logger.log("Buffered app-server error until the active turn is known", {
                  sessionId: this.sessionState.sessionId,
+diff --git a/src/subagents/AcpSubagents.ts b/src/subagents/AcpSubagents.ts
+--- a/src/subagents/AcpSubagents.ts
++++ b/src/subagents/AcpSubagents.ts
+@@ -22,6 +22,7 @@
+     name: string;
+     task: string;
+     capabilities: SubagentSessionCapabilities;
++    launchMode?: "background";
+     _meta?: Record<string, unknown> | null;
+ };
+ 

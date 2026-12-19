@@ -201,6 +201,36 @@ final class CoordinatorChatAgentTests: XCTestCase {
         XCTAssertTrue(model.waitingAgents.isEmpty)
     }
 
+    @MainActor
+    func testCodexMixedModesAndResumedGenerationsKeepFooterCountsHonest() throws {
+        let client = EngineClient(socketPath: "/tmp/unused-codex-modes.sock")
+        func item(_ id: String, status: String, mode: String?) throws -> CoordinatorChatItem {
+            var kind: [String: Any] = ["type": "agent", "session_id": id, "name": id, "status": status]
+            if let mode { kind["launch_mode"] = mode }
+            return try XCTUnwrap(client.parseCoordinatorChatItem([
+                "id": id, "seq": 1, "updated_seq": 1, "ts_ms": 1000, "kind": kind,
+            ]))
+        }
+        let old = try item("child", status: "completed", mode: "background")
+        let resumed = try item("child:generation:2", status: "running", mode: "background")
+        let missing = try item("missing", status: "running", mode: nil)
+        let unsupported = try item("future", status: "running", mode: "future")
+        let foreground = try item("foreground", status: "running", mode: "foreground")
+        let model = CoordinatorChatModel()
+        model.loadFixture(items: [old, resumed, missing, unsupported, foreground])
+        XCTAssertEqual(model.backgroundAgentCount, 1)
+        XCTAssertEqual(model.unknownRunningAgentCount, 2)
+        XCTAssertEqual(model.statusSummary.runningAgentsLabel,
+                       "1 background agent running · 2 agents running (launch mode unavailable)")
+        XCTAssertEqual(model.backgroundAgentsSnapshot().running.map(\.id).sorted(),
+                       ["child:generation:2", "future", "missing"])
+        XCTAssertTrue(model.waitingAgents.isEmpty)
+        let ended = try item("child:generation:2", status: "failed", mode: "background")
+        model.loadFixture(items: [old, ended, missing, unsupported, foreground])
+        XCTAssertEqual(model.backgroundAgentCount, 0)
+        XCTAssertEqual(model.unknownRunningAgentCount, 2)
+    }
+
     private func agentState(_ phase: CoordinatorChatConnectionPhase) -> CoordinatorChatConnectionState {
         CoordinatorChatConnectionState(
             authState: .authenticated, cancelRequested: false, lastSeq: 1, phase: phase,
