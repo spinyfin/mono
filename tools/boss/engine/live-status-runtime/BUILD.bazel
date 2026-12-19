@@ -33,10 +33,7 @@ TEST_SUPPORT_DEPS = [
     "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
 ]
 
-LIVE_STATUS_SRCS = [
-    "src/lib.rs",
-    "//tools/boss/engine/core:live_status_runtime_srcs",
-]
+LIVE_STATUS_SRCS = glob(["src/**/*.rs"])
 
 rust_library(
     name = "live-status-runtime",
@@ -76,15 +73,13 @@ rust_library(
     ),
 )
 
-# Compiles the library sources together with the separate test-case files so
-# editing test-only files does not invalidate `:live-status-runtime`.
+# Compiles this crate's globbed sources as the crate root so cfg(test) modules
+# (`codex_input_tests`, `refresh_tests`) and in-file tests run here.
 rust_test(
     name = "live_status_runtime_test",
     size = "small",
     timeout = "moderate",
-    srcs = LIVE_STATUS_SRCS + [
-        "//tools/boss/engine/core:live_status_runtime_test_srcs",
-    ],
+    srcs = LIVE_STATUS_SRCS,
     aliases = TEST_SUPPORT_ALIASES,
     crate_name = "boss_engine_live_status_runtime",
     crate_root = "src/lib.rs",

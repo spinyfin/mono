@@ -86,12 +86,6 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
-                # Compiled in place by //tools/boss/engine/live-status-runtime.
-                "src/live_status.rs",
-                "src/live_status_codex_input_tests.rs",
-                "src/live_status_loop.rs",
-                "src/live_status_refresh_tests.rs",
-                "src/worker_refresh_liveness.rs",
             ],
         ),
         compile_data = native.glob([

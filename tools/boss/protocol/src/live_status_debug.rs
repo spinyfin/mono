@@ -159,7 +159,7 @@ pub struct DispatcherStatsReport {
 }
 
 /// Per-slot diagnostic snapshot. Mirrors the engine-side
-/// `SlotDebugSnapshot` (in `engine/src/live_status_loop.rs`), with the
+/// `SlotDebugSnapshot` (in `engine/live-status-runtime/src/live_status_loop.rs`), with the
 /// ISO-8601 timestamps formatted on the engine side so the wire shape
 /// is self-describing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

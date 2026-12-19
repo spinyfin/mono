@@ -34,25 +34,6 @@ filegroup(
     visibility = ["//tools/boss/app-macos:__pkg__"],
 )
 
-filegroup(
-    name = "live_status_runtime_srcs",
-    srcs = [
-        "src/live_status.rs",
-        "src/live_status_loop.rs",
-        "src/worker_refresh_liveness.rs",
-    ],
-    visibility = ["//tools/boss/engine/live-status-runtime:__pkg__"],
-)
-
-filegroup(
-    name = "live_status_runtime_test_srcs",
-    srcs = [
-        "src/live_status_codex_input_tests.rs",
-        "src/live_status_refresh_tests.rs",
-    ],
-    visibility = ["//tools/boss/engine/live-status-runtime:__pkg__"],
-)
-
 runtime_libraries()
 
 rust_library(
