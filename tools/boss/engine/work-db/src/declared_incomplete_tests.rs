@@ -187,18 +187,20 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
             },
         );
         let question = task(&db, &original.id).operator_question.unwrap();
-        assert!(question.explanation.ends_with(summary));
-        assert_eq!(question.run_summary.as_deref(), Some(summary));
-        assert!(
-            question
-                .explanation
-                .contains("Recommendation:\nVerified the current brief and environment\nDetails:")
+        assert_eq!(question.text, "Rewritten");
+        assert_eq!(question.explanation, "Must not replace evidence");
+        assert!(question.run_summary.is_none());
+        let provenance = question.provenance.as_ref().unwrap();
+        assert!(provenance.forwarded_rewrite);
+        assert_eq!(
+            provenance.decision_summary.as_deref(),
+            Some(
+                "Review next step — Verified the current brief and environment\nSituation: Worker could not finish\nActions:\n- Applied the selected action"
+            )
         );
-        assert!(
-            !question
-                .explanation
-                .contains("Review the worker's explanation before choosing")
-        );
+        let raw = provenance.original_question.as_ref().unwrap();
+        assert!(raw.explanation.ends_with(summary));
+        assert_eq!(raw.run_summary.as_deref(), Some(summary));
         db.answer_operator_question(
             &question.id,
             OperatorAnswer::MultipleChoice {
@@ -207,6 +209,7 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
         )
         .unwrap();
         if edit {
+            assert!(task(&db, &original.id).blocked_detail.unwrap().contains(summary));
             assert!(queued(&db, &original.id).is_empty());
             assert_eq!(task(&db, &original.id).blocked_reason.as_deref(), Some(EDITING_BRIEF));
             assert!(db.is_conflict_revision_running_or_queued(&original.id).unwrap());
@@ -551,7 +554,7 @@ fn forward_and_unavailability_keep_the_explanation_on_the_row() {
 }
 
 #[test]
-fn the_card_shows_the_worker_explanation_once() {
+fn forwarded_card_keeps_worker_explanation_once_in_raw_details() {
     let (_dir, db) = open_db();
     let (original, binding) = blocked_under_review(&db, "Repair import");
     repair(
@@ -562,7 +565,10 @@ fn the_card_shows_the_worker_explanation_once() {
             explanation: "Scope decision".into(),
         },
     );
-    let explanation = task(&db, &original.id).operator_question.unwrap().explanation;
+    let question = task(&db, &original.id).operator_question.unwrap();
+    assert_eq!(question.text, "Needs the owner");
+    assert_eq!(question.explanation, "Scope decision");
+    let explanation = question.provenance.unwrap().original_question.unwrap().explanation;
     let detail = task(&db, &original.id).blocked_detail.unwrap();
     for text in [explanation, detail] {
         assert_eq!(text.matches("CI runner lost its disk").count(), 1, "{text}");

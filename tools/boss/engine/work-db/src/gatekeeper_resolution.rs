@@ -1577,12 +1577,20 @@ impl WorkDb {
                 match resolution {
                 GatekeeperResolution::Forward { mut text, mut explanation } => {
                     let record = pending_question(tx, event)?;
+                    let submitted_text = text.clone();
+                    let submitted_explanation = explanation.clone();
                     // An engine-owned decision goes to the
                     // human as built, and the coordinator's reasoning stays in
                     // the decision summary.
                     let immutable = crate::finding_confirmation::is_per_item_scope_decision(&record.question.answer_type)
                         || crate::declared_incomplete::is_decision(&record.question);
                     if immutable {
+                        validate_immutable_forward_rewrite(
+                            &submitted_text,
+                            &submitted_explanation,
+                            &record.question.answer_type,
+                        )
+                        .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                         text.clone_from(&record.question.text);
                         explanation.clone_from(&record.question.explanation);
                         if crate::declared_incomplete::is_decision(&record.question) {
@@ -1620,27 +1628,32 @@ impl WorkDb {
                             &event.execution_id,
                             &probe_q,
                         )?;
-                        if let Some(deferral) = resolved.answer_type.scope_deferral() {
-                            let user_facing = format!(
-                                "{text}\n{}",
-                                boss_protocol::explanation_user_facing_text(&explanation)
-                            );
-                            if deferral.records.is_empty()
-                                && crate::finding_confirmation::claims_deferral_tracked(&user_facing)
-                            {
-                                return Err(refuse(
-                                    Refusal::InvalidResolution,
-                                    "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
-                                ));
+                        let submitted_user_facing = format!(
+                            "{submitted_text}\n{}",
+                            boss_protocol::explanation_user_facing_text(&submitted_explanation)
+                        );
+                        let has_untracked_deferral = match &resolved.answer_type {
+                            boss_protocol::OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
+                                scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())
                             }
+                            boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } => items
+                                .iter()
+                                .any(|item| item.scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())),
+                            _ => false,
+                        };
+                        if has_untracked_deferral
+                            && crate::finding_confirmation::claims_deferral_tracked(&submitted_user_facing)
+                        {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                            ));
+                        }
+                        if let Some(deferral) = resolved.answer_type.scope_deferral() {
                             if deferral.required_by_original_brief
                                 && !explanation.contains("The original brief required this.")
                             {
-                                explanation = if let Some(rest) = explanation.strip_prefix("Context:\n") {
-                                    format!("Context:\nThe original brief required this. {rest}")
-                                } else {
-                                    format!("The original brief required this.\n\n{explanation}")
-                                };
+                                explanation = crate::forwarded_question::with_required_scope_notice(&explanation);
                             }
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
@@ -2590,6 +2603,29 @@ impl WorkDb {
             .map(Option::flatten)
             .map_err(Into::into)
     }
+}
+
+fn validate_immutable_forward_rewrite(
+    text: &str,
+    explanation: &str,
+    answer_type: &boss_protocol::OperatorAnswerType,
+) -> std::result::Result<(), String> {
+    if text.trim().is_empty() || text.chars().count() > 500 || text.contains(['\n', '\r']) {
+        return Err("The question must be one nonempty line of at most 500 characters.".into());
+    }
+    let submitted = OperatorQuestion {
+        text: text.to_owned(),
+        explanation: explanation.to_owned(),
+        answer_type: answer_type.clone(),
+    };
+    if let Some((_, message)) = boss_protocol::question_internal_id_error(&submitted) {
+        return Err(message);
+    }
+    let visible = format!("{text}\n{}", boss_protocol::explanation_user_facing_text(explanation));
+    if let Some(phrase) = boss_protocol::owner_handoff_wording(&visible) {
+        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

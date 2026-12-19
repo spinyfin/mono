@@ -2548,22 +2548,44 @@ fn attach_run_followups(
     })
 }
 
+fn refresh_scope_question_view(conn: &Connection, work_item_id: &str, view: &mut OperatorQuestionView) -> Result<()> {
+    let resolved = resolve_scope_decision_question(
+        conn,
+        work_item_id,
+        &view.execution_id,
+        &OperatorQuestion {
+            text: view.text.clone(),
+            answer_type: view.answer_type.clone(),
+            explanation: view.explanation.clone(),
+        },
+    )?;
+    view.answer_type = resolved.answer_type;
+    if view.provenance.as_ref().is_some_and(|p| p.forwarded_rewrite) {
+        let required_by_brief = match &view.answer_type {
+            OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
+                scope_deferral.as_ref().is_some_and(|s| s.required_by_original_brief)
+            }
+            OperatorAnswerType::PerItemChoice { items, .. } => items.iter().any(|item| {
+                item.scope_deferral
+                    .as_ref()
+                    .is_some_and(|s| s.required_by_original_brief)
+            }),
+            _ => false,
+        };
+        if required_by_brief {
+            view.explanation = crate::forwarded_question::with_required_scope_notice(&view.explanation);
+        }
+    } else {
+        view.text = resolved.text;
+        view.explanation = resolved.explanation;
+    }
+    Ok(())
+}
+
 /// Refresh the question embedded in a board or single-item projection.
 pub(crate) fn refresh_scope_task_question(conn: &Connection, task: &mut Task) -> Result<()> {
     if let Some(view) = &mut task.operator_question {
-        let question = resolve_scope_decision_question(
-            conn,
-            &task.id,
-            &view.execution_id,
-            &OperatorQuestion {
-                text: view.text.clone(),
-                answer_type: view.answer_type.clone(),
-                explanation: view.explanation.clone(),
-            },
-        )?;
-        view.text = question.text;
-        view.answer_type = question.answer_type;
-        view.explanation = question.explanation;
+        refresh_scope_question_view(conn, &task.id, view)?;
     }
     Ok(())
 }
@@ -2578,19 +2600,7 @@ pub(crate) fn refresh_scope_question_record(
         record.status,
         boss_protocol::OperatorQuestionStatus::Open | boss_protocol::OperatorQuestionStatus::PendingGatekeeper
     ) {
-        let resolved = resolve_scope_decision_question(
-            conn,
-            &record.work_item_id,
-            &record.question.execution_id,
-            &OperatorQuestion {
-                text: record.question.text.clone(),
-                explanation: record.question.explanation.clone(),
-                answer_type: record.question.answer_type.clone(),
-            },
-        )?;
-        record.question.text = resolved.text;
-        record.question.answer_type = resolved.answer_type;
-        record.question.explanation = resolved.explanation;
+        refresh_scope_question_view(conn, &record.work_item_id, &mut record.question)?;
     }
     Ok(record)
 }

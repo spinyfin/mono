@@ -166,6 +166,138 @@ async fn owner_question_placement_set_and_unset_reach_board_policy() {
     assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
 }
 
+#[tokio::test]
+async fn forwarded_question_rewrites_set_and_unset_toggle_projected_cards() {
+    let flag = boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG;
+    let (state, _dir) = test_server_state();
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+    let product = state
+        .work_db
+        .create_product(
+            CreateProductInput::builder()
+                .name("Forwarded Cards")
+                .repo_remote_url("https://github.com/acme/widget")
+                .build(),
+        )
+        .unwrap();
+    let task = state
+        .work_db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product.id.clone())
+                .name("Storage cleanup")
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = state.work_db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO gatekeeper_events
+             (id, work_item_id, product_id, execution_id, trigger_kind, original_payload_json,
+              task_snapshot_updated_at, task_description_sha256, state, disposition, decision_summary, created_at)
+             VALUES ('forward-event', ?1, ?2, 'worker', 'operator_question', '{}', '1', 'sha',
+                     'resolved', 'forwarded', 'Internal audit reason', '1')",
+            rusqlite::params![task.id, product.id],
+        )
+        .unwrap();
+        let original = serde_json::to_string(&boss_protocol::OperatorQuestion {
+            text: "Original question".into(),
+            explanation: "Raw worker report".into(),
+            answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO operator_questions
+             (id, work_item_id, execution_id, proposal_id, question_json, original_question_json,
+              gatekeeper_event_id, status, created_at)
+             VALUES ('oq_forward_flag', ?1, NULL, NULL, ?2, ?2, 'forward-event', 'open', '1')",
+            rusqlite::params![task.id, original],
+        )
+        .unwrap();
+        let detail = serde_json::json!({
+            "resolution": {
+                "outcome": "forward",
+                "text": "Coordinator headline?",
+                "explanation": "Context:\nCoordinator summary.\nRecommendation:\nYes."
+            }
+        });
+        conn.execute(
+            "INSERT INTO gatekeeper_actions
+             (id, gatekeeper_event_id, action_kind, target_id, detail_json, created_at)
+             VALUES ('forward-action', 'forward-event', 'forward_card', ?1, ?2, '2')",
+            rusqlite::params![task.id, detail.to_string()],
+        )
+        .unwrap();
+    }
+    let metadata_changes = || -> i64 {
+        state
+            .work_db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM board_changes WHERE source = 'metadata'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let projected = || {
+        let (boss_protocol::WorkItem::Task(item) | boss_protocol::WorkItem::Chore(item)) =
+            state.work_db.get_work_item(&task.id).unwrap()
+        else {
+            panic!("expected Task or Chore");
+        };
+        item.operator_question.unwrap()
+    };
+
+    assert_eq!(projected().text, "Coordinator headline?");
+    assert!(projected().provenance.as_ref().unwrap().forwarded_rewrite);
+    assert_eq!(
+        state.work_db.list_operator_questions(&task.id).unwrap()[0]
+            .question
+            .text,
+        "Coordinator headline?"
+    );
+
+    let sink = make_session_sink();
+    let changes_before_off = metadata_changes();
+    set(&state, &sink, "forward-off", flag, false, Some("bossctl")).await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
+    assert_eq!(metadata_changes(), changes_before_off + 1);
+    assert_eq!(projected().text, "Original question");
+    assert!(!projected().provenance.as_ref().unwrap().forwarded_rewrite);
+    assert_eq!(
+        state.work_db.list_operator_questions(&task.id).unwrap()[0]
+            .question
+            .text,
+        "Original question"
+    );
+
+    let changes_before_unset = metadata_changes();
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "forward-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.into(),
+            source: Some("bossctl".into()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "forward-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+    assert_eq!(metadata_changes(), changes_before_unset + 1);
+    assert_eq!(projected().text, "Coordinator headline?");
+    assert!(projected().provenance.as_ref().unwrap().forwarded_rewrite);
+    assert_eq!(
+        state.work_db.list_operator_questions(&task.id).unwrap()[0]
+            .question
+            .text,
+        "Coordinator headline?"
+    );
+}
+
 fn local_plain_state() -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_flag_registries(vec![test_support::flag(LOCAL_FLAG, false)], vec![])
 }

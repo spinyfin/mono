@@ -1650,6 +1650,9 @@ impl ServerState {
         work_db.set_owner_question_placement(
             feature_flags.is_enabled(boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG),
         )?;
+        work_db.set_forwarded_question_rewrites(
+            feature_flags.is_enabled(boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG),
+        )?;
         work_db.set_gatekeeper_closed_item_card_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_CLOSED_ITEM_CARD_GUARD_FLAG),
         )?;
