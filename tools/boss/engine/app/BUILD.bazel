@@ -8,6 +8,7 @@ load(
     "APP_TEST_SWAPS",
     "app_fixture_aliases",
 )
+load("//tools/remote-execution:rust_compile_reservation.bzl", "LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES")
 
 exports_files(["Cargo.toml"])
 
@@ -406,6 +407,9 @@ rust_test(
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
         "HOME": "/tmp",
     },
+    # The largest compile on the CI critical path: reserve CPUs for it (and not
+    # for its shards). See tools/remote-execution/rust_compile_reservation.bzl.
+    exec_properties = LARGE_RUST_TEST_COMPILE_EXEC_PROPERTIES,
     experimental_enable_sharding = True,
     rustc_env = {
         "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
