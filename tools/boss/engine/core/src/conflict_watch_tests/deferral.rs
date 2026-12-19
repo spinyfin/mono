@@ -7,10 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use boss_engine_merge_poller::{ConflictHandling, ConflictResponse};
 
 use super::helpers::*;
-use crate::feature_flags::{
-    CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG, CONFLICT_RESOLUTION_DEFERRAL_FLAG, ConflictDeferralArm,
-    FeatureFlagsStore,
-};
+use crate::feature_flags::{CONFLICT_RESOLUTION_DEFERRAL_FLAG, ConflictDeferralArm, FeatureFlagsStore};
 use crate::merge_poller_adapters::CoreSweepHost;
 use crate::work::{CONFLICT_STATUS_DEFERRAL_ENDED, CONFLICT_STATUS_DEFERRED, ConflictResolution};
 
@@ -454,18 +451,8 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     let publisher = RecordingPublisher::default();
     let stuck = || probe_with_head(pr, PrLifecycleState::Open(OpenPrStatus::conflict_only()), "head-stuck");
 
-    // An attempt in the control arm "succeeds" without the head advancing.
-    assert!(
-        detect(
-            &db,
-            &publisher,
-            &product,
-            &chore,
-            &stuck(),
-            ConflictDeferralArm::Control
-        )
-        .await
-    );
+    // An attempt with deferral off "succeeds" without the head advancing.
+    assert!(detect(&db, &publisher, &product, &chore, &stuck(), ConflictDeferralArm::Off).await);
     let first = db.active_conflict_resolution_for_work_item(&chore).unwrap().unwrap();
     db.mark_conflict_resolution_succeeded(&first.id, None).unwrap();
     db.connect()
@@ -485,7 +472,7 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     db.clear_merge_conflict_signal_only(&chore).unwrap();
     poller_records_mergeability(&db, &chore, "conflicting");
 
-    // Same base and head conflict again in the treatment arm: deferred.
+    // Same base and head conflict again with deferral on: deferred.
     assert!(
         detect(
             &db,
@@ -524,14 +511,11 @@ async fn a_released_deferral_does_not_wedge_behind_a_stale_succeeded_attempt() {
     assert_ne!(stale.status, "succeeded", "the stale success freed its key");
 }
 
-/// Kill switch and experiment arms: with deferral off, or in the control arm,
-/// a conflict is resolved on detection, and one deferred earlier is released.
+/// Kill switch: with deferral off a conflict is resolved on detection, and
+/// one deferred earlier is released.
 #[tokio::test]
-async fn deferral_off_or_the_control_arm_resolves_on_detection() {
-    for (arm, label) in [
-        (ConflictDeferralArm::Off, None),
-        (ConflictDeferralArm::Control, Some("control")),
-    ] {
+async fn deferral_off_resolves_on_detection() {
+    for (arm, label) in [(ConflictDeferralArm::Off, None::<&str>)] {
         let dir = tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/3559";
@@ -563,11 +547,8 @@ async fn deferral_off_or_the_control_arm_resolves_on_detection() {
         assert_eq!(rows[1].deferral_arm.as_deref(), label, "{arm:?}");
     }
 
-    // A PR that was never deferred behaves exactly as before in both.
-    for (arm, label) in [
-        (ConflictDeferralArm::Off, None),
-        (ConflictDeferralArm::Control, Some("control")),
-    ] {
+    // A PR that was never deferred behaves exactly as before.
+    for (arm, label) in [(ConflictDeferralArm::Off, None::<&str>)] {
         let dir = tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/3560";
@@ -623,10 +604,9 @@ async fn a_conflict_already_being_resolved_is_not_deferred() {
     assert!(db.open_conflict_deferral(&chore).unwrap().is_none());
 }
 
-fn flags(dir: &tempfile::TempDir, deferral: bool, ab_split: bool) -> Arc<FeatureFlagsStore> {
+fn flags(dir: &tempfile::TempDir, deferral: bool) -> Arc<FeatureFlagsStore> {
     let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
     store.set(CONFLICT_RESOLUTION_DEFERRAL_FLAG, deferral).unwrap();
-    store.set(CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG, ab_split).unwrap();
     Arc::new(store)
 }
 
@@ -642,44 +622,30 @@ async fn host_detects(host: &CoreSweepHost, db: &WorkDb, product: &str, chore: &
     .await
 }
 
-/// The production sweep host reads the flags on every detection: the A/B
-/// split defers odd-numbered PRs and resolves even-numbered ones, and with
-/// no flags (or the flag off) nothing is deferred.
+/// The production sweep host reads the flag on every detection: with it on
+/// every PR is deferred whatever its number, and with it off (or with no
+/// flags) nothing is deferred.
 #[tokio::test]
-async fn the_sweep_host_assigns_arms_by_pr_number_parity() {
-    let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+async fn the_sweep_host_defers_every_pr_when_enabled() {
     let odd = "https://github.com/foo/bar/pull/3559";
     let even = "https://github.com/foo/bar/pull/3560";
-    let (odd_product, odd_chore) = make_in_review(&db, "C-odd", odd);
-    let (even_product, even_chore) = make_in_review(&db, "C-even", even);
-
-    let split = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, true, true));
-    assert!(host_detects(&split, &db, &odd_product, &odd_chore, odd).await);
-    assert!(host_detects(&split, &db, &even_product, &even_chore, even).await);
-
-    let odd_rows = ledger(&db, &odd_chore);
-    assert_eq!(odd_rows.len(), 1, "{odd_rows:?}");
-    assert_eq!(odd_rows[0].status, CONFLICT_STATUS_DEFERRED);
-    assert_eq!(odd_rows[0].deferral_arm.as_deref(), Some("deferred"));
-    assert_eq!(revisions_of(&db, &odd_chore), 0);
-
-    let even_rows = ledger(&db, &even_chore);
-    assert_eq!(even_rows.len(), 1, "{even_rows:?}");
-    assert_eq!(even_rows[0].status, "pending");
-    assert_eq!(even_rows[0].deferral_arm.as_deref(), Some("control"));
-    assert_eq!(revisions_of(&db, &even_chore), 1);
-
-    // Without the split every PR is deferred; without the flag, none is.
-    for (deferral, ab_split, expected) in [(true, false, CONFLICT_STATUS_DEFERRED), (false, true, "pending")] {
+    for (deferral, pr, expected) in [
+        (true, odd, CONFLICT_STATUS_DEFERRED),
+        (true, even, CONFLICT_STATUS_DEFERRED),
+        (false, even, "pending"),
+    ] {
         let dir = tempdir().unwrap();
         let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
-        let (product, chore) = make_in_review(&db, "C-even-again", even);
-        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, deferral, ab_split));
-        assert!(host_detects(&host, &db, &product, &chore, even).await);
+        let (product, chore) = make_in_review(&db, "C-sweep", pr);
+        let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, deferral));
+        assert!(host_detects(&host, &db, &product, &chore, pr).await);
         let rows = ledger(&db, &chore);
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].status, expected, "deferral={deferral} ab_split={ab_split}");
+        assert_eq!(rows[0].status, expected, "deferral={deferral} pr={pr}");
+        if deferral {
+            assert_eq!(rows[0].deferral_arm.as_deref(), Some("deferred"));
+            assert_eq!(revisions_of(&db, &chore), 0);
+        }
     }
     let dir = tempdir().unwrap();
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
@@ -696,7 +662,7 @@ async fn a_deferred_conflict_that_clears_on_its_own_is_closed_without_a_resoluti
     let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3559";
     let (product, chore) = make_in_review(&db, "C-cleared", pr);
-    let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, true, true));
+    let host = CoreSweepHost::with_remediation(None).with_feature_flags(flags(&dir, true));
 
     assert!(host_detects(&host, &db, &product, &chore, pr).await);
     poller_records_mergeability(&db, &chore, "conflicting");

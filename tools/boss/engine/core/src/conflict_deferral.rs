@@ -347,11 +347,10 @@ async fn end(
     }
 }
 
-/// The arm `candidate`'s PR is in under the live deferral flags.
+/// The arm `candidate`'s PR is in under the live deferral flag.
 pub(crate) fn arm_for(
     flags: &boss_feature_flags::FeatureFlagsStore,
-    candidate: &PendingMergeCheck,
+    _candidate: &PendingMergeCheck,
 ) -> ConflictDeferralArm {
-    let pr_number = stored_pr_number(&candidate.pr_url).and_then(|number| u64::try_from(number).ok());
-    flags.conflict_deferral_arm(pr_number)
+    flags.conflict_deferral_arm()
 }

@@ -168,45 +168,25 @@ fn rank_trials(entries: &[(u32, RouteTrialSpec)]) -> Vec<RouteTrialSpec> {
 /// entry. App-driven probes persist regardless of this flag.
 pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
 
-/// Which arm of the just-in-time conflict-resolution rollout a PR is in.
+/// Whether the just-in-time conflict-resolution rollout defers a PR.
 ///
-/// The arm is a pure function of the two deferral flags and the PR number,
-/// so every detection pass assigns the same PR to the same arm for as long
-/// as the flags stay put. It is also written onto each `conflict_resolutions`
-/// row at detection time, because the flags can change mid-experiment and
-/// the analysis must compare what was actually done.
+/// The arm is a pure function of the deferral flag. It is also written onto
+/// each `conflict_resolutions` row at detection time, because the flag can
+/// change and the analysis must compare what was actually done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictDeferralArm {
-    /// Deferral is off: every conflict is resolved on detection and no
-    /// experiment is running.
+    /// Deferral is off: every conflict is resolved on detection.
     Off,
-    /// Experiment control arm: resolved on detection, exactly as with
-    /// deferral off, but labelled so it can be compared with the treatment.
-    Control,
-    /// Treatment: the conflict is recorded and resolved only once the PR is
-    /// otherwise ready to merge or a human asks.
+    /// The conflict is recorded and resolved only once the PR is otherwise
+    /// ready to merge or a human asks.
     Deferred,
 }
 
 impl ConflictDeferralArm {
-    /// Assign an arm from the two flag values and the PR number.
-    ///
-    /// With the A/B split on, odd-numbered PRs are the treatment arm and
-    /// even-numbered PRs the control arm. A PR whose number is unknown is
-    /// put in the control arm: resolving on detection is the established
-    /// behaviour, so it is the safe side for a row the experiment cannot
-    /// classify.
-    pub fn assign(deferral_enabled: bool, ab_split_enabled: bool, pr_number: Option<u64>) -> Self {
-        if !deferral_enabled {
-            return Self::Off;
-        }
-        if !ab_split_enabled {
-            return Self::Deferred;
-        }
-        match pr_number {
-            Some(number) if number % 2 == 1 => Self::Deferred,
-            _ => Self::Control,
-        }
+    /// Assign an arm from the deferral flag value. With deferral on, every
+    /// PR is deferred.
+    pub fn assign(deferral_enabled: bool) -> Self {
+        if deferral_enabled { Self::Deferred } else { Self::Off }
     }
 
     /// Whether a conflict in this arm waits for the PR to be ready.
@@ -219,7 +199,6 @@ impl ConflictDeferralArm {
     pub fn ledger_label(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
-            Self::Control => Some("control"),
             Self::Deferred => Some("deferred"),
         }
     }
@@ -715,14 +694,10 @@ impl FeatureFlagsStore {
         )
     }
 
-    /// The just-in-time conflict-resolution arm `pr_number` is in right
-    /// now, from the live values of the two deferral flags.
-    pub fn conflict_deferral_arm(&self, pr_number: Option<u64>) -> ConflictDeferralArm {
-        ConflictDeferralArm::assign(
-            self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG),
-            self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG),
-            pr_number,
-        )
+    /// The just-in-time conflict-resolution arm every PR is in right now,
+    /// from the live value of the deferral flag.
+    pub fn conflict_deferral_arm(&self) -> ConflictDeferralArm {
+        ConflictDeferralArm::assign(self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG))
     }
 
     /// Override `name` to `enabled` and atomically persist the new
