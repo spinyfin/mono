@@ -83,6 +83,7 @@ PATCHES=(
   "store-lookups.patch store-lookups Linux hub"
   "fast-filesystem-startup-core.patch fast-startup Linux hub"
   "fast-filesystem-startup-store.patch - Linux hub"
+  "fast-filesystem-startup-tests.patch - Linux hub"
 )
 
 die() {
