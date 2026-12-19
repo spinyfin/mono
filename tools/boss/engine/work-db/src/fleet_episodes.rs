@@ -42,6 +42,12 @@ fn map_episode(row: &Row<'_>) -> rusqlite::Result<FleetEpisode> {
     })
 }
 
+pub(crate) fn matches_condition(episode: &FleetEpisode, condition: &EngineCondition) -> bool {
+    condition.kind == episode.condition.kind
+        && condition.scope == episode.condition.scope
+        && condition.since_epoch_s == episode.condition.since_epoch_s
+}
+
 pub(crate) fn load(conn: &Connection, id: &str) -> Result<Option<FleetEpisode>> {
     Ok(conn
         .query_row(&format!("{SELECT} WHERE id = ?1"), [id], map_episode)
@@ -163,11 +169,10 @@ impl WorkDb {
             stmt.query_map([], map_episode)?.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for episode in active {
-            if !conditions.iter().any(|condition| {
-                condition.kind == episode.condition.kind
-                    && condition.scope == episode.condition.scope
-                    && condition.since_epoch_s == episode.condition.since_epoch_s
-            }) {
+            if !conditions
+                .iter()
+                .any(|condition| matches_condition(&episode, condition))
+            {
                 tx.execute(
                     "UPDATE fleet_episodes SET closed_at = ?2,
                     review_state = CASE WHEN review_state = 'reviewed' THEN review_state ELSE 'suppressed' END
@@ -192,6 +197,9 @@ impl WorkDb {
             )?;
         }
         sync_review_queue(&tx, review_enabled)?;
+        if review_enabled {
+            requeue_for_escalation_floor(&tx, conditions, now)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -277,7 +285,7 @@ impl WorkDb {
         let GatekeeperResolution::FleetEpisode { decision } = resolution else {
             return Err(refuse(
                 GatekeeperRefusal::InvalidResolution,
-                "Fleet episodes accept only acted or waited outcomes.",
+                "Fleet episodes accept only acted, waited, or escalated outcomes.",
             ));
         };
         let mut conn = self.connect()?;
@@ -287,6 +295,12 @@ impl WorkDb {
             return Err(refuse(
                 GatekeeperRefusal::InvalidResolution,
                 "A successful audited remedy must be recorded as acted.",
+            ));
+        }
+        if decision == FleetReviewDecision::Waited && episode.review_decision == Some(FleetReviewDecision::Escalated) {
+            return Err(refuse(
+                GatekeeperRefusal::InvalidResolution,
+                "An accepted escalation request must be recorded as escalated.",
             ));
         }
         if decision == FleetReviewDecision::Acted {
@@ -304,17 +318,26 @@ impl WorkDb {
                 ));
             }
         }
+        if decision == FleetReviewDecision::Escalated
+            && !WorkDb::episode_has_accepted_escalation(&tx, &binding.event_id)?
+        {
+            return Err(refuse(
+                GatekeeperRefusal::InvalidResolution,
+                "Escalated requires an accepted escalation request for this episode.",
+            ));
+        }
+        let decision_str = match decision {
+            FleetReviewDecision::Acted => "acted",
+            FleetReviewDecision::Waited => "waited",
+            FleetReviewDecision::Escalated => "escalated",
+        };
         tx.execute(
             "UPDATE fleet_episodes SET review_state = 'reviewed', reviewed_at = ?2,
             review_decision = ?3, decision_summary = ?4 WHERE id = ?1",
             params![
                 binding.event_id,
                 boss_engine_utils::epoch_time::now_epoch_secs(),
-                if decision == FleetReviewDecision::Acted {
-                    "acted"
-                } else {
-                    "waited"
-                },
+                decision_str,
                 summary
             ],
         )?;
@@ -340,6 +363,51 @@ fn sync_review_queue(conn: &Connection, review_enabled: bool) -> Result<()> {
             "UPDATE fleet_episodes SET review_state = 'suppressed'
             WHERE closed_at IS NULL AND review_state IN ('queued', 'evaluating')",
             [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Give the background reviewer one second look when an open, un-escalated,
+/// already-reviewed episode reaches its escalation persistence floor.
+fn requeue_for_escalation_floor(conn: &Connection, conditions: &[EngineCondition], now: i64) -> Result<()> {
+    let reviewed = {
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT} WHERE closed_at IS NULL AND review_state = 'reviewed' AND escalation_requeued_at IS NULL"
+        ))?;
+        stmt.query_map([], map_episode)?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for episode in reviewed {
+        if episode.review_decision == Some(FleetReviewDecision::Escalated) {
+            continue;
+        }
+        let Some(floor) = boss_protocol::escalation_persistence_floor_secs(episode.condition.kind) else {
+            continue;
+        };
+        let Some(live) = conditions
+            .iter()
+            .find(|condition| matches_condition(&episode, condition))
+        else {
+            continue;
+        };
+        if now.saturating_sub(live.since_epoch_s) < floor {
+            continue;
+        }
+        if WorkDb::episode_has_accepted_escalation(conn, &episode.id)? {
+            continue;
+        }
+        conn.execute(
+            "UPDATE fleet_episodes
+             SET review_state = 'queued',
+                 coordinator_spawn_token = NULL,
+                 review_started_at = NULL,
+                 reviewed_at = NULL,
+                 review_decision = NULL,
+                 decision_summary = NULL,
+                 evaluation_attempts = 0,
+                 escalation_requeued_at = ?2
+             WHERE id = ?1",
+            params![episode.id, now],
         )?;
     }
     Ok(())

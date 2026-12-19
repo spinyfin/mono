@@ -190,17 +190,21 @@ pub fn compose_turn_prompt(
         return Ok(format!(
             "{HEADER}{}\n{}\n{}\nFleet episode (engine observations; no worker text):\n{}\n\
              Episode opened at {}. Review this active condition using `bossctl conditions --json`. \
-             Apply only a remedy already permitted by your CI allowlist, or wait. \
-             Do not create an owner card or message the interactive coordinator for this event. \
+             Apply only a remedy already permitted by your CI allowlist, wait, or request an urgent \
+             escalation with `boss gatekeeper request-escalation {} --note \"<short note>\"` \
+             (or `--note-file <absolute-scratch-path>`). \
+             Do not create an owner card or message the interactive coordinator directly for this event. \
              Close this review with `boss gatekeeper resolve {} --outcome fleet-episode \
-             --verdict acted|waited --summary-file scratch/outcome.json`. \
-             Acted requires a successfully audited CI remedy; waited records a deliberate wait. \
-             Neither outcome closes the underlying episode; only engine observations do that.\n",
+             --verdict acted|waited|escalated --summary-file scratch/outcome.json`. \
+             Acted requires a successfully audited CI remedy; escalated requires an accepted escalation \
+             request; waited records a deliberate wait. \
+             None of these outcomes closes the underlying episode; only engine observations do that.\n",
             event.id,
             start_brief.unwrap_or(""),
             handoff_delta.unwrap_or(""),
             serde_json::to_string_pretty(&condition)?,
             event.created_at,
+            event.id,
             event.id,
         ));
     }

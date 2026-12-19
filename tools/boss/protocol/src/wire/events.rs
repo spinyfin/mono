@@ -959,6 +959,18 @@ pub enum FrontendEvent {
     },
     #[worker(passthrough)]
     Error { message: String },
+    /// Response to [`FrontendRequest::RequestEscalation`]: typed disabled,
+    /// refused (with counted reason), or `would_have_fired` record.
+    #[worker(passthrough)]
+    EscalationRequestResult { outcome: crate::EscalationRequestOutcome },
+    /// Response to [`FrontendRequest::VerifyEscalation`]: current engine
+    /// record for `id`, or `None` when `id` is unknown.
+    #[worker(passthrough)]
+    EscalationVerification {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<Box<crate::EscalationRecord>>,
+    },
     /// Engine confirms an execution has been cancelled. The cancelled
     /// row's status is now `cancelled`; resource teardown (pane
     /// release, cube workspace release) is asynchronous.

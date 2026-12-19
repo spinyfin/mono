@@ -242,6 +242,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: CiCommand,
     },
+    /// Verify an urgent fleet-episode escalation id against live engine state.
+    Escalation {
+        #[command(subcommand)]
+        command: crate::escalation::EscalationCommand,
+    },
     /// The coordinator session handoff: the short brief the outgoing
     /// coordinator session writes so the next one — after a Claude Code
     /// update, app restart, crash, or the engine's restart ceiling — does

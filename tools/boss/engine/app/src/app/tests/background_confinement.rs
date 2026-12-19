@@ -6,7 +6,7 @@ fn pid() -> libc::pid_t {
 }
 
 /// Send from a real child, using the same kernel peer lookup as the listener.
-pub(super) async fn child_requests(state: Arc<ServerState>, requests: &[Value]) -> Vec<Value> {
+pub(crate) async fn child_requests(state: Arc<ServerState>, requests: &[Value]) -> Vec<Value> {
     child_requests_with_identity(state, requests, true).await
 }
 
@@ -683,6 +683,101 @@ async fn interactive_coordinator_may_change_runtime_config_behind_permission_swi
     for reply in child_requests(state.clone(), &allowed).await {
         assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
         assert_eq!(reply["payload"]["denial"]["reason"], "runtime_isolation", "{reply}");
+    }
+    state.worker_registry.unregister(pid());
+}
+
+#[tokio::test]
+async fn escalation_confinement_allows_request_to_background_verify_as_read_and_denies_other_surfaces() {
+    let (state, _dir) = test_server_state();
+    let request_esc = FrontendRequest::RequestEscalation {
+        episode_id: "fleet_test".into(),
+        note: "Still stalled".into(),
+    };
+    let verify_esc = FrontendRequest::VerifyEscalation { id: "esc_test".into() };
+
+    // Verify is classified as a background read; RequestEscalation is not a read.
+    assert!(super::super::background_confinement::background_read(&verify_esc));
+    assert!(!super::super::background_confinement::background_read(&request_esc));
+
+    state.set_bg_coordinator_pid(Some(pid()));
+    assert!(
+        state
+            .coordinator_denial(&PeerClass::BackgroundCoordinator, Some(pid()), &request_esc)
+            .is_none(),
+        "background coordinator must reach RequestEscalation handler"
+    );
+    assert!(
+        state
+            .coordinator_denial(&PeerClass::BackgroundCoordinator, Some(pid()), &verify_esc)
+            .is_none(),
+        "VerifyEscalation must be allowed as a read"
+    );
+    // Missing peer identity fails closed on RequestEscalation while a background session exists.
+    assert!(
+        state
+            .coordinator_denial(&PeerClass::Other, None, &request_esc)
+            .is_some(),
+        "unauthenticated peer must be denied RequestEscalation while background session is live"
+    );
+    // Cross-session delivery and interactive coordinator chat stay strictly denied.
+    for other in [
+        FrontendRequest::CoordinatorChat {
+            operation: boss_protocol::CoordinatorChatOperation::Send {
+                text: "urgent!".into(),
+                client_message_id: "msg_1".into(),
+                attachments: Vec::new(),
+                active_thread_id: None,
+            },
+        },
+        FrontendRequest::SetCoordinatorHandoff {
+            body: "escalate".into(),
+            authorization: "forged".into(),
+        },
+        FrontendRequest::SetFeatureFlag {
+            name: boss_feature_flags::FLEET_EPISODE_REVIEW_FLAG.into(),
+            enabled: true,
+            source: None,
+        },
+    ] {
+        assert!(
+            state
+                .coordinator_denial(&PeerClass::BackgroundCoordinator, Some(pid()), &other)
+                .is_some(),
+            "background coordinator must stay denied on {other:?}"
+        );
+    }
+
+    // Over the socket, RequestEscalation reaches the handler and returns typed disabled when the flag is off,
+    // VerifyEscalation succeeds as a read regardless of the flag, and CoordinatorChat remains denied.
+    let replies = child_requests(
+        state.clone(),
+        &[
+            json!({"type": "request_escalation", "episode_id": "fleet_test", "note": "Still stalled"}),
+            json!({"type": "verify_escalation", "id": "esc_test"}),
+            json!({"type": "coordinator_chat", "op": "fetch", "after_seq": 0}),
+        ],
+    )
+    .await;
+    assert_eq!(replies[0]["payload"]["type"], "escalation_request_result");
+    assert_eq!(replies[0]["payload"]["outcome"]["outcome"], "disabled");
+    assert_eq!(replies[1]["payload"]["type"], "escalation_verification");
+    assert_eq!(replies[2]["payload"]["type"], "worker_tier_denied");
+
+    // Workers remain denied on both escalation verbs.
+    state.set_bg_coordinator_pid(None);
+    state.feature_flags.set("worker_rpc_tier", true).unwrap();
+    state.worker_registry.register(pid(), "registered-worker");
+    for reply in child_requests(
+        state.clone(),
+        &[
+            json!({"type": "request_escalation", "episode_id": "fleet_test", "note": "worker"}),
+            json!({"type": "verify_escalation", "id": "esc_test"}),
+        ],
+    )
+    .await
+    {
+        assert_eq!(reply["payload"]["type"], "worker_tier_denied", "{reply}");
     }
     state.worker_registry.unregister(pid());
 }

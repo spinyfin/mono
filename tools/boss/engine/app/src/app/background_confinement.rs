@@ -127,7 +127,7 @@ impl ServerState {
                     return None;
                 }
                 if matches!(peer, PeerClass::BackgroundCoordinator)
-                    && (matches!(request, R::ResolveGatekeeperEvent { .. })
+                    && (matches!(request, R::ResolveGatekeeperEvent { .. } | R::RequestEscalation { .. })
                         || (gatekeeper::is_event_mutation(request)
                             && self
                                 .background
@@ -205,7 +205,7 @@ fn targets_coordinator_permission_switch(request: &FrontendRequest) -> bool {
 
 /// Deliberate read allowlist, independent of replay safety or queue selection.
 /// In particular, a setter being idempotent never makes it a background read.
-fn background_read(request: &FrontendRequest) -> bool {
+pub(super) fn background_read(request: &FrontendRequest) -> bool {
     use FrontendRequest as R;
     matches!(
         request,
@@ -331,6 +331,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetCoordinatorConversation(_)
             | R::GetCoordinatorHandoff { redeliver: false }
             | R::GetPrStatus { refresh: false, .. }
+            | R::VerifyEscalation { .. }
     )
 }
 

@@ -40,6 +40,52 @@ fn fleet_episode_upgrade_preserves_existing_data_and_reopens_idempotently() {
     );
 }
 
+#[test]
+fn fleet_escalation_upgrade_preserves_existing_data_and_reopens_idempotently() {
+    let db = WorkDb::open_in_memory().unwrap();
+    let id = super::super::schema_fleet_escalations::MIGRATION_ID;
+    {
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "DROP TABLE fleet_escalation_refusals; DROP TABLE fleet_escalations;
+            INSERT INTO metadata(key, value) VALUES ('fleet_esc_upgrade_sentinel', 'keep')",
+        )
+        .unwrap();
+        conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [id])
+            .unwrap();
+    }
+    db.init().unwrap();
+    db.init().unwrap();
+    let conn = db.connect().unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT value FROM metadata WHERE key = 'fleet_esc_upgrade_sentinel'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "keep"
+    );
+    assert!(super::super::table_exists(&conn, "fleet_escalations").unwrap());
+    assert!(super::super::table_exists(&conn, "fleet_escalation_refusals").unwrap());
+    assert!(applied(&conn).unwrap().contains(id));
+    conn.execute(
+        "INSERT INTO fleet_episodes (id, condition_kind, scope_json, condition_json, opened_at)
+         VALUES ('fleet_ep_check', 'ci_stalled', '{}', '{}', 100)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO fleet_escalations
+             (id, episode_id, condition_kind, scope_json, condition_json, reviewer_note, source, status, requested_at)
+             VALUES ('esc_bad', 'fleet_ep_check', 'ci_stalled', '{}', '{}', 'note', 'reviewer', 'bogus', 200)",
+            []
+        )
+        .is_err()
+    );
+}
+
 fn independent() -> [Migration; 2] {
     [
         Migration {

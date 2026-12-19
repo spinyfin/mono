@@ -37,7 +37,7 @@
 //!     `FindWorkItemsByPr`, `WorkerPoolSummary`, `WorkspacePoolSummary`,
 //!     `TrunkStatus`, `GitHubAuthStatus`, `ProbeStatus`, `MetricsListLive`,
 //!     `MetricsShowLive`, `DebugLiveStatusPipeline`,
-//!     `VerifyCoordinatorResetRequest`, `CoordinatorChat` fetch).
+//!     `VerifyCoordinatorResetRequest`, `VerifyEscalation`, `CoordinatorChat` fetch).
 //!   * `RecheckWorkerLiveness` repeats liveness reconciliation safely; it uses
 //!     the ordered lane because it probes terminals and updates persisted attention.
 //!   * *Declarative setters*: every `Set*` request writes an absolute value, so
@@ -751,6 +751,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         }
         R::ReportSelectedProduct { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::RequestCriticalPriority { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+        R::RequestEscalation { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::RequestExecution { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RequestWorkerPaneAttach { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ResolveCriticalPriorityRequest { .. } => {
@@ -843,6 +844,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
             CoordinatorAccess::Allow,
         ),
         R::VerifyCoordinatorResetRequest { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        R::VerifyEscalation { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::WorkerPoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::WorkspacePoolSummary => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::WriteGatekeeperNotes { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),

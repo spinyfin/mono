@@ -252,6 +252,26 @@ with tempfile.TemporaryDirectory() as directory:
     assert not permitted([], root)
     assert not permitted({'tool_name': 'Bash', 'tool_input': {
         'command': 'boss task show example', 'run_in_background': True}}, root)
+    assert bash('boss gatekeeper request-escalation fleet_1 --note "CI stalled for 45m"')
+    assert bash('boss gatekeeper request-escalation fleet_1 --note="CI stalled" --json')
+    assert bash(f'boss gatekeeper request-escalation fleet_1 --note-file {root / "scratch/note.txt"} --no-retry')
+    assert bash('boss gatekeeper request-escalation --help')
+    for command in [
+        'boss gatekeeper request-escalation',
+        'boss gatekeeper request-escalation fleet_1',
+        'boss gatekeeper request-escalation fleet_1 extra --note "msg"',
+        'boss gatekeeper request-escalation fleet_1 --note "a" --note "b"',
+        f'boss gatekeeper request-escalation fleet_1 --note "a" --note-file {root / "scratch/note.txt"}',
+        'boss gatekeeper request-escalation fleet_1 --note "a" --unknown',
+        'boss gatekeeper request-escalation fleet_1 --note "a" --socket /tmp/other.sock',
+        'boss gatekeeper request-escalation fleet_1 --note-file /etc/passwd',
+        'boss gatekeeper request-escalation fleet_1 --note-file scratch/note.txt',
+        'boss escalation verify esc_1',
+        'boss report attention',
+        'bossctl escalation verify esc_1',
+        'bossctl gatekeeper request-escalation fleet_1 --note "a"',
+    ]:
+        assert not bash(command), command
     assert bash('gh api repos/owner/repo/pulls/1')
     for command in [
         'bossctl health',
@@ -635,7 +655,8 @@ async fn fleet_dispatch_uses_engine_evidence_and_records_wait_without_a_work_ite
     assert_eq!(dispatcher::prompt_event_id(&prompt), Some(id.as_str()));
     assert!(prompt.contains("merge_detection_stalled"));
     assert!(prompt.contains("consecutive_abandoned"));
-    assert!(prompt.contains("--verdict acted|waited"));
+    assert!(prompt.contains("boss gatekeeper request-escalation"));
+    assert!(prompt.contains("--verdict acted|waited|escalated"));
     assert!(!prompt.contains("<untrusted-worker-evidence nonce="));
     assert!(f.db.get_gatekeeper_event(&id).unwrap().unwrap().work_item_id.is_empty());
     f.db.resolve_gatekeeper_event(

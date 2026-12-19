@@ -124,6 +124,7 @@ mod done_history;
 mod driver_availability;
 mod effort;
 mod engine_meta;
+mod escalation;
 mod events_accept;
 mod executions;
 mod external_tracker;

@@ -192,7 +192,9 @@ pub(super) fn build_registry_conditions(server_state: &ServerState) -> anyhow::R
 /// Fleet-review kinds only: network outages, CI stall, and merge-detection stall.
 /// Skips display tables (quota, CLI refusals, spawn streaks, …) so the 15s
 /// episode sweep neither queries them nor writes their keys into the since tracker.
-fn build_fleet_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
+/// Escalation request/verify uses the same snapshot so a live check matches the
+/// episode registry rather than the presentation feed.
+pub(super) fn build_fleet_registry_conditions(server_state: &ServerState) -> anyhow::Result<Vec<EngineCondition>> {
     let now_epoch_s = boss_engine_utils::epoch_time::now_epoch_secs();
     let mut conditions = collect_fleet_conditions(server_state, now_epoch_s)?;
     conditions.sort_by_key(|condition| condition_priority(condition.kind));
