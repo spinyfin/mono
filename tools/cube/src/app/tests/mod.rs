@@ -46,6 +46,6 @@ mod store_gc_integrity_tests;
 mod store_gc_marker_tests;
 mod store_gc_tests;
 mod stuck_prune_tests;
-mod support;
+pub(crate) mod support;
 
 mod cleanup_source_tests;

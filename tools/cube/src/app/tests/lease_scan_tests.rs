@@ -168,9 +168,12 @@ fn first_n_timed_out_workspaces_are_backed_off_and_subsequent_leases_reuse_healt
             .next()
             .unwrap();
         assert_eq!(row.probe_failures, 1, "{stuck_id} probe_failures");
+        // Shared skip-until is the later of lease-probe (5m) and
+        // idle-catch-up timeout (10m) so neither schedule expires early.
+        let first_skip_secs = PROBE_BACKOFF_INITIAL_SECS.max(DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
         assert_eq!(
             row.probe_backoff_until_epoch_s,
-            Some(now + PROBE_BACKOFF_INITIAL_SECS),
+            Some(now + first_skip_secs),
             "{stuck_id} backoff deadline"
         );
     }

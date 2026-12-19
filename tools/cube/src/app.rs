@@ -60,7 +60,7 @@ pub(crate) mod workspace_status;
 #[cfg(test)]
 mod test_fs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use dispatch::run;
 pub use errors::{CubeError, RunResult};
