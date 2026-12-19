@@ -61,7 +61,7 @@ pub(super) fn gate_text(conflict_resolution: bool, run_done_seam_enabled: bool) 
          What stays the same:\n\
          - You may still build or test individual targets locally while you develop (one crate's tests while iterating, a quick `bazel build` of the target you are editing). What goes away is the full verify-everything pass before the push.\n\
          - The pre-push lint gate is unchanged: cube runs `checkleft run` in its push gate; do not run a separate pass first. Fix any findings at the root cause.\n\
-         - The rules for what counts as done are unchanged. You are finished only when CI is green, or when a red target is shown with evidence to be pre-existing or environmental. Do not bypass, exclude or weaken a failing check to get to green.\n\
+         - The rules for what counts as done are unchanged. You are finished only when CI is green, or when a red target is shown with evidence to be pre-existing or environmental. Do not bypass, exclude or weaken a failing check to get to green, except a mechanical file-count refactor the target repo documents.\n\
          \n\
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build.\n\
@@ -104,7 +104,7 @@ pub(super) fn combined_gate_text(conflict_resolution: bool, run_done_seam_enable
          What stays the same:\n\
          - You may still build or test individual targets locally while you develop (one crate's tests while iterating, a quick `bazel build` of the target you are editing). What goes away is the full verify-everything pass before the push.\n\
          - You may still run individual checkleft checks locally while fixing a specific lint failure (or run `bin/checkleft fix` for formatting). What goes away is running a full pre-push `bin/checkleft run` before pushing. This does not waive a merge-queue CI verification contract that explicitly requires local lint evidence.\n\
-         - The rules for what counts as done are unchanged. You are finished only when CI is green, or when a red target is shown with evidence to be pre-existing or environmental. Do not bypass, exclude or weaken a failing check to get to green.\n\
+         - The rules for what counts as done are unchanged. You are finished only when CI is green, or when a red target is shown with evidence to be pre-existing or environmental. Do not bypass, exclude or weaken a failing check to get to green, except a mechanical file-count refactor the target repo documents.\n\
          \n\
          What to do instead:\n\
          1. {push_step} with `{cube} pr create` or `{cube} pr update`, as described elsewhere in this prompt. Do not hold the push back for a local build or a pre-push `checkleft run`.\n\

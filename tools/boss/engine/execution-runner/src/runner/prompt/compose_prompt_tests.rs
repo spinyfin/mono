@@ -2678,7 +2678,16 @@ fn design_directive_calibrates_breakdown_size_to_problem_size() {
     assert!(directive.contains("Major deliverables:"));
     assert!(directive.contains("Likely changed files:"));
     assert!(directive.contains("Estimated size: ~N files / ~M changed lines"));
-    assert!(directive.contains("materialization rejects these entries and never auto-splits them"));
+    assert!(directive.contains("automatic materialization still rejects every entry over the file target"));
+    assert!(directive.contains("the target repo documents"));
+    assert!(directive.contains("Do not auto-populate that row"));
+    assert!(
+        directive.contains(&format!(
+            "exceeds 1,500 changed lines or {} files",
+            boss_protocol::PR_FILE_TARGET
+        )),
+        "design directive must name the file target derived from boss_protocol::PR_FILE_TARGET"
+    );
     // The split rules this calibration must not displace — tempered so a
     // thin multi-layer change may stay one entry, and so the planner is not
     // claimed to re-expand oversize entries.

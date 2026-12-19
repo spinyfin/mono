@@ -291,6 +291,13 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
                 1,
                 "{ctx} check-bypass detail must appear exactly once"
             );
+            assert_eq!(
+                slim_rules
+                    .matches("Named exception:** a mechanical file-count refactor")
+                    .count(),
+                1,
+                "{ctx} mechanical file-count exception must appear once in rules"
+            );
             if has_check_bypass_in_brief {
                 assert!(
                     slim_brief.contains("\"Fix failing checks at the root cause\" section in the worker rules"),
@@ -460,8 +467,8 @@ fn every_shared_rule_appears_once_across_standard_kinds_and_drivers() {
             if supports_file_count {
                 assert_eq!(
                     slim_rules.matches("BYPASS_CHANGE_FILE_COUNT=").count(),
-                    1,
-                    "{ctx} file-count bypass formula must appear once in rules"
+                    2,
+                    "{ctx} file-count bypass formula must appear twice in rules (mechanical refactor and owner-answered Bypass limit)"
                 );
                 assert_eq!(
                     slim_brief.matches("BYPASS_CHANGE_FILE_COUNT=").count(),
@@ -649,11 +656,16 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
                 | ExecutionKind::ChoreImplementation
                 | ExecutionKind::RevisionImplementation
         );
+        let expects_mechanical_bypass_formula = expects_protocol
+            || (case.execution.kind == ExecutionKind::ProjectDesign
+                && !matches!(
+                    &case.work_item,
+                    WorkItem::Task(t) | WorkItem::Chore(t) if t.kind == TaskKind::DesignPostmortem
+                ));
         for marker in [
             "--file-count",
             "--file-count-limit",
             "Bypass limit",
-            "BYPASS_CHANGE_FILE_COUNT",
             "Split:",
             "Exceeding the `change/file-count` limit",
         ] {
@@ -664,6 +676,12 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
                 case.label,
             );
         }
+        assert_eq!(
+            combined.contains("BYPASS_CHANGE_FILE_COUNT"),
+            expects_mechanical_bypass_formula,
+            "[{}] mechanical-bypass formula expected={expects_mechanical_bypass_formula}\n--- RULES ---\n{rules}\n--- BRIEF ---\n{brief}",
+            case.label,
+        );
         // Only revisions receive the revision-specific footprint re-check paragraph.
         let expects_revision_recheck = case.execution.kind == ExecutionKind::RevisionImplementation;
         assert_eq!(
@@ -672,6 +690,20 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
             ),
             expects_revision_recheck,
             "[{}] revision re-check expected={expects_revision_recheck}",
+            case.label,
+        );
+        assert_eq!(
+            rules.contains(
+                "A revision of a mechanical extraction that already carries a valid mechanical-refactor directive keeps that directive while the revision stays within the move"
+            ),
+            expects_revision_recheck,
+            "[{}] revision mechanical-extraction exception expected={expects_revision_recheck}",
+            case.label,
+        );
+        assert_eq!(
+            rules.contains("For other (non-mechanical) changes, past the allowance band"),
+            expects_revision_recheck,
+            "[{}] revision split paragraph must be scoped to non-mechanical changes: expected={expects_revision_recheck}",
             case.label,
         );
         // Single-file / non-design non-multi-file kinds should not mention `change/file-count` at all.
