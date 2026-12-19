@@ -1,0 +1,402 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use anyhow::{Result, ensure};
+use capture_protocol::plan::{CapturePlan, required_modes};
+use capture_protocol::request::request_hash;
+use capture_protocol::v1::*;
+use tokio::time::Instant;
+use tonic::Code;
+
+use crate::{ConfigFiles, Host, Upload, backoff, bounded, journal::Journal, request_uuid};
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "OUTCOME_UNKNOWN: request {request_id} remains pinned to {host}; query that request before starting another attempt"
+)]
+pub struct OutcomeUnknown {
+    pub request_id: String,
+    pub host: String,
+    #[source]
+    pub cause: anyhow::Error,
+}
+
+/// Fixed-size counters; no per-request labels, log content or credentials.
+#[derive(Clone, Debug, Default)]
+pub struct Telemetry {
+    pub routing: RoutingTelemetry,
+    pub transfer: TransferTelemetry,
+    pub queue_ms_total: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoutingTelemetry {
+    pub health_probes: u64,
+    pub busy_rejections: u64,
+    pub accepted: u64,
+    pub reconciled: u64,
+    pub unknown: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransferTelemetry {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub watch_reconnects: u64,
+    pub transfer_reconnects: u64,
+}
+
+pub struct Router {
+    pub(crate) config: ConfigFiles,
+    pub(crate) journal: Journal,
+    pub(crate) enabled: Arc<AtomicBool>,
+    rotation: AtomicUsize,
+    telemetry: Mutex<Telemetry>,
+}
+
+pub(crate) fn reference(id: &str) -> JobReference {
+    JobReference {
+        key: Some(job_reference::Key::RequestUuid(id.into())),
+    }
+}
+
+pub(crate) fn terminal(job: &Job) -> bool {
+    matches!(
+        job.state(),
+        JobState::Succeeded | JobState::Failed | JobState::Cancelled | JobState::Quarantined
+    )
+}
+
+impl Router {
+    pub fn open(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
+        Ok(Self {
+            config,
+            journal: Journal::open(journal_directory)?,
+            enabled: Arc::new(AtomicBool::new(true)),
+            rotation: AtomicUsize::new(0),
+            telemetry: Mutex::default(),
+        })
+    }
+
+    /// The consumer's runtime kill switch: off stops new admissions and probes.
+    /// Status, cancellation, watch and downloads remain available.
+    pub fn admission_switch(&self) -> Arc<AtomicBool> {
+        self.enabled.clone()
+    }
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn count(&self, update: impl FnOnce(&mut Telemetry)) {
+        update(&mut self.telemetry.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub(crate) fn pinned(&self, id: &str) -> Result<(String, Host)> {
+        let id = request_uuid(id)?;
+        let mapping = self
+            .journal
+            .get(&id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown capture request {id}"))?;
+        if let Some(code) = mapping.refusal {
+            return Err(tonic::Status::new(
+                Code::from_i32(code),
+                "capture request was rejected; correct it and use a new request UUID",
+            )
+            .into());
+        }
+        Ok((id, mapping.host))
+    }
+
+    pub async fn status(&self, id: &str, deadline: Instant) -> Result<Job> {
+        let (id, host) = self.pinned(id)?;
+        let result = async {
+            let mut client = self.config.connect(&host, deadline).await?;
+            bounded(deadline, async {
+                Ok(client.get_job(reference(&id)).await?.into_inner())
+            })
+            .await
+        }
+        .await;
+        result.map_err(|cause| {
+            OutcomeUnknown {
+                request_id: id,
+                host: host.name,
+                cause,
+            }
+            .into()
+        })
+    }
+
+    pub async fn cancel(&self, id: &str, deadline: Instant) -> Result<Job> {
+        let (id, host) = self.pinned(id)?;
+        let mut attempt = 0;
+        loop {
+            let result = async {
+                let mut client = self.config.connect(&host, deadline).await?;
+                bounded(deadline, async {
+                    Ok(client.cancel_job(reference(&id)).await?.into_inner())
+                })
+                .await
+            }
+            .await;
+            match result {
+                Ok(job) => return Ok(job),
+                Err(error) if !retryable(&error) => return Err(error),
+                Err(_) => {
+                    backoff(attempt, deadline).await?;
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// A replay is always reconciled with its journaled host, even if it has
+    /// disappeared from inventory. A missing response is not proof of rejection:
+    /// the server can still be committing after the transport was cancelled.
+    pub async fn submit(
+        &self,
+        mut request: SubmitJobRequest,
+        upload: Option<&Upload>,
+        deadline: Instant,
+    ) -> Result<Job> {
+        let queued_at = Instant::now();
+        request.request_uuid = request_uuid(&request.request_uuid)?;
+        let plan = CapturePlan::decode(&request.plan_json)?;
+        let source = request
+            .source
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("source is required"))?;
+        let repository = source.repository.clone();
+        ensure!(
+            source.upload_handle.is_empty(),
+            "pass workspace content as an Upload, not a host-specific handle"
+        );
+        if let Some(upload) = upload {
+            upload.validate(source)?;
+        }
+        let upload_size = upload.map(Upload::size).transpose()?;
+        let hash = request_hash(&request);
+        if let Some(mapping) = self.journal.get(&request.request_uuid)? {
+            ensure!(
+                mapping.hash == hash,
+                "request UUID was already used for different content"
+            );
+            let result = self.status(&request.request_uuid, deadline).await;
+            if result.is_ok() {
+                self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+            }
+            return result;
+        }
+        let required: Vec<String> = required_modes(&plan)
+            .into_iter()
+            .map(str::to_string)
+            .chain(["capture-api/1".into()])
+            .collect();
+        let mut attempt = 0;
+        let mut cooling = BTreeMap::<String, Instant>::new();
+        loop {
+            ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+            ensure!(
+                Instant::now() < deadline,
+                "no eligible capture host before queue deadline"
+            );
+            let tls = self.config.load_tls().await?;
+            let inventory = self.config.inventory().await?;
+            let hosts: Vec<_> = inventory
+                .hosts
+                .into_iter()
+                .filter(|h| {
+                    h.repositories.contains(&repository)
+                        && cooling.get(&h.endpoint).is_none_or(|until| *until <= Instant::now())
+                })
+                .collect();
+            let probes = hosts
+                .into_iter()
+                .map(|host| {
+                    let required = required.clone();
+                    let config = &self.config;
+                    let enabled = &self.enabled;
+                    let tls = tls.clone();
+                    async move {
+                        if !enabled.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let mut client = config.connect_with(&tls, &host, deadline).await.ok()?;
+                        if !enabled.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let health = bounded(deadline, async {
+                            Ok(client
+                                .health(HealthRequest {
+                                    plan_versions: vec![plan.version],
+                                    required_capabilities: required.clone(),
+                                })
+                                .await?
+                                .into_inner())
+                        })
+                        .await
+                        .ok()?;
+                        Some((host, health))
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.count(|t| t.routing.health_probes = t.routing.health_probes.saturating_add(probes.len() as u64));
+            let mut eligible: Vec<_> = futures::future::join_all(probes)
+                .await
+                .into_iter()
+                .flatten()
+                .filter(|(_, h)| {
+                    h.ready
+                        && h.compatible
+                        && h.slot() == SlotState::Idle
+                        && h.plan_versions.contains(&plan.version)
+                        && required.iter().all(|c| h.capabilities.contains(c))
+                        && (request.required_render_profile.is_empty()
+                            || h.render_profile
+                                .as_ref()
+                                .is_some_and(|p| p.id == request.required_render_profile))
+                        && match upload_size {
+                            Some(size) => h
+                                .limits
+                                .as_ref()
+                                .is_some_and(|l| l.chunk_bytes > 0 && l.upload_bytes >= size),
+                            None => true,
+                        }
+                })
+                .collect();
+            // One-slot hosts have equal load when idle. Rotate the stable inventory
+            // order so repeated requests do not always choose the first host.
+            if !eligible.is_empty() {
+                let rotate = self.rotation.load(Ordering::Relaxed) % eligible.len();
+                eligible.rotate_left(rotate);
+            }
+            for (host, health) in eligible {
+                ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+                let mut client = match self.config.connect_with(&tls, &host, deadline).await {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let mut submission = request.clone();
+                if let Some(upload) = upload {
+                    let limits = health
+                        .limits
+                        .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?;
+                    let handle = match self.upload(&host, upload, &limits, &tls, deadline).await {
+                        Ok(handle) => handle,
+                        Err(error)
+                            if error
+                                .downcast_ref::<tonic::Status>()
+                                .is_some_and(|s| s.code() == Code::ResourceExhausted) =>
+                        {
+                            self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
+                            cooling.insert(
+                                host.endpoint,
+                                Instant::now() + busy_delay(&error).unwrap_or(std::time::Duration::from_secs(1)),
+                            );
+                            continue;
+                        }
+                        Err(error) if retryable(&error) => {
+                            cooling.insert(host.endpoint, Instant::now() + std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let source = submission.source.as_mut().expect("validated source");
+                    source.upload_handle = handle.handle;
+                }
+                ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
+                ensure!(Instant::now() < deadline, "capture queue deadline exceeded");
+                submission.canonical_request_hash = request_hash(&submission);
+                self.journal.insert(&request.request_uuid, &hash, &host)?;
+                tracing::info!(
+                    request_id = request.request_uuid,
+                    host = host.name,
+                    "capture submission journaled"
+                );
+                let result = bounded(deadline, async {
+                    Ok(client.submit_job(submission).await?.into_inner())
+                })
+                .await;
+                match result {
+                    Ok(job) => {
+                        self.rotation.fetch_add(1, Ordering::Relaxed);
+                        self.count(|t| {
+                            t.routing.accepted = t.routing.accepted.saturating_add(1);
+                            t.queue_ms_total = t
+                                .queue_ms_total
+                                .saturating_add(queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                        });
+                        return Ok(job);
+                    }
+                    Err(error) if busy_delay(&error).is_some() => {
+                        self.journal.rejected(&request.request_uuid)?;
+                        self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
+                        cooling.insert(
+                            host.endpoint,
+                            Instant::now() + busy_delay(&error).expect("matched busy rejection"),
+                        );
+                    }
+                    Err(error)
+                        if error.downcast_ref::<tonic::Status>().is_some_and(|s| {
+                            matches!(
+                                s.code(),
+                                Code::InvalidArgument
+                                    | Code::AlreadyExists
+                                    | Code::PermissionDenied
+                                    | Code::Unauthenticated
+                                    | Code::FailedPrecondition
+                                    | Code::NotFound
+                            )
+                        }) =>
+                    {
+                        self.journal.refuse(
+                            &request.request_uuid,
+                            error.downcast_ref::<tonic::Status>().expect("matched status").code(),
+                        )?;
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        let result = self.status(&request.request_uuid, deadline).await;
+                        if result.is_ok() {
+                            self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+                        } else {
+                            self.count(|t| t.routing.unknown = t.routing.unknown.saturating_add(1));
+                        }
+                        return result;
+                    }
+                }
+            }
+            backoff(attempt, deadline).await?;
+            attempt += 1;
+        }
+    }
+}
+
+fn busy_delay(error: &anyhow::Error) -> Option<std::time::Duration> {
+    let status = error.downcast_ref::<tonic::Status>()?;
+    if status.code() != Code::ResourceExhausted {
+        return None;
+    }
+    let delay = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")?
+        .to_str()
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    Some(std::time::Duration::from_millis(delay.clamp(100, 60_000)))
+}
+
+pub(crate) fn retryable(error: &anyhow::Error) -> bool {
+    error.is::<tonic::transport::Error>()
+        || error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<tonic::Status>().is_some_and(|s| {
+            matches!(
+                s.code(),
+                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
+            )
+        })
+}

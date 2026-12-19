@@ -18,6 +18,12 @@ pub const HOST: &str = "capture.test";
 
 pub struct Pki(pub CertifiedIssuer<'static, KeyPair>);
 
+impl Default for Pki {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Pki {
     pub fn new() -> Self {
         let mut params = CertificateParams::default();
@@ -75,8 +81,13 @@ pub struct Host {
 impl Host {
     /// Without `jobs` this is the service of a host with no runner.
     pub async fn start(pki: &Pki, jobs: Option<Arc<Jobs>>) -> Self {
+        Self::start_on(pki, jobs, "127.0.0.1:0".parse().unwrap()).await
+    }
+
+    /// Rebind the same endpoint after a service restart.
+    pub async fn start_on(pki: &Pki, jobs: Option<Arc<Jobs>>, addr: SocketAddr) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let security = Security::new(pki.trust(&[ALLOWED]));
         let service_security = security.clone();

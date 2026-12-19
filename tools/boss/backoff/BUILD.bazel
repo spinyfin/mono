@@ -11,6 +11,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/bossctl:__pkg__",
+        "//tools/boss/capture-client:__pkg__",
         "//tools/boss/client:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-chat:__pkg__",
