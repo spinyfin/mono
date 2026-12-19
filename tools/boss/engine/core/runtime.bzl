@@ -92,6 +92,7 @@ def runtime_libraries():
             "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",
             "src/coordinator_tmux/coordinator_permissions.json",
+            "src/coordinator_tmux/codex_external_writes.py",
             "//tools/boss/event-shim:src/main.rs",
             "//tools/boss/engine/driver:agy_blocked_marker_capture",
             "//tools/boss/engine/driver:agy_claude_sonnet_capture",

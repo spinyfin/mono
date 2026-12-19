@@ -91,12 +91,15 @@ fn first_function_call_sse(first: &FirstCall, resp_id: &str, call_id: &str) -> S
         ),
         FirstCall::ExecCommand(cmd) => ("exec_command", json!({ "cmd": cmd })),
     };
-    let item = json!({
+    let mut item = json!({
         "type": "function_call",
         "name": name,
         "call_id": call_id,
         "arguments": arguments.to_string(),
     });
+    if matches!(first, FirstCall::SpawnAgent(_)) {
+        item["namespace"] = json!("collaboration");
+    }
     let created = json!({"type": "response.created", "response": {"id": resp_id}});
     let done = json!({"type": "response.output_item.done", "item": item});
     let completed = json!({
@@ -336,7 +339,12 @@ pub fn drive_handoff_command(
     .unwrap();
     fs::write(
         home.join("config.toml"),
-        render_coordinator_codex_config(&workspace, &guard.command_path),
+        render_coordinator_codex_config(
+            &workspace,
+            &home,
+            &guard.command_path,
+            super::CodexLaunchPolicy::ReadOnly,
+        ),
     )
     .unwrap();
     std::os::unix::fs::symlink(boss, bin.join("boss")).unwrap();

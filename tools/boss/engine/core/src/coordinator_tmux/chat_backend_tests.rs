@@ -1388,9 +1388,15 @@ async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext
         socket_path: server.socket_path.clone(),
         peer_pid: i32::try_from(std::process::id()).unwrap(),
     };
-    super::super::codex_backend::initialize(&endpoint, temp.path(), ("gpt-5.3-codex", None), Duration::from_secs(5))
-        .await
-        .unwrap();
+    super::super::codex_backend::initialize(
+        &endpoint,
+        temp.path(),
+        ("gpt-5.3-codex", None),
+        Duration::from_secs(5),
+        super::super::codex_policy::CodexLaunchPolicy::ReadOnly,
+    )
+    .await
+    .unwrap();
     std::fs::write(generation.dir().join("setup-complete"), "").unwrap();
     let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
     db.record_coordinator_tmux_spawn_intent_with_driver(

@@ -528,7 +528,10 @@ impl Tmux {
         }
         let command = if self.runner.manages_host_processes() {
             let script = quote_for_shell(&boss_worker_processes::install().await?);
-            format!("python3 {script} --exec-file {}", quote_for_shell(&session.command))
+            format!(
+                "exec python3 {script} --exec-file {}",
+                quote_for_shell(&session.command)
+            )
         } else {
             session.command.clone()
         };

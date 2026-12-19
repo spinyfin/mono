@@ -94,6 +94,170 @@
     {
       "tokens": ["boss", "automation", "delete"],
       "justification": "Deleting an automation is destructive and requires explicit operator confirmation."
+    },
+    {
+      "tokens": ["gh", "pr", "merge"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "close"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "comment"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "review"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "pr", "ready"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "edit"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "close"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "issue", "comment"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "repo", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "release", "create"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "release", "delete"],
+      "justification": "Changing external state requires explicit approval."
+    },
+    {
+      "tokens": ["git", "push"],
+      "justification": "Publishing commits requires explicit approval."
+    },
+    {
+      "tokens": ["jj", "git", "push"],
+      "justification": "Publishing commits requires explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "-X"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "--method"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "-f"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "--raw-field"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "-F"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "--field"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["gh", "api", "--input"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "-X"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--request"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "-d"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--data"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--data-raw"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--data-binary"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--data-urlencode"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--json"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "-F"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--form"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "-T"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["curl", "--upload-file"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["wget", "--post-data"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["wget", "--post-file"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["wget", "--method"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["wget", "--body-data"],
+      "justification": "Requests that can change external state require explicit approval."
+    },
+    {
+      "tokens": ["wget", "--body-file"],
+      "justification": "Requests that can change external state require explicit approval."
     }
   ],
   "claude_tools_allow": ["Read", "Glob", "Grep", "TodoWrite"]
