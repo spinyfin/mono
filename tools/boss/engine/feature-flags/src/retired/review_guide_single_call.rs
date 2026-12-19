@@ -1,4 +1,3 @@
-use crate::flags::REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT;
 use crate::{
     ApplicableDrivers, ExperimentFocus, GuardrailSample, QualificationSource, RetiredExperiment,
     RetiredExperimentOutcome,
@@ -17,5 +16,5 @@ pub const RETIRED: RetiredExperiment = RetiredExperiment {
     applicable_drivers: ApplicableDrivers::All,
     on: "2026-12-15",
     outcome: RetiredExperimentOutcome::Restarted,
-    successor: Some(REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT),
+    successor: Some("review_guide_single_call_v2"),
 };

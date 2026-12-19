@@ -2442,7 +2442,7 @@ pub struct UsageStageRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStageBucketRow {
     /// `implementation`, `revisions`, `review`, `coordinator`,
-    /// `post-merge-follow-ups` or `other`.
+    /// `post-merge-follow-ups`, `utility-calls` or `other`.
     pub bucket: String,
     /// The stages in this bucket, in the same order as the report's `stages`.
     pub stages: Vec<String>,

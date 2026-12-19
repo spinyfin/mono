@@ -2,7 +2,7 @@ use super::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError};
+use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError};
 
 use crate::review_guide_capture::admit_review_guide_generation_for as admit;
 use crate::test_support::{create_active_chore, create_product, open_db, source_capture_packet};
@@ -28,6 +28,7 @@ impl UtilityModel for FakeUtility {
             endpoint: "http://127.0.0.1:1/never".to_owned(),
             model: "fake-model".to_owned(),
             api_key: "not-a-key".to_owned(),
+            meter: CallMeter::unmetered(UtilityTask::ReviewGuide),
         })
     }
 }
@@ -57,7 +58,16 @@ impl FakeModel {
 
 #[async_trait]
 impl GuideModel for FakeModel {
-    async fn complete(&self, system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String> {
+        // A published guide's spend must land on its family, in treatment.
+        assert!(attribution.owner_task_id.is_some());
+        let arm = format!(r#"{{"{REVIEW_GUIDE_SINGLE_CALL_EXPERIMENT}":"treatment"}}"#);
+        assert_eq!(attribution.experiment_arms.as_deref(), Some(arm.as_str()));
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(system, boss_review_guide::SINGLE_CALL_INSTRUCTIONS);
         assert!(prompt.contains(PR_URL), "the prompt must name the pull request");
@@ -363,7 +373,15 @@ struct RegeneratingModel(AtomicUsize);
 
 #[async_trait]
 impl GuideModel for RegeneratingModel {
-    async fn complete(&self, _system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        _system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String> {
+        // The regeneration is billed to the same family and arm.
+        assert!(attribution.owner_task_id.is_some());
+        assert!(attribution.experiment_arms.is_some());
         let call = self.0.fetch_add(1, Ordering::SeqCst);
         let text = if call == 0 {
             VALID_GUIDE.replace("This change", "The original change")
@@ -402,7 +420,14 @@ struct HashRegeneratingModel(AtomicUsize);
 
 #[async_trait]
 impl GuideModel for HashRegeneratingModel {
-    async fn complete(&self, _system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        _system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String> {
+        assert!(attribution.owner_task_id.is_some());
+        assert!(attribution.experiment_arms.is_some());
         let call = self.0.fetch_add(1, Ordering::SeqCst);
         let text = if call == 0 {
             VALID_GUIDE.replace(

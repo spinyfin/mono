@@ -96,8 +96,8 @@ use serde_json::{Value, json};
 
 use boss_protocol::{PlannerInput, PlannerOutput, planner_output_schema};
 
-use crate::claude_client::{self, CallConfig, ClaudeError, MessagesResponse, RetryPolicy};
-use crate::utility_model::{UtilityCall, UtilityModel, UtilityTask};
+use crate::claude_client::{self, ClaudeError, MessagesResponse, RetryPolicy};
+use crate::utility_model::{UtilityAttribution, UtilityCall, UtilityModel, UtilityTask};
 
 /// The model the Planner runs on. A direct API call needs a concrete model
 /// id (the `--model` family aliases used for worker dispatch are resolved by
@@ -269,13 +269,17 @@ impl Planner {
     /// (transport errors and HTTP 429/5xx/overloaded) once before failing safe;
     /// a non-retryable 4xx, a decode failure, or output that fails schema
     /// validation is surfaced immediately, mapped into a [`PlannerOutcome`].
-    pub async fn plan(utility: &dyn UtilityModel, input: &PlannerInput) -> PlannerOutcome {
+    pub async fn plan(
+        utility: &dyn UtilityModel,
+        attribution: &UtilityAttribution,
+        input: &PlannerInput,
+    ) -> PlannerOutcome {
         match utility.resolve(UtilityTask::Planner) {
             Err(err) => {
                 tracing::error!(%err, "planner: skipped — no utility-model credential");
                 PlannerOutcome::NoApiKey
             }
-            Ok(call) => plan_with_call(&call, input).await,
+            Ok(call) => plan_attributed(&call, attribution, input).await,
         }
     }
 }
@@ -288,6 +292,12 @@ enum RetryFeedback {
     Schema(String),
 }
 
+/// [`plan_attributed`] for tests that do not care whose spend the call is.
+#[cfg(test)]
+async fn plan_with_call(call: &UtilityCall, input: &PlannerInput) -> PlannerOutcome {
+    plan_attributed(call, &UtilityAttribution::unattributed(), input).await
+}
+
 /// Core of [`Planner::plan`] with the resolved [`UtilityCall`] injected so
 /// tests can drive it against a mock server. Hands each attempt's request to the shared
 /// [`crate::claude_client`] pipeline (which owns 429/5xx/transport
@@ -298,10 +308,10 @@ enum RetryFeedback {
 /// Schema-valid proposals are accepted as-is. The planner does **not** re-prompt
 /// to split multi-clause or multi-layer tasks — the design doc's breakdown is
 /// authoritative (entry count in, row count out).
-async fn plan_with_call(call: &UtilityCall, input: &PlannerInput) -> PlannerOutcome {
-    let config = CallConfig::new(PLANNER_TIMEOUT)
-        .with_retry(RetryPolicy::new(PLANNER_ATTEMPTS, PLANNER_BACKOFF, PLANNER_BACKOFF))
-        .with_endpoint(call.endpoint.clone());
+async fn plan_attributed(call: &UtilityCall, attribution: &UtilityAttribution, input: &PlannerInput) -> PlannerOutcome {
+    let config = call
+        .config(PLANNER_TIMEOUT, attribution.clone())
+        .with_retry(RetryPolicy::new(PLANNER_ATTEMPTS, PLANNER_BACKOFF, PLANNER_BACKOFF));
 
     let mut feedback: Option<RetryFeedback> = None;
     for attempt in 1..=PLANNER_VALIDATION_ATTEMPTS {
@@ -955,6 +965,7 @@ mod tests {
             endpoint: format!("{server_uri}/v1/messages"),
             model: PLANNER_MODEL.to_owned(),
             api_key: "test-key".to_owned(),
+            meter: crate::utility_model::CallMeter::unmetered(UtilityTask::Planner),
         }
     }
 
@@ -1405,7 +1416,7 @@ mod tests {
     #[tokio::test]
     async fn plan_returns_no_api_key_when_key_missing() {
         let keyless = crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None);
-        let outcome = Planner::plan(&keyless, &sample_input()).await;
+        let outcome = Planner::plan(&keyless, &UtilityAttribution::unattributed(), &sample_input()).await;
         assert!(matches!(outcome, PlannerOutcome::NoApiKey));
         assert_eq!(outcome.tag(), "no_api_key");
     }
