@@ -22,6 +22,7 @@ rust_library(
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/network-verification:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/work-item-history:__pkg__",
     ],

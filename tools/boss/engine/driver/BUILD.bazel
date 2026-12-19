@@ -58,6 +58,7 @@ rust_library(
         "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/router:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/spoke:__pkg__",
         "//tools/boss/engine/stdout-progress:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
@@ -264,13 +265,19 @@ filegroup(
 filegroup(
     name = "agy_claude_sonnet_capture",
     srcs = ["src/agy/testdata/claude_1.5.23/sonnet-transcript.jsonl"],
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
+    ],
 )
 
 filegroup(
     name = "agy_claude_opus_capture",
     srcs = ["src/agy/testdata/claude_1.5.23/opus-transcript.jsonl"],
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
+    ],
 )
 
 rust_binary(

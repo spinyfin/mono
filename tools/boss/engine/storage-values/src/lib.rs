@@ -23,6 +23,7 @@ pub mod pool_policy;
 pub mod postmortem_brief;
 pub mod progression;
 pub mod provider_credits;
+pub mod turn_timing;
 pub mod work_item_history;
 pub mod worker_kind;
 

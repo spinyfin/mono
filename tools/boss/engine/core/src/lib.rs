@@ -68,7 +68,7 @@ mod conflict_workspace;
 pub mod coordinator_guidance;
 pub mod coordinator_handoff;
 pub mod coordinator_tmux;
-pub mod coordinator_usage;
+pub use boss_coordinator_usage as coordinator_usage;
 pub use boss_cost_pricing as cost_pricing;
 pub use boss_cost_report as cost_report;
 pub use boss_host_execution::cube as cube_commands;
@@ -153,7 +153,8 @@ pub mod merge_intent;
 pub use boss_engine_merge_intent_review as merge_intent_review;
 pub mod merge_mechanism;
 pub mod merge_when_ready;
-pub mod run_cost;
+pub mod run_cost_adapter;
+pub use run_cost_adapter as run_cost;
 // The metrics framework lives in its own crate; alias it under the
 // module path the engine has always used it by. The engine-specific startup
 // registration lives in `boss_engine_app::metrics_init`.

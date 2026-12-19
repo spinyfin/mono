@@ -50,16 +50,18 @@ fn next_increment() -> Value {
 
 #[tokio::test]
 async fn driver_results_survive_replay_retirement_and_transcript_retention_without_double_counting() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let temp = tempfile::tempdir().unwrap();
-    let paths = crate::bg_coordinator::environment::Paths::under(temp.path());
-    let dir = paths.generations.join("generation");
+    let bg_dir = temp.path().join("bg-coordinator");
+    let generations_dir = temp.path().join("bg-coordinator-chat");
+    let dir = generations_dir.join("generation");
     std::fs::create_dir_all(&dir).unwrap();
     write_owner(&dir, &owner()).unwrap();
     append(&dir, 3601, json!({"id":2,"result":{"sessionId":"claude-session"}}));
     let config = temp.path().join("claude");
     let context = CoordinatorUsageContext::builder()
-        .bg_working_directory(paths.directory.clone())
+        .bg_working_directory(bg_dir.clone())
+        .bg_generations_dir(generations_dir.clone())
         .bg_retired_record(
             CoordinatorTmuxRecord::builder()
                 .session_name("boss-bg-coordinator")
@@ -88,7 +90,7 @@ async fn driver_results_survive_replay_retirement_and_transcript_retention_witho
     append(&dir, 7202, result("second", next_increment()));
     recorder.sync(&db, &context).await.unwrap();
     // Persist before retention, repeat the read, and simulate an engine restart.
-    persist_retired(&db, &paths, &owner()).await.unwrap();
+    persist_retired(&db, &generations_dir, &owner()).await.unwrap();
     recorder.sync(&db, &context).await.unwrap();
     CoordinatorUsageRecorder::for_claude_transcripts()
         .sync(&db, &context)
@@ -115,7 +117,7 @@ async fn driver_results_survive_replay_retirement_and_transcript_retention_witho
     // A Claude transcript can outlive the engine journal. Its message facts must
     // never be added to the already persisted, fuller driver accounting.
     std::fs::remove_dir_all(&dir).unwrap();
-    let projects = transcript_projects_dir_in_config(&config, &paths.directory);
+    let projects = claude_projects_dir(&config, &bg_dir);
     std::fs::create_dir_all(&projects).unwrap();
     std::fs::write(
         projects.join("claude-session.jsonl"),
@@ -185,8 +187,9 @@ async fn absent_usage_and_missing_classes_stay_unknown_without_using_context_as_
 #[tokio::test]
 async fn corrupt_journal_keeps_known_usage_and_pending_writes_retry() {
     let temp = tempfile::tempdir().unwrap();
-    let paths = crate::bg_coordinator::environment::Paths::under(temp.path());
-    let dir = paths.generations.join("generation");
+    let bg_dir = temp.path().join("bg-coordinator");
+    let generations_dir = temp.path().join("bg-coordinator-chat");
+    let dir = generations_dir.join("generation");
     std::fs::create_dir_all(&dir).unwrap();
     write_owner(&dir, &owner()).unwrap();
     append(&dir, 3601, json!({"result":{"sessionId":"claude-session"}}));
@@ -198,7 +201,8 @@ async fn corrupt_journal_keeps_known_usage_and_pending_writes_retry() {
     writeln!(file, "bad json").unwrap();
     let source = JournalSource::default();
     let context = CoordinatorUsageContext::builder()
-        .bg_working_directory(paths.directory)
+        .bg_working_directory(bg_dir)
+        .bg_generations_dir(generations_dir)
         .now_epoch_s(8000)
         .build();
     let first = source.collect(&context).await.collection.snapshots;
@@ -221,10 +225,10 @@ fn apply(capture: &mut Capture, seq: u64, dir: Direction, rpc: Value) {
 
 #[tokio::test]
 async fn context_and_resolution_facts_survive_retirement_and_restart_without_usage() {
-    let (_db_dir, db) = crate::test_support::open_db();
+    let (_db_dir, db) = boss_work_db::test_support::open_db();
     let temp = tempfile::tempdir().unwrap();
-    let paths = crate::bg_coordinator::environment::Paths::under(temp.path());
-    let dir = paths.generations.join("generation");
+    let generations_dir = temp.path().join("bg-coordinator-chat");
+    let dir = generations_dir.join("generation");
     std::fs::create_dir_all(&dir).unwrap();
     write_owner(&dir, &owner()).unwrap();
     append(&dir, 3601, json!({"result":{"sessionId":"claude-session"}}));
@@ -251,7 +255,7 @@ async fn context_and_resolution_facts_survive_retirement_and_restart_without_usa
     db.upsert_coordinator_session_usage(&capture.snapshot(false, Some(std::slice::from_ref(&event))))
         .unwrap();
     // Retirement without a new event query must preserve previously stored facts.
-    persist_retired(&db, &paths, &owner()).await.unwrap();
+    persist_retired(&db, &generations_dir, &owner()).await.unwrap();
     let mut restarted = Capture::new(&dir, owner());
     restarted.poll().await;
     db.upsert_coordinator_session_usage(&restarted.snapshot(false, Some(&[])))
@@ -274,7 +278,7 @@ async fn context_and_resolution_facts_survive_retirement_and_restart_without_usa
     restarted.poll().await;
     db.upsert_coordinator_session_usage(&restarted.snapshot(false, Some(&[])))
         .unwrap();
-    persist_retired(&db, &paths, &owner()).await.unwrap();
+    persist_retired(&db, &generations_dir, &owner()).await.unwrap();
     assert_eq!(db.bg_coordinator_peak_context("launch-token").unwrap(), 900000);
     let rows = db.usage_records_for_window(0, i64::MAX).unwrap().runs;
     assert_eq!(rows.iter().filter_map(|r| r.compactions).sum::<i64>(), 1);
@@ -346,7 +350,7 @@ async fn intact_idle_launches_are_zero_but_incomplete_or_corrupt_journals_are_un
 #[tokio::test]
 async fn isolated_launch_hour_keeps_known_inbound_totals() {
     for measured in [false, true] {
-        let (_db_dir, db) = crate::test_support::open_db();
+        let (_db_dir, db) = boss_work_db::test_support::open_db();
         let temp = tempfile::tempdir().unwrap();
         append(temp.path(), 7201, json!({"result":{"sessionId":"claude-session"}}));
         if measured {

@@ -54,19 +54,24 @@ TEST_DEPS = [
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
 ]
 
-# progression-network-gate is visible only to core. Keep its direct test
-# wiring here rather than in the shared lists app_test loads: app reaches the
-# gate through runtime_test_support's re-export, so it needs no direct dep.
+# progression-network-gate and coordinator-usage are visible only to core. Keep
+# their direct test wiring here rather than in the shared lists app_test loads:
+# app reaches them through runtime_test_support's re-exports, so it needs no
+# direct dep.
 CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/coordinator-usage": "boss_coordinator_usage_production",
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support": "boss_coordinator_usage",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/coordinator-usage",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
@@ -85,7 +90,6 @@ def runtime_libraries():
             ],
         ),
         compile_data = native.glob([
-            "src/run_cost/testdata/*.jsonl",
             "src/bg_coordinator/testdata/*.jsonl",
             "src/coordinator_tmux/fixtures/*.json",
         ]) + [
@@ -101,7 +105,7 @@ def runtime_libraries():
             "//tools/boss/engine/driver:kiro_acceptance_permissions",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
-            "//tools/boss/engine/core:kiro_credit_fixture",
+            "//tools/boss/engine/run-cost-capture:kiro_credit_fixture",
             "remote/boss-remote-run.sh",
             # Read by boss_construct_scan.rs's self-test to assert the CHECKS.yaml
             # boss-ism pattern stays byte-identical to BOSS_ID_RE.
@@ -126,7 +130,7 @@ def runtime_libraries():
             "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",
             "KIRO_ACCEPTANCE_LIFECYCLE": "$(execpath //tools/boss/engine/driver:kiro_acceptance_lifecycle)",
             "KIRO_ACCEPTANCE_PERMISSIONS": "$(execpath //tools/boss/engine/driver:kiro_acceptance_permissions)",
-            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/core:kiro_credit_fixture)",
+            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/run-cost-capture:kiro_credit_fixture)",
             "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
             "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
             # Absolute path to the root CHECKS.yaml, read by
@@ -189,6 +193,7 @@ def runtime_libraries():
             "//tools/boss/engine/cost-pricing",
             "//tools/boss/engine/cost-report",
             "//tools/boss/engine/coordinator-chat",
+            "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",
             "//tools/boss/engine/design-doc-fetcher",
             "//tools/boss/engine/design-docs",
@@ -225,6 +230,7 @@ def runtime_libraries():
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
             "//tools/boss/engine/review-guide-workspace",
+            "//tools/boss/engine/run-cost-capture",
             "//tools/boss/engine/spoke-hub",
             "//tools/boss/engine/ssh-transport",
             "//tools/boss/engine/stdout-progress",
