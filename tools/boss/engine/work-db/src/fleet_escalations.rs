@@ -942,7 +942,7 @@ mod tests {
 
         // Unknown id before anything is recorded.
         assert!(
-            db.verify_fleet_escalation("esc_unknown", &[cond.clone()])
+            db.verify_fleet_escalation("esc_unknown", std::slice::from_ref(&cond))
                 .unwrap()
                 .is_none()
         );
