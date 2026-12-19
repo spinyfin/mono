@@ -103,6 +103,9 @@ LEDGER = {
         "Per-store hit, miss and served-byte counts for the hub dashboard",
         "Fork only for now",
         "a release reports the same counts, or the dashboard stops using them"),
+    "fast-filesystem-startup": (
+        "Persist EvictingMap index on clean shutdown and move cold directory scans off startup",
+        "Candidate (high), not yet sent", CARRIED),
 }
 
 
