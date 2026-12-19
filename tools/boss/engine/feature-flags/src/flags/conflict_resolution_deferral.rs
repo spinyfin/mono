@@ -13,9 +13,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
              as `deferred` and shown on the card as conflicted with its resolution waiting for a merge request, \
              but no rebase, resolver or agent runs for it. The deferred conflict is resolved through the normal \
              ladder and push gate once a merge is requested for the PR or a human asks for it; it is never \
-             dropped and the PR is never reported clean while GitHub says it conflicts. Every PR is deferred while it is on. DEFAULT OFF: every conflict is resolved on detection. \
-             Kill switch: set false and every deferred conflict is released to the normal resolution path on the \
-             next merge-poller pass.",
+             dropped and the PR is never reported clean while GitHub says it conflicts. Every PR is deferred \
+             while it is on. DEFAULT OFF: every conflict is resolved on detection. Kill switch: set false and \
+             every deferred conflict is released to the normal resolution path on the next merge-poller pass.",
     category: "conflict",
     default_enabled: false,
     capability_id: None,

@@ -168,11 +168,12 @@ fn rank_trials(entries: &[(u32, RouteTrialSpec)]) -> Vec<RouteTrialSpec> {
 /// entry. App-driven probes persist regardless of this flag.
 pub const DRIVER_QUOTA_BACKGROUND_SAMPLE_FLAG: &str = "driver_quota_background_sample";
 
-/// Whether the just-in-time conflict-resolution rollout defers a PR.
+/// Whether just-in-time conflict resolution is on for every PR.
 ///
-/// The arm is a pure function of the deferral flag. It is also written onto
-/// each `conflict_resolutions` row at detection time, because the flag can
-/// change and the analysis must compare what was actually done.
+/// The value is a pure function of the deferral flag. It is also written onto
+/// each `conflict_resolutions` row at detection time so the row records
+/// whether the conflict was deferred when it was detected, even if the flag
+/// later changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictDeferralArm {
     /// Deferral is off: every conflict is resolved on detection.
@@ -183,19 +184,19 @@ pub enum ConflictDeferralArm {
 }
 
 impl ConflictDeferralArm {
-    /// Assign an arm from the deferral flag value. With deferral on, every
-    /// PR is deferred.
+    /// Map the deferral flag onto whether conflicts wait. With deferral on,
+    /// every PR is deferred.
     pub fn assign(deferral_enabled: bool) -> Self {
         if deferral_enabled { Self::Deferred } else { Self::Off }
     }
 
-    /// Whether a conflict in this arm waits for the PR to be ready.
+    /// Whether a conflict waits for the PR to be ready.
     pub fn defers(self) -> bool {
         matches!(self, Self::Deferred)
     }
 
-    /// Stable value for the ledger's `deferral_arm` column. `None` while no
-    /// rollout is running, so rows written with deferral off stay unlabelled.
+    /// Stable value for the ledger's `deferral_arm` column. `None` while
+    /// deferral is off, so rows written with the flag off stay unlabelled.
     pub fn ledger_label(self) -> Option<&'static str> {
         match self {
             Self::Off => None,
@@ -694,8 +695,8 @@ impl FeatureFlagsStore {
         )
     }
 
-    /// The just-in-time conflict-resolution arm every PR is in right now,
-    /// from the live value of the deferral flag.
+    /// Whether just-in-time conflict resolution is on right now, from the
+    /// live value of the deferral flag.
     pub fn conflict_deferral_arm(&self) -> ConflictDeferralArm {
         ConflictDeferralArm::assign(self.is_enabled(CONFLICT_RESOLUTION_DEFERRAL_FLAG))
     }

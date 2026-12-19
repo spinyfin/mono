@@ -395,9 +395,8 @@ pub fn ci_merge_rebase_busy_reason(work_db: &WorkDb, work_item_id: &str, pr_url:
 /// card whose PR branch is behind its base.
 ///
 /// Reuses the exact conflict-watch rebase path and hands off to the existing
-/// conflict ladder if the rebase itself hits residual conflicts. Behaviour is
-/// identical in both arms of the conflict-deferral A/B experiment because an
-/// explicit Merge click always requests resolution now rather than deferring.
+/// conflict ladder if the rebase itself hits residual conflicts. An explicit
+/// Merge click always requests resolution now rather than deferring.
 pub async fn rebase_for_ci_failure_merge(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -523,10 +522,10 @@ pub enum ConflictRemediationMode<'a> {
 /// ladder is run — see [`ConflictRemediationMode`] — and over whether this
 /// PR's conflicts are resolved on detection or just in time.
 ///
-/// `deferral` is the PR's arm in the just-in-time rollout. In the deferring
-/// arm a conflict on a PR nobody has asked to merge is recorded in the
-/// ledger and this returns without resolving anything; see
-/// [`crate::conflict_deferral`] for when it is held and when it is released.
+/// `deferral` is whether just-in-time resolution is on. When it is, a
+/// conflict on a PR nobody has asked to merge is recorded in the ledger and
+/// this returns without resolving anything; see [`crate::conflict_deferral`]
+/// for when it is held and when it is released.
 pub async fn on_conflict_detected_with(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
@@ -580,7 +579,7 @@ pub async fn on_conflict_detected_with(
             return false;
         }
     }
-    // Just-in-time resolution: a conflict on a PR in the deferring arm that
+    // Just-in-time resolution: with deferral on, a conflict on a PR that
     // nobody has asked to merge is recorded and held here. `Proceed` covers
     // everything else, including a held conflict being released on this
     // pass, and falls through to the unchanged resolution path below — a
