@@ -350,7 +350,7 @@ async fn refresh_local_bedrock_capability(
             false
         }
         Err(err) => {
-            send_work_error(sink, request_id, &anyhow::anyhow!(err));
+            send_work_error(sink, request_id, anyhow::anyhow!(err));
             false
         }
     }
