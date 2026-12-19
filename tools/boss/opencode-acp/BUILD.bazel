@@ -57,12 +57,6 @@ filegroup(
 )
 
 filegroup(
-    name = "mock_bedrock_converse",
-    srcs = ["mock_bedrock_converse.py"],
-    visibility = ["//tools/boss/engine/core:__pkg__"],
-)
-
-filegroup(
     name = "license",
     srcs = ["LICENSE"],
     visibility = ["//tools/boss/app-macos:__pkg__"],

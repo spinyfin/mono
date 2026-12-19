@@ -14,17 +14,24 @@ pub const MODEL_OPTION: &str = "amazon-bedrock/global.amazon.ergo-1.0";
 /// unset so opencode talks to AWS. Only loopback URLs are honoured.
 pub const BOSS_BEDROCK_ENDPOINT_ENV: &str = "BOSS_BEDROCK_ENDPOINT";
 
-fn test_endpoint() -> Option<String> {
-    let value = std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok()?;
-    let value = value.trim();
+/// Honour only loopback ConverseStream overrides. IPv6 hosts from `url`
+/// are bracketed (`[::1]`), so matching is on [`url::Host`], not `host_str`.
+pub(super) fn loopback_bedrock_endpoint(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
     if value.is_empty() {
         return None;
     }
     let parsed = url::Url::parse(value).ok()?;
-    match parsed.host_str()? {
-        "127.0.0.1" | "localhost" | "::1" => Some(value.to_owned()),
+    match parsed.host()? {
+        url::Host::Ipv4(addr) if addr.is_loopback() => Some(value.to_owned()),
+        url::Host::Ipv6(addr) if addr.is_loopback() => Some(value.to_owned()),
+        url::Host::Domain("localhost") => Some(value.to_owned()),
         _ => None,
     }
+}
+
+fn test_endpoint() -> Option<String> {
+    loopback_bedrock_endpoint(std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok().as_deref())
 }
 
 pub fn render(home: &Path) -> Value {

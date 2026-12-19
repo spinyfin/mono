@@ -138,6 +138,8 @@ pub(crate) fn refresh_execution_driver_decision_conn(
         &now_string(),
         &routing.exhausted_drivers,
         routing.overflow_from,
+        routing.trial_key,
+        routing.trial_arm,
     )?;
     tracing::info!(
         execution_id,

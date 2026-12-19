@@ -3,8 +3,8 @@ use crate::test_support::{
     create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product, open_db,
 };
 use crate::{
-    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS, REASON_ALLOCATION,
-    REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT, REASON_EXPLICIT, REASON_TRIAL, WorkDb, experiment_bucket,
+    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT,
+    REASON_EXPLICIT, REASON_TRIAL, WorkDb, experiment_bucket,
 };
 use boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
 use boss_engine_driver::{AgentDriver, kiro::KiroDriver, opencode::OpencodeBedrockDriver};
@@ -611,7 +611,10 @@ fn trial_treatment_overflows_the_one_worker_bedrock_cap() {
     let mut overflowed = None;
     for i in 0..400 {
         let chore = create_test_chore_manual(&db, &product.id, format!("trial overflow {i}"));
-        if experiment_bucket(&chore.id, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG) >= BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS {
+        let buckets = boss_feature_flags::route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+            .expect("production trial is collected")
+            .treatment_buckets;
+        if experiment_bucket(&chore.id, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG) >= buckets {
             continue;
         }
         let execution = create_ready_chore_execution(&db, &chore.id);
@@ -619,6 +622,17 @@ fn trial_treatment_overflows_the_one_worker_bedrock_cap() {
         assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
         if decision.reason == REASON_ALLOCATION_OVERFLOW {
             assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            let raw: String = db
+                .connect()
+                .unwrap()
+                .query_row(
+                    "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+                    [&execution.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed["trial_arm"], serde_json::json!("treatment"));
             overflowed = Some(execution.id);
             break;
         }
