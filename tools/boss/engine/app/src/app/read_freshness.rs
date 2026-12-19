@@ -5,7 +5,7 @@
 //! No query is retried, and idle views retain no snapshot or sequence state.
 use std::collections::HashMap;
 
-pub(super) struct ReadFreshness<T> {
+pub struct ReadFreshness<T> {
     requests: HashMap<String, (String, u64)>,
     views: HashMap<String, View<T>>,
 }
@@ -27,7 +27,7 @@ impl<T> Default for ReadFreshness<T> {
 }
 
 impl<T: Clone> ReadFreshness<T> {
-    pub(super) fn begin(&mut self, request: &str, key: String) {
+    pub fn begin(&mut self, request: &str, key: String) {
         let view = self.views.entry(key.clone()).or_insert(View {
             active: 0,
             generation: 0,
@@ -39,7 +39,7 @@ impl<T: Clone> ReadFreshness<T> {
         self.requests.insert(request.into(), (key, view.generation));
     }
 
-    pub(super) fn cancel(&mut self, request: &str) {
+    pub fn cancel(&mut self, request: &str) {
         if let Some((key, _)) = self.requests.remove(request) {
             let view = self.views.get_mut(&key).expect("active view");
             view.active -= 1;
@@ -49,7 +49,7 @@ impl<T: Clone> ReadFreshness<T> {
         }
     }
 
-    pub(super) fn finish(&mut self, request: &str, value: T) -> T {
+    pub fn finish(&mut self, request: &str, value: T) -> T {
         let Some((_, generation)) = self.requests.get(request) else {
             return value;
         };
@@ -58,7 +58,7 @@ impl<T: Clone> ReadFreshness<T> {
 
     /// Board reads share a load; order those snapshots by load start instead
     /// of the order their individual waiters happened to register.
-    pub(super) fn finish_at(&mut self, request: &str, generation: u64, value: T) -> T {
+    pub fn finish_at(&mut self, request: &str, generation: u64, value: T) -> T {
         let Some((key, _)) = self.requests.get(request) else {
             return value;
         };

@@ -17,6 +17,7 @@ const DUMP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub(super) struct Diagnostics {
+    pub(super) database_holders: std::sync::OnceLock<fn() -> Vec<String>>,
     next: AtomicU64,
     reads: Mutex<BTreeMap<u64, Entry>>,
     last_dump: Mutex<[Option<Instant>; Wait::KINDS]>,
@@ -64,10 +65,10 @@ impl Wait {
 
 /// Identity of a read rejected before it was tracked (queue full).
 #[derive(Clone, Copy, Debug)]
-pub(in crate::app) struct Identity<'a> {
-    pub(in crate::app) session: &'a str,
-    pub(in crate::app) request: &'a str,
-    pub(in crate::app) verb: &'a str,
+pub struct Identity<'a> {
+    pub session: &'a str,
+    pub request: &'a str,
+    pub verb: &'a str,
 }
 
 #[derive(Debug)]
@@ -157,7 +158,11 @@ impl Diagnostics {
                 })
             });
         let suppressed = self.suppressed[kind].swap(0, Ordering::Relaxed);
-        let database_holders = boss_work_db::db_diagnostics::holder_snapshot();
+        let database_holders = self
+            .database_holders
+            .get()
+            .map(|snapshot| snapshot())
+            .unwrap_or_default();
         tracing::warn!(
             reason,
             ?wait,
@@ -336,12 +341,21 @@ mod tests {
 
     #[tokio::test]
     async fn holder_dumps_are_rate_limited_per_kind_and_count_suppressed_reports() {
+        static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
         let diagnostics = Arc::new(Diagnostics::default());
+        diagnostics
+            .database_holders
+            .set(|| {
+                SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+                vec!["database holder".into()]
+            })
+            .unwrap();
         diagnostics.report("first", Wait::ConnectionQueue, None, None, 1);
         diagnostics.report("second", Wait::ConnectionQueue, None, None, 1);
         diagnostics.report("third", Wait::ConnectionQueue, None, None, 1);
         let counts = |d: &Diagnostics| d.suppressed.each_ref().map(|c| c.load(Ordering::Relaxed));
         assert_eq!(counts(&diagnostics), [2, 0, 0]);
+        assert_eq!(SNAPSHOTS.load(Ordering::Relaxed), 1);
 
         // A deadline report right after a queue-full flood is not suppressed.
         diagnostics.report("permit", Wait::Permit, None, None, 1);
@@ -349,5 +363,6 @@ mod tests {
         // A second report of the same deadline kind still is, and is attributed to it.
         diagnostics.report("permit again", Wait::Permit, None, None, 1);
         assert_eq!(counts(&diagnostics), [2, 0, 1]);
+        assert_eq!(SNAPSHOTS.load(Ordering::Relaxed), 2);
     }
 }

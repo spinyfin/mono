@@ -1,0 +1,16 @@
+[package]
+name = "boss-rpc-read-admission"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-support = []
+
+[dependencies]
+bon = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "io-util", "rt", "macros"] }
+tracing = { workspace = true }
+boss-engine-utils = { path = "../utils" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

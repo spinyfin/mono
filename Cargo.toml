@@ -118,6 +118,8 @@ members = [
   "tools/boss/engine/progression-network-gate",
   "tools/boss/engine/jj-divergence",
   "tools/boss/engine/recovery",
+  "tools/boss/engine/rpc-read-admission",
+  "tools/boss/engine/rpc-session-queue",
   "tools/boss/engine/recovery-fixtures",
   "tools/boss/engine/worker-bin",
   "tools/boss/engine/worker-policy",

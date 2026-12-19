@@ -9,13 +9,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Queued (not yet active) reads allowed per active permit on one connection.
 const PENDING_PER_ACTIVE: usize = 4;
 
-const QUEUE_FULL: &str = "engine busy, retry: read admission queue full";
-const DEADLINE: &str = "engine busy, retry: read admission deadline expired";
+pub const QUEUE_FULL: &str = "engine busy, retry: read admission queue full";
+pub const DEADLINE: &str = "engine busy, retry: read admission deadline expired";
+#[path = "read_admission/diagnostics.rs"]
 mod diagnostics;
-pub(super) use diagnostics::Identity;
+pub use diagnostics::Identity;
 use diagnostics::{Diagnostics, TrackedRead, Wait};
 
-pub(super) struct ReadAdmission {
+pub struct ReadAdmission {
     active: Arc<Semaphore>,
     pending: Arc<Semaphore>,
     per_connection: usize,
@@ -23,12 +24,12 @@ pub(super) struct ReadAdmission {
     diagnostics: Arc<Diagnostics>,
 }
 
-pub(super) struct ConnectionReads {
+pub struct ConnectionReads {
     active: Arc<Semaphore>,
     pending: Arc<Semaphore>,
 }
 
-pub(super) struct WaitingRead {
+pub struct WaitingRead {
     engine: Arc<ReadAdmission>,
     connection: Arc<ConnectionReads>,
     pending: (OwnedSemaphorePermit, OwnedSemaphorePermit),
@@ -45,13 +46,13 @@ pub(super) struct WaitingRead {
 /// the reader could admit another request into it while the busy reply is
 /// still on its way to the queue, so outstanding replies would exceed the
 /// reserve and a full lane of replies would disconnect the session.
-pub(super) struct RejectedRead {
+pub struct RejectedRead {
     message: &'static str,
     _pending: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
 impl RejectedRead {
-    pub(super) fn message(&self) -> &'static str {
+    pub fn message(&self) -> &'static str {
         self.message
     }
 }
@@ -99,17 +100,21 @@ fn setting(name: &str, default: usize) -> usize {
 /// half the outbound queue. With the very high default limits the uncapped
 /// value exceeds the queue, which would make the reader wait for a completely
 /// empty queue before every request.
-pub(super) fn reply_headroom(bulk: &ReadAdmission, live: &ReadAdmission) -> usize {
+pub fn reply_headroom(bulk: &ReadAdmission, live: &ReadAdmission, queue_capacity: usize) -> usize {
     bulk.outstanding_per_connection()
         .saturating_add(live.outstanding_per_connection())
         .saturating_add(1)
-        .min(MAX_REPLY_RESERVE)
+        .min(queue_capacity / 2)
 }
 
-const MAX_REPLY_RESERVE: usize = super::session_queue::MAX_SESSION_QUEUE / 2;
-
 impl ReadAdmission {
-    pub(super) fn live() -> Self {
+    /// Install the app's database diagnostics without depending on its storage.
+    /// The provider is called only for an emitted (rate-limited) holder dump.
+    pub fn set_database_holders(&self, provider: fn() -> Vec<String>) {
+        let _ = self.diagnostics.database_holders.set(provider);
+    }
+
+    pub fn live() -> Self {
         Self::new(
             // Deliberately very high pending measurement; see the bulk defaults above.
             setting("BOSS_RPC_LIVE_READ_CONCURRENCY", 1024),
@@ -119,7 +124,7 @@ impl ReadAdmission {
         )
     }
 
-    pub(super) fn new(global: usize, per_connection: usize, queue: usize, wait: Duration) -> Self {
+    pub fn new(global: usize, per_connection: usize, queue: usize, wait: Duration) -> Self {
         Self {
             active: Arc::new(Semaphore::new(global)),
             pending: Arc::new(Semaphore::new(queue)),
@@ -129,11 +134,17 @@ impl ReadAdmission {
         }
     }
 
-    pub(super) fn outstanding_per_connection(&self) -> usize {
+    pub fn outstanding_per_connection(&self) -> usize {
         self.per_connection.saturating_mul(PENDING_PER_ACTIVE + 1)
     }
 
-    pub(super) fn connection(&self) -> Arc<ConnectionReads> {
+    /// Available active slots for saturating the real connection in tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn available_permits_for_test(&self) -> usize {
+        self.active.available_permits()
+    }
+
+    pub fn connection(&self) -> Arc<ConnectionReads> {
         Arc::new(ConnectionReads {
             active: Arc::new(Semaphore::new(self.per_connection)),
             pending: Arc::new(Semaphore::new(self.per_connection.saturating_mul(PENDING_PER_ACTIVE))),
@@ -142,14 +153,14 @@ impl ReadAdmission {
 
     /// Bound task allocation as well as active handlers. Full queues reject
     /// immediately; accepted waiters share one deadline across both limits.
-    #[cfg(test)]
-    pub(super) fn enqueue(self: &Arc<Self>, connection: &Arc<ConnectionReads>) -> Result<WaitingRead, &'static str> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn enqueue(self: &Arc<Self>, connection: &Arc<ConnectionReads>) -> Result<WaitingRead, &'static str> {
         self.enqueue_as(connection, None)
     }
 
     /// Like [`Self::enqueue`], naming the request so a queue-full dump can
     /// identify the rejected read, which is not yet tracked.
-    pub(super) fn enqueue_as(
+    pub fn enqueue_as(
         self: &Arc<Self>,
         connection: &Arc<ConnectionReads>,
         identity: Option<Identity<'_>>,
@@ -181,7 +192,7 @@ impl ReadAdmission {
 
 impl WaitingRead {
     /// `key` is `view::key_id` of the request.
-    pub(super) fn identify(mut self, session: &str, request: &str, verb: String, key: u64) -> Self {
+    pub fn identify(mut self, session: &str, request: &str, verb: String, key: u64) -> Self {
         self.tracked = Some(
             self.engine
                 .diagnostics
@@ -197,7 +208,7 @@ impl WaitingRead {
     /// Wait for the active permits. The queue slot moves into the returned
     /// [`RejectedRead`] on failure rather than being released here; see its
     /// documentation for why the busy reply must be queued before it drops.
-    pub(super) async fn acquire(self) -> Result<ReadPermits, RejectedRead> {
+    pub async fn acquire(self) -> Result<ReadPermits, RejectedRead> {
         let result = tokio::time::timeout_at(self.deadline, async {
             if let Some(read) = &self.tracked {
                 read.stage("connection permit");
@@ -244,27 +255,18 @@ impl WaitingRead {
     }
 }
 
-mod lane;
-pub(super) use lane::{ReadLane, read_lane};
-
-mod view;
-pub(super) use view::{key, key_id};
-
 #[cfg(test)]
-mod burst_tests;
-#[cfg(test)]
-mod contention_tests;
-#[cfg(test)]
+#[path = "read_admission/tests.rs"]
 mod tests;
 
 #[derive(Debug)]
-pub(super) struct ReadPermits {
+pub struct ReadPermits {
     _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
     tracked: Option<TrackedRead>,
 }
 
 impl ReadPermits {
-    pub(super) fn started(&self) {
+    pub fn started(&self) {
         if let Some(read) = &self.tracked {
             read.stage("handler");
         }

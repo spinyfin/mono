@@ -69,7 +69,9 @@ impl Session {
         let state = tempfile::tempdir().unwrap();
         let flags = Arc::new(FeatureFlagsStore::new(state.path().join("flags.toml")));
         if negotiated {
-            sink.interleave.negotiate(flags.clone());
+            let flags = flags.clone();
+            sink.interleave
+                .negotiate(move || flags.is_enabled(boss_feature_flags::INTERLEAVED_APP_FRAMES_FLAG));
         }
         let (engine, app) = UnixStream::pair().unwrap();
         tokio::spawn(

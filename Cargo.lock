@@ -908,6 +908,8 @@ dependencies = [
  "boss-protocol",
  "boss-protocol-spoke",
  "boss-review-guide",
+ "boss-rpc-read-admission",
+ "boss-rpc-session-queue",
  "boss-single-flight",
  "boss-spoke-adapter",
  "boss-ssh-transport",
@@ -2275,6 +2277,30 @@ dependencies = [
  "boss-review-guide",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "boss-rpc-read-admission"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-engine-utils",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "boss-rpc-session-queue"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-frame-lanes",
+ "boss-metrics",
+ "boss-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

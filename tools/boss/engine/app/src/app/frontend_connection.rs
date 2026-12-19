@@ -85,6 +85,9 @@ pub(super) async fn serve_frontend_connection(
     }
     let peer_is_worker = peer_class.is_worker();
     let peer_is_progression = peer_class.is_progression();
+    for admission in [&server_state.read_admission, &server_state.live_read_admission] {
+        admission.set_database_holders(boss_work_db::db_diagnostics::holder_snapshot);
+    }
     let connection_reads = server_state.read_admission.connection();
     let connection_live_reads = server_state.live_read_admission.connection();
 

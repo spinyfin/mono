@@ -1,3 +1,5 @@
+#[cfg(test)]
+use boss_rpc_session_queue::session_end::read_error_is_peer_disconnect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -6,11 +8,12 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
 use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};
 use boss_timer_wheel::TimerWheel;
-use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex, Notify, oneshot};
@@ -126,8 +129,7 @@ mod executions;
 mod external_tracker;
 pub(super) mod finding_decision;
 mod frontend_connection;
-mod frontend_event_kind;
-pub(crate) mod frontend_metrics;
+pub(crate) use boss_rpc_session_queue::frontend_metrics;
 mod gatekeeper;
 mod gatekeeper_pr_files;
 mod github_auth;
@@ -177,8 +179,8 @@ mod quota_calibration;
 #[cfg(test)]
 #[path = "app/quota_credit_tests.rs"]
 mod quota_credit_tests;
+#[path = "app/read_admission_app.rs"]
 mod read_admission;
-mod read_freshness;
 pub(crate) mod readoption;
 mod republish_coalescer;
 mod review;
@@ -190,9 +192,10 @@ mod run_writes;
 mod selected_product;
 mod server;
 mod server_post_bind;
+#[path = "app/session_peer.rs"]
 mod session_end;
-mod session_queue;
-mod session_write;
+use boss_rpc_session_queue::session_queue;
+use boss_rpc_session_queue::session_write;
 mod session_writer;
 mod sessions;
 mod shutdown;
@@ -311,7 +314,6 @@ use handler_helpers::persist_live_status_disabled_slots;
 use handler_helpers::publish_comment_invalidation;
 use handler_helpers::publish_runtime_work_invalidation;
 use handler_helpers::publish_work_invalidation;
-use handler_helpers::read_error_is_peer_disconnect;
 use handler_helpers::read_transcript_tail;
 use handler_helpers::resolve_transcript_for_tail;
 use handler_helpers::restore_persisted_dispatch_pause;
@@ -2720,6 +2722,7 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
 }
 
 use broker_publisher::BrokerExecutionPublisher;
+use decision_notifications::DecisionNotifications;
 #[cfg(test)]
 use frontend_connection::handle_frontend_connection;
 use session_queue::*;

@@ -7,14 +7,14 @@ use tokio::io::AsyncWrite;
 
 /// Only routing metadata, never envelope contents, belongs in a kick log.
 #[derive(Debug)]
-pub(super) struct EnvelopeSummary {
+pub struct EnvelopeSummary {
     kind: String,
     topic: Option<String>,
-    pub(super) size_bytes: usize,
+    pub size_bytes: usize,
 }
 
 impl EnvelopeSummary {
-    pub(super) fn from_line(line: &str) -> Self {
+    pub fn from_line(line: &str) -> Self {
         #[derive(serde::Deserialize)]
         struct Envelope {
             payload: Payload,
@@ -44,7 +44,7 @@ impl EnvelopeSummary {
 }
 
 impl SessionSink {
-    pub(super) fn log_stuck(&self, session_id: &str, reason: &str, topic: Option<&str>) {
+    pub fn log_stuck(&self, session_id: &str, reason: &str, topic: Option<&str>) {
         let q = self.queue.lock().expect("session queue lock poisoned");
         let stats = q.stats();
         let overtaking_head = q.priority.front().or_else(|| q.interactive.front());
@@ -74,7 +74,7 @@ impl SessionSink {
     /// A timeout applies to each partial write, not the whole frame. A large
     /// response can take arbitrarily long provided the socket keeps accepting
     /// bytes. A non-reader times out even without further broker publishes.
-    pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
+    pub async fn write_frame<W: AsyncWrite + Unpin>(
         &self,
         writer: &mut W,
         line: &str,
@@ -91,13 +91,13 @@ impl SessionSink {
     /// Record what the writer is sending, for the stalled-session log. Returns
     /// what it replaced, so a frame written between the fragments of another
     /// can restore it.
-    pub(super) fn set_in_flight(&self, summary: Option<EnvelopeSummary>) -> Option<EnvelopeSummary> {
+    pub fn set_in_flight(&self, summary: Option<EnvelopeSummary>) -> Option<EnvelopeSummary> {
         let mut queue = self.queue.lock().expect("session queue lock poisoned");
         std::mem::replace(&mut queue.in_flight, summary)
     }
 
     /// Log the end of a frame. A failed write also ends the session.
-    pub(super) fn finish_write(&self, session_id: &str, length_bytes: usize, result: &io::Result<()>) {
+    pub fn finish_write(&self, session_id: &str, length_bytes: usize, result: &io::Result<()>) {
         tracing::info!(
             session_id,
             length_bytes,
@@ -114,7 +114,7 @@ impl SessionSink {
         }
     }
 
-    pub(super) async fn write_bytes<W: AsyncWrite + Unpin>(&self, writer: &mut W, parts: &[&[u8]]) -> io::Result<()> {
+    pub async fn write_bytes<W: AsyncWrite + Unpin>(&self, writer: &mut W, parts: &[&[u8]]) -> io::Result<()> {
         let idle_timeout = Duration::from_millis(STUCK_CLIENT_AGE_MS);
         for mut bytes in parts.iter().copied() {
             while !bytes.is_empty() {
@@ -137,7 +137,7 @@ impl SessionSink {
 /// Log before awaiting the write: shutdown may cancel it in the middle of a
 /// frame. Samples are bounded raw bytes, not UTF-8 slices, so a multibyte
 /// character at either boundary is harmless.
-pub(super) fn log_write_started(session_id: &str, line: &str) {
+pub fn log_write_started(session_id: &str, line: &str) {
     let bytes = line.as_bytes();
     tracing::info!(
         session_id,

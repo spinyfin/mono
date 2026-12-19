@@ -45,10 +45,6 @@ fn engine_request_envelope(request_id: &str) -> FrontendEventEnvelope {
     })
 }
 
-fn topic_of(env: &FrontendEventEnvelope) -> Option<String> {
-    topic_event_topic(&env.payload)
-}
-
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —
 /// dropping it deletes the backing `state.db`.
@@ -663,8 +659,6 @@ mod review_guide_viewer;
 mod revision_no_op_live_seam_reproduction;
 mod selected_product;
 mod semantic_progress_ingress;
-mod session_sink_queue;
-mod session_snapshot_queue;
 mod session_write_progress;
 mod shutdown_workers;
 mod t02;

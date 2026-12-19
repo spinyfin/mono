@@ -5,6 +5,24 @@ load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
 
 exports_files(["Cargo.toml"])
 
+RPC_SESSION_QUEUE_SRCS = [
+    "src/app/frontend_event_kind.rs",
+    "src/app/frontend_metrics.rs",
+    "src/app/read_freshness.rs",
+    "src/app/session_end.rs",
+    "src/app/session_flow.rs",
+    "src/app/session_queue.rs",
+    "src/app/session_write.rs",
+    "src/app/tests/session_sink_queue.rs",
+    "src/app/tests/session_snapshot_queue.rs",
+]
+
+RPC_READ_ADMISSION_SRCS = [
+    "src/app/read_admission.rs",
+    "src/app/read_admission/diagnostics.rs",
+    "src/app/read_admission/tests.rs",
+]
+
 filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
@@ -12,6 +30,8 @@ filegroup(
 )
 
 APP_DEPS = [
+    "//tools/boss/engine/rpc-read-admission",
+    "//tools/boss/engine/rpc-session-queue",
     "//tools/boss/engine/bedrock-throttle",
     "//tools/boss/engine/spoke-adapter",
     "//tools/boss/command-runner",
@@ -77,7 +97,10 @@ APP_DEPS = [
 
 rust_library(
     name = "app",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = RPC_SESSION_QUEUE_SRCS + RPC_READ_ADMISSION_SRCS,
+    ),
     crate_name = "boss_engine_app",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -100,6 +123,10 @@ rust_test(
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
     aliases = TEST_ALIASES | {
+        "//tools/boss/engine/rpc-read-admission": "boss_rpc_read_admission_production",
+        "//tools/boss/engine/rpc-read-admission:test_support": "boss_rpc_read_admission",
+        "//tools/boss/engine/rpc-session-queue": "boss_rpc_session_queue_production",
+        "//tools/boss/engine/rpc-session-queue:test_support": "boss_rpc_session_queue",
         "//tools/boss/engine/spoke-adapter": "boss_spoke_adapter_production",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support": "boss_spoke_adapter",
         "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
@@ -143,6 +170,8 @@ rust_test(
         "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
+        "//tools/boss/engine/rpc-read-admission:test_support",
+        "//tools/boss/engine/rpc-session-queue:test_support",
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
@@ -161,4 +190,18 @@ rust_binary(
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
     deps = ["@mono_crates_rs//serde_json"],
+)
+
+# Implementation stays in place; only its focused owner compiles it.
+filegroup(
+    name = "rpc-session-queue_srcs",
+    srcs = RPC_SESSION_QUEUE_SRCS,
+    visibility = ["//tools/boss/engine/rpc-session-queue:__pkg__"],
+)
+
+# Implementation stays in place; only its focused owner compiles it.
+filegroup(
+    name = "rpc-read-admission_srcs",
+    srcs = RPC_READ_ADMISSION_SRCS,
+    visibility = ["//tools/boss/engine/rpc-read-admission:__pkg__"],
 )

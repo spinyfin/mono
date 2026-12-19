@@ -1,0 +1,20 @@
+[package]
+name = "boss-rpc-session-queue"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-support = []
+
+[dependencies]
+bon = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "io-util", "rt", "macros"] }
+tracing = { workspace = true }
+boss-protocol = { path = "../../protocol" }
+boss-metrics = { path = "../metrics" }
+boss-frame-lanes = { path = "../frame-lanes" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

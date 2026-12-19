@@ -1,12 +1,12 @@
 //! Per-session outbound event queue and topic fan-out broker.
 //!
-//! Everything here is `pub(super)` (visible to `app` and, transitively, the
-//! rest of its module tree — `app::tests`, `app::tests::session_sink_queue`, and sibling
-//! handler modules) rather than `pub`, matching the encapsulation this code
-//! had while it lived directly in `app.rs`.
+//! Compiled in place by `boss-rpc-session-queue`; app re-exports this owner.
 
 use super::*;
 use tokio::sync::watch;
+
+/// Topic shared by decision snapshots and the app's decision publisher.
+pub const DECISION_TOPIC: &str = "work.decisions";
 
 /// Maximum events that can be queued in one session's **bulk lane** before we
 /// start shedding load. Sized for typical work-invalidation traffic: each
@@ -18,12 +18,12 @@ use tokio::sync::watch;
 /// merge-poller sweep across many live workers/products; disconnecting that
 /// client only recreates the burst on reconnect (full resubscribe + cold
 /// refetch) without the client ever having been the problem.
-pub(super) const MAX_SESSION_QUEUE: usize = 256;
+pub const MAX_SESSION_QUEUE: usize = 256;
 
 /// Maximum time without socket write progress before a full bulk queue is
 /// considered stuck. Queue age alone is insufficient: a large response can
 /// occupy the writer for much longer while the client keeps consuming bytes.
-pub(super) const STUCK_CLIENT_AGE_MS: u64 = 5_000;
+pub const STUCK_CLIENT_AGE_MS: u64 = 5_000;
 
 /// Reserved synthetic topic for the resync marker [`SessionQueue`] injects
 /// after it has had to drop pending bulk invalidations to survive a burst
@@ -32,7 +32,7 @@ pub(super) const STUCK_CLIENT_AGE_MS: u64 = 5_000;
 /// the same per-topic coalescing as real topics (at most one pending marker
 /// per session) and so [`TopicEventPayload::ResyncRequired`] has some topic
 /// string to carry.
-pub(super) const RESYNC_TOPIC: &str = "__resync__";
+pub const RESYNC_TOPIC: &str = "__resync__";
 
 /// Cap on the **priority lane**, which carries only small engine→app control
 /// pushes (`EngineRequest`: reveal, pane-release, spawn, focus, send-input,
@@ -40,13 +40,13 @@ pub(super) const RESYNC_TOPIC: &str = "__resync__";
 /// to; only a handful are ever in flight at once (spawns are serialized by
 /// the spawn-pane lock). A backlog this deep means the app isn't draining
 /// even tiny control frames — a genuine wedge — so a priority overflow
-/// reports `Slow` (→ [`SendToAppError::SessionWedged`]) rather than growing
+/// reports `Slow` (→ app's `SendToAppError::SessionWedged`) rather than growing
 /// memory. Much smaller than [`MAX_SESSION_QUEUE`] because the priority lane
 /// should never hold more than a few entries in healthy operation.
-pub(super) const MAX_PRIORITY_QUEUE: usize = 64;
+pub const MAX_PRIORITY_QUEUE: usize = 64;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum EnqueueOutcome {
+pub enum EnqueueOutcome {
     Enqueued,
     Coalesced,
     Closed,
@@ -68,22 +68,22 @@ pub(super) enum EnqueueOutcome {
 /// from per-call WARNs. `oldest_age_ms` is how long the head-of-line
 /// envelope has waited — the head-of-line-blocking signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct QueueStats {
+pub struct QueueStats {
     /// Combined depth across all lanes (priority + interactive + bulk).
-    pub(super) depth: usize,
+    pub depth: usize,
     /// Depth of the priority lane alone. Small engine→app control pushes
     /// drain ahead of bulk snapshot/invalidation traffic, so a healthy
     /// channel keeps this near zero even while `depth` climbs under bulk
     /// load — evidence the priority lane is doing its job. If it *does*
     /// climb, the app is wedged on control frames too.
-    pub(super) priority_depth: usize,
-    pub(super) oldest_age_ms: u64,
-    pub(super) slow: bool,
-    pub(super) closed: bool,
+    pub priority_depth: usize,
+    pub oldest_age_ms: u64,
+    pub slow: bool,
+    pub closed: bool,
 }
 
 #[derive(bon::Builder)]
-pub(super) struct SessionQueue {
+pub struct SessionQueue {
     /// Priority lane: small engine→app control pushes (`EngineRequest`)
     /// only, drained ahead of everything in `items`. Each entry is
     /// `(enqueued_at, envelope)`. Not coalesced — each `EngineRequest` is a
@@ -91,14 +91,14 @@ pub(super) struct SessionQueue {
     /// by [`MAX_PRIORITY_QUEUE`], so a saturated bulk lane never blocks (or
     /// wedges) a reveal / pane-release. See [`is_priority_event`].
     #[builder(default)]
-    pub(super) priority: VecDeque<(Instant, FrontendEventEnvelope)>,
+    pub priority: VecDeque<(Instant, FrontendEventEnvelope)>,
     /// Interactive lane: small correlated replies that may overtake the bulk
     /// lane. Filled only while the session interleaves its frames (see
-    /// [`super::session_writer`]), drained after `priority` and before `items`.
+    /// [`super::session_flow`]), drained after `priority` and before `items`.
     /// Holds replies only, so it is never coalesced or shed. The request
     /// reader counts it in [`SessionSink::wait_for_response_headroom`].
     #[builder(default)]
-    pub(super) interactive: VecDeque<(Instant, FrontendEventEnvelope)>,
+    pub(crate) interactive: VecDeque<(Instant, FrontendEventEnvelope)>,
     /// Bulk lane: everything that isn't a priority control push — `WorkTree`
     /// snapshot responses, `TopicEvent` invalidations, list/result replies,
     /// the `Hello` handshake. Each entry is `(enqueued_at, envelope)`. The
@@ -106,19 +106,19 @@ pub(super) struct SessionQueue {
     /// [`SessionQueue::stats`] can report how long the head-of-line envelope
     /// has been waiting.
     #[builder(default)]
-    pub(super) items: VecDeque<(Instant, FrontendEventEnvelope)>,
+    pub items: VecDeque<(Instant, FrontendEventEnvelope)>,
     /// For each topic with a pending unsent TopicEvent, the index of that
     /// envelope in `items` (front-relative; decremented on pop). Lets us
     /// overwrite stale invalidations instead of growing the queue.
     #[builder(default)]
-    pub(super) pending_topics: HashMap<String, usize>,
+    pub pending_topics: HashMap<String, usize>,
     /// Full-state pushes indexed by kind, with the same lifetime as topic slots.
     #[builder(default)]
     pending_snapshots: HashMap<&'static str, usize>,
     #[builder(default)]
     worker_live_cache: boss_protocol::worker_live_delta::WorkerLiveCache,
     #[builder(default = false)]
-    pub(super) closed: bool,
+    pub closed: bool,
     /// One-shot backpressure latch. Set when an enqueue overflows
     /// `MAX_SESSION_QUEUE`; while set, further enqueues report `Slow`
     /// without growing memory. Recoverable: [`SessionQueue::pop_front`]
@@ -126,19 +126,25 @@ pub(super) struct SessionQueue {
     /// briefly overflowed but then caught up accepts events again instead
     /// of silently dropping every subsequent enqueue forever.
     #[builder(default = false)]
-    pub(super) slow: bool,
+    pub slow: bool,
     /// Updated only after the socket accepts bytes, never on enqueue/eviction.
-    pub(super) last_write_progress: Option<tokio::time::Instant>,
-    pub(super) in_flight: Option<super::session_write::EnvelopeSummary>,
+    pub last_write_progress: Option<tokio::time::Instant>,
+    pub(crate) in_flight: Option<super::session_write::EnvelopeSummary>,
     #[builder(default)]
-    pub(super) bulk_hold: super::session_writer::BulkHold,
+    pub bulk_hold: super::session_flow::BulkHold,
     /// Which reply kinds this session still lets overtake.
     #[builder(default)]
     overtaking: boss_frame_lanes::OvertakingGate,
 }
 
+impl Default for SessionQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionQueue {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             priority: VecDeque::new(),
             interactive: VecDeque::new(),
@@ -158,7 +164,7 @@ impl SessionQueue {
     /// Admit a reply that may overtake the bulk lane. Like a bulk lane full of
     /// replies, a full interactive lane means the app cannot keep up: no reply
     /// is ever shed, so the session ends instead.
-    pub(super) fn enqueue_interactive(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
+    pub(crate) fn enqueue_interactive(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
         if self.closed {
             return EnqueueOutcome::Closed;
         }
@@ -169,7 +175,7 @@ impl SessionQueue {
         EnqueueOutcome::Enqueued
     }
 
-    pub(super) fn enqueue(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
+    pub fn enqueue(&mut self, env: FrontendEventEnvelope) -> EnqueueOutcome {
         if self.closed {
             return EnqueueOutcome::Closed;
         }
@@ -325,18 +331,18 @@ impl SessionQueue {
     /// frame: control pushes first, then interactive replies. Neither lane
     /// participates in topic coalescing, so this leaves the bulk lane's
     /// `pending_topics` indices (and the `slow` latch) alone.
-    pub(super) fn pop_overtaking(&mut self) -> Option<FrontendEventEnvelope> {
+    pub fn pop_overtaking(&mut self) -> Option<FrontendEventEnvelope> {
         self.priority
             .pop_front()
             .or_else(|| self.interactive.pop_front())
             .map(|(_enqueued_at, env)| env)
     }
 
-    pub(super) fn has_overtaking(&self) -> bool {
+    pub fn has_overtaking(&self) -> bool {
         !self.priority.is_empty() || !self.interactive.is_empty()
     }
 
-    pub(super) fn pop_front(&mut self) -> Option<FrontendEventEnvelope> {
+    pub fn pop_front(&mut self) -> Option<FrontendEventEnvelope> {
         if let Some(env) = self.pop_overtaking() {
             return Some(env);
         }
@@ -354,7 +360,7 @@ impl SessionQueue {
     /// Snapshot depth, head-of-line age, and the backpressure/closed
     /// flags. Cheap and lock-local — the caller already holds the queue
     /// mutex via [`SessionSink::queue_stats`].
-    pub(super) fn stats(&self) -> QueueStats {
+    pub fn stats(&self) -> QueueStats {
         let now = Instant::now();
         let front_age = |lane: &VecDeque<(Instant, FrontendEventEnvelope)>| {
             lane.front()
@@ -379,8 +385,8 @@ impl SessionQueue {
     /// [`SessionQueue::admit_under_pressure`] sees it as older than
     /// [`STUCK_CLIENT_AGE_MS`], simulating a genuinely stuck client without
     /// an actual multi-second sleep in the test.
-    #[cfg(test)]
-    pub(super) fn backdate_oldest_bulk_entry(&mut self, age_ms: u64) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn backdate_oldest_bulk_entry(&mut self, age_ms: u64) {
         if let Some((enqueued_at, _)) = self.items.front_mut() {
             *enqueued_at = Instant::now() - std::time::Duration::from_millis(age_ms);
         }
@@ -477,10 +483,10 @@ fn coalescing_topic(payload: &FrontendEvent) -> Option<String> {
     topic_event_topic(payload)
 }
 
-pub(super) fn topic_event_topic(payload: &FrontendEvent) -> Option<String> {
+pub fn topic_event_topic(payload: &FrontendEvent) -> Option<String> {
     match payload {
         FrontendEvent::TopicEvent { topic, .. } => Some(topic.clone()),
-        FrontendEvent::OperatorDecisionSnapshot { .. } => Some(super::decision_notifications::TOPIC.to_owned()),
+        FrontendEvent::OperatorDecisionSnapshot { .. } => Some(DECISION_TOPIC.to_owned()),
         _ => None,
     }
 }
@@ -527,7 +533,7 @@ fn resync_envelope() -> FrontendEventEnvelope {
 
 /// Whether an outbound envelope belongs in the priority lane. Only small,
 /// latency-sensitive engine→app *control* pushes qualify: the `EngineRequest`
-/// frames the engine issues via [`ServerState::send_to_app`] (reveal,
+/// frames the engine issues via app's `ServerState::send_to_app` (reveal,
 /// pane-release, spawn, focus, send-input, interrupt) and then blocks on with
 /// a short (~5s) timeout. Everything else — bulk `WorkTree` snapshot
 /// responses, `TopicEvent` invalidations, list/result replies, `Hello` —
@@ -543,10 +549,10 @@ fn is_priority_event(payload: &FrontendEvent) -> bool {
 /// [`SessionSink::wait_for_response_headroom`]) that the writer popped an
 /// envelope.
 #[derive(Default)]
-pub(super) struct SinkWakers {
-    pub(super) writer: Notify,
+pub(crate) struct SinkWakers {
+    pub(crate) writer: Notify,
     closed: Notify,
-    pub(super) drained: Notify,
+    pub(crate) drained: Notify,
 }
 
 /// Outbound side of one connected session: a bounded coalescing queue plus
@@ -556,15 +562,15 @@ pub(super) struct SinkWakers {
 /// `close`s the sink and `trigger_shutdown` stops the reader.
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct SessionSink {
+pub struct SessionSink {
     metrics: Arc<boss_metrics::Registry>,
     #[builder(default = StdMutex::new(SessionQueue::new()))]
-    pub(super) queue: StdMutex<SessionQueue>,
+    pub queue: StdMutex<SessionQueue>,
     #[builder(skip)]
-    pub(super) wakers: SinkWakers,
+    pub(crate) wakers: SinkWakers,
     /// Set once the app reports that it can read interleaved frames.
     #[builder(default)]
-    pub(super) interleave: super::session_writer::Interleave,
+    pub interleave: super::session_flow::Interleave,
     shutdown: StdMutex<Option<oneshot::Sender<()>>>,
     /// Why the session was shut down, recorded by the first
     /// [`Self::trigger_shutdown`] so the teardown log names the cause.
@@ -580,11 +586,11 @@ pub(super) struct SessionSink {
     #[builder(default)]
     pop_traces: StdMutex<HashMap<String, boss_metrics::population_timing::PopulationTrace>>,
     #[builder(default)]
-    pub(super) board_reads: StdMutex<super::read_freshness::ReadFreshness<(u64, boss_protocol::WorkTree)>>,
+    pub board_reads: StdMutex<super::read_freshness::ReadFreshness<(u64, boss_protocol::WorkTree)>>,
     #[builder(default)]
-    pub(super) view_reads: StdMutex<super::read_freshness::ReadFreshness<FrontendEventEnvelope>>,
+    pub view_reads: StdMutex<super::read_freshness::ReadFreshness<FrontendEventEnvelope>>,
     #[builder(default)]
-    pub(super) work_tree_cache: StdMutex<boss_protocol::work_tree_delta::WorkTreeCache>,
+    pub work_tree_cache: StdMutex<boss_protocol::work_tree_delta::WorkTreeCache>,
     /// One-shot acknowledgements for responses whose producer must know that
     /// the writer has flushed the frame before it can safely tear down the
     /// caller's process tree.
@@ -593,7 +599,7 @@ pub(super) struct SessionSink {
 }
 
 impl SessionSink {
-    pub(super) fn new(shutdown_tx: oneshot::Sender<()>, metrics: Arc<boss_metrics::Registry>) -> Self {
+    pub fn new(shutdown_tx: oneshot::Sender<()>, metrics: Arc<boss_metrics::Registry>) -> Self {
         Self::builder()
             .shutdown(StdMutex::new(Some(shutdown_tx)))
             .metrics(metrics)
@@ -602,11 +608,7 @@ impl SessionSink {
 
     /// Stash a partial population-timing trace to be completed by the writer
     /// task when it sends the response with this `request_id`.
-    pub(super) fn stash_population_trace(
-        &self,
-        request_id: &str,
-        trace: boss_metrics::population_timing::PopulationTrace,
-    ) {
+    pub fn stash_population_trace(&self, request_id: &str, trace: boss_metrics::population_timing::PopulationTrace) {
         self.pop_traces
             .lock()
             .expect("pop_traces lock poisoned")
@@ -615,17 +617,14 @@ impl SessionSink {
 
     /// Remove the population-timing trace for `request_id`, if any. Called
     /// by the writer task as it serializes the response.
-    pub(super) fn take_population_trace(
-        &self,
-        request_id: &str,
-    ) -> Option<boss_metrics::population_timing::PopulationTrace> {
+    pub fn take_population_trace(&self, request_id: &str) -> Option<boss_metrics::population_timing::PopulationTrace> {
         self.pop_traces
             .lock()
             .expect("pop_traces lock poisoned")
             .remove(request_id)
     }
 
-    pub(super) fn enqueue(&self, mut env: FrontendEventEnvelope) -> EnqueueOutcome {
+    pub fn enqueue(&self, mut env: FrontendEventEnvelope) -> EnqueueOutcome {
         let push_kind = env
             .request_id
             .is_none()
@@ -684,7 +683,7 @@ impl SessionSink {
     /// Enqueue a response and return a receiver completed by the writer after
     /// the response frame is flushed. `false` means the response could not be
     /// queued or written.
-    pub(super) fn enqueue_response_awaiting_delivery(&self, env: FrontendEventEnvelope) -> oneshot::Receiver<bool> {
+    pub fn enqueue_response_awaiting_delivery(&self, env: FrontendEventEnvelope) -> oneshot::Receiver<bool> {
         let request_id = env.request_id.clone().expect("response envelope has request id");
         let (tx, rx) = oneshot::channel();
         self.delivery_waiters
@@ -700,7 +699,7 @@ impl SessionSink {
 
     /// Complete a response-delivery acknowledgement after the writer has
     /// either flushed its frame or encountered a socket failure.
-    pub(super) fn complete_response_delivery(&self, request_id: Option<&str>, delivered: bool) {
+    pub fn complete_response_delivery(&self, request_id: Option<&str>, delivered: bool) {
         if let Some(request_id) = request_id
             && let Some(tx) = self
                 .delivery_waiters
@@ -714,17 +713,17 @@ impl SessionSink {
 
     /// Snapshot this session's outbound queue depth, head-of-line age, and
     /// backpressure/closed flags for diagnostics.
-    pub(super) fn queue_stats(&self) -> QueueStats {
+    pub fn queue_stats(&self) -> QueueStats {
         self.queue.lock().expect("session queue lock poisoned").stats()
     }
 
-    pub(super) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.queue.lock().expect("session queue lock poisoned").closed
     }
 
     /// Resolves once this session's outbound queue has been closed (peer
     /// disconnect, writer failure, or an explicit shutdown).
-    pub(super) async fn closed(&self) {
+    pub async fn closed(&self) {
         loop {
             let notified = self.wakers.closed.notified();
             tokio::pin!(notified);
@@ -736,7 +735,7 @@ impl SessionSink {
         }
     }
 
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         {
             let mut q = self.queue.lock().expect("session queue lock poisoned");
             q.closed = true;
@@ -756,7 +755,7 @@ impl SessionSink {
     /// Stop the session's reader loop. Only the first call records its
     /// `reason`; later calls (for example the writer task's exit path after a
     /// write failure already shut the session down) are no-ops.
-    pub(super) fn trigger_shutdown(&self, reason: super::session_end::SessionEndReason) {
+    pub fn trigger_shutdown(&self, reason: super::session_end::SessionEndReason) {
         self.record_shutdown_reason(reason);
         if let Some(tx) = self.shutdown.lock().expect("shutdown lock poisoned").take() {
             let _ = tx.send(());
@@ -768,20 +767,20 @@ impl SessionSink {
     /// writer task, which can drain and fall back to
     /// `SessionEndReason::WriterStopped` on another thread, and the first
     /// recorded reason must be the one that initiated the shutdown.
-    pub(super) fn shutdown_with_reason(&self, reason: super::session_end::SessionEndReason) {
+    pub fn shutdown_with_reason(&self, reason: super::session_end::SessionEndReason) {
         self.record_shutdown_reason(reason);
         self.close();
         self.trigger_shutdown(reason);
     }
 
     /// The reason recorded by the first [`Self::trigger_shutdown`], if any.
-    pub(super) fn shutdown_reason(&self) -> Option<super::session_end::SessionEndReason> {
+    pub fn shutdown_reason(&self) -> Option<super::session_end::SessionEndReason> {
         *self.shutdown_reason.lock().expect("shutdown reason lock poisoned")
     }
 
     /// Pop an available envelope without waiting for a producer.
-    #[cfg(test)]
-    pub(super) fn try_next(&self) -> Option<FrontendEventEnvelope> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_next(&self) -> Option<FrontendEventEnvelope> {
         let envelope = self.queue.lock().expect("session queue lock poisoned").pop_front();
         if envelope.is_some() {
             self.wakers.drained.notify_one();
@@ -791,15 +790,15 @@ impl SessionSink {
 
     /// Wait for the next envelope. Returns `None` once the sink is closed
     /// and the queue is drained.
-    #[cfg(test)]
-    pub(super) async fn next(&self) -> Option<FrontendEventEnvelope> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn next(&self) -> Option<FrontendEventEnvelope> {
         self.next_laned().await.map(|(_, env)| env)
     }
 
     /// [`Self::next`], also saying whether the envelope came from a lane that
     /// overtakes. The writer goes by the lane and not by the kind of reply,
     /// which may have been queued in order.
-    pub(super) async fn next_laned(&self) -> Option<(bool, FrontendEventEnvelope)> {
+    pub async fn next_laned(&self) -> Option<(bool, FrontendEventEnvelope)> {
         loop {
             // Register interest first so a `notify_one` between our queue
             // peek and the await still wakes us.
@@ -830,7 +829,7 @@ impl SessionSink {
     /// closed). The caller includes configured active and pending bulk/live
     /// budgets plus the next request. This reduces pressure; enqueue still
     /// enforces reply-or-disconnect when concurrent producers fill the lane.
-    pub(super) async fn wait_for_response_headroom(&self, outstanding: usize) {
+    pub async fn wait_for_response_headroom(&self, outstanding: usize) {
         loop {
             let drained = self.wakers.drained.notified();
             {
@@ -850,9 +849,9 @@ impl SessionSink {
     }
 }
 
-pub(super) struct TopicBroker {
-    pub(super) decision_snapshot: Mutex<Option<Vec<boss_protocol::OperatorDecisionNotification>>>,
-    pub(super) inner: Mutex<TopicBrokerInner>,
+pub struct TopicBroker {
+    pub decision_snapshot: Mutex<Option<Vec<boss_protocol::OperatorDecisionNotification>>>,
+    pub inner: Mutex<TopicBrokerInner>,
     /// Generation bumped when a session that held a pane topic is evicted
     /// (slow-queue). Capture tasks subscribe and select on `changed()`, which
     /// cannot be missed: a bump while the task is publishing or awaiting a
@@ -861,7 +860,7 @@ pub(super) struct TopicBroker {
     /// Disconnect still calls `viewers_may_have_left` in app.rs, so this
     /// signal matters only for eviction. Unsubscribe already calls
     /// `viewers_may_have_left` on its own.
-    pub(super) pane_departures: watch::Sender<u64>,
+    pub pane_departures: watch::Sender<u64>,
 }
 
 impl Default for TopicBroker {
@@ -875,20 +874,20 @@ impl Default for TopicBroker {
 }
 
 #[derive(Default)]
-pub(super) struct TopicBrokerInner {
-    pub(super) sinks: HashMap<String, Arc<SessionSink>>,
-    pub(super) topics_by_session: HashMap<String, HashSet<String>>,
-    pub(super) sessions_by_topic: HashMap<String, HashSet<String>>,
+pub struct TopicBrokerInner {
+    pub sinks: HashMap<String, Arc<SessionSink>>,
+    pub topics_by_session: HashMap<String, HashSet<String>>,
+    pub sessions_by_topic: HashMap<String, HashSet<String>>,
 }
 
 impl TopicBroker {
-    pub(super) async fn register_session(&self, session_id: &str, sink: Arc<SessionSink>) {
+    pub async fn register_session(&self, session_id: &str, sink: Arc<SessionSink>) {
         let mut inner = self.inner.lock().await;
         inner.sinks.insert(session_id.to_owned(), sink);
     }
 
     /// Drop a session and its subscriptions, returning the topics it held.
-    pub(super) async fn remove_session(&self, session_id: &str) -> Vec<String> {
+    pub async fn remove_session(&self, session_id: &str) -> Vec<String> {
         let mut inner = self.inner.lock().await;
         inner.sinks.remove(session_id);
         let mut removed = Vec::new();
@@ -915,7 +914,7 @@ impl TopicBroker {
     }
 
     /// Whether any session is subscribed to `topic`.
-    pub(super) async fn has_subscribers(&self, topic: &str) -> bool {
+    pub async fn has_subscribers(&self, topic: &str) -> bool {
         self.inner
             .lock()
             .await
@@ -924,7 +923,7 @@ impl TopicBroker {
             .is_some_and(|sessions| !sessions.is_empty())
     }
 
-    pub(super) async fn subscribe(&self, session_id: &str, topics: &[String]) -> Vec<String> {
+    pub async fn subscribe(&self, session_id: &str, topics: &[String]) -> Vec<String> {
         let mut inner = self.inner.lock().await;
         let mut added = Vec::new();
         for topic in topics {
@@ -952,7 +951,7 @@ impl TopicBroker {
         added
     }
 
-    pub(super) async fn unsubscribe(&self, session_id: &str, topics: &[String]) -> Vec<String> {
+    pub async fn unsubscribe(&self, session_id: &str, topics: &[String]) -> Vec<String> {
         let mut inner = self.inner.lock().await;
         let mut removed = Vec::new();
         for topic in topics {
@@ -997,7 +996,7 @@ impl TopicBroker {
     /// see [`SessionQueue::admit_under_pressure`] for the distinction.
     /// Invalidations are cheap to replay by resubscribing, so a real wedge
     /// still gets disconnected rather than allowed to balloon engine memory.
-    pub(super) async fn publish(&self, topic: &str, envelope: FrontendEventEnvelope) {
+    pub async fn publish(&self, topic: &str, envelope: FrontendEventEnvelope) {
         let sinks = {
             let inner = self.inner.lock().await;
             inner
