@@ -1,0 +1,24 @@
+[package]
+name = "boss-engine-test-support"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
+boss-engine-recovery = { path = "../recovery" }
+boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-engine-test-git = { path = "../test-git" }
+boss-engine-utils = { path = "../utils" }
+boss-event-bus = { path = "../event-bus" }
+boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
+boss-host-execution = { path = "../host-execution" }
+boss-protocol = { path = "../../protocol" }
+boss-tmux = { path = "../../tmux" }
+boss-work-db = { path = "../work-db", features = ["test-support"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

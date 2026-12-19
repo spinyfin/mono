@@ -9,8 +9,8 @@ use super::helpers::*;
 
 use boss_protocol::{AddDependencyInput, DispatchAdmissionEntryPoint, PauseReason};
 
-fn live_states() -> Arc<crate::live_worker_state::LiveWorkerStateRegistry> {
-    Arc::new(crate::live_worker_state::LiveWorkerStateRegistry::new())
+fn live_states() -> Arc<boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry> {
+    Arc::new(boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry::new())
 }
 
 fn force_input(work_item_id: impl Into<String>, observed_pause_since_epoch_s: Option<u64>) -> RequestExecutionInput {
@@ -49,7 +49,7 @@ async fn force_start_dispatches_past_operator_pause_and_records_override_event()
 
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let coordinator = Arc::new(
         ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone())
             .with_dispatch_events(recording.clone()),
@@ -86,9 +86,12 @@ async fn force_start_dispatches_past_operator_pause_and_records_override_event()
     let events = recording.events_for(&execution.id).await;
     let override_event = events
         .iter()
-        .find(|e| e.stage == crate::dispatch_events::Stage::DispatchPauseOverride.as_str())
+        .find(|e| e.stage == boss_engine_runtime::dispatch_events::Stage::DispatchPauseOverride.as_str())
         .unwrap_or_else(|| panic!("expected a dispatch_pause_override event, got: {events:?}"));
-    assert_eq!(override_event.outcome, crate::dispatch_events::Outcome::Ok.as_str());
+    assert_eq!(
+        override_event.outcome,
+        boss_engine_runtime::dispatch_events::Outcome::Ok.as_str()
+    );
     let details = &override_event.details;
     assert_eq!(details["entry_point"], "cli");
     assert_eq!(details["pause_origin"], "operator");
@@ -145,7 +148,7 @@ async fn force_start_refused_by_breaker_pause_leaves_no_residue() {
 
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let coordinator = Arc::new(
         ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone())
             .with_dispatch_events(recording.clone()),
@@ -183,7 +186,7 @@ async fn force_start_refused_by_breaker_pause_leaves_no_residue() {
 /// for the freshly-created row.
 #[tokio::test]
 async fn force_start_refused_by_interactive_cap_leaves_no_residue() {
-    use crate::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
+    use boss_engine_runtime::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -336,7 +339,7 @@ async fn force_start_proceeds_ordinarily_when_pause_already_lifted() {
 
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let coordinator = Arc::new(
         ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone())
             .with_dispatch_events(recording.clone()),
@@ -359,8 +362,8 @@ async fn force_start_proceeds_ordinarily_when_pause_already_lifted() {
     let events = recording.events_for(&execution.id).await;
     assert!(
         events.iter().all(
-            |e| e.stage != crate::dispatch_events::Stage::DispatchPauseOverride.as_str()
-                && e.stage != crate::dispatch_events::Stage::DispatchPauseOverrideRefused.as_str()
+            |e| e.stage != boss_engine_runtime::dispatch_events::Stage::DispatchPauseOverride.as_str()
+                && e.stage != boss_engine_runtime::dispatch_events::Stage::DispatchPauseOverrideRefused.as_str()
         ),
         "no override/refusal event should be recorded when there was nothing to override, got: {events:?}"
     );
@@ -373,7 +376,7 @@ async fn force_start_proceeds_ordinarily_when_pause_already_lifted() {
 /// classification bug produced for PR reviews (mono#2686 background).
 #[tokio::test]
 async fn force_start_preserves_automation_pool_routing() {
-    use crate::work::CreateAutomationInput;
+    use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -512,7 +515,7 @@ async fn evaluate_dispatch_admission_exempts_pr_review_from_operator_pause() {
 
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let mut coord = ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner.clone())
         .with_dispatch_events(recording.clone());
     coord.set_review_pool(WorkerPool::new_review(1));
@@ -546,8 +549,8 @@ async fn evaluate_dispatch_admission_exempts_pr_review_from_operator_pause() {
     let events = recording.events_for(&execution.id).await;
     assert!(
         events.iter().all(
-            |e| e.stage != crate::dispatch_events::Stage::DispatchPauseOverride.as_str()
-                && e.stage != crate::dispatch_events::Stage::DispatchPauseOverrideRefused.as_str()
+            |e| e.stage != boss_engine_runtime::dispatch_events::Stage::DispatchPauseOverride.as_str()
+                && e.stage != boss_engine_runtime::dispatch_events::Stage::DispatchPauseOverrideRefused.as_str()
         ),
         "force against an exempt review row must not record an override event, got: {events:?}"
     );
@@ -636,7 +639,7 @@ async fn critical_force_start_creates_execution_under_pause_and_full_cap() {
     assert!(!admission.pause.active);
     assert!(admission.blockers.is_empty());
     assert_eq!(
-        crate::coordinator::pause_bypass_decision(&admission, Some(42)),
+        boss_engine_runtime::coordinator::pause_bypass_decision(&admission, Some(42)),
         Ok(false)
     );
     let result = coordinator
@@ -651,7 +654,7 @@ async fn critical_force_start_creates_execution_under_pause_and_full_cap() {
     let admission = coordinator.evaluate_dispatch_admission(&chore.id).await.unwrap();
     assert!(admission.pause.active);
     assert!(!admission.pause.overridable);
-    assert!(crate::coordinator::pause_bypass_decision(&admission, None).is_err());
+    assert!(boss_engine_runtime::coordinator::pause_bypass_decision(&admission, None).is_err());
 }
 
 /// An auto-drained execution whose allocation no funded driver can satisfy
@@ -680,8 +683,8 @@ async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
         .unwrap();
 
     let runner = Arc::new(FakeExecutionRunner::default());
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
-    let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
+    let publisher = Arc::new(boss_engine_test_support::RecordingPublisher::default());
     let coordinator = Arc::new(
         ExecutionCoordinator::with_publisher(
             db.clone(),
@@ -714,12 +717,12 @@ async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
     assert!(
         attention
             .iter()
-            .any(|item| item.kind == crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
+            .any(|item| item.kind == boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
         "{attention:?}"
     );
     let refusal_attention = attention
         .iter()
-        .find(|item| item.kind == crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
+        .find(|item| item.kind == boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
         .unwrap();
     assert!(
         refusal_attention
@@ -732,14 +735,13 @@ async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
     };
     assert_eq!(
         task.dispatch_failed_reason.as_deref(),
-        Some(crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
+        Some(boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
     );
     let events = recording.events_for(&execution.id).await;
     assert!(
-        events.iter().any(
-            |e| e.stage == crate::dispatch_events::Stage::PreStartRetriesExhausted.as_str()
-                && e.outcome == crate::dispatch_events::Outcome::Error.as_str()
-        ),
+        events.iter().any(|e| e.stage
+            == boss_engine_runtime::dispatch_events::Stage::PreStartRetriesExhausted.as_str()
+            && e.outcome == boss_engine_runtime::dispatch_events::Outcome::Error.as_str()),
         "{events:?}"
     );
     // The app learns of the failure like any other permanent start failure.
@@ -772,7 +774,7 @@ async fn automatic_dispatch_fails_visibly_when_no_funded_driver_is_eligible() {
     };
     assert_eq!(
         task.dispatch_failed_reason.as_deref(),
-        Some(crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
+        Some(boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
         "the refusal banner must survive the sweep while allocation is still refused"
     );
 }
@@ -865,8 +867,8 @@ async fn forced_and_board_dispatch_fail_visibly_when_no_funded_driver_is_eligibl
             .unwrap();
 
         let runner = Arc::new(FakeExecutionRunner::default());
-        let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
-        let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
+        let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
+        let publisher = Arc::new(boss_engine_test_support::RecordingPublisher::default());
         let coordinator = Arc::new(
             ExecutionCoordinator::with_publisher(
                 db.clone(),
@@ -892,7 +894,8 @@ async fn forced_and_board_dispatch_fail_visibly_when_no_funded_driver_is_eligibl
                 .unwrap_err()
         };
         assert!(
-            err.downcast_ref::<crate::work::DriverAllocationRefused>().is_some(),
+            err.downcast_ref::<boss_engine_runtime::work::DriverAllocationRefused>()
+                .is_some(),
             "{err:#}"
         );
         assert_eq!(coordinator.worker_pool().occupancy().await.working, 0);
@@ -917,12 +920,12 @@ async fn forced_and_board_dispatch_fail_visibly_when_no_funded_driver_is_eligibl
         assert!(
             attention
                 .iter()
-                .any(|item| item.kind == crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
+                .any(|item| item.kind == boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND),
             "{attention:?}"
         );
         let refusal_attention = attention
             .iter()
-            .find(|item| item.kind == crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
+            .find(|item| item.kind == boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
             .unwrap();
         assert!(
             refusal_attention
@@ -935,7 +938,7 @@ async fn forced_and_board_dispatch_fail_visibly_when_no_funded_driver_is_eligibl
         };
         assert_eq!(
             task.dispatch_failed_reason.as_deref(),
-            Some(crate::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
+            Some(boss_engine_runtime::work::DRIVER_ALLOCATION_REFUSED_ATTENTION_KIND)
         );
     }
 }

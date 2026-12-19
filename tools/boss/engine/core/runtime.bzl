@@ -70,6 +70,63 @@ CORE_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
+# Production targets that have swapped `*_test_support` variants in the engine
+# fixture graph. Mixing a production label into a fixture library or external
+# runtime test suite yields distinct Rust crate identities (for example two
+# incompatible `WorkDb` types), so `engine_fixture_aliases` rejects them.
+def _expanded_production_labels(labels):
+    expanded = []
+    for label in labels:
+        expanded.append(label)
+        if ":" not in label:
+            pkg_name = label.rsplit("/", 1)[-1]
+            expanded.append("{}:{}".format(label, pkg_name))
+    return expanded
+
+ENGINE_FIXTURE_FORBIDDEN_PRODUCTION_DEPS = _expanded_production_labels(CORE_TEST_SWAPS) + [
+    "//tools/boss/engine/core:runtime",
+]
+
+# Single source of truth for fixture-variant crate aliases shared across
+# `runtime_test_support`, `engine-test-support`, and independent runtime suites.
+ENGINE_FIXTURE_ALIASES = {
+    k: v
+    for k, v in CORE_TEST_ALIASES.items()
+    if not v.endswith("_production")
+} | {
+    "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
+}
+
+def _normalize_core_label(label):
+    if label.startswith(":"):
+        return "//tools/boss/engine/core" + label
+    return label
+
+def engine_fixture_aliases(deps):
+    """Validate direct deps against the engine fixture graph and return their aliases.
+
+    Fails at load time if `deps` names any swapped production crate instead of
+    its `*_test_support` counterpart.
+
+    Args:
+      deps: List of direct Bazel dependency labels for a fixture library or
+        independent test suite.
+
+    Returns:
+      An alias dict keyed by the exact label strings present in `deps`.
+    """
+    aliases = {}
+    for dep in deps:
+        canonical = _normalize_core_label(dep)
+        if canonical in ENGINE_FIXTURE_FORBIDDEN_PRODUCTION_DEPS:
+            fail(
+                "Production target '{}' cannot be mixed into the engine fixture graph; " +
+                "use its `*_test_support` counterpart so Rust type identities unify.".format(dep),
+            )
+        if canonical in ENGINE_FIXTURE_ALIASES:
+            aliases[dep] = ENGINE_FIXTURE_ALIASES[canonical]
+    return aliases
+
 def runtime_libraries():
     """Declare production runtime and its test-only fixture variant in core."""
     attrs = dict(
@@ -252,14 +309,20 @@ def runtime_libraries():
         ] + all_crate_deps(normal = True, cargo_only = True),
     )
     rust_library(name = "runtime", **attrs)
+    fixture_deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
+        "@mono_crates_rs//tempfile",
+    ]
     fixture_attrs = dict(attrs)
     fixture_attrs.update(
         testonly = True,
-        aliases = {k: v for k, v in CORE_TEST_ALIASES.items() if not v.endswith("_production")},
+        aliases = engine_fixture_aliases(fixture_deps),
         crate_features = ["test-support"],
         crate_name = "boss_engine_runtime_test_support",
-        deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
-            "@mono_crates_rs//tempfile",
+        visibility = [
+            "//tools/boss/engine/app:__pkg__",
+            "//tools/boss/engine/engine-test-support:__pkg__",
+            "//tools/boss/engine/spoke-adapter:__pkg__",
         ],
+        deps = fixture_deps,
     )
     rust_library(name = "runtime_test_support", **fixture_attrs)

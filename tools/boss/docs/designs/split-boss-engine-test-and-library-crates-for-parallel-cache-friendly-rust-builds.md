@@ -88,7 +88,7 @@ The original design required one-way dependencies but recorded no enforced aggre
 
 ### Compilation ownership and fixture identity
 
-Add independent `rust_test(srcs = ..., crate_root = ..., deps = [...])` targets. A suite's root contains imports and test modules, never `include!`/`#[path]` of app/runtime production roots. Existing test files may stay at their paths through declared filegroups and `#[path]` module declarations. Remove their ownership from the original test tree and from production `srcs` in the same PR. Cargo manifests describe the same roots; Bazel remains the build/test runner.
+Add independent `rust_test(srcs = ..., crate_root = ..., deps = [...])` targets. A suite's root contains imports and test modules, never `include!`/`#[path]` of app/runtime production roots. A suite's source files live in that suite's own folder and are reached with ordinary `mod` declarations and a plain glob over that folder. Each file has exactly one owner: remove it from the original test tree and from production `srcs` in the same PR. Do not leave files in another crate's tree behind `#[path]`, filegroups, hand-written source lists, or exclude lists. Cargo manifests describe the same roots; Bazel remains the build/test runner.
 
 Create two **testonly ordinary libraries**: `engine-test-support` for storage/service fixtures and `app-test-support` for server/socket fixtures. Reuse `recovery-fixtures`, `test-git`, WorkDb's fixture API, execution-contract doubles, and existing `ServerStateOverrides`. Do not copy their implementations or put fixtures in a facade every production crate imports. The first consumers land in the same PR as each support boundary.
 
@@ -104,24 +104,24 @@ Private algorithm/state-machine tests remain with their owner, especially inline
 
 Start with **16 independent behavior-test crates**, plus the retained private-unit targets and unit targets of extracted libraries. These are compile groups, not sixteen new copies of the engine. Split the largest existing public cohorts first; use the ownership census to balance within each concern, not to invent more full-engine targets.
 
-| Suite family                     | Compile groups | Existing source anchors and access                                                                                                                              |
-| -------------------------------- | -------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Dispatch coordinator integration |              3 | `core/src/coordinator_tests`: admission/pools; workspace/recovery; launch/review. Existing public dispatch API and shared `helpers.rs`.                         |
-| Storage orchestration            |              2 | `core/src/storage_orchestration_tests`: lifecycle/automation; review/evidence. Preserve explicit file-backed fixture seeding; no storage-private API expansion. |
-| Completion and merge integration |              1 | `completion_integration_tests`, `merge_poller_integration_tests`; real adapters with injected external services.                                                |
-| Conflict reconciliation          |              1 | `conflict_watch_tests`; expose a bounded sweep/observation seam or retain genuinely private cases in the owning unit target.                                    |
-| App proposal handling            |              2 | `app/tests/proposals.rs` and nested `proposals/`: lifecycle/PR outcomes and questions/plans. Shared server fixture, real request routing.                       |
-| App board and dispatch           |              1 | `board_drag_*`, `dispatch_*`, work-tree, selected-product and pause tests.                                                                                      |
-| App frontend/session behavior    |              1 | `app_channel`, `session_*`, invalidation, freshness, peer and subscription behavior.                                                                            |
-| App coordinator conversations    |              1 | `coordinator_*`, `coordinator_reset/`, background handoff/confinement.                                                                                          |
-| App worker pane lifecycle        |              1 | `worker_pane_*`, readoption, tmux teardown, shutdown and viewer tests.                                                                                          |
-| App probe and progress delivery  |              1 | `probe_*`, worker events, semantic progress, deadlines and resumed-turn activity.                                                                               |
-| App review and service RPC       |              1 | Review-guide, review drivers, PR status, credentials, attachments, engine health and other service RPC cases.                                                   |
-| App policy/remaining public RPC  |              1 | Existing numbered RPC modules, flags, trust, automation payloads, task notices and other public cases not above.                                                |
+| Suite family                     | Compile groups | Existing source anchors and access                                                                                                                                                                                                |
+| -------------------------------- | -------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Dispatch coordinator integration |              3 | Admission in `core/tests/coordinator_admission/`; remaining workspace/recovery and launch/review still in `core/src/coordinator_tests` until those suites split. Public dispatch API; compiled fixtures in `engine-test-support`. |
+| Storage orchestration            |              2 | `core/src/storage_orchestration_tests`: lifecycle/automation; review/evidence. Preserve explicit file-backed fixture seeding; no storage-private API expansion.                                                                   |
+| Completion and merge integration |              1 | `completion_integration_tests`, `merge_poller_integration_tests`; real adapters with injected external services.                                                                                                                  |
+| Conflict reconciliation          |              1 | `conflict_watch_tests`; expose a bounded sweep/observation seam or retain genuinely private cases in the owning unit target.                                                                                                      |
+| App proposal handling            |              2 | `app/tests/proposals.rs` and nested `proposals/`: lifecycle/PR outcomes and questions/plans. Shared server fixture, real request routing.                                                                                         |
+| App board and dispatch           |              1 | `board_drag_*`, `dispatch_*`, work-tree, selected-product and pause tests.                                                                                                                                                        |
+| App frontend/session behavior    |              1 | `app_channel`, `session_*`, invalidation, freshness, peer and subscription behavior.                                                                                                                                              |
+| App coordinator conversations    |              1 | `coordinator_*`, `coordinator_reset/`, background handoff/confinement.                                                                                                                                                            |
+| App worker pane lifecycle        |              1 | `worker_pane_*`, readoption, tmux teardown, shutdown and viewer tests.                                                                                                                                                            |
+| App probe and progress delivery  |              1 | `probe_*`, worker events, semantic progress, deadlines and resumed-turn activity.                                                                                                                                                 |
+| App review and service RPC       |              1 | Review-guide, review drivers, PR status, credentials, attachments, engine health and other service RPC cases.                                                                                                                     |
+| App policy/remaining public RPC  |              1 | Existing numbered RPC modules, flags, trust, automation payloads, task notices and other public cases not above.                                                                                                                  |
 
 This is nine app groups and seven runtime groups. The admission investigation produces an exhaustive source-derived ownership map, including inline private items and nested modules; this table names the architecture, not a second hand-maintained test inventory. A compile group is not a PR: the breakdown lands two suite crates in one PR where they come from one test tree or share one boundary and fixtures, which edits the shared wiring once.
 
-The breakdown is sized against the 45-changed-file PR limit and the 40-file planning target set in mono#5088. Suites are re-rooted in place, so only test files that name a crate path or an unshared private field need an edit; estimates still count every transferred file unless a row says otherwise. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that row; never assume the scheduler will split an oversized task.
+The breakdown is sized against the 45-changed-file PR limit and the 40-file planning target set in mono#5088. Each suite owns the files in its folder; later suites copy the `coordinator_admission` layout (ordinary `mod` declarations and a glob over that folder). Estimates still count every transferred file unless a row says otherwise. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that row; never assume the scheduler will split an oversized task.
 
 Preserve module-qualified test names where practical. At every transfer, run libtest listing through `bazel test ... --test_arg=--list` on old/new revisions and compare derived identities, including ignored/platform-gated cases; record intentional prefix changes as a mapping. A count alone cannot prove preservation. Do not execute test binaries directly. Keep real socket composition tests, sandbox runfiles, deadlines, jj twins, manual live-test tags, and native sharding attached to the new owner.
 
@@ -322,10 +322,10 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/core/src/test_support.rs`
-- `tools/boss/engine/core/tests/coordinator_admission.rs`
+- `tools/boss/engine/core/tests/coordinator_admission/main.rs`
+- `tools/boss/engine/core/tests/coordinator_admission/**/*.rs` (~14 files)
 - `tools/boss/engine/core/src/coordinator_tests/helpers.rs`
 - `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~14 files)
 
 Estimated size: ~27 files / ~1400 changed lines
 

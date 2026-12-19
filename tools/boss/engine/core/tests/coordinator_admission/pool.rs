@@ -745,7 +745,7 @@ async fn heal_ghost_active_demotes_chores_without_run_history() {
     let ghost_a = create_test_chore_manual(&db, product.id.clone(), "Ghost A");
     db.update_work_item(
         &ghost_a.id,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("active".to_owned()),
             ..Default::default()
         },
@@ -758,7 +758,7 @@ async fn heal_ghost_active_demotes_chores_without_run_history() {
     let ghost_b = create_test_chore_manual(&db, product.id.clone(), "Ghost B");
     db.update_work_item(
         &ghost_b.id,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("active".to_owned()),
             ..Default::default()
         },
@@ -1072,7 +1072,7 @@ async fn worker_release_redispatches_active_chore_with_terminal_execution() {
     let stuck = create_test_chore(&db, product.id.clone(), "Stuck");
     db.update_work_item(
         &stuck.id,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("active".to_owned()),
             ..Default::default()
         },
@@ -1132,7 +1132,7 @@ async fn worker_release_skips_no_autostart_active_chore() {
     let parked = create_test_chore_manual(&db, product.id.clone(), "Parked");
     db.update_work_item(
         &parked.id,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("active".to_owned()),
             ..Default::default()
         },
@@ -1262,7 +1262,7 @@ async fn local_capability_discovery_pending_holds_dispatch_until_cleared() {
     assert!(coordinator.local_capability_discovery_pending());
     assert_eq!(
         coordinator.dispatch_preflight_block_reason().as_deref(),
-        Some(crate::coordinator::LOCAL_CAPABILITY_DISCOVERY_PENDING_REASON),
+        Some(boss_engine_runtime::coordinator::LOCAL_CAPABILITY_DISCOVERY_PENDING_REASON),
     );
     let error = coordinator
         .force_dispatch("exec-discovery-pending", DispatchAdmission::OperatorForced)
@@ -1318,7 +1318,7 @@ async fn startup_recovery_pending_holds_dispatch_after_discovery_completes() {
     assert!(!coordinator.local_capability_discovery_pending());
     assert_eq!(
         coordinator.dispatch_preflight_block_reason().as_deref(),
-        Some(crate::coordinator::STARTUP_RECOVERY_PENDING_REASON),
+        Some(boss_engine_runtime::coordinator::STARTUP_RECOVERY_PENDING_REASON),
     );
 
     coordinator.kick();
@@ -1445,7 +1445,7 @@ async fn force_dispatch_pr_review_claims_review_pool_worker_and_preserves_review
 /// pool dispatch policy, and leave the interactive pool untouched.
 #[tokio::test]
 async fn force_dispatch_automation_sourced_task_claims_automation_pool_worker() {
-    use crate::work::CreateAutomationInput;
+    use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -1520,7 +1520,7 @@ async fn force_dispatch_automation_sourced_task_claims_automation_pool_worker() 
 /// pool the way `force_dispatch` used to for every kind.
 #[tokio::test]
 async fn agents_launch_force_path_routes_automation_sourced_chore_to_automation_pool() {
-    use crate::work::CreateAutomationInput;
+    use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
@@ -2161,11 +2161,11 @@ async fn answer_agent_start_records_queue_wait_metric_and_dispatch_event() {
         .unwrap();
     db.bind_answer_agent_run_execution(&run.id, &execution.id).unwrap();
 
-    let metrics = Arc::new(crate::metrics::Registry::new());
-    crate::answer_agent_observability::register_metrics(&metrics);
-    crate::coordinator::register_metrics(&metrics);
-    crate::dispatch_metrics::register_metrics(&metrics);
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let metrics = Arc::new(boss_engine_runtime::metrics::Registry::new());
+    boss_engine_runtime::answer_agent_observability::register_metrics(&metrics);
+    boss_engine_runtime::coordinator::register_metrics(&metrics);
+    boss_engine_runtime::dispatch_metrics::register_metrics(&metrics);
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let mut coordinator = ExecutionCoordinator::new(
         db.clone(),
         WorkerPool::new(1),

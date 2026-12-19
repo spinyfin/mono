@@ -12,7 +12,7 @@ async fn queue_wait_changes_and_claims_refresh_the_board_without_repeated_hold_n
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Waiting for capacity");
     db.reconcile_product_executions(&product.id).unwrap();
-    let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
+    let publisher = Arc::new(boss_engine_test_support::RecordingPublisher::default());
     let lease_db = db.clone();
     let lease_task = chore.id.clone();
     let cube = FakeCubeClient {
@@ -176,11 +176,11 @@ async fn drain_stagger_stamps_dispatch_not_before_and_returns_to_ready() {
     let later = create_test_chore(&db, product.id.clone(), "Later");
     {
         let conn = db.connect().unwrap();
-        crate::work_dependencies::insert_edge(
+        boss_engine_runtime::work_dependencies::insert_edge(
             &conn,
             &later.id,
             &first.id,
-            crate::work_dependencies::RELATION_MERGE_ORDER,
+            boss_engine_runtime::work_dependencies::RELATION_MERGE_ORDER,
             "1",
         )
         .unwrap();
@@ -242,7 +242,7 @@ async fn recover_failed_dispatch_records_pre_start_failure_and_unclaims() {
     let execution_id = db.list_executions(Some(&chore.id)).unwrap()[0].id.clone();
     assert_eq!(
         db.claim_execution_for_dispatch(&execution_id).unwrap(),
-        crate::work::DispatchClaimOutcome::Won
+        boss_engine_runtime::work::DispatchClaimOutcome::Won
     );
     let execution = db.get_execution(&execution_id).unwrap();
 
@@ -324,7 +324,7 @@ async fn heartbeat_publishes_elapsed_deadline_without_a_database_write() {
             rusqlite::params![execution.id, (now + 10).to_string()],
         )
         .unwrap();
-    let publisher = Arc::new(crate::test_support::RecordingPublisher::default());
+    let publisher = Arc::new(boss_engine_test_support::RecordingPublisher::default());
     let coordinator = ExecutionCoordinator::with_publisher(
         db.clone(),
         WorkerPool::new(1),

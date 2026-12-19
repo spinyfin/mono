@@ -25,8 +25,8 @@ use super::helpers::*;
 
 use boss_protocol::{ExecutionKind, PauseReason};
 
-use crate::dispatch_events::RecordingDispatchEventSink;
-use crate::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
+use boss_engine_runtime::dispatch_events::RecordingDispatchEventSink;
+use boss_engine_runtime::spawn_health::{SpawnHealthTracker, maybe_admit_recovery_probe};
 
 /// Settle time for "assert nothing happened". There is no positive event to
 /// wait on when the correct behaviour is that no worker spawns, so the test
