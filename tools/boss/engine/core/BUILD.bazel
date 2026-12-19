@@ -1353,6 +1353,7 @@ sh_test(
     data = [
         "tests/credential_compile_boundary_test.py",
         ":credential_compile_boundary_graph",
+        "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
     ],
 )
 

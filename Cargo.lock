@@ -877,6 +877,7 @@ dependencies = [
  "boss-engine-effort",
  "boss-engine-gh-invocation",
  "boss-engine-handoff",
+ "boss-engine-live-status-runtime",
  "boss-engine-live-worker-state",
  "boss-engine-merge-poller",
  "boss-engine-offsite-backup",
@@ -1313,6 +1314,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-live-status-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "boss-claude-client",
+ "boss-engine-driver",
+ "boss-engine-live-status-redact",
+ "boss-engine-live-worker-state",
+ "boss-engine-structured-output",
+ "boss-engine-utility-model",
+ "boss-engine-utils",
+ "boss-metrics",
+ "boss-protocol",
+ "boss-task-scope",
+ "boss-transcript-markdown",
+ "boss-transcript-tail",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "boss-engine-live-worker-state"
 version = "0.1.0"
 dependencies = [
@@ -1570,6 +1596,7 @@ dependencies = [
  "boss-engine-grok-home-retention",
  "boss-engine-host-load",
  "boss-engine-live-status-redact",
+ "boss-engine-live-status-runtime",
  "boss-engine-live-worker-state",
  "boss-engine-merge-intent-review",
  "boss-engine-merge-poller",

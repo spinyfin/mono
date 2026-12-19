@@ -6,8 +6,8 @@
 //! directly rather than the production `worker_events.rs` notify path.
 
 use super::*;
-use crate::driver::{ClaudeDriver, CodexDriver, GrokDriver};
 use crate::live_status::test_support::status_reply;
+use boss_engine_driver::{ClaudeDriver, CodexDriver, GrokDriver};
 use boss_protocol::WorkerEvent;
 use serde_json::json;
 use std::io::Write;
@@ -31,7 +31,10 @@ async fn driver_session_end_can_resume_without_restarting_status_loop() {
     manager.start_slot(
         1,
         LiveStatusRun::new(RUN, Arc::new(ClaudeDriver)),
-        Arc::new(crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None)),
+        Arc::new(boss_engine_utility_model::AnthropicUtilityModel::from_lookup(
+            None,
+            |_| None,
+        )),
         registry.clone(),
         Arc::new(Broadcasts {
             registry: registry.clone(),
@@ -71,7 +74,10 @@ async fn dead_session_rejects_literal_status_transitions() {
         manager.start_slot(
             1,
             LiveStatusRun::new(RUN, Arc::new(ClaudeDriver)),
-            Arc::new(crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None)),
+            Arc::new(boss_engine_utility_model::AnthropicUtilityModel::from_lookup(
+                None,
+                |_| None,
+            )),
             registry.clone(),
             Arc::new(Broadcasts {
                 registry: registry.clone(),
@@ -118,7 +124,7 @@ async fn dead_session_stops_timer_refresh_of_cached_transcript() {
         .mount(&server)
         .await;
     let utility = Arc::new(
-        crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".into()), |_| None)
+        boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".into()), |_| None)
             .with_endpoint(format!("{}/v1/messages", server.uri())),
     );
     let registry = Arc::new(LiveWorkerStateRegistry::new());
@@ -248,7 +254,7 @@ async fn replay(driver: Arc<dyn AgentDriver>, transcript: PathBuf) {
         .mount(&server)
         .await;
     let utility: Arc<dyn UtilityModel> = Arc::new(
-        crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".into()), |_| None)
+        boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".into()), |_| None)
             .with_endpoint(format!("{}/v1/messages", server.uri())),
     );
     let registry = Arc::new(LiveWorkerStateRegistry::new());
@@ -349,14 +355,14 @@ fn claude_refresh_replay() {
 #[test]
 fn codex_refresh_replay() {
     let tmp = tempfile::tempdir().unwrap();
-    let _guard = crate::driver::test_support::codex_homes_override(tmp.path());
+    let _guard = boss_engine_driver::test_support::codex_homes_override(tmp.path());
     replay_driver(Arc::new(CodexDriver::default()), tmp.path());
 }
 
 #[test]
 fn grok_refresh_replay() {
     let tmp = tempfile::tempdir().unwrap();
-    let _guard = crate::driver::test_support::grok_homes_override(tmp.path());
+    let _guard = boss_engine_driver::test_support::grok_homes_override(tmp.path());
     replay_driver(Arc::new(GrokDriver::default()), tmp.path());
 }
 
@@ -374,7 +380,10 @@ async fn first_summary_deadline_survives_sparse_tool_events() {
     manager.start_slot(
         1,
         LiveStatusRun::new(RUN, Arc::new(ClaudeDriver)),
-        Arc::new(crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None)),
+        Arc::new(boss_engine_utility_model::AnthropicUtilityModel::from_lookup(
+            None,
+            |_| None,
+        )),
         registry,
         broadcasts,
         Arc::new(Resolver(transcript.clone())),

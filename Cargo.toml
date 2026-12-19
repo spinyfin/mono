@@ -105,6 +105,7 @@ members = [
   "tools/boss/engine/host-load",
   "tools/boss/engine/host-suspension",
   "tools/boss/engine/live-status-redact",
+  "tools/boss/engine/live-status-runtime",
   "tools/boss/engine/metrics",
   "tools/boss/engine/metrics-registry",
   "tools/boss/engine/network-verification",

@@ -243,7 +243,7 @@ impl LiveWorkerStateRegistry {
 }
 ```
 
-The new summarizer module (`engine/src/live_status.rs`) calls this, then calls `server_state.broadcast_live_worker_states().await` — same dance as `dispatch_live_worker_state`.
+The new summarizer module (`tools/boss/engine/live-status-runtime/src/live_status.rs`) calls this, then calls `server_state.broadcast_live_worker_states().await` — same dance as `dispatch_live_worker_state`.
 
 ### Why not a new topic
 
@@ -444,7 +444,7 @@ pub struct LiveWorkerState {
 
 ### New engine modules
 
-- `engine/src/live_status.rs` — task lifecycle, trigger fan-in, summarizer client, Anthropic call, retries/backoff. Mirrors `pane_summary.rs` in structure.
+- `tools/boss/engine/live-status-runtime/src/live_status.rs` — task lifecycle, trigger fan-in, summarizer client, Anthropic call, retries/backoff. Mirrors `pane_summary.rs` in structure.
 - `engine/src/live_status_redact.rs` — the redactor described in Q8. Pure function, no state, fully unit-tested.
 
 ### Changed engine modules
@@ -488,7 +488,7 @@ These are bite-sized so each one fits in a single worker session.
 
 2. **Engine: redactor module**: create `engine/src/live_status_redact.rs` with the patterns and the deny-list from Q8. Unit tests on a corpus of synthetic-secret inputs. Acceptance: ≥ 95% redaction on the test corpus, no production calls touch it yet.
 
-3. **Engine: summarizer client + prompt**: create `engine/src/live_status.rs`. Anthropic call, model = Haiku 4.5, prompt with the Q8 guardrails, 5s timeout, silent failure path. Mirror `pane_summary.rs` in shape. Acceptance: integration test with a recorded transcript fixture produces a sane sentence; no transcript content reaches the API verbatim (the redactor is in the path).
+3. **Engine: summarizer client + prompt**: create `tools/boss/engine/live-status-runtime/src/live_status.rs`. Anthropic call, model = Haiku 4.5, prompt with the Q8 guardrails, 5s timeout, silent failure path. Mirror `pane_summary.rs` in shape. Acceptance: integration test with a recorded transcript fixture produces a sane sentence; no transcript content reaches the API verbatim (the redactor is in the path).
 
 4. **Engine: live_status registry update**: add `set_live_status` to `LiveWorkerStateRegistry`. Wire into the existing `broadcast_live_worker_states` path. Acceptance: a unit test mutates `live_status` and observes the change-flag and broadcast.
 

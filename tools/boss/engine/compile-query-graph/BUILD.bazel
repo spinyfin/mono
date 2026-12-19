@@ -1,0 +1,9 @@
+# Shared Bazel query-XML compile-input walker for architecture-boundary
+# sh_tests. Test-only data; not a production compile input.
+exports_files(
+    ["compile_query_graph.py"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/live-status-runtime:__pkg__",
+    ],
+)

@@ -25,6 +25,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/live-status-runtime:__pkg__",
     ],
     deps = LIVE_WORKER_STATE_DEPS + all_crate_deps(
         cargo_only = True,
@@ -51,6 +52,7 @@ rust_library(
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/live-status-runtime:__pkg__",
     ],
     deps = [d for d in LIVE_WORKER_STATE_DEPS if d not in [
         "//tools/boss/engine/execution-contracts",
