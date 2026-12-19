@@ -42,6 +42,12 @@ extension ChatViewModel {
         prDiffs.contents.send = { query, requestID in
             engine.sendGetPRFileContents(query, requestID: requestID)
         }
+        prDiffs.contents.onNeedsReload = { [weak self] url in
+            guard let self else { return }
+            self.prDiffs.reader(for: url).load(refresh: true) { url, refresh in
+                self.engine.sendGetPRDiff(url: url, refresh: refresh)
+            }
+        }
         #endif
     }
 

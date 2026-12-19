@@ -49,6 +49,8 @@ final class PRFileContentsProviderTests: XCTestCase {
         XCTAssertTrue(PRFileContentsProvider.isRetryable("timed out"))
         XCTAssertTrue(PRFileContentsProvider.isRetryable("GitHub request failed while fetching PR diff: boom"))
         XCTAssertTrue(PRFileContentsProvider.isRetryable("not connected"))
+        XCTAssertTrue(PRFileContentsProvider.isRetryable("engine busy, retry: read admission queue full"))
+        XCTAssertTrue(PRFileContentsProvider.isRetryable("engine busy, retry: read admission deadline expired"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("PR file contents fetching is disabled (pr_file_contents_rpc is off)"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("File is not in a retained PR snapshot; reload the diff with get_pr_diff"))
         XCTAssertFalse(PRFileContentsProvider.isRetryable("GitHub authorization failed while fetching PR diff: nope"))
@@ -107,7 +109,7 @@ final class PRFileContentsProviderTests: XCTestCase {
         tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(files[29]), in: snapshot) })
         try await waitUntil { provider.pendingCount == 30 }
 
-        provider.prefer(PRDiffDocumentAdapter.fileID(files[29]))
+        provider.prefer([PRDiffDocumentAdapter.fileID(files[29])], in: snapshot)
         try await waitUntil { pending.withLock { !$0.isEmpty } }
         try await completeOne(provider, pending: pending)
         try await waitUntil { sent.withLock { $0.contains { $0.path == "f29.swift" } } }
@@ -115,6 +117,7 @@ final class PRFileContentsProviderTests: XCTestCase {
         XCTAssertEqual(provider.stats.peakInFlight, 3)
         XCTAssertLessThanOrEqual(provider.stats.peakInFlight, PRFileContentsLimits.production.inFlight)
 
+        provider.prefer(files.map { PRDiffDocumentAdapter.fileID($0) }, in: snapshot)
         try await drain(provider, pending: pending, until: 30)
         for task in tasks {
             _ = try await task.value
@@ -152,26 +155,28 @@ final class PRFileContentsProviderTests: XCTestCase {
         tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(files[29]), in: opened) })
         try await waitUntil { provider.pendingCount == 30 }
 
-        provider.prefer(PRDiffDocumentAdapter.fileID(files[20]))
+        provider.prefer([PRDiffDocumentAdapter.fileID(files[20])], in: opened)
         try await waitUntil { pending.withLock { !$0.isEmpty } }
         try await completeOne(provider, pending: pending)
         try await waitUntil { sent.withLock { $0.contains { $0.path == "f20.swift" } } }
         XCTAssertEqual(sent.value.last?.path, "f20.swift", "viewport-nearest file after scroll")
         XCTAssertEqual(provider.stats.peakInFlight, limits.inFlight)
 
-        provider.prefer(PRDiffDocumentAdapter.fileID(files[29]))
+        provider.prefer([PRDiffDocumentAdapter.fileID(files[29])], in: opened)
         try await waitUntil { pending.withLock { !$0.isEmpty } }
         try await completeOne(provider, pending: pending)
         try await waitUntil { sent.withLock { $0.contains { $0.path == "f29.swift" } } }
         XCTAssertEqual(sent.value.last?.path, "f29.swift", "file-list jump")
         XCTAssertEqual(provider.stats.peakInFlight, limits.inFlight)
 
+        provider.prefer(files.map { PRDiffDocumentAdapter.fileID($0) }, in: opened)
         try await drain(provider, pending: pending, until: 30)
         for task in tasks { _ = try await task.value }
         XCTAssertEqual(provider.stats.requestCount, 30)
         XCTAssertEqual(provider.stats.exhaustedCount, 0)
 
         provider.disconnect()
+        provider.resume()
         let reconnect = self.snapshot(files, url: "https://github.com/spinyfin/mono/pull/1")
         provider.send = { query, id in
             sent.withLock { $0.append(query) }
@@ -330,6 +335,316 @@ final class PRFileContentsProviderTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(model.workErrorMessage, "GitHub traffic is paused")
+    }
+
+    func testLateWorkErrorAfterCancelTimeoutAndRetryDoesNotSurfaceABanner() async throws {
+        let model = ChatViewModel(socketPath: "/tmp/contents-late-\(UUID().uuidString).sock")
+        model.engine.simulateConnectedForTesting = true
+        model.executionsInFlightTaskIDs = ["task_viewer"]
+        let snapshot = snapshot([modified()])
+        let id = PRDiffDocumentAdapter.fileID(modified())
+        let provider = model.prDiffs.contents
+        let sent = LockBox<[String]>([])
+        provider.send = { _, requestID in
+            sent.withLock { $0.append(requestID) }
+            return requestID
+        }
+
+        let cancelled = Task { try await provider.contents(for: id, in: snapshot) }
+        try await waitUntil { sent.value.count == 1 }
+        let cancelledID = try XCTUnwrap(sent.value.last)
+        cancelled.cancel()
+        do { _ = try await cancelled.value } catch {}
+        XCTAssertTrue(provider.fail("timed out", requestID: cancelledID))
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
+
+        let deadline = LockBox<CheckedContinuation<Void, Error>?>(nil)
+        let blockDeadline = LockBox(true)
+        provider.sleep = { duration in
+            if duration == PRFileContentsLimits.production.deadline {
+                if blockDeadline.withLock({ $0 }) {
+                    blockDeadline.withLock { $0 = false }
+                    try await withCheckedThrowingContinuation { continuation in
+                        deadline.withLock { $0 = continuation }
+                    }
+                } else {
+                    try await Task.sleep(for: .seconds(3600))
+                }
+            } else {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        let timedOut = Task { try await provider.contents(for: id, in: snapshot) }
+        try await waitUntil { sent.value.count == 2 }
+        let timedOutID = try XCTUnwrap(sent.value.last)
+        deadline.withLock { $0?.resume() }
+        try await waitUntil { provider.stats.timeoutCount >= 1 }
+        XCTAssertTrue(provider.fail("GitHub request failed while fetching PR diff: late", requestID: timedOutID))
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
+        try await waitUntil { sent.value.count >= 3 }
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: try XCTUnwrap(sent.value.last))
+        _ = try await timedOut.value
+
+        let retried = Task { try await provider.contents(for: id, in: snapshot) }
+        try await waitUntil { sent.value.count >= 4 }
+        let firstAttempt = try XCTUnwrap(sent.value.last)
+        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: firstAttempt))
+        try await waitUntil { sent.value.count >= 5 }
+        let secondAttempt = try XCTUnwrap(sent.value.last)
+        XCTAssertNotEqual(firstAttempt, secondAttempt)
+        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: firstAttempt),
+                      "a late error for the first attempt must be claimed")
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: secondAttempt)
+        _ = try await retried.value
+        XCTAssertNil(model.workErrorMessage)
+        XCTAssertEqual(model.executionsInFlightTaskIDs, ["task_viewer"])
+        XCTAssertFalse(provider.fail("unrelated", requestID: UUID().uuidString))
+        model.applyEventForTest(.workError(message: "unrelated", requestId: UUID().uuidString))
+        XCTAssertEqual(model.workErrorMessage, "unrelated")
+        XCTAssertTrue(model.executionsInFlightTaskIDs.isEmpty)
+    }
+
+    func testOwnerCancelDoesNotTouchAnotherSurface() async throws {
+        let provider = PRFileContentsProvider(limits: .init(
+            inFlight: 6, deadline: .seconds(5), maxAttempts: 1, backoff: .milliseconds(1)
+        ))
+        let sent = LockBox<[String]>([])
+        provider.send = { _, id in
+            sent.withLock { $0.append(id) }
+            return id
+        }
+        let snapshot = snapshot([modified()])
+        let file = PRDiffDocumentAdapter.fileID(modified())
+        let first = UUID()
+        let second = UUID()
+        let taskA = Task { try await provider.contents(for: file, in: snapshot, owner: first) }
+        try await waitUntil { sent.value.count == 1 }
+        let taskB = Task { try await provider.contents(for: file, in: snapshot, owner: second) }
+        try await waitUntil { sent.value.count == 2 }
+        provider.cancel(owner: first)
+        do {
+            _ = try await taskA.value
+            XCTFail("cancelled surface must throw")
+        } catch PRFileContentsFailure.cancelled {
+        } catch is CancellationError {}
+        XCTAssertEqual(provider.pendingCount, 1)
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: sent.value[1])
+        let contents = try await taskB.value
+        XCTAssertEqual(contents.old, Data("hello\n".utf8))
+    }
+
+    func testViewportJumpRanksNeighboursAndParksOffScreenRetries() async throws {
+        let limits = PRFileContentsLimits(inFlight: 2, deadline: .seconds(30), maxAttempts: 4,
+                                          backoff: .milliseconds(1))
+        let provider = PRFileContentsProvider(limits: limits)
+        let sent = LockBox<[String]>([])
+        let pending = LockBox<[String: String]>([:])
+        provider.send = { query, id in
+            sent.withLock { $0.append(query.path) }
+            pending.withLock { $0[id] = query.path }
+            return id
+        }
+        let files = (0..<10).map { index in
+            PRDiffFile(path: String(format: "f%02d.swift", index), additions: 1, deletions: 1, status: "modified",
+                       omissionReason: nil, patch: "@@ -1 +1 @@\n-a\n+b", previousPath: nil)
+        }
+        let snapshot = snapshot(files)
+        var tasks: [Task<DiffFileContents, Error>] = []
+        for file in files {
+            tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(file), in: snapshot) })
+        }
+        try await waitUntil { provider.inFlightCount == 2 && provider.queuedCount == 8 }
+        let near = [7, 8, 9].map { PRDiffDocumentAdapter.fileID(files[$0]) }
+        provider.prefer(near, in: snapshot)
+        try await waitUntil { provider.queuedCount == 3 }
+        let firstPending = try XCTUnwrap(pending.withLock { state -> (String, String)? in
+            guard let first = state.first else { return nil }
+            state.removeValue(forKey: first.key)
+            return (first.key, first.value)
+        })
+        provider.receive(reply(path: firstPending.1, old: "a\n"), requestID: firstPending.0)
+        try await waitUntil { sent.value.contains("f07.swift") }
+        XCTAssertEqual(sent.value.last, "f07.swift")
+
+        let retry = try XCTUnwrap(pending.withLock { state -> (String, String)? in
+            state.first { $0.value == "f07.swift" }
+        })
+        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: retry.0))
+        pending.withLock { $0.removeValue(forKey: retry.0) }
+        provider.prefer([PRDiffDocumentAdapter.fileID(files[0])], in: snapshot)
+        let sentBeforePark = sent.value.filter { $0 == "f07.swift" }.count
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(sent.value.filter { $0 == "f07.swift" }.count, sentBeforePark,
+                       "a retry must not send while the file is off-screen")
+        provider.prefer([PRDiffDocumentAdapter.fileID(files[7])], in: snapshot)
+        try await waitUntil { sent.value.filter { $0 == "f07.swift" }.count >= sentBeforePark + 1 }
+
+        provider.prefer(files.map { PRDiffDocumentAdapter.fileID($0) }, in: snapshot)
+        let deadline = Date().addingTimeInterval(5)
+        while provider.pendingCount > 0, Date() < deadline {
+            if let next = pending.withLock({ state -> (String, String)? in
+                guard let first = state.first else { return nil }
+                state.removeValue(forKey: first.key)
+                return (first.key, first.value)
+            }) {
+                provider.receive(reply(path: next.1, old: "a\n"), requestID: next.0)
+            } else {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        XCTAssertEqual(provider.pendingCount, 0)
+        for task in tasks { _ = try? await task.value }
+    }
+
+    func testPauseKeepsWaitersAndResumeResends() async throws {
+        let provider = PRFileContentsProvider(limits: .init(
+            inFlight: 6, deadline: .seconds(5), maxAttempts: 2, backoff: .milliseconds(1)
+        ))
+        let sent = LockBox<[String]>([])
+        provider.send = { _, id in
+            sent.withLock { $0.append(id) }
+            return id
+        }
+        let snapshot = snapshot([modified()])
+        let task = Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(modified()), in: snapshot) }
+        try await waitUntil { sent.value.count == 1 }
+        let firstID = sent.value[0]
+        provider.pause()
+        XCTAssertTrue(provider.isPaused)
+        XCTAssertEqual(provider.pendingCount, 1)
+        XCTAssertFalse(provider.fail("connection lost", requestID: UUID().uuidString))
+        XCTAssertTrue(provider.fail("connection lost", requestID: firstID))
+        XCTAssertEqual(provider.pendingCount, 1)
+        provider.resume()
+        try await waitUntil { sent.value.count == 2 }
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: sent.value[1])
+        let contents = try await task.value
+        XCTAssertEqual(contents.old, Data("hello\n".utf8))
+    }
+
+    func testNotRetainedReloadsTheSnapshotOnce() async throws {
+        let provider = PRFileContentsProvider(limits: .init(
+            inFlight: 6, deadline: .seconds(5), maxAttempts: 3, backoff: .milliseconds(1)
+        ))
+        let sent = LockBox<[String]>([])
+        provider.send = { _, id in
+            sent.withLock { $0.append(id) }
+            return id
+        }
+        let snapshot = snapshot([modified()])
+        let reloads = LockBox<[String]>([])
+        provider.onNeedsReload = { url in reloads.withLock { $0.append(url) } }
+        let task = Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(modified()), in: snapshot) }
+        try await waitUntil { sent.value.count == 1 }
+        XCTAssertTrue(provider.fail(
+            "File is not in a retained PR snapshot; reload the diff with get_pr_diff",
+            requestID: sent.value[0]
+        ))
+        try await waitUntil { reloads.value == [self.url] }
+        try await waitUntil { sent.value.count == 2 }
+        XCTAssertTrue(provider.fail(
+            "File is not in a retained PR snapshot; reload the diff with get_pr_diff",
+            requestID: sent.value[1]
+        ))
+        do {
+            _ = try await task.value
+            XCTFail("second not-retained error must exhaust")
+        } catch PRFileContentsFailure.exhausted {}
+        XCTAssertEqual(reloads.value.count, 1)
+    }
+
+    func testAdmissionRejectionRetriesThenSucceeds() async throws {
+        let limits = PRFileContentsLimits(inFlight: 1, deadline: .seconds(5), maxAttempts: 3,
+                                          backoff: .milliseconds(1))
+        let provider = PRFileContentsProvider(limits: limits)
+        let sent = LockBox<[String]>([])
+        provider.send = { _, id in
+            sent.withLock { $0.append(id) }
+            return id
+        }
+        let snapshot = snapshot([modified()])
+        let task = Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(modified()), in: snapshot) }
+        try await waitUntil { sent.value.count == 1 }
+        XCTAssertTrue(provider.fail("engine busy, retry: read admission queue full", requestID: sent.value[0]))
+        try await waitUntil { sent.value.count == 2 }
+        XCTAssertTrue(provider.fail("engine busy, retry: read admission deadline expired", requestID: sent.value[1]))
+        try await waitUntil { sent.value.count == 3 }
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: sent.value[2])
+        let contents = try await task.value
+        XCTAssertEqual(contents.old, Data("hello\n".utf8))
+        XCTAssertEqual(provider.stats.retryCount, 2)
+        XCTAssertEqual(provider.stats.exhaustedCount, 0)
+    }
+
+    func testStaleDeadlineDoesNotFailTheNextAttempt() async throws {
+        let limits = PRFileContentsLimits(inFlight: 1, deadline: .milliseconds(50), maxAttempts: 3,
+                                          backoff: .milliseconds(1))
+        let provider = PRFileContentsProvider(limits: limits)
+        let sent = LockBox<[String]>([])
+        let deadlineGate = LockBox<CheckedContinuation<Void, Error>?>(nil)
+        let blockFirstDeadline = LockBox(true)
+        provider.send = { _, id in
+            sent.withLock { $0.append(id) }
+            return id
+        }
+        provider.sleep = { duration in
+            if duration == limits.deadline {
+                if blockFirstDeadline.withLock({ $0 }) {
+                    blockFirstDeadline.withLock { $0 = false }
+                    try await withCheckedThrowingContinuation { continuation in
+                        deadlineGate.withLock { $0 = continuation }
+                    }
+                } else {
+                    try await Task.sleep(for: .seconds(3600))
+                }
+            } else {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        let snapshot = snapshot([modified()])
+        let task = Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(modified()), in: snapshot) }
+        try await waitUntil { sent.value.count == 1 }
+        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: sent.value[0]))
+        try await waitUntil { sent.value.count == 2 }
+        deadlineGate.withLock { $0?.resume() }
+        try await Task.sleep(for: .milliseconds(20))
+        provider.receive(reply(path: "src/mod.swift", old: "hello\n"), requestID: sent.value[1])
+        let contents = try await task.value
+        XCTAssertEqual(contents.old, Data("hello\n".utf8))
+        XCTAssertEqual(provider.stats.exhaustedCount, 0)
+    }
+
+    func testNaturalPeakDemandWithHighCap() async throws {
+        let limits = PRFileContentsLimits(inFlight: 64, deadline: .seconds(20), maxAttempts: 1,
+                                          backoff: .milliseconds(1))
+        let provider = PRFileContentsProvider(limits: limits)
+        let sent = LockBox<[PRFileContentsQuery]>([])
+        let pending = LockBox<[String: PRFileContentsQuery]>([:])
+        provider.send = { query, id in
+            sent.withLock { $0.append(query) }
+            pending.withLock { $0[id] = query }
+            return id
+        }
+        let files = (0..<30).map { index in
+            PRDiffFile(path: String(format: "f%02d.swift", index), additions: 1, deletions: 1, status: "modified",
+                       omissionReason: nil, patch: "@@ -1 +1 @@\n-a\n+b", previousPath: nil)
+        }
+        let snapshot = snapshot(files)
+        var tasks: [Task<DiffFileContents, Error>] = []
+        for file in files {
+            tasks.append(Task { try await provider.contents(for: PRDiffDocumentAdapter.fileID(file), in: snapshot) })
+        }
+        try await waitUntil { provider.inFlightCount == 30 }
+        XCTAssertEqual(provider.stats.peakInFlight, 30, "natural cold-open demand is every file that needs a side")
+        XCTAssertEqual(provider.stats.requestCount, 30)
+        XCTAssertLessThan(PRFileContentsLimits.production.inFlight, 30,
+                          "production cap throttles below natural 30-file demand")
+        try await drain(provider, pending: pending, until: 30)
+        for task in tasks { _ = try await task.value }
     }
 
     private func makeProvider(reply: Bool = true) -> (PRFileContentsProvider, LockBox<[PRFileContentsQuery]>) {

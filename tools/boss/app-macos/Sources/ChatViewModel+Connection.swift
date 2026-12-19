@@ -29,6 +29,7 @@ extension ChatViewModel {
         // Re-subscribe any open markdown viewers' comment topics and reload
         // them; the engine dropped every subscription on the disconnect.
         commentBridge.handleReconnected()
+        prDiffs.resumeContents()
         // Subscribe currently acknowledges topics only (engine app/subscriptions.rs).
         // Publishers emit changes, not snapshots on subscribe, so all of these
         // reads are required on reconnect too, including after an engine restart.

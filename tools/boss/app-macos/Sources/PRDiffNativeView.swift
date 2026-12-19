@@ -41,7 +41,6 @@ struct PRDiffNativeView: View {
                          contents: contents,
                          scrollTarget: $scrollTarget,
                          onVisibleFileChange: { id in
-                             (contents as? PRDiffSnapshotContents)?.prefer(id)
                              onVisibleFileChange(id)
                          })
                     .accessibilityIdentifier("pr-diff-native")

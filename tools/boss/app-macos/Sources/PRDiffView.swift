@@ -71,6 +71,7 @@ struct PRDiffContent: View {
     @State private var selectedPath: String?
     #if canImport(DiffViewer)
     @State private var scrollTarget: DiffFileID?
+    @State private var surfaceID = UUID()
     #endif
 
     var body: some View {
@@ -96,6 +97,17 @@ struct PRDiffContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityIdentifier("pr-diff")
+        #if canImport(DiffViewer)
+        .onChange(of: state) { _, new in
+            switch new {
+            case .idle, .loading, .failed:
+                contents?.cancel(owner: surfaceID)
+            case .loaded:
+                break
+            }
+        }
+        .onDisappear { contents?.cancel(owner: surfaceID) }
+        #endif
     }
 
     private var header: some View {
@@ -182,7 +194,7 @@ struct PRDiffContent: View {
         if nativeViewerEnabled {
             PRDiffNativeView(snapshot: snapshot, layout: layout, scrollTarget: $scrollTarget,
                              contents: contentsOverride
-                                ?? contents?.binding(snapshot, enabled: contentsEnabled)) { id in
+                                ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID)) { id in
                 if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
                     selectedPath = path
                 }

@@ -80,6 +80,13 @@ public final class DiffNSView: NSView {
         !measuring && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
     }
 
+    /// Stops contents fetches for this document. Called when SwiftUI removes
+    /// the view, and when a new snapshot replaces the document.
+    public func cancelContents() {
+        canvas.syntax?.cancel()
+        contents?.cancel()
+    }
+
     public override var isFlipped: Bool { true }
 
     /// Shows behind scrollers that take their own space.
@@ -230,7 +237,7 @@ public final class DiffNSView: NSView {
         canvas.endDrag()
         canvas.selection = nil
         canvas.resetAccessibility()
-        canvas.syntax?.cancel()
+        cancelContents()
         canvas.syntax = nil
         guard let document else {
             model = nil
