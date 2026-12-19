@@ -42,7 +42,7 @@ final class PRDiffNativeViewTests: XCTestCase {
                                   previousPath: nil)
             let parsed = try XCTUnwrap(PRDiffDocumentAdapter.document(snapshot([file])).files.first)
             XCTAssertEqual(parsed.unavailable?.message, file.placeholder)
-            XCTAssertEqual(parsed.unavailable?.canCompute, false)
+            XCTAssertEqual(parsed.unavailable?.canCompute, reason == "oversized" || reason == "incomplete")
             XCTAssertNil(parsed.id.oldPath)
             XCTAssertNil(parsed.error)
         }
@@ -190,6 +190,22 @@ final class PRDiffNativeViewTests: XCTestCase {
         try await waitUntil { self.selectedFilePath(in: window) == first.path }
     }
 
+    func testOversizedFileHeaderSaysTheDiffWasComputed() async throws {
+        let file = PRDiffFile(path: "Sources/Greeting.swift", additions: 1, deletions: 1,
+                              status: "modified", omissionReason: "oversized", patch: nil, previousPath: nil)
+        let diff = snapshot([file])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView:
+            PRDiffContent(url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true,
+                          contentsOverride: ComputedSides(), refresh: {}))
+        defer { window.close() }
+        try await waitUntil {
+            self.spokenHeaders(in: window).contains { $0.contains("Computed from file contents") }
+        }
+    }
+
     private func flag(_ enabled: Bool) -> FeatureFlag {
         FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
                     defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
@@ -244,6 +260,30 @@ final class PRDiffNativeViewTests: XCTestCase {
                 AccessibilityTestHelpers.identifier(of: $0)?.hasPrefix("pr-diff-file:") == true
                     && AccessibilityTestHelpers.isSelected($0)
             }.flatMap { AccessibilityTestHelpers.identifier(of: $0)?.split(separator: ":").last.map(String.init) }
+        }
+    }
+
+    private func spokenHeaders(in window: NSWindow) -> [String] {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            guard let root = window.contentView else { return [] }
+            var labels: [String] = []
+            var stack: [NSObject] = [root]
+            while let node = stack.popLast() {
+                if let label = AccessibilityTestHelpers.label(of: node) { labels.append(label) }
+                for child in AccessibilityTestHelpers.children(of: node) {
+                    if let object = child as? NSObject { stack.append(object) }
+                }
+            }
+            return labels
+        }
+    }
+
+    private struct ComputedSides: DiffContentProvider {
+        func contents(for _: DiffFileID, needing _: DiffSides) async throws -> DiffFileContents {
+            DiffFileContents(
+                old: Data("struct Greeting {\n    let message = \"Hello\"\n}\n".utf8),
+                new: Data("struct Greeting {\n    let message = \"Welcome\"\n}\n".utf8)
+            )
         }
     }
     #endif

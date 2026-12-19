@@ -60,6 +60,9 @@ final class PRDiffReader: ObservableObject {
 final class PRDiffStore {
     private struct WeakReader { weak var value: PRDiffReader? }
     private var readers: [String: WeakReader] = [:]
+    #if canImport(DiffModel)
+    let contents = PRFileContentsProvider()
+    #endif
 
     func reader(for url: String) -> PRDiffReader {
         let key = PRDiffIdentity.canonicalURL(url)
@@ -89,11 +92,18 @@ final class PRDiffStore {
         for reader in readers.values.compactMap(\.value) {
             reader.fail("Connection lost while loading the diff. Reconnect and refresh.", requestID: reader.requestID)
         }
+        #if canImport(DiffModel)
+        contents.disconnect()
+        #endif
     }
 }
 
 extension EngineClient {
     func sendGetPRDiff(url: String, refresh: Bool) -> String? {
         sendLine(["type": "get_pr_diff", "pr_url": url, "refresh": refresh])
+    }
+
+    func sendGetPRFileContents(_ query: PRFileContentsQuery, requestID: String) -> String? {
+        sendLine(query.payload, envelopeRequestId: requestID)
     }
 }

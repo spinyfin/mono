@@ -90,6 +90,12 @@ extension ChatViewModel {
         #endif
     }
 
+    /// Default-on emergency switch for full-file contents fetches. Off keeps
+    /// hunk-only colour and the existing message for files without a patch.
+    var isPrFileContentsEnabled: Bool {
+        featureFlags.first(where: { $0.name == "pr_file_contents_rpc" })?.enabled ?? true
+    }
+
     /// Toggle a feature flag. Optimistically patches the cached
     /// snapshot so the UI feels instantaneous; the engine's
     /// `feature_flag_set` echo reconciles state once the on-disk

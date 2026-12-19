@@ -28,7 +28,7 @@ enum PRDiffDocumentAdapter {
         if let patch = file.patch, !patch.isEmpty, file.omissionReason == nil {
             source = .patch(patch)
         } else {
-            source = .unavailable(message: file.placeholder, canCompute: false)
+            source = .unavailable(message: file.placeholder, canCompute: file.canComputeDiff)
         }
         return DiffFileInput(oldPath: status == .added ? nil : file.previousPath ?? file.path,
                              newPath: status == .deleted ? nil : file.path,
