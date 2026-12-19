@@ -12,6 +12,7 @@ use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::gh_pr;
+use crate::app::git_transport_lock::run_locked;
 use crate::app::jj::{
     is_bookkeeping_bookmark, rebase_branch_onto, run_jj, run_jj_network, track_untracked_remote_bookmark,
 };
@@ -1146,11 +1147,14 @@ pub(super) fn rebase_workspace_branch(
     // commit — the legitimate, expected shape of a rebase, not a force-flag
     // anomaly. Surface a lease mismatch clearly instead of letting the worker
     // reach for force flags.
-    if let Err(err) = runner.run(&RealCommandRunner::invocation(
-        cwd,
-        "jj",
-        &["git", "push", "-b", &boss_branch, "--remote", github_remote],
-    )) {
+    if let Err(err) = run_locked(
+        runner,
+        &RealCommandRunner::invocation(
+            cwd,
+            "jj",
+            &["git", "push", "-b", &boss_branch, "--remote", github_remote],
+        ),
+    ) {
         return Err(CubeError::InvalidArgument(format!(
             "rebase of `{boss_branch}` onto `{main_branch}` succeeded, but pushing it to \
              `{github_remote}` failed: {err}. If the remote head moved since the fetch, re-run \
@@ -1324,13 +1328,15 @@ pub(super) fn workspace_push_at(
     // no destructive `--force` flag needed for what is, from jj's point of
     // view, an ordinary bookmark advance.
     track_untracked_remote_bookmark(runner, &cwd, &boss_branch, &github_remote)?;
-    runner
-        .run(&RealCommandRunner::invocation(
+    run_locked(
+        runner,
+        &RealCommandRunner::invocation(
             &cwd,
             "jj",
             &["git", "push", "-b", &boss_branch, "--remote", &github_remote],
-        ))
-        .map_err(|e| CubeError::InvalidArgument(format!("failed to push `{boss_branch}`: {e}")))?;
+        ),
+    )
+    .map_err(|e| CubeError::InvalidArgument(format!("failed to push `{boss_branch}`: {e}")))?;
 
     verify_push_reached_github(runner, &cwd, &owner_repo, &boss_branch)?;
 

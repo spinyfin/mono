@@ -12,8 +12,9 @@ use crate::{audit, config};
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
+use crate::app::git_transport_lock::is_git_transport_lock_timeout;
 use crate::app::health::{audit_jj_op, read_head_status, read_head_status_stepped};
-use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network, run_jj_within};
+use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network, run_jj_network_within_opts, run_jj_within};
 use crate::app::repo::is_unresolved_remote_target;
 
 /// Resolve the GitHub remote name and `owner/repo` slug from `jj git remote
@@ -60,8 +61,12 @@ pub(super) fn reset_workspace_guarded(
 ) -> Result<()> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], prior_expired);
     let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
+    let lease_lock_wait = config::load_config()
+        .unwrap_or_default()
+        .pool
+        .git_transport_lock_wait_lease();
     coalesced_fetch(database_path, &fetch, None, || {
-        run_jj_network(runner, database_path, &fetch)
+        run_jj_network_within_opts(runner, database_path, &fetch, None, Some(lease_lock_wait))
     })?;
 
     if let Some(prior) = prior_expired {
@@ -185,19 +190,30 @@ impl ResetFailureReason {
                 .outcome("deadline_exceeded")
                 .timed_out(true)
                 .build(),
+            CubeError::GitTransportLockTimeout {
+                program,
+                args,
+                wait_secs,
+                ..
+            } => Self::builder()
+                .step(step)
+                .command(format_command(program, args))
+                .outcome("timeout")
+                .timed_out(true)
+                .timeout_secs(*wait_secs)
+                .maybe_stderr_excerpt(excerpt_text(&err.to_string()))
+                .build(),
             CubeError::LockIo { source, .. } if source.kind() == std::io::ErrorKind::TimedOut => Self::builder()
                 .step(step)
                 .outcome("timeout")
                 .timed_out(true)
                 .maybe_stderr_excerpt(excerpt_text(&err.to_string()))
                 .build(),
-            CubeError::StaleRecoveryFailed { cause, .. } => Self::builder()
-                .step(step)
-                .command("jj workspace update-stale")
-                .outcome("error")
-                .timed_out(false)
-                .maybe_stderr_excerpt(excerpt_text(cause))
-                .build(),
+            CubeError::StaleRecoveryFailed { cause, .. } => {
+                let mut inner = Self::from_step_and_error(step, cause);
+                inner.step = step;
+                inner
+            }
             other => Self::builder()
                 .step(step)
                 .outcome("error")
@@ -374,7 +390,7 @@ pub(super) fn reset_workspace_on_release(
             .unwrap_or_default()
             .pool
             .release_cached_upstream_fallback();
-        if !fallback_enabled || !is_retryable_network_error(&fetch_err) {
+        if !fallback_enabled || !(is_retryable_network_error(&fetch_err) || is_git_transport_lock_timeout(&fetch_err)) {
             return Err(ReleaseResetError::new(ResetStep::Fetch, fetch_err));
         }
 

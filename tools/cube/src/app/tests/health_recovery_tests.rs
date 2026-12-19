@@ -135,9 +135,10 @@ fn workspace_lease_surfaces_stale_recovery_failure() {
             cause,
         } => {
             assert_eq!(path, workspace_path);
+            let cause_text = cause.to_string();
             assert!(
-                cause.contains("update-stale"),
-                "cause should mention update-stale: {cause}"
+                cause_text.contains("update-stale"),
+                "cause should mention update-stale: {cause_text}"
             );
         }
         other => panic!("expected StaleRecoveryFailed, got {other:?}"),

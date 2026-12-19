@@ -46,9 +46,20 @@ pub(super) fn network_cmd_timeout() -> Duration {
 }
 
 /// Longest a [`run_jj_network_within`] call can legitimately run without a
-/// caller deadline: every attempt, including retries, at the full timeout.
+/// caller deadline: every attempt at the full timeout, plus (when
+/// serialization is enabled) the configured lock wait per attempt, plus the
+/// total retry backoff between attempts.
 pub(super) fn network_cmd_total_bound() -> Duration {
-    network_cmd_timeout() * (NETWORK_CMD_RETRIES + 1)
+    let attempts = NETWORK_CMD_RETRIES + 1;
+    let mut bound = network_cmd_timeout() * attempts;
+    let pool = config::load_config().unwrap_or_default().pool;
+    if pool.serialize_git_transport() {
+        bound = bound.saturating_add(pool.git_transport_lock_wait() * attempts);
+    }
+    for attempt in 1..=NETWORK_CMD_RETRIES {
+        bound = bound.saturating_add(network_retry_backoff(attempt));
+    }
+    bound
 }
 
 /// Default wall-clock bound for a single `jj git push` attempt. Larger than
@@ -102,7 +113,7 @@ pub(super) fn run_jj_push(runner: &dyn CommandRunner, invocation: &CommandInvoca
     let mut attempt: u32 = 0;
     loop {
         let result = {
-            let _transport_lock = super::git_transport_lock::acquire_if_needed(invocation, None)?;
+            let _transport_lock = super::git_transport_lock::acquire_if_needed_with(invocation, None, None, None)?;
             runner.run_with_timeout(invocation, timeout)
         };
         match result {
@@ -207,6 +218,24 @@ pub(super) fn track_untracked_remote_bookmark(
 /// Stable substrings that mark a network failure as transient (worth a
 /// bounded retry) rather than a hard error like an auth or merge failure.
 /// Matched case-insensitively against a failed command's stderr.
+///
+/// [`LEGACY_TRANSIENT_NETWORK_SIGNATURES`] is the list used before this
+/// change; `[pool] expanded-network-retry = false` / `CUBE_EXPANDED_NETWORK_RETRY=0`
+/// restores it.
+const LEGACY_TRANSIENT_NETWORK_SIGNATURES: &[&str] = &[
+    "connection reset",
+    "connection timed out",
+    "connection refused",
+    "could not resolve",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "operation timed out",
+    "timed out",
+    "early eof",
+    "broken pipe",
+    "ssh: connect to host",
+];
+
 const TRANSIENT_NETWORK_SIGNATURES: &[&str] = &[
     "connection reset",
     "connection timed out",
@@ -231,6 +260,14 @@ const TRANSIENT_NETWORK_SIGNATURES: &[&str] = &[
     "unable to exchange encryption",
 ];
 
+fn transient_network_signatures() -> &'static [&'static str] {
+    if config::load_config().unwrap_or_default().pool.expanded_network_retry() {
+        TRANSIENT_NETWORK_SIGNATURES
+    } else {
+        LEGACY_TRANSIENT_NETWORK_SIGNATURES
+    }
+}
+
 /// True when `err` represents a transient network condition that a bounded
 /// retry might clear: a cube-side timeout, or a command failure whose
 /// stderr matches a known-transient signature.
@@ -239,7 +276,7 @@ pub(super) fn is_retryable_network_error(err: &CubeError) -> bool {
         CubeError::CommandTimedOut { .. } => true,
         CubeError::CommandFailed { stderr, .. } => {
             let lowered = stderr.to_ascii_lowercase();
-            TRANSIENT_NETWORK_SIGNATURES.iter().any(|sig| lowered.contains(sig))
+            transient_network_signatures().iter().any(|sig| lowered.contains(sig))
         }
         _ => false,
     }
@@ -387,9 +424,21 @@ pub(super) fn run_jj_network_within(
     invocation: &CommandInvocation,
     deadline: Option<Instant>,
 ) -> Result<String> {
+    run_jj_network_within_opts(runner, database_path, invocation, deadline, None)
+}
+
+/// [`run_jj_network_within`] with an optional Git-transport lock-wait override
+/// (lease-path fetches pass the shorter lease wait).
+pub(super) fn run_jj_network_within_opts(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    invocation: &CommandInvocation,
+    deadline: Option<Instant>,
+    lock_wait: Option<Duration>,
+) -> Result<String> {
     let mut attempt: u32 = 0;
     loop {
-        match run_jj_within(runner, database_path, invocation, deadline) {
+        match run_jj_within_opts(runner, database_path, invocation, deadline, lock_wait) {
             Ok(out) => return Ok(out),
             // A retry that cannot fit inside the caller's remaining budget
             // (including its retry backoff) is not a retry, it is an overrun:
@@ -498,17 +547,32 @@ pub(super) fn run_jj_within(
     invocation: &CommandInvocation,
     deadline: Option<Instant>,
 ) -> Result<String> {
+    run_jj_within_opts(runner, database_path, invocation, deadline, None)
+}
+
+fn run_jj_within_opts(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    invocation: &CommandInvocation,
+    deadline: Option<Instant>,
+    lock_wait: Option<Duration>,
+) -> Result<String> {
     if budgeted_timeout(deadline, network_cmd_timeout()).is_none() {
         return Err(deadline_exceeded(invocation));
     }
-    let _transport_lock = super::git_transport_lock::acquire_if_needed(invocation, deadline)?;
-    let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
-        return Err(deadline_exceeded(invocation));
+    let run_invocation = || -> Result<String> {
+        let _transport_lock =
+            super::git_transport_lock::acquire_if_needed_with(invocation, deadline, database_path, lock_wait)?;
+        let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+            return Err(deadline_exceeded(invocation));
+        };
+        runner.run_with_timeout(invocation, timeout)
     };
-    match runner.run_with_timeout(invocation, timeout) {
+    match run_invocation() {
         Ok(out) => Ok(out),
         Err(err) => {
             // Sibling heal: workspace has .git but no .jj — colocate-init jj.
+            // This is workspace-local and must not hold the shared-store lock.
             if jj_needs_colocate_init(&err, &invocation.cwd) {
                 eprintln!(
                     "cube: initialised jj on existing git workspace {}",
@@ -525,10 +589,7 @@ pub(super) fn run_jj_within(
                     program = invocation.program,
                     args = invocation.args,
                 );
-                let Some(retry_timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
-                    return Err(err);
-                };
-                return match runner.run_with_timeout(invocation, retry_timeout) {
+                return match run_invocation() {
                     Ok(out) => Ok(out),
                     Err(_) => Err(err),
                 };
@@ -556,11 +617,14 @@ pub(super) fn run_jj_within(
                     invocation.cwd.display()
                 );
             }
+            // `jj workspace update-stale` is workspace-local; drop the
+            // shared-store lock so a slow recovery cannot block every other
+            // workspace's fetch/push.
             let update_stale = RealCommandRunner::invocation(&invocation.cwd, "jj", &["workspace", "update-stale"]);
             if let Err(update_err) = runner.run(&update_stale) {
                 return Err(CubeError::StaleRecoveryFailed {
                     workspace_path: invocation.cwd.clone(),
-                    cause: format!("jj workspace update-stale failed: {update_err}"),
+                    cause: Box::new(update_err),
                 });
             }
             audit!(
@@ -570,26 +634,32 @@ pub(super) fn run_jj_within(
                 program = invocation.program,
                 args = invocation.args,
             );
-            let Some(retry_timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
-                return Err(deadline_exceeded(invocation));
-            };
-            match runner.run_with_timeout(invocation, retry_timeout) {
+            match run_invocation() {
                 Ok(out) => Ok(out),
                 // Only classify as StaleRecoveryFailed when the working copy is
-                // still stale/diverged after `update-stale`. If `update-stale`
-                // succeeded and the retried command failed on its own (e.g. a
-                // transient DNS/SSH error on `jj git fetch`), preserve the real
-                // command error so network retries and audit diagnostics see it.
-                Err(retry_err) if jj_update_stale_recovery_kind(&retry_err).is_some() => {
+                // still stale/diverged after `update-stale`, unless the
+                // expanded-network-retry switch is off (which restores wrapping
+                // every post-`update-stale` error). If `update-stale` succeeded
+                // and the retried command failed on its own (e.g. a transient
+                // DNS/SSH error on `jj git fetch`), preserve the real command
+                // error so network retries and audit diagnostics see it.
+                Err(retry_err)
+                    if wrap_post_update_stale_as_recovery_failed()
+                        || jj_update_stale_recovery_kind(&retry_err).is_some() =>
+                {
                     Err(CubeError::StaleRecoveryFailed {
                         workspace_path: invocation.cwd.clone(),
-                        cause: format!("retry after update-stale remained stale: {retry_err}"),
+                        cause: Box::new(retry_err),
                     })
                 }
                 Err(retry_err) => Err(retry_err),
             }
         }
     }
+}
+
+fn wrap_post_update_stale_as_recovery_failed() -> bool {
+    !config::load_config().unwrap_or_default().pool.expanded_network_retry()
 }
 
 /// Returns `true` when the error is `jj`'s "no jj repo" diagnostic AND a

@@ -90,6 +90,16 @@ pub enum CubeError {
     AuditLogIo { path: PathBuf, source: io::Error },
     #[error("failed to acquire repo lock at `{path}`: {source}")]
     LockIo { path: PathBuf, source: io::Error },
+    #[error(
+        "timed out after {wait_secs}s waiting for shared-store git transport lock at `{path}` before `{program} {}`",
+        args.join(" ")
+    )]
+    GitTransportLockTimeout {
+        program: String,
+        args: Vec<String>,
+        path: PathBuf,
+        wait_secs: u64,
+    },
     #[error("I/O error: {0}")]
     Io(#[source] io::Error),
     #[error(
@@ -161,7 +171,11 @@ pub enum CubeError {
     #[error("failed to serialize output: {0}")]
     Json(#[from] serde_json::Error),
     #[error("workspace `{workspace_path}` is stale and could not be auto-recovered: {cause}")]
-    StaleRecoveryFailed { workspace_path: PathBuf, cause: String },
+    StaleRecoveryFailed {
+        workspace_path: PathBuf,
+        #[source]
+        cause: Box<CubeError>,
+    },
     /// The lease handler tried to reclaim a workspace whose previous
     /// lease had expired (so cube flipped it back to `free`), but the
     /// workspace's `@` still has the prior holder's uncommitted /
@@ -268,6 +282,7 @@ impl CubeError {
             | Self::StateDbIo { .. }
             | Self::AuditLogIo { .. }
             | Self::LockIo { .. }
+            | Self::GitTransportLockTimeout { .. }
             | Self::CommandFailed { .. }
             | Self::CommandTimedOut { .. }
             | Self::DeadlineExceeded { .. }
