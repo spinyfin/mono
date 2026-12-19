@@ -2416,3 +2416,28 @@ fn bedrock_reprovision_enforces_0600_mode_and_replaces_symlinks() {
         assert_eq!(fs::read_to_string(&decoy).unwrap(), "do-not-overwrite");
     });
 }
+
+#[test]
+fn ci_watch_publication_head_survives_codex_output_envelopes() {
+    let driver = CodexDriver::default();
+    let input = serde_json::json!({"command": "cube pr create --branch ci-watch"});
+    let publication = "https://github.com/example/repo/pull/41\nhead aabbccddeeff\n";
+    let chunk = serde_json::json!({"exit_code": 0, "output": publication});
+    for output in [
+        chunk.clone(),
+        serde_json::json!(chunk.to_string()),
+        serde_json::json!([{"type": "text", "text": format!("Script completed\nWall time 1.2 seconds\nOutput:\n{chunk}")}]),
+    ] {
+        let feed = driver.pr_url_capture_feed("Bash", &input, &output).unwrap();
+        assert_eq!(feed.output_text, publication);
+    }
+    assert!(
+        driver
+            .pr_url_capture_feed(
+                "Bash",
+                &input,
+                &serde_json::json!({"exit_code": 1, "output": publication})
+            )
+            .is_none()
+    );
+}

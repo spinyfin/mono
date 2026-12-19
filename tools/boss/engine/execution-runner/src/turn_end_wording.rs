@@ -79,9 +79,9 @@ const REBASE_THEN_CI: &str = "then follow the PR's CI as the";
 
 const CHECKLEFT_PREAMBLE_CI: &str = "Check CI after pushing, behind `propose wait`,";
 
-const OLD_CI_AS_BUILD_WAIT: &str = "Wait in this same run with `gh pr checks <pr-number> --watch` (add `-R <owner/repo>`, taken from the PR URL, because a jj workspace has no `.git`) and keep waiting until the required checks settle. Do not poll in a loop of your own, and do not end your turn while the checks are still running.";
+const OLD_CI_AS_BUILD_WAIT: &str = "Wait in this same run with `\"$BOSS_BIN\" pr checks --wait --timeout 2h` and keep waiting until the required checks settle. The command resolves your session to your PR, waits for the latest pushed head, and registers a declared wait to prevent hang/nudge escalation. A timeout or missing observation is an error, never a passing result; if CI is still running, start another bounded wait. Do not poll GitHub in a loop of your own, and do not end your turn while the checks are still running.";
 
-const OLD_CI_AS_CHECKLEFT_STEP: &str = "2. Wait for CI in this same run with `gh pr checks <pr-number> --watch` (add `-R <owner/repo>`, taken from the PR URL, because a jj workspace has no `.git`) until the required checks settle. The run does not end at the push. Do not poll in a loop of your own, and do not end your turn while the checks are still running.";
+const OLD_CI_AS_CHECKLEFT_STEP: &str = "2. Wait for CI in this same run with `\"$BOSS_BIN\" pr checks --wait --timeout 2h` until the required checks settle. The run does not end at the push. The command resolves your session to your PR, waits for the latest pushed head, and registers a declared wait to prevent hang/nudge escalation. A timeout or missing observation is an error, never a passing result; if CI is still running, start another bounded wait. Do not poll GitHub in a loop of your own, and do not end your turn while the checks are still running.";
 
 const OLD_CI_AS_BUILD_CLOSE: &str = "Do not wrap `bazel build`, `bazel test`, `bazel run`, `checkleft run` or the CI wait in a shell `timeout`; a still-running wait is progress, so keep polling it. Prefer to run every long-running command in the FOREGROUND and read its exit code directly.";
 
@@ -100,9 +100,9 @@ const OLD_LONG_COMMANDS_POINTER: &str = "Follow the \"Long-running build and tes
 
 const OLD_STILL_RUNNING_INSTEAD: &str = "keep polling a still-running command instead";
 
-const OLD_CI_RERUN_WAIT: &str = "Wait for the re-run's required checks to settle (`gh pr checks --watch`). Then:";
+const OLD_CI_RERUN_WAIT: &str = "Wait for the re-run's required checks to settle (`\"$BOSS_BIN\" pr checks --wait --timeout 2h`; the command registers the wait and follows the latest pushed head). Then:";
 
-const OLD_CI_RERUN_SETTLED: &str = "so actually wait for `--watch` to finish.";
+const OLD_CI_RERUN_SETTLED: &str = "so actually wait for the shared CI check command to finish.";
 
 const OLD_CI_RECHECK: &str = "and wait again.";
 

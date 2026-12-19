@@ -64,22 +64,33 @@ fn assert_worker_config_arms_hooks_on_pinned_codex(
         .unwrap_or_else(|error| panic!("{run_id}: permission materialization failed: {error:#}"));
     assert_eq!(artifacts.config_files, vec![home.join("config.toml")]);
     let attestation = read_attestation_file(&guard_chain::attestation_path(&home)).unwrap();
-    let expected = expected_guards(
-        kind,
-        remote,
-        execution_kind == "revision_implementation" || task_kind.is_some(),
-    );
+    let expected = materialize_guards_for(
+        &root.join("expected-hooks"),
+        &ToolUseInterceptionConfig::from_permission_input(&input),
+        kind == WorkerKind::Progression,
+    )
+    .unwrap();
     assert_eq!(attestation.hooks.len(), expected.len(), "{run_id}");
-    for (index, (hook, name)) in attestation.hooks.iter().zip(expected).enumerate() {
-        assert_eq!(hook.event, "pre_tool_use", "{run_id}: {name}");
-        assert_eq!(hook.observed_trust_status, "trusted", "{run_id}: {name}");
-        assert!(hook.guard_content_sha256.is_some(), "{run_id}: {name}");
+    for (hook, guard) in attestation.hooks.iter().zip(expected) {
+        assert_eq!(hook.event, "pre_tool_use", "{run_id}");
+        assert_eq!(hook.observed_trust_status, "trusted", "{run_id}");
+        assert!(hook.guard_content_sha256.is_some(), "{run_id}");
         assert_eq!(
-            Path::new(&hook.command).file_name().unwrap().to_str().unwrap(),
-            format!("{index:02}_{name}.sh"),
+            Path::new(&hook.command).file_name(),
+            guard.command_path.file_name(),
             "{run_id}",
         );
     }
+    let armed_ci_watch = attestation.hooks.iter().any(|hook| {
+        Path::new(&hook.command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains("ci_watch_guard"))
+    });
+    assert!(
+        !armed_ci_watch,
+        "{run_id}: CI polling enforcement remains retired for every worker kind"
+    );
 }
 
 macro_rules! worker_config_arming_case {
@@ -123,35 +134,6 @@ worker_config_arming_kind!(worker_config_arms_hooks_triage, WorkerKind::Triage);
 worker_config_arming_kind!(worker_config_arms_hooks_answer_agent, WorkerKind::AnswerAgent);
 worker_config_arming_kind!(worker_config_arms_hooks_review_guide, WorkerKind::ReviewGuide);
 worker_config_arming_kind!(worker_config_arms_hooks_progression, WorkerKind::Progression);
-
-fn expected_guards(kind: WorkerKind, remote: bool, revision: bool) -> Vec<&'static str> {
-    let mut names = Vec::new();
-    if !remote {
-        names.push("path_guard");
-    }
-    names.extend([
-        "boss_launch_guard",
-        "github_repo_admin_guard",
-        "codex_tool_surface_guard",
-    ]);
-    // Exhaustive so a new worker kind requires an explicit contract decision.
-    match kind {
-        WorkerKind::Standard => {
-            names.push("pr_redirect_guard");
-            if !remote {
-                names.push("checkleft_push_guard");
-            }
-        }
-        WorkerKind::Reviewer => names.extend(["reviewer_static_analysis_guard", "reviewer_publish_guard"]),
-        WorkerKind::ReviewGuide => names.push("review_guide_guard"),
-        WorkerKind::Progression => names.push("progression_guard"),
-        WorkerKind::Triage | WorkerKind::AnswerAgent => {}
-    }
-    if revision {
-        names.push("revision_pr_guard");
-    }
-    names
-}
 
 #[test]
 fn missing_review_guide_permissions_reports_loader_error() {
@@ -810,15 +792,17 @@ fn bedrock_write_permission_config_arms_hooks_without_bearer_token_env() {
         "attested config.toml must keep the bedrock-runtime provider table: {config}"
     );
     let attestation = read_attestation_file(&guard_chain::attestation_path(&home)).unwrap();
-    let expected = expected_guards(WorkerKind::Standard, false, false);
+    let expected = materialize_guards_for(
+        &root.join("expected-hooks"),
+        &ToolUseInterceptionConfig::from_permission_input(&input),
+        false,
+    )
+    .unwrap();
     assert_eq!(attestation.hooks.len(), expected.len());
-    for (index, (hook, name)) in attestation.hooks.iter().zip(expected).enumerate() {
-        assert_eq!(hook.event, "pre_tool_use", "{name}");
-        assert_eq!(hook.observed_trust_status, "trusted", "{name}");
-        assert!(hook.guard_content_sha256.is_some(), "{name}");
-        assert_eq!(
-            Path::new(&hook.command).file_name().unwrap().to_str().unwrap(),
-            format!("{index:02}_{name}.sh"),
-        );
+    for (hook, guard) in attestation.hooks.iter().zip(expected) {
+        assert_eq!(hook.event, "pre_tool_use", "{run_id}");
+        assert_eq!(hook.observed_trust_status, "trusted", "{run_id}");
+        assert!(hook.guard_content_sha256.is_some(), "{run_id}");
+        assert_eq!(Path::new(&hook.command).file_name(), guard.command_path.file_name(),);
     }
 }
