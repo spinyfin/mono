@@ -906,7 +906,8 @@ impl WorkDb {
                          reason = ?3,
                          detail = 'Merge requested: approved by the repo owner',
                          fix_owed_since = NULL,
-                         automatic_merges = 0
+                         automatic_merges = 0,
+                         head_bounce = NULL
                      WHERE id = ?1 AND status = ?4",
                     params![target_intent_id, approved_target, next_reason, MERGE_INTENT_ACTIVE],
                 )?;

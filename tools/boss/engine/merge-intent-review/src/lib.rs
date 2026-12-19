@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 mod binary;
 mod diff_text;
 mod ending;
+mod head_change;
 pub mod lockfile;
 mod patch;
 mod prompts;
@@ -116,6 +117,17 @@ impl std::error::Error for TransientFailure {}
 
 #[async_trait]
 pub trait RepairReview: Send + Sync {
+    /// Pinned ancestry for a head already proven to come from engine fixes.
+    async fn classify_head_change(
+        &self,
+        pr: &str,
+        approved: &str,
+        current: &str,
+    ) -> Result<boss_protocol::MergeHeadBounceReason, TransientFailure> {
+        let _ = (pr, approved, current);
+        Err(TransientFailure("Head ancestry comparison is unavailable.".into()))
+    }
+
     fn main_snapshot_recovery_enabled(&self) -> bool {
         false
     }
@@ -501,6 +513,15 @@ impl Default for LiveRepairReview {
 
 #[async_trait]
 impl RepairReview for LiveRepairReview {
+    async fn classify_head_change(
+        &self,
+        pr: &str,
+        approved: &str,
+        current: &str,
+    ) -> Result<boss_protocol::MergeHeadBounceReason, TransientFailure> {
+        head_change::classify(pr, approved, current).await
+    }
+
     fn main_snapshot_recovery_enabled(&self) -> bool {
         (self.main_snapshot_recovery_enabled)()
     }

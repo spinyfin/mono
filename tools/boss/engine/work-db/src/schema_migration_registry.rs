@@ -928,6 +928,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: crate::merge_retry::migrate,
         },
         Migration {
+            id: "20261218_1800_merge_head_bounce".into(),
+            legacy_version: None,
+            apply: crate::merge_head_bounce::migrate,
+        },
+        Migration {
             id: merge_intent_audit::MIGRATION_ID.into(),
             legacy_version: None,
             apply: merge_intent_audit::migrate,

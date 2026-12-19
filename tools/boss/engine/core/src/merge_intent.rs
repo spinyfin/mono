@@ -43,6 +43,8 @@ const MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS: i64 = 3;
 /// Runtime options controlling kill-switched merge-intent continuation paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettleOptions {
+    /// Automatically re-review a head published by engine repairs.
+    pub auto_review_bounce: bool,
     /// End scope/decision escalations on the Ready card instead of asking.
     pub repair_return_to_ready: bool,
     /// Whether `merge_intent_keep_minor_review_fix` is enabled.
@@ -548,6 +550,7 @@ pub async fn settle_after_clean_probe_with_review_fix(
         review,
         None,
         SettleOptions {
+            auto_review_bounce: false,
             repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
@@ -674,6 +677,7 @@ async fn settle_with_options(
         review,
         None,
         SettleOptions {
+            auto_review_bounce: false,
             repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
@@ -698,6 +702,10 @@ async fn settle_with_delta_options(
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
+    // The bounce switch owns retries of reviews it admitted, independently of
+    // the older semantic-delta switch. Turning it off stops new bounce batches.
+    // A stale bounce after approval or a later head move must not redirect.
+    let requested_delta_review = delta_review;
     // The waiting continuation owns this request until it submits or pauses it.
     if intent.reason.as_deref() == Some("waiting_for_checks") {
         return Ok(None);
@@ -785,16 +793,6 @@ async fn settle_with_delta_options(
     });
     let allows_settle = review_section_allows_settle(&task)
         || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
-    if !allows_settle && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
-        let reason = match task.blocked_reason.as_deref() {
-            Some("merge_conflict") => "waiting_for_conflict_resolution",
-            Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
-            _ if task.ci_required_state.as_deref() == Some("in_progress") => "waiting_for_ci",
-            _ => "waiting_for_review",
-        };
-        observe_wait(db, &candidate.work_item_id, reason);
-        return Ok(None);
-    }
     // Ready also holds deferred-conflict cards that are otherwise reviewable.
     // Settling a merge request still requires the PR to actually be mergeable.
     if task.pr_mergeable_state.as_deref() != Some("mergeable") {
@@ -840,7 +838,67 @@ async fn settle_with_delta_options(
         };
         intent = refreshed;
     }
-    if options.delta_ai_review
+
+    let bounce_for_head = intent
+        .head_bounce
+        .as_ref()
+        .filter(|bounce| current_head.as_deref() == Some(bounce.current_head.as_str()));
+    let delta_ai_review = if bounce_for_head.is_some() {
+        options.auto_review_bounce
+    } else {
+        options.delta_ai_review
+    };
+    let delta_review = requested_delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
+    if !options.auto_review_bounce
+        && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+        && let Some(bounce) = bounce_for_head
+    {
+        let end = MergeIntentEnd {
+            status: MERGE_INTENT_NEEDS_REVIEW,
+            reason: MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
+            detail: Some(format!(
+                "{}\nAutomatic re-review is off. Review the current head, then request the merge again.",
+                bounce.explanation()
+            )),
+            decided_head_sha: Some(bounce.current_head.clone()),
+        };
+        return end_request(db, &intent, end, parked_trunk.as_ref());
+    }
+    if options.auto_review_bounce
+        && !task.has_in_progress_revision
+        && let (Some(head), Some(dispatcher)) = (current_head.as_deref(), delta_review)
+        && let Some(result) = bounce::reconcile(
+            db,
+            &intent,
+            bounce::ReconcileInput {
+                task: &task,
+                head,
+                allows_settle,
+            },
+            review,
+            dispatcher,
+            options,
+        )
+        .await?
+    {
+        if matches!(result, Settled::Ended(_))
+            && let Some(parked) = parked_trunk.as_ref()
+        {
+            db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+        }
+        return Ok(Some(result));
+    }
+    if !allows_settle && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
+        let reason = match task.blocked_reason.as_deref() {
+            Some("merge_conflict") => "waiting_for_conflict_resolution",
+            Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
+            _ if task.ci_required_state.as_deref() == Some("in_progress") => "waiting_for_ci",
+            _ => "waiting_for_review",
+        };
+        observe_wait(db, &candidate.work_item_id, reason);
+        return Ok(None);
+    }
+    if delta_ai_review
         && delta_review.is_some()
         && db.is_merge_intent_recoverable_diff_check_hold(&intent, current_head.as_deref())?
     {
@@ -933,9 +991,7 @@ async fn settle_with_delta_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::Failed { batch_id, attempts } => {
-                        if options.delta_ai_review
-                            && let Some(dispatcher) = delta_review
-                        {
+                        if delta_ai_review && let Some(dispatcher) = delta_review {
                             if attempts >= MAX_DELTA_REVIEW_DISPATCH_ATTEMPTS {
                                 db.report_merge_intent_delta_review_failure(&intent.id, &format!(
                                 "Automatic repair review failed after {attempts} batches on commit {head}; last batch: {batch_id}. Restore review after resolving the review failure."
@@ -953,9 +1009,7 @@ async fn settle_with_delta_options(
                         }
                     }
                     MergeIntentDeltaReviewStatus::NotDispatched => {
-                        if options.delta_ai_review
-                            && let Some(dispatcher) = delta_review
-                        {
+                        if delta_ai_review && let Some(dispatcher) = delta_review {
                             let head_accounted = db.merge_intent_repaired_head(&intent, head)?
                                 || db.merge_intent_review_fix_head_accounted(&intent, head)?;
                             if head_accounted {
@@ -1044,7 +1098,7 @@ async fn settle_with_delta_options(
                             &intent,
                             &head,
                             review,
-                            options.delta_ai_review.then_some(delta_review).flatten(),
+                            delta_ai_review.then_some(delta_review).flatten(),
                             options.repair_return_to_ready,
                         )
                         .await?
@@ -1355,3 +1409,6 @@ mod review_fix_tests;
 #[cfg(test)]
 #[path = "merge_intent_delta_review_tests.rs"]
 mod delta_review_tests;
+
+#[path = "merge_intent_bounce.rs"]
+mod bounce;
