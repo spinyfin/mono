@@ -37,6 +37,12 @@ extension ChatViewModel {
         engine.onEvent = { [weak self] event in
             self?.handle(event)
         }
+        #if canImport(DiffModel)
+        let engine = engine
+        prDiffs.contents.send = { query, requestID in
+            engine.sendGetPRFileContents(query, requestID: requestID)
+        }
+        #endif
     }
 
     func replayRemediationEvents(for requestID: String) {
@@ -57,6 +63,11 @@ extension ChatViewModel {
             criticalPriorityRequests.removeAll { $0.id == id }
         case .prDiffResult(let diff, let requestID):
             prDiffs.receive(diff, requestID: requestID)
+        case .prFileContentsResult(let contents, let requestID):
+            #if canImport(DiffModel)
+            prDiffs.contents.receive(contents, requestID: requestID)
+            #endif
+            break
         case .connected:
             handleConnected()
             startGatekeeperDigestPolling()
@@ -379,6 +390,9 @@ extension ChatViewModel {
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
+            #if canImport(DiffModel)
+            if prDiffs.contents.fail(message, requestID: requestId) { return }
+            #endif
             if prDiffs.fail(message: message, requestID: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)
@@ -546,6 +560,9 @@ extension ChatViewModel {
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
+            #if canImport(DiffModel)
+            if prDiffs.contents.fail(message, requestID: requestId) { return }
+            #endif
             if prDiffs.fail(message: message, requestID: requestId) { return }
             if navigatorReviewGuides.fail(message: message, requestID: requestId) { return }
             failBoardRead(requestID: requestId)

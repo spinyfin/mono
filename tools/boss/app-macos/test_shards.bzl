@@ -17,7 +17,8 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         library = "boss_mac_app_tests_shard%d_lib" % (index + 3)
         sources = sorted(srcs)[index::4]
         diff_deps = []
-        if "Tests/BossTests/PRDiffNativeViewTests.swift" in sources:
+        if ("Tests/BossTests/PRDiffNativeViewTests.swift" in sources or
+            "Tests/BossTests/PRFileContentsProviderTests.swift" in sources):
             diff_deps = [
                 "//lib/swift/diff-viewer/Sources/DiffModel",
                 "//lib/swift/diff-viewer/Sources/DiffViewer",

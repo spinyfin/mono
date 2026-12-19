@@ -9,17 +9,21 @@ struct PRDiffView: View {
     let model: ChatViewModel
     @StateObject private var reader: PRDiffReader
     @State private var nativeViewerEnabled: Bool
+    #if canImport(DiffViewer)
+    @State private var contentsEnabled: Bool
+    #endif
 
     init(model: ChatViewModel, url: String) {
         self.model = model
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
         _nativeViewerEnabled = State(initialValue: model.isNativeDiffViewerEnabled)
+        #if canImport(DiffViewer)
+        _contentsEnabled = State(initialValue: model.isPrFileContentsEnabled)
+        #endif
     }
 
     var body: some View {
-        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled) {
-            load(refresh: true)
-        }
+        diffContent
             .onAppear { load(refresh: false) }
             .onReceive(model.$featureFlags.map { flags in
                 #if canImport(DiffViewer)
@@ -28,6 +32,22 @@ struct PRDiffView: View {
                 false
                 #endif
             }.removeDuplicates()) { nativeViewerEnabled = $0 }
+            #if canImport(DiffViewer)
+            .onReceive(model.$featureFlags.map { flags in
+                flags.first(where: { $0.name == "pr_file_contents_rpc" })?.enabled ?? true
+            }.removeDuplicates()) { contentsEnabled = $0 }
+            #endif
+    }
+
+    private var diffContent: PRDiffContent {
+        #if canImport(DiffViewer)
+        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
+                      contentsEnabled: contentsEnabled, contents: model.prDiffs.contents,
+                      refresh: { load(refresh: true) })
+        #else
+        PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
+                      refresh: { load(refresh: true) })
+        #endif
     }
 
     private func load(refresh: Bool) {
@@ -41,6 +61,11 @@ struct PRDiffContent: View {
     let url: String
     let state: PRDiffReader.State
     var nativeViewerEnabled = false
+    var contentsEnabled = true
+    #if canImport(DiffViewer)
+    var contents: PRFileContentsProvider? = nil
+    var contentsOverride: (any DiffContentProvider)? = nil
+    #endif
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     @State private var selectedPath: String?
@@ -155,7 +180,9 @@ struct PRDiffContent: View {
     private func patch(_ file: PRDiffFile, snapshot: PRDiffSnapshot) -> some View {
         #if canImport(DiffViewer)
         if nativeViewerEnabled {
-            PRDiffNativeView(snapshot: snapshot, layout: layout, scrollTarget: $scrollTarget) { id in
+            PRDiffNativeView(snapshot: snapshot, layout: layout, scrollTarget: $scrollTarget,
+                             contents: contentsOverride
+                                ?? contents?.binding(snapshot, enabled: contentsEnabled)) { id in
                 if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
                     selectedPath = path
                 }

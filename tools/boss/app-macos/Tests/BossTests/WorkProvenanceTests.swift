@@ -182,6 +182,7 @@ final class WorkProvenanceTests: XCTestCase {
         let model = ChatViewModel(socketPath: "/tmp/origin-row-refresh-test.sock")
         model.navigator.mode = .kanban
         model.choresByProductID = ["product": [first]]
+        model.selectedWorkCardID = first.id
         model.presentationUpdates.flush()
         let row = WorkCardRenderState(model: model, id: first.id, column: .backlog, style: .classic)
         let initialSnapshot = try XCTUnwrap(row.value?.snapshot)
