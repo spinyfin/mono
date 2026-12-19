@@ -60,8 +60,13 @@ async fn delivery_retry_requires_a_current_head_after_another_push() {
 async fn refused_mergeability_keeps_the_published_head_and_names_the_failing_gate() {
     let workspace = tempdir().unwrap();
     let scene = scene(workspace.path());
+    let flags = crate::feature_flags::FeatureFlagsStore::new(workspace.path().join("flags.toml"));
+    flags
+        .set(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG, false)
+        .unwrap();
     let handler = scene
         .handler(Ok(PUSHED), HeadProbe(None), Arc::new(MetadataUnreadable))
+        .with_feature_flags(Arc::new(flags))
         .with_merge_probe(Arc::new(FixedMergeabilityProbe {
             mergeability: OpenPrMergeability::Unknown,
         }))
