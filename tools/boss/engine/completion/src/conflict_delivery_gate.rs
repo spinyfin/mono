@@ -1,6 +1,7 @@
 //! Conflict revisions may finish only after GitHub verifies mergeability;
 //! ordinary revisions finish once published on the PR when
-//! `ordinary_revision_skip_mergeability_gate` is enabled.
+//! `ordinary_revision_skip_mergeability_gate` is enabled. Publication is
+//! still proven independently of mergeability.
 use super::*;
 
 /// What the conflict-delivery gate decided for a declared or Stop completion.
@@ -236,6 +237,12 @@ impl WorkerCompletionHandler {
     /// it is merged. Perform one bounded probe so `Merged` / `ClosedUnmerged`
     /// and the observed PR head are still captured, without retrying `UNKNOWN`
     /// or failing on `CONFLICTING`, probe errors, or timeouts.
+    ///
+    /// Publication is still required for a non-no-op delivery: a moved PR head,
+    /// metadata-fix confirmation, merge-queue acceptance, a Stop-attributed
+    /// contributed head, or an explicit `no-changes-needed`. A missing baseline
+    /// or unreadable head stays Indeterminate (allowed), matching the
+    /// contribution gate.
     async fn ordinary_revision_delivery_decision(
         &self,
         execution: &crate::work::WorkExecution,
@@ -266,6 +273,10 @@ impl WorkerCompletionHandler {
             tracing::error!(execution_id = %execution.id, ?err, "could not record revision delivery head");
             return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
         }
+        let queued_for_merge = match &probe_result {
+            Ok(Ok(probe)) => probe.in_merge_queue && probe.merge_queue_entry_state.as_deref() != Some("UNMERGEABLE"),
+            _ => false,
+        };
         match probe_result {
             Ok(Ok(PrLifecycleProbe {
                 state: PrLifecycleState::Merged,
@@ -275,10 +286,98 @@ impl WorkerCompletionHandler {
                 state: PrLifecycleState::ClosedUnmerged,
                 ..
             })) => ConflictDeliveryDecision::ClosedUnmerged,
-            _ => ConflictDeliveryDecision::Proceed {
-                verified_head: delivered_head,
-            },
+            _ => {
+                if !is_no_op
+                    && let Some(detail) = self.ordinary_revision_unpublished_detail(
+                        execution,
+                        pr_url,
+                        delivered_head.as_deref(),
+                        queued_for_merge,
+                    )
+                {
+                    if !self
+                        .finalize_worker_failure(execution, &detail, WorkerFailureBasis::DeliveredWithoutPr)
+                        .await
+                    {
+                        return ConflictDeliveryDecision::Failed(StopOutcome::DbError);
+                    }
+                    return ConflictDeliveryDecision::Failed(self.delivery_unverified(execution, detail));
+                }
+                ConflictDeliveryDecision::Proceed {
+                    verified_head: delivered_head,
+                }
+            }
         }
+    }
+
+    /// `Some(detail)` when a non-no-op ordinary revision has a readable head
+    /// equal to `pr_head_before` and no metadata, queue, or Stop-contribution
+    /// evidence. `None` means publication is proven or cannot be disproven.
+    fn ordinary_revision_unpublished_detail(
+        &self,
+        execution: &crate::work::WorkExecution,
+        pr_url: &str,
+        delivered_head: Option<&str>,
+        queued_for_merge: bool,
+    ) -> Option<String> {
+        if queued_for_merge {
+            return None;
+        }
+        match self.work_db.execution_metadata_fix_confirmed(&execution.id) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: metadata_fix_confirmed read failed; \
+                     continuing other evidence checks",
+                );
+            }
+        }
+        if self.worker_signalled_no_op(&execution.id) {
+            return None;
+        }
+        match self.work_db.get_revision_stop_contributed_head(&execution.id) {
+            Ok(Some(stamped)) => {
+                let stamped = stamped.trim();
+                if !stamped.is_empty() {
+                    let baseline = execution
+                        .pr_head_before
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if baseline.is_none_or(|before| before != stamped) {
+                        return None;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    ?err,
+                    "ordinary revision publication: revision_stop_contributed_head read failed; \
+                     continuing other evidence checks",
+                );
+            }
+        }
+        let before = execution
+            .pr_head_before
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let after = delivered_head.map(str::trim).filter(|s| !s.is_empty())?;
+        if after != before {
+            return None;
+        }
+        Some(format!(
+            "Execution `{}` declared delivered to {pr_url} without proving publication: the pull request \
+             head `{after}` is unchanged from the start of this run, and there is no metadata change, \
+             merge-queue, or no-changes-needed evidence. Push the published commit, or finish with \
+             `propose done --outcome no-changes-needed`.",
+            execution.id
+        ))
     }
 
     /// A conflict revision's refusal is reachable from every completion path

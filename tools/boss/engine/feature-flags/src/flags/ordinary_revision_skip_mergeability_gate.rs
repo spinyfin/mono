@@ -14,10 +14,11 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
     name: ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,
     description: "Allow ordinary (non-conflict) revisions to finish once their change is \
          published on the PR, without failing or retrying on GitHub mergeability (CONFLICTING, \
-         UNKNOWN, probe failure, or timeout). Conflict-resolution revisions still require \
-         verified mergeability. DEFAULT ON. Kill switch: set false with `bossctl flags set \
-         ordinary_revision_skip_mergeability_gate false` to restore the previous \
-         mergeability gate on all revisions.",
+         UNKNOWN, probe failure, or timeout). Publication is still required: a moved PR head, \
+         metadata change, merge-queue, or explicit no-changes-needed. Conflict-resolution \
+         revisions still require verified mergeability. DEFAULT ON. Kill switch: set false with \
+         `bossctl flags set ordinary_revision_skip_mergeability_gate false` to restore the \
+         previous mergeability gate on all revisions.",
     category: "completion",
     default_enabled: true,
     capability_id: None,
