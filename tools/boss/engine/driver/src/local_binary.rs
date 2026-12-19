@@ -4,6 +4,7 @@
 //! from launch: a PATH copy of a bundled runtime is never treated as present,
 //! and an env-var override is authoritative when set.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// How this driver locates the binary a local launch will exec.
@@ -33,7 +34,7 @@ impl PartialEq for LocalBinaryLookup {
                     env: right_env,
                 },
             ) => left_binary == right_binary && left_env == right_env,
-            (Self::Bundled { resolve: left }, Self::Bundled { resolve: right }) => left() == right(),
+            (Self::Bundled { resolve: left }, Self::Bundled { resolve: right }) => std::ptr::fn_addr_eq(left, right),
             _ => false,
         }
     }
@@ -42,6 +43,26 @@ impl PartialEq for LocalBinaryLookup {
 impl Eq for LocalBinaryLookup {}
 
 impl LocalBinaryLookup {
+    /// PATH token a pane command execs. Bundled lookups spawn the resolved path.
+    pub fn path_spawn_token(self) -> Option<&'static str> {
+        match self {
+            Self::Path(binary) | Self::OverrideThenPath { binary, .. } => Some(binary),
+            Self::Bundled { .. } => None,
+        }
+    }
+
+    /// Absolute host path launch copies or execs, using `which` for PATH names.
+    pub fn host_path(self, which: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+        match self {
+            Self::Path(binary) => which(binary),
+            Self::OverrideThenPath { binary, env } => match std::env::var_os(env).filter(|v| !v.is_empty()) {
+                Some(path) => Some(PathBuf::from(path)),
+                None => which(binary),
+            },
+            Self::Bundled { resolve } => resolve(),
+        }
+    }
+
     /// Whether a local launch can exec this binary.
     ///
     /// `on_path` is the pane-login-shell `command -v` probe. Bundled lookups
@@ -50,15 +71,40 @@ impl LocalBinaryLookup {
         self.is_available_with(on_path, is_executable_file)
     }
 
-    /// Test seam for the executable-file predicate.
+    /// Test seam for the executable-file predicate. Override env is read from
+    /// the process; prefer [`Self::is_available_with_env`] in tests.
     pub fn is_available_with(self, on_path: impl Fn(&str) -> bool, executable: impl Fn(&Path) -> bool) -> bool {
+        self.is_available_with_env(on_path, executable, |key| {
+            std::env::var_os(key).filter(|v| !v.is_empty())
+        })
+    }
+
+    /// Probe availability with an injected env lookup so tests need no process env.
+    pub fn is_available_with_env(
+        self,
+        on_path: impl Fn(&str) -> bool,
+        executable: impl Fn(&Path) -> bool,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> bool {
+        self.resolve_with(on_path, executable, env).is_some()
+    }
+
+    fn resolve_with(
+        self,
+        on_path: impl Fn(&str) -> bool,
+        executable: impl Fn(&Path) -> bool,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Option<PathBuf> {
         match self {
-            Self::Path(binary) => on_path(binary),
-            Self::OverrideThenPath { binary, env } => match std::env::var_os(env).filter(|v| !v.is_empty()) {
-                Some(path) => executable(Path::new(&path)),
-                None => on_path(binary),
+            Self::Path(binary) => on_path(binary).then(|| PathBuf::from(binary)),
+            Self::OverrideThenPath { binary, env: key } => match env(key).filter(|v| !v.is_empty()) {
+                Some(path) => {
+                    let path = PathBuf::from(path);
+                    executable(&path).then_some(path)
+                }
+                None => on_path(binary).then(|| PathBuf::from(binary)),
             },
-            Self::Bundled { resolve } => resolve().is_some_and(|path| executable(&path)),
+            Self::Bundled { resolve } => resolve().filter(|path| executable(path)),
         }
     }
 }
@@ -87,9 +133,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_exec(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -131,18 +174,12 @@ mod tests {
     fn override_is_authoritative_when_set() {
         let tmp = tempfile::tempdir().unwrap();
         let binary = write_exec(tmp.path(), "agy");
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let prior = std::env::var_os("BOSS_AGY_BIN");
-        unsafe { std::env::set_var("BOSS_AGY_BIN", &binary) };
         let lookup = LocalBinaryLookup::OverrideThenPath {
             binary: "agy",
             env: "BOSS_AGY_BIN",
         };
-        assert!(lookup.is_available(|_| false));
-        match prior {
-            Some(value) => unsafe { std::env::set_var("BOSS_AGY_BIN", value) },
-            None => unsafe { std::env::remove_var("BOSS_AGY_BIN") },
-        }
+        let env_path = binary.clone();
+        assert!(lookup.is_available_with_env(|_| false, is_executable_file, |_| Some(env_path.clone().into())));
     }
 
     #[test]
@@ -152,37 +189,46 @@ mod tests {
         let non_exec = tmp.path().join("agy-non-exec");
         fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let prior = std::env::var_os("BOSS_AGY_BIN");
         let lookup = LocalBinaryLookup::OverrideThenPath {
             binary: "agy",
             env: "BOSS_AGY_BIN",
         };
         for bad in [&missing, &non_exec] {
-            unsafe { std::env::set_var("BOSS_AGY_BIN", bad) };
-            assert!(!lookup.is_available(|_| true), "bad={}", bad.display());
-        }
-        match prior {
-            Some(value) => unsafe { std::env::set_var("BOSS_AGY_BIN", value) },
-            None => unsafe { std::env::remove_var("BOSS_AGY_BIN") },
+            let env_path = bad.clone();
+            assert!(
+                !lookup.is_available_with_env(|_| true, is_executable_file, |_| Some(env_path.clone().into())),
+                "bad={}",
+                bad.display()
+            );
         }
     }
 
     #[test]
     fn override_falls_back_to_path_when_env_is_unset() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let prior = std::env::var_os("BOSS_AGY_BIN");
-        unsafe { std::env::remove_var("BOSS_AGY_BIN") };
         let lookup = LocalBinaryLookup::OverrideThenPath {
             binary: "agy",
             env: "BOSS_AGY_BIN",
         };
-        assert!(lookup.is_available(|name| name == "agy"));
-        assert!(!lookup.is_available(|_| false));
-        match prior {
-            Some(value) => unsafe { std::env::set_var("BOSS_AGY_BIN", value) },
-            None => unsafe { std::env::remove_var("BOSS_AGY_BIN") },
+        assert!(lookup.is_available_with_env(|name| name == "agy", |_| true, |_| None));
+        assert!(!lookup.is_available_with_env(|_| false, |_| true, |_| None));
+    }
+
+    #[test]
+    fn bundled_equality_compares_resolver_identity() {
+        fn left() -> Option<PathBuf> {
+            Some(PathBuf::from("/same"))
         }
+        fn right() -> Option<PathBuf> {
+            Some(PathBuf::from("/same"))
+        }
+        assert_eq!(
+            LocalBinaryLookup::Bundled { resolve: left },
+            LocalBinaryLookup::Bundled { resolve: left }
+        );
+        assert_ne!(
+            LocalBinaryLookup::Bundled { resolve: left },
+            LocalBinaryLookup::Bundled { resolve: right }
+        );
     }
 
     #[test]

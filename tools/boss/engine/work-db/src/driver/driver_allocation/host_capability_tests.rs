@@ -77,6 +77,38 @@ fn unprobed_hosts_fail_open() {
 }
 
 #[test]
+fn all_funded_drivers_unhosted_names_the_host_capability_exclusion() {
+    let (_dir, db) = open_db();
+    db.set_driver_traffic_split(claude_bedrock_split()).unwrap();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, &product.id, "unhosted funded split");
+    // Product/chore fixtures stamp `driver=claude` on local. Replace after
+    // that so every funded driver is missing from the probed host set.
+    db.replace_auto_host_capabilities("local", &["drivers-probed=true".to_owned()])
+        .unwrap();
+    let execution = create_ready_chore_execution(&db, &task.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION_FAILED);
+    assert_eq!(decision.driver, None);
+    let err = db.claim_execution_for_dispatch(&execution.id).unwrap_err();
+    let refusal = err
+        .downcast_ref::<DriverAllocationRefused>()
+        .expect("typed allocation refusal");
+    assert!(
+        refusal.message.contains(&host_capability_exclusion(DRIVER_SLUG_CLAUDE)),
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal
+            .message
+            .contains(&host_capability_exclusion(DRIVER_SLUG_BEDROCK)),
+        "{}",
+        refusal.message
+    );
+}
+
+#[test]
 fn pinned_unhosted_driver_still_records_explicit() {
     let (_dir, db) = open_db();
     db.set_driver_traffic_split(claude_bedrock_split()).unwrap();

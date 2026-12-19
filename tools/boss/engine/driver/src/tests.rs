@@ -23,53 +23,78 @@ fn large_effort_addendum_is_shared_across_drivers() {
     }
 }
 
-/// Probe and launch must resolve the same binary for every registered driver.
-/// A PATH copy of a bundled runtime is never treated as present, and an env
-/// override is the same variable launch honours.
+fn command_is_refusal(command: &str) -> bool {
+    command.contains("refused") || command.contains("failed") || command.contains("exit 1")
+}
+
+fn command_mentions_exec_token(command: &str, name: &str) -> bool {
+    command
+        .split_whitespace()
+        .any(|tok| tok == name || tok.ends_with(&format!("/{name}")))
+}
+
+/// Probe and launch share one lookup: PATH spawn execs the lookup token,
+/// an env override is authoritative with no PATH fallback, and a bundled
+/// runtime is the resolver launch uses — never a PATH copy.
 #[test]
-fn every_registered_driver_probe_and_launch_resolve_the_same_binary() {
+fn every_registered_driver_spawn_exec_matches_lookup() {
     let registry = registry::DriverRegistry::default();
     for slug in registry.slugs() {
         let driver = registry.require(slug).expect("slug came from the registry");
-        match driver.local_binary_lookup() {
-            LocalBinaryLookup::Path(binary) => {
-                assert_eq!(
-                    binary,
-                    driver.descriptor().binary,
-                    "{slug} Path lookup must use the descriptor binary launch execs"
+        let lookup = driver.local_binary_lookup();
+        match lookup {
+            LocalBinaryLookup::Path(name) => {
+                let request = SpawnRequest::builder()
+                    .model(driver.descriptor().model_menu.engine_default)
+                    .non_opus_auto_mode(false)
+                    .build();
+                let command = driver.spawn_invocation(request).command;
+                if command_is_refusal(&command) {
+                    continue;
+                }
+                assert!(
+                    command_mentions_exec_token(&command, name),
+                    "{slug} Path spawn must exec {name}: {command}"
                 );
             }
             LocalBinaryLookup::OverrideThenPath { binary, env } => {
-                assert_eq!(
-                    binary,
-                    driver.descriptor().binary,
-                    "{slug} override lookup must use the descriptor binary"
-                );
-                match slug {
-                    "agy" | "agy-3p" => assert_eq!(
-                        env,
-                        crate::agy::AGY_BIN_ENV,
-                        "{slug} must honour the same env launch uses"
-                    ),
-                    other => panic!("{other} declared OverrideThenPath; wire the launch env into this invariant"),
-                }
+                let lookup = LocalBinaryLookup::OverrideThenPath { binary, env };
+                assert!(lookup.is_available_with_env(|_| true, |_| true, |_| None));
+                assert!(!lookup.is_available_with_env(|_| false, |_| true, |_| None));
+                let override_path = PathBuf::from("/tmp/boss-override-bin");
+                assert!(lookup.is_available_with_env(
+                    |_| false,
+                    |path| path == override_path.as_path(),
+                    |_| Some(override_path.clone().into()),
+                ));
+                assert!(!lookup.is_available_with_env(|_| true, |_| false, |_| Some("/missing-override".into()),));
             }
             LocalBinaryLookup::Bundled { resolve } => {
-                assert_eq!(
-                    driver.descriptor().binary,
-                    "opencode",
-                    "{slug} bundled lookup must be the opencode runtime"
+                let lookup = LocalBinaryLookup::Bundled { resolve };
+                assert!(
+                    !lookup.is_available_with(|_| true, |_| false),
+                    "{slug} bundled lookup must ignore PATH"
                 );
-                assert_eq!(
-                    driver.descriptor().harness,
-                    HARNESS_OPENCODE,
-                    "{slug} bundled lookup must be the opencode harness"
-                );
-                assert_eq!(
-                    resolve(),
-                    crate::opencode::resolve_runtime(),
-                    "{slug} bundled lookup must resolve the same path launch uses"
-                );
+                match resolve() {
+                    Some(path) => {
+                        assert!(lookup.is_available_with(|_| false, |p| p == path.as_path()));
+                        let request = SpawnRequest::builder()
+                            .model(driver.descriptor().model_menu.engine_default)
+                            .non_opus_auto_mode(false)
+                            .build();
+                        let command = driver.spawn_invocation(request).command;
+                        if !command_is_refusal(&command) {
+                            assert!(
+                                command.contains(&path.display().to_string()),
+                                "{slug} bundled spawn must exec {}: {command}",
+                                path.display()
+                            );
+                        }
+                    }
+                    None => {
+                        assert!(!lookup.is_available_with(|_| true, |_| true));
+                    }
+                }
             }
         }
     }

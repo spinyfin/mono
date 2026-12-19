@@ -40,10 +40,11 @@ allocation is refused because every eligible driver is at 0%.
 - **The split also skips a driver that no enabled host can run.** After a
   host has been probed for drivers, a funded driver missing from every
   enabled host is excluded and its share is redistributed among the
-  remaining funded drivers. Driver Traffic and `bossctl dispatch
-traffic-split` show `bedrock excluded: no enabled host can run it` (and
-  the same shape for any other driver). Explicit pins, pool routing, and a
-  sole capability-eligible driver still fail at placement. The
+  remaining funded drivers. Driver Traffic and
+  `bossctl dispatch traffic-split` show
+  `bedrock excluded: no enabled host can run it` (and the same shape for
+  any other driver). Explicit pins, pool routing, and a sole
+  capability-eligible driver still fail at placement. The
   `traffic_split_host_capability` kill switch restores the previous pick.
   Before any enabled host has been probed the split fails open so startup
   does not starve work.
