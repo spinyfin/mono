@@ -27,7 +27,6 @@ final class MergeClickHistoryTests: XCTestCase {
         ledger.reset(journal: MergeClickJournal(directory: nil))
         ledger.inputOverride = nil
         ledger.itemContext = nil
-        ledger.recordingFailure = nil
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.removeItem(atPath: dir.path + ".merge-click-failures")
         super.tearDown()
@@ -175,7 +174,12 @@ final class MergeClickHistoryTests: XCTestCase {
         ledger.reset(journal: failing)
         ledger.recordBlockedPress(workItemID: "gap", surface: "navigator_header", reason: "Item is complete")
         XCTAssertGreaterThan(failing.failedWrites, 0)
-        XCTAssertEqual(model.workErrorMessage, MergeClickLedger.failureMessage)
+        XCTAssertNil(model.workErrorMessage, "recording failures must stay in CLI history")
+        let task = makeTask(id: "failed-recording")
+        model.engine.simulateConnectedForTesting = true
+        pressAndConfirm(model, task)
+        XCTAssertTrue(model.mergingWhenReadyIDs.contains(task.id), "recording failures must not block merging")
+        XCTAssertNil(model.workErrorMessage)
 
         try FileManager.default.removeItem(at: dir)
         ledger.recordBlockedPress(workItemID: "gap", surface: "navigator_header", reason: "Item is complete")
