@@ -370,6 +370,12 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
         config["provider"]["amazon-bedrock"]["models"][config::MODEL]["limit"]["output"],
         128_000
     );
+    assert!(
+        config["provider"]["amazon-bedrock"]["options"]
+            .get("endpoint")
+            .is_none(),
+        "production config must not pin a ConverseStream endpoint"
+    );
     assert_eq!(
         std::fs::metadata(home.join("bedrock-token"))
             .unwrap()
@@ -472,6 +478,40 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
     assert_eq!(std::fs::read_to_string(usage).unwrap(), "retained usage\n");
     assert_eq!(std::fs::read_to_string(state.journal_path).unwrap(), journal);
     assert!(home::assert_safe_to_delete(&home::homes_root()).is_err());
+}
+
+#[test]
+fn loopback_bedrock_endpoint_is_written_and_remote_urls_are_ignored() {
+    let rendered = config::render(std::path::Path::new("/tmp/opencode-home"));
+    assert!(
+        rendered["provider"]["amazon-bedrock"]["options"]
+            .get("endpoint")
+            .is_none()
+    );
+
+    let prev = std::env::var_os(config::BOSS_BEDROCK_ENDPOINT_ENV);
+    unsafe { std::env::set_var(config::BOSS_BEDROCK_ENDPOINT_ENV, "http://127.0.0.1:18791") };
+    let loopback = config::render(std::path::Path::new("/tmp/opencode-home"));
+    assert_eq!(
+        loopback["provider"]["amazon-bedrock"]["options"]["endpoint"],
+        "http://127.0.0.1:18791"
+    );
+    unsafe {
+        std::env::set_var(
+            config::BOSS_BEDROCK_ENDPOINT_ENV,
+            "https://bedrock-runtime.us-east-2.amazonaws.com",
+        )
+    };
+    let remote = config::render(std::path::Path::new("/tmp/opencode-home"));
+    assert!(
+        remote["provider"]["amazon-bedrock"]["options"]
+            .get("endpoint")
+            .is_none()
+    );
+    match prev {
+        Some(value) => unsafe { std::env::set_var(config::BOSS_BEDROCK_ENDPOINT_ENV, value) },
+        None => unsafe { std::env::remove_var(config::BOSS_BEDROCK_ENDPOINT_ENV) },
+    }
 }
 
 fn guard_denies(guard: &Value, payload: &Value, workspace: &Path) -> bool {

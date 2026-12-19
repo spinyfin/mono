@@ -10,8 +10,32 @@ use crate::{EnvDirective, PermissionArtifacts, PermissionInput, ToolUseIntercept
 pub const VERSION: &str = "1.19.6";
 pub const MODEL: &str = "global.amazon.ergo-1.0";
 pub const MODEL_OPTION: &str = "amazon-bedrock/global.amazon.ergo-1.0";
+/// Isolated-engine / mock ConverseStream override. Production leaves this
+/// unset so opencode talks to AWS. Only loopback URLs are honoured.
+pub const BOSS_BEDROCK_ENDPOINT_ENV: &str = "BOSS_BEDROCK_ENDPOINT";
+
+fn test_endpoint() -> Option<String> {
+    let value = std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(value).ok()?;
+    match parsed.host_str()? {
+        "127.0.0.1" | "localhost" | "::1" => Some(value.to_owned()),
+        _ => None,
+    }
+}
 
 pub fn render(home: &Path) -> Value {
+    let mut options = serde_json::Map::new();
+    options.insert(
+        "region".to_owned(),
+        json!(crate::bedrock_credentials::BEDROCK_AWS_REGION),
+    );
+    if let Some(endpoint) = test_endpoint() {
+        options.insert("endpoint".to_owned(), json!(endpoint));
+    }
     json!({
         "model": MODEL_OPTION, "small_model": MODEL_OPTION,
         "enabled_providers": ["amazon-bedrock"],
@@ -20,7 +44,7 @@ pub fn render(home: &Path) -> Value {
         "permission": {"*": "allow", "task": "allow", "question": "deny", "webfetch": "deny", "websearch": "deny"},
         "snapshot": false, "lsp": false, "formatter": false,
         "provider": {"amazon-bedrock": {
-            "options": {"region": crate::bedrock_credentials::BEDROCK_AWS_REGION},
+            "options": options,
             "models": {MODEL: {"name": "Amazon Ergo 1.0 (Global)", "tool_call": true,
                 "reasoning": true, "limit": {"context": 1048568, "output": 128000}}}
         }}
