@@ -35,7 +35,7 @@ Never ask a worker or agent to launch the installed `/Applications/Boss.app`, `o
 
 Root `CHECKS.yaml` enforces `change/file-count` at 45 changed files per PR. Size rows so the expected PR fits under it with margin (aim for 40 or fewer); a bypass is never the plan of record for a row. Estimate the file count from what a change costs in this codebase, not from how many deliverables the row lists, before filing it or materialising a design's rows:
 
-- **New RPC verb or event variant:** ~12-15 files, about 8 of them one-line edits in exhaustive matches and allowlists (`client/src/replay.rs`, `engine/app/src/app/dispatch.rs`, `app/frontend_event_kind.rs`, `app/read_admission/lane.rs`, `worker-policy/src/policy.rs`, `worker-policy/src/sanitize.rs`, the tier-matrix tests).
+- **New RPC verb or event variant:** ~12-15 files, about 8 of them one-line edits in exhaustive matches and allowlists (`client/src/replay.rs`, `engine/app/src/app/dispatch.rs`, `engine/rpc-session-queue/src/frontend_event_kind.rs`, `app/read_admission/lane.rs`, `worker-policy/src/policy.rs`, `worker-policy/src/sanitize.rs`, the tier-matrix tests).
 - **New column or migration:** 4 fixed files (the migration module, `work-db/src/schema_init.rs`, `schema_migration_registry.rs`, `lib.rs`) plus one per work-db module that writes the column (22 in one recent PR).
 - **New crate:** 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2-3 per consumer and a visibility line per dependency. `MODULE.bazel.lock` only changes when the crate adds or bumps a third-party dependency.
 - **A minimal persisted-and-exposed field:** ~15-20 files; ~25 when it needs a new crate.

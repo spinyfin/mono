@@ -42,6 +42,8 @@ def source_files(root):
     for directory, extension in (
         ("engine/core/src", ".rs"),
         ("engine/app/src", ".rs"),
+        ("engine/rpc-session-queue/src", ".rs"),
+        ("engine/rpc-read-admission/src", ".rs"),
         ("engine/execution-runner/src", ".rs"),
         ("engine/settings/src", ".rs"),
         ("protocol/src", ".rs"),

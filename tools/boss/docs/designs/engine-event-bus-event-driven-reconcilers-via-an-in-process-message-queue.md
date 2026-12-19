@@ -46,7 +46,7 @@ Each of these is a single-purpose edge-trigger — either a `tokio::sync::Notify
 ### 2. The topic pub/sub machinery — reuse it
 
 - **`ExecutionPublisher` trait (`coordinator.rs:~1420`) + `publish_*` on `ServerState` (`app.rs:1398-1454`)** already turn state changes into typed `FrontendEvent`s.
-- **`session_queue.rs` `subscribe()`/`publish()`** (`app/session_queue.rs`) is a per-session outbound topic-fan-out broker with **per-topic coalescing** — at most one pending event per topic per session, newest-wins (`pending_topics: HashMap<String, usize>`, `session_queue.rs:106-174`). This coalescing model is directly relevant: for a _state-reconcile_ bus, "latest state wins per key" is exactly the right backpressure story (see [Backpressure](#backpressure--coalescing)).
+- **`session_queue.rs` `subscribe()`/`publish()`** (`rpc-session-queue/src/session_queue.rs`) is a per-session outbound topic-fan-out broker with **per-topic coalescing** — at most one pending event per topic per session, newest-wins (`pending_topics: HashMap<String, usize>`, `session_queue.rs:106-174`). This coalescing model is directly relevant: for a _state-reconcile_ bus, "latest state wins per key" is exactly the right backpressure story (see [Backpressure](#backpressure--coalescing)).
 
 This is designed and shipped for outward UI delivery (`work-subscriptions.md`). We lift the topic-broker + typed-event pattern for the internal bus; we do not reuse the _same instance_ (different audience, different lifecycle).
 

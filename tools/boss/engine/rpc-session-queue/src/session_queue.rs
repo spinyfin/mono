@@ -1,6 +1,4 @@
 //! Per-session outbound event queue and topic fan-out broker.
-//!
-//! Compiled in place by `boss-rpc-session-queue`; app re-exports this owner.
 
 use super::*;
 use tokio::sync::watch;
