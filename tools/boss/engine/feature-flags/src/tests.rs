@@ -48,7 +48,6 @@ fn registry_baseline_order_is_pinned() {
             "worker_rpc_tier",
             "progression_agents",
             CONFLICT_RESOLUTION_DEFERRAL_FLAG,
-            CONFLICT_RESOLUTION_DEFERRAL_AB_SPLIT_FLAG,
             TOKEN_EXPERIMENTS_FLAG,
             CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
             CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
