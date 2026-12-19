@@ -182,6 +182,51 @@ struct DriverQuotaEntry: Equatable, Sendable, Identifiable {
     }
 }
 
+/// Why dispatch is holding or running a driver. Mirrors the engine's
+/// `DriverDispatchState`; the card never infers this from credits or windows.
+enum DriverDispatchState: String, Equatable, Sendable {
+    case available
+    case runningOnCredits = "running_on_credits"
+    case waitingForFreshCredits = "waiting_for_fresh_credits"
+    case quotaHeld = "quota_held"
+    case providerRefusal = "provider_refusal"
+    case billingLimit = "billing_limit"
+    case credentials
+    case cliAdmission = "cli_admission"
+    case pacingHeld = "pacing_held"
+    case paced
+    /// Engine/app skew: an unrecognised hold still renders as a hold.
+    case unknown
+
+    var holdsDispatch: Bool {
+        switch self {
+        case .available, .runningOnCredits, .paced: return false
+        default: return true
+        }
+    }
+}
+
+/// Per-driver dispatch hold as allocation sees it.
+struct DriverDispatchStatus: Equatable, Sendable {
+    var driver: String
+    var state: DriverDispatchState
+    var explanation: String
+    var untilEpochS: Int?
+
+    static func decode(_ raw: [String: Any]) -> DriverDispatchStatus? {
+        guard let driver = raw["driver"] as? String, !driver.isEmpty,
+              let explanation = raw["explanation"] as? String,
+              let stateRaw = raw["state"] as? String, !stateRaw.isEmpty
+        else { return nil }
+        return DriverDispatchStatus(
+            driver: driver,
+            state: DriverDispatchState(rawValue: stateRaw) ?? .unknown,
+            explanation: explanation,
+            untilEpochS: (raw["until_epoch_s"] as? NSNumber)?.intValue
+        )
+    }
+}
+
 /// Everything the Engine settings pane renders.
 struct DriverQuotaSnapshot: Equatable, Sendable {
     var entries: [DriverQuotaEntry] = []
@@ -199,6 +244,9 @@ struct DriverQuotaSnapshot: Equatable, Sendable {
     var refreshResult: DriverQuotaRefreshResult?
     /// Per-driver short-window concurrency pacing caps and explanations.
     var pacing: [DriverPacingStatus] = []
+    /// Engine dispatch hold per driver. Empty on older engines; the card then
+    /// shows probe headlines only and does not infer a pause from credits.
+    var dispatch: [DriverDispatchStatus] = []
 
     static let empty = DriverQuotaSnapshot()
 
@@ -237,6 +285,7 @@ extension DriverQuotaSnapshot {
     static func decode(_ payload: [String: Any]) -> DriverQuotaSnapshot {
         let rawEntries = payload["entries"] as? [[String: Any]] ?? []
         let rawPacing = payload["pacing"] as? [[String: Any]] ?? []
+        let rawDispatch = payload["dispatch"] as? [[String: Any]] ?? []
         return DriverQuotaSnapshot(
             entries: rawEntries.compactMap(DriverQuotaEntry.decode),
             generatedAtEpochS: (payload["generated_at_epoch_s"] as? NSNumber)?.intValue,
@@ -247,7 +296,8 @@ extension DriverQuotaSnapshot {
                     checkedRecently: $0["checked_recently"] as? [String] ?? [],
                     retryBackoff: $0["retry_backoff"] as? [String] ?? [])
             },
-            pacing: rawPacing.compactMap(DriverPacingStatus.decode)
+            pacing: rawPacing.compactMap(DriverPacingStatus.decode),
+            dispatch: rawDispatch.compactMap(DriverDispatchStatus.decode)
         )
     }
 }
@@ -435,8 +485,7 @@ struct DriverQuotaSection: View {
                     onSelectOverride: { mode in
                         chatModel.setDriverPacingOverride(driver: entry.driver, mode)
                     },
-                    creditAware: chatModel.featureFlags.first(where: { $0.name == "agy_credit_aware" })?.enabled ?? true,
-                    providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: chatModel.engineConditions),
+                    dispatch: chatModel.driverQuota.dispatch.first(where: { $0.driver == entry.driver }),
                     bedrockConcurrency: entry.driver == DriverSlug.bedrock.rawValue
                         ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil
                 )
@@ -541,30 +590,15 @@ struct DriverQuotaRow: View {
     var retry: (() -> Void)?
     var pacing: DriverPacingStatus? = nil
     var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
-    var creditAware: Bool = true
-    var providerHoldReported: Bool = false
+    /// Engine hold decision. When present, the card renders it and does not
+    /// infer a pause from credits, freshness, or quota windows.
+    var dispatch: DriverDispatchStatus? = nil
     /// Set on the Bedrock row only: the one live figure it has, as AWS
     /// publishes no quota to probe.
     var bedrockConcurrency: BedrockConcurrencyLimit? = nil
 
     /// "Workers unknown" would contradict a row that reports live occupancy.
     var showsWorkersText: Bool { pacing != nil || bedrockConcurrency == nil }
-
-    static func hasProviderHold(driver: String, conditions: [EngineCondition]) -> Bool {
-        ["agy", "agy-3p"].contains(driver) && conditions.contains {
-            $0.scopeTarget == driver && ["driver_quota_exhausted", "driver_credential_failure"].contains($0.kind)
-        }
-    }
-
-    var providerHeld: Bool { providerHoldReported && freshCreditsAvailable }
-    var creditsAvailable: Bool { !providerHeld && freshCreditsAvailable }
-
-    var freshCreditsAvailable: Bool {
-        guard creditAware, ["agy", "agy-3p"].contains(entry.driver),
-              case .reading(let reading) = entry.outcome else { return false }
-        let age = Int(now.timeIntervalSince1970) - entry.observedAtEpochS
-        return age >= 0 && age <= 1800 && reading.credits?.available == true
-    }
 
     private static let presetCaps = [1, 2, 4, 6, 8, 12, 16]
 
@@ -598,35 +632,54 @@ struct DriverQuotaRow: View {
     }
 
     var pauseUntil: Int? {
-        let quotaReset: Int?
-        if !creditsAvailable, case .reading(let reading) = entry.outcome {
-            quotaReset = reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)?.reading.resetsAtEpochS
-        } else {
-            quotaReset = nil
-        }
-        let pacingReset = pacing?.cap == 0
-            ? pacing?.groups.filter { $0.cap == 0 }.compactMap(\.resumeAtEpochS).max() : nil
-        return [quotaReset, pacingReset].compactMap { $0 }.max()
+        guard let dispatch, dispatch.state.holdsDispatch else { return nil }
+        return dispatch.untilEpochS
+    }
+
+    var statusIsHold: Bool {
+        dispatch?.state.holdsDispatch == true
     }
 
     var statusText: String {
-        if providerHeld { return "Paused by provider" }
-        if creditsAvailable, case .reading(let reading) = entry.outcome,
-           reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) != nil { return "Running on AI credits" }
-        if let pauseUntil, pauseUntil > Int(now.timeIntervalSince1970) {
-            return "Paused until \(timeText(pauseUntil))"
+        if let dispatch, dispatch.state.holdsDispatch {
+            return dispatchStatusText(dispatch)
         }
-        if pacing?.cap == 0 { return "Paused" }
-        if case .reading(let reading) = entry.outcome,
-           reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS) != nil { return "Paused" }
-        if case .unavailable(let kind, _) = entry.outcome { return kind.shortLabel }
-        if case .notTracked = entry.outcome { return entry.outcome.headline(checking: checking) }
-        if pacing?.cap != nil { return "Paced" }
-        if case .reading(let reading) = entry.outcome,
-           reading.creditCapacityFresh(now: now, observedAtEpochS: entry.observedAtEpochS) { return "On credits" }
-        if pacing != nil { return "OK" }
-        if case .pending = entry.outcome { return "—" }
-        return "OK"
+        switch entry.outcome {
+        case .unavailable(let kind, _):
+            return kind.shortLabel
+        case .notTracked:
+            return entry.outcome.headline(checking: checking)
+        case .pending, .reading:
+            if let dispatch { return dispatchStatusText(dispatch) }
+            if pacing?.cap == 0 { return "Paused" }
+            if pacing?.cap != nil { return "Paced" }
+            if case .pending = entry.outcome { return "—" }
+            return "OK"
+        }
+    }
+
+    private func dispatchStatusText(_ dispatch: DriverDispatchStatus) -> String {
+        switch dispatch.state {
+        case .available:
+            return "OK"
+        case .runningOnCredits:
+            return "Running on credits"
+        case .waitingForFreshCredits:
+            return "Waiting for a fresh credit check"
+        case .quotaHeld, .pacingHeld, .unknown:
+            if let until = dispatch.untilEpochS, until > Int(now.timeIntervalSince1970) {
+                return "Paused until \(timeText(until))"
+            }
+            return "Paused"
+        case .providerRefusal, .billingLimit:
+            return "Paused by provider"
+        case .credentials:
+            return "Not signed in"
+        case .cliAdmission:
+            return "CLI refused"
+        case .paced:
+            return "Paced"
+        }
     }
 
     var workersText: String {
@@ -635,13 +688,7 @@ struct DriverQuotaRow: View {
     }
 
     var explanation: String {
-        if providerHeld { return "The provider refused a request. New work waits for that hold to clear even if AI credits are reported." }
-        if creditsAvailable { return "AI credit overages are enabled with a positive balance. Subscription quota does not pause dispatch; actual provider refusals still apply." }
-        if statusText.hasPrefix("Paused") {
-            let limit = summaryWindow.map { "the \($0.title) limit" } ?? "the current allowance"
-            let resume = pauseUntil.map { " until \(timeText($0))" } ?? " until capacity returns"
-            return "Paused: \(limit) has no capacity for new work. New \(entry.displayName) work waits\(resume) or goes to other eligible drivers."
-        }
+        if let dispatch { return dispatch.explanation }
         if let cap = pacing?.cap {
             return "Up to \(cap) workers can run at once. Additional work waits for capacity or goes to other eligible drivers."
         }
@@ -662,7 +709,7 @@ struct DriverQuotaRow: View {
                 Text(entry.displayName).font(.body.weight(.medium))
                 Text(statusText)
                     .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? statusText)
-                    .foregroundStyle(statusText.hasPrefix("Paused") ? .orange : .secondary)
+                    .foregroundStyle(statusIsHold ? .orange : .secondary)
                 Spacer(minLength: 4)
                 if checking {
                     ProgressView().controlSize(.small)
@@ -724,7 +771,7 @@ struct DriverQuotaRow: View {
                         Text(line)
                             .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
                     }
-                    if pacing != nil {
+                    if dispatch != nil || pacing != nil {
                         Text(explanation)
                             .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? explanation)
                     }
@@ -851,7 +898,7 @@ struct DriverQuotaRow: View {
         switch entry.outcome {
         case .reading(let reading):
             let windows = reading.displayWindows.map { "\($0.title): \($0.reading.usedPercentText) used, \($0.reading.resetsText(now: now) ?? "reset not reported")" }.joined(separator: "; ")
-            let blocked = (creditsAvailable ? nil : reading.bindingWindow(now: now, observedAtEpochS: entry.observedAtEpochS)).map { "Blocked by \($0.title). " } ?? ""
+            let blocked = dispatch.map { $0.state.holdsDispatch ? "\($0.explanation) " : "" } ?? ""
             let note = reading.currentDisplayReason(now: now, observedAtEpochS: entry.observedAtEpochS).map { "\($0) " } ?? ""
             let creditClause = creditSummary.map { "; \($0)" } ?? ""
             return "\(note)\(blocked)\(windows)\(creditClause), read \(observedText)\(pacingClause)"

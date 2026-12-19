@@ -361,22 +361,22 @@ fn quota_near_limit_and_credential_conditions_retain_since_and_expire() {
         .build();
     use super::super::driver_availability::AvailabilityFingerprint;
     assert_eq!(
-        AvailabilityFingerprint::of(&availability, &first, t0 + 10),
-        AvailabilityFingerprint::of(&availability, &later, t0 + 15)
+        AvailabilityFingerprint::of(&availability, &first, Vec::new(), t0 + 10),
+        AvailabilityFingerprint::of(&availability, &later, Vec::new(), t0 + 15)
     );
 
     let mut updated = later.clone();
     updated[0].last_seen_epoch_s += 1;
     assert_ne!(
-        AvailabilityFingerprint::of(&availability, &first, t0 + 10),
-        AvailabilityFingerprint::of(&availability, &updated, t0 + 15)
+        AvailabilityFingerprint::of(&availability, &first, Vec::new(), t0 + 10),
+        AvailabilityFingerprint::of(&availability, &updated, Vec::new(), t0 + 15)
     );
     updated[0].kind = ConditionKind::CiInfrastructureFailure;
-    let before_decision = AvailabilityFingerprint::of(&availability, &updated, t0 + 15);
+    let before_decision = AvailabilityFingerprint::of(&availability, &updated, Vec::new(), t0 + 15);
     updated[0].evidence.push_str("; decisions: job: fallback_retry_failed");
     assert_ne!(
         before_decision,
-        AvailabilityFingerprint::of(&availability, &updated, t0 + 15)
+        AvailabilityFingerprint::of(&availability, &updated, Vec::new(), t0 + 15)
     );
 
     // Next refresh keeps `since_epoch_s` at t0 while advancing `last_seen_epoch_s`.
@@ -707,13 +707,13 @@ fn availability_fingerprint_tracks_quota_health_countdown_buckets() {
 
     // Both timestamps render "in about 5 minutes" in due_phrase.
     assert_eq!(
-        AvailabilityFingerprint::of(&availability, &[], t0),
-        AvailabilityFingerprint::of(&availability, &[], t0 + 20),
+        AvailabilityFingerprint::of(&availability, &[], Vec::new(), t0),
+        AvailabilityFingerprint::of(&availability, &[], Vec::new(), t0 + 20),
     );
     // Crossing into "in about 4 minutes" changes the quota health issue text.
     assert_ne!(
-        AvailabilityFingerprint::of(&availability, &[], t0),
-        AvailabilityFingerprint::of(&availability, &[], t0 + 60),
+        AvailabilityFingerprint::of(&availability, &[], Vec::new(), t0),
+        AvailabilityFingerprint::of(&availability, &[], Vec::new(), t0 + 60),
     );
 }
 
@@ -789,8 +789,8 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     assert!(near(&before_reset_a).evidence.contains("Five-hour"));
     assert_ne!(near(&before_reset_a).evidence, near(&before_reset_b).evidence);
     assert_eq!(
-        AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
-        AvailabilityFingerprint::of(&availability, &before_reset_b, t0 + 15),
+        AvailabilityFingerprint::of(&availability, &before_reset_a, Vec::new(), t0 + 10),
+        AvailabilityFingerprint::of(&availability, &before_reset_b, Vec::new(), t0 + 15),
     );
 
     // Passing the five-hour reset switches the active window to Weekly on the
@@ -826,8 +826,8 @@ fn availability_fingerprint_changes_when_near_limit_window_switches_after_reset(
     assert!(near(&after_first_reset).evidence.contains("Weekly"));
     assert!(near(&after_first_reset).evidence.contains("92.0% used"));
     assert_ne!(
-        AvailabilityFingerprint::of(&availability, &before_reset_a, t0 + 10),
-        AvailabilityFingerprint::of(&availability, &after_first_reset, t0 + 601),
+        AvailabilityFingerprint::of(&availability, &before_reset_a, Vec::new(), t0 + 10),
+        AvailabilityFingerprint::of(&availability, &after_first_reset, Vec::new(), t0 + 601),
     );
 }
 

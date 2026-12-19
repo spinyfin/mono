@@ -4,6 +4,7 @@ pub(crate) mod agy_credits;
 pub(crate) mod driver_allocation;
 pub(crate) mod driver_cli_admission;
 pub(crate) mod driver_credentials;
+pub(crate) mod driver_dispatch;
 pub(crate) mod driver_exhaustion;
 pub(crate) mod driver_lookup;
 pub(crate) mod driver_pacing;

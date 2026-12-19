@@ -31,7 +31,17 @@ enum ConditionsComponentScene {
             reading.credits = DriverCreditState(balance: 30091, codex: .init(unlimited: false, payable: true))
         }
         let entry = DriverQuotaEntry(driver: "codex", observedAtEpochS: now, outcome: .reading(reading))
-        return DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: TimeInterval(now)), checking: false)
+        let dispatch = funded
+            ? DriverDispatchStatus(
+                driver: "codex", state: .runningOnCredits,
+                explanation: "Running on ChatGPT credits; plan quota does not pause dispatch.",
+                untilEpochS: nil)
+            : DriverDispatchStatus(
+                driver: "codex", state: .quotaHeld,
+                explanation: "Paused: primary quota exhausted (100% used).",
+                untilEpochS: now + 360_000)
+        return DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: TimeInterval(now)), checking: false,
+            dispatch: dispatch)
     }
 
     private static func condition(state: String?) -> EngineCondition {

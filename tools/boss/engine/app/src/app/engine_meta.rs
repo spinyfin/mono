@@ -1647,6 +1647,13 @@ pub(super) fn with_driver_pacing(
             Vec::new()
         }
     };
+    snapshot.dispatch = match work_db.driver_dispatch_statuses() {
+        Ok(dispatch) => dispatch,
+        Err(err) => {
+            tracing::warn!(?err, "could not load driver dispatch status for quota snapshot");
+            Vec::new()
+        }
+    };
     snapshot
 }
 

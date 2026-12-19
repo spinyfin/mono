@@ -43,7 +43,7 @@ fn load(conn: &Connection) -> Result<BTreeMap<String, boss_protocol::DriverQuota
         .unwrap_or_else(|| Ok(BTreeMap::new()))
 }
 
-pub(super) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
+pub(crate) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
     Ok(matches!(load(conn)?.get(driver), Some(entry)
         if matches!(&entry.outcome, boss_protocol::DriverQuotaOutcome::Reading(reading)
             if reading.credits.is_some_and(|credits| credits.available()))))
