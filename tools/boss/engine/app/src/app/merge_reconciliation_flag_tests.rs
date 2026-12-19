@@ -6,42 +6,46 @@ async fn cli_kill_switch_changes_reach_the_registered_app_without_reconnect() {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();
     state.register_app_session("mac-app".into(), app.clone()).await;
-    let name = boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG;
-    for (request, expected) in [
-        (
-            FrontendRequest::SetFeatureFlag {
-                name: name.into(),
-                enabled: false,
-                source: Some("cli".into()),
-            },
-            false,
-        ),
-        (
-            FrontendRequest::UnsetFeatureFlag {
-                name: name.into(),
-                source: Some("cli".into()),
-            },
-            true,
-        ),
+    for name in [
+        boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG,
+        boss_feature_flags::MERGE_CLICK_HISTORY_FLAG,
     ] {
-        let cli = make_session_sink();
-        let ctx = Dispatch::builder()
-            .server_state(state.clone())
-            .work_db(Arc::new(state.work_db.query_connection().unwrap()))
-            .sink(cli.clone())
-            .session_id("cli")
-            .request_id("toggle")
-            .recv_instant(std::time::Instant::now())
-            .decode_ms(0.0)
-            .build();
-        super::super::dispatch::dispatch_request(ctx, request, false).await;
-        let reply = cli.queue.lock().unwrap().pop_front().expect("CLI acknowledgement");
-        assert!(matches!(reply.payload, FrontendEvent::FeatureFlagSet { enabled, .. } if enabled == expected));
-        let push = app.queue.lock().unwrap().pop_front().expect("live app flag update");
-        assert!(push.request_id.is_none());
-        let FrontendEvent::FeatureFlagsList { flags, .. } = push.payload else {
-            panic!("expected flag snapshot");
-        };
-        assert_eq!(flags.iter().find(|flag| flag.name == name).unwrap().enabled, expected);
+        for (request, expected) in [
+            (
+                FrontendRequest::SetFeatureFlag {
+                    name: name.into(),
+                    enabled: false,
+                    source: Some("cli".into()),
+                },
+                false,
+            ),
+            (
+                FrontendRequest::UnsetFeatureFlag {
+                    name: name.into(),
+                    source: Some("cli".into()),
+                },
+                true,
+            ),
+        ] {
+            let cli = make_session_sink();
+            let ctx = Dispatch::builder()
+                .server_state(state.clone())
+                .work_db(Arc::new(state.work_db.query_connection().unwrap()))
+                .sink(cli.clone())
+                .session_id("cli")
+                .request_id("toggle")
+                .recv_instant(std::time::Instant::now())
+                .decode_ms(0.0)
+                .build();
+            super::super::dispatch::dispatch_request(ctx, request, false).await;
+            let reply = cli.queue.lock().unwrap().pop_front().expect("CLI acknowledgement");
+            assert!(matches!(reply.payload, FrontendEvent::FeatureFlagSet { enabled, .. } if enabled == expected));
+            let push = app.queue.lock().unwrap().pop_front().expect("live app flag update");
+            assert!(push.request_id.is_none());
+            let FrontendEvent::FeatureFlagsList { flags, .. } = push.payload else {
+                panic!("expected flag snapshot");
+            };
+            assert_eq!(flags.iter().find(|flag| flag.name == name).unwrap().enabled, expected);
+        }
     }
 }
