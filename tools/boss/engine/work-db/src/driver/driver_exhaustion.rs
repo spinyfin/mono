@@ -135,8 +135,6 @@ pub struct DriverAvailability {
     pub bedrock_concurrency: Option<boss_protocol::BedrockConcurrencyLimit>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
-    #[builder(default)]
-    pub levels: boss_protocol::DriverTrafficLevelsStatus,
 }
 
 impl DriverAvailability {

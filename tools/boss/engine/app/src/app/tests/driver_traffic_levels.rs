@@ -244,3 +244,40 @@ async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
     }
     assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
 }
+
+#[tokio::test]
+async fn availability_push_carries_gated_levels() {
+    async fn pushed_levels(flag_on: bool) -> boss_protocol::DriverTrafficLevelsStatus {
+        let (state, _dir) = test_server_state();
+        let custom = todays_custom_split();
+        state.work_db.set_driver_traffic_split(custom).unwrap();
+        if !flag_on {
+            state
+                .feature_flags
+                .set(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG, false)
+                .unwrap();
+        }
+        let subscriber = make_session_sink();
+        state
+            .topic_broker
+            .register_session("subscriber", subscriber.clone())
+            .await;
+        state
+            .topic_broker
+            .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+            .await;
+        state.publish_driver_availability_if_changed().await;
+        match next_event(&subscriber, None).await {
+            FrontendEvent::DriverTrafficSplitResult { levels, .. } => levels,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let custom = todays_custom_split();
+    let on = pushed_levels(true).await;
+    assert!(on.custom);
+    assert_eq!(on.levels, Some(DriverTrafficLevels::closest(custom)));
+
+    let off = pushed_levels(false).await;
+    assert_eq!(off, boss_protocol::DriverTrafficLevelsStatus::default());
+}
