@@ -39,6 +39,7 @@ values = {
     "node_textfile_mtime_seconds": "time()",
     "nativelink_hub_version_behind_approved_since_timestamp_seconds": "time() - 25200",
     "nativelink_hub_version_behind_built_since_timestamp_seconds": "time() - 25200",
+    "buildkite_jobs_finished_total": 1,
 }
 _TEXTFILE_MTIME = 'node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"}'
 
@@ -46,8 +47,13 @@ _TEXTFILE_MTIME = 'node_textfile_mtime_seconds{file=~".*nativelink_hub.prom"}'
 def preview(rule, inputs, scrape_up=0, expected=1, omit=()):
     expr = rule["data"][0]["model"]["expr"]
     # A synthetic linear counter exercises increase() over the original window.
-    expr = re.sub(r"increase\((\w+)\[(\d+)m\]\)",
-                  lambda m: f"increase((vector(time() * {inputs[m[1]]} / {int(m[2]) * 60}))[{m[2]}m:15s])", expr)
+    def _synthetic_increase(match):
+        metric, count, unit = match[1], int(match[2]), match[3]
+        seconds = count * (3600 if unit == "h" else 60)
+        step = "5m" if unit == "h" else "15s"
+        return f"increase((vector(time() * {inputs[metric]} / {seconds}))[{count}{unit}:{step}])"
+
+    expr = re.sub(r"increase\((\w+)(?:\{[^}]*\})?\[(\d+)([mh])\]\)", _synthetic_increase, expr)
     # changes() of a start-time gauge cannot be synthesized as a stepping
     # series through vector(); inject the count the rule is meant to see.
     expr = re.sub(
@@ -135,3 +141,5 @@ for rule in rules:
             omit=("nativelink_hub_version_behind_approved_since_timestamp_seconds",),
             expected=1,
         )
+    if rule["uid"] == "nl-worker-rollout-failed":
+        preview(rule, dict(values, buildkite_jobs_finished_total=0), expected=0)
