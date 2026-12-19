@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use workspace_procs::WorkspaceProcessTable;
 
+use crate::app::errors::CubeError;
 use crate::audit;
 use crate::command_runner::CommandRunner;
 use crate::config;
@@ -27,6 +28,7 @@ use crate::app::process_guard::{audit_sweep, ensure_no_live_processes_or};
 use crate::app::reclaim::{StuckExpungeTarget, expunge_stuck_workspace};
 use crate::app::reset::{PRESERVED_UNPUSHED_RELEASE_REASON, reset_workspace_after_fetch_within};
 use crate::app::util::repo_lock_path;
+use crate::app::workspace::DIRTY_RECLAIM_QUARANTINE_REASON;
 
 /// Per-workspace recovery budget on this pass. Lease-path quarantine reclaim
 /// is 5s and routinely exhausts before `jj git fetch` starts (303
@@ -66,9 +68,41 @@ pub(super) fn has_stuck_prune_candidates(store: &Store, now_epoch_s: i64) -> boo
     let Ok(records) = store.list_workspaces_filtered(&WorkspaceListFilter::default()) else {
         return false;
     };
-    records
-        .iter()
-        .any(|record| stuck_reason(record, &probe_failed, now_epoch_s, &pool).is_some())
+    records.iter().any(|record| {
+        matches!(
+            eligibility(record, &probe_failed, now_epoch_s, &pool),
+            Eligibility::Eligible(_)
+        )
+    })
+}
+
+/// Whether the prune pass would act on a row. Shared by the backlog predicate
+/// and the pass itself so a row the pass always skips can never keep pool GC
+/// on its short retry interval.
+enum Eligibility {
+    NotStuck,
+    /// Stuck, but holding work the retention path owns.
+    Preserved(StuckReason),
+    MissingDir,
+    Eligible(StuckReason),
+}
+
+fn eligibility(
+    record: &WorkspaceRecord,
+    probe_failed: &HashMap<(String, String), i64>,
+    now_epoch_s: i64,
+    pool: &config::PoolConfig,
+) -> Eligibility {
+    let Some(reason) = stuck_reason(record, probe_failed, now_epoch_s, pool) else {
+        return Eligibility::NotStuck;
+    };
+    if record.last_release_reason.as_deref() == Some(PRESERVED_UNPUSHED_RELEASE_REASON) {
+        return Eligibility::Preserved(reason);
+    }
+    if !workspace_path_exists(record) {
+        return Eligibility::MissingDir;
+    }
+    Eligibility::Eligible(reason)
 }
 
 /// Walk free workspaces and remove those that have stayed quarantined, dirty,
@@ -100,39 +134,17 @@ pub(super) fn prune_stuck_workspaces(
     let mut report = StuckPruneReport::default();
 
     for record in records {
-        let Some(reason) = stuck_reason(&record, &probe_failed, now_epoch_s, &pool) else {
-            continue;
-        };
-        if record.last_release_reason.as_deref() == Some(PRESERVED_UNPUSHED_RELEASE_REASON) {
-            report.preserved_unpushed += 1;
-            eprintln!(
-                "cube: stuck prune: {}: holding unpushed work, leaving in place",
-                record.workspace_id,
-            );
-            audit!(
-                database_path,
-                "workspace.stuck_prune_skipped",
-                repo = record.repo,
-                workspace_id = record.workspace_id,
-                reason = "unpushed_work_preserved",
-                stuck_kind = reason.kind,
-                age_secs = reason.age_secs,
-            );
-            continue;
-        }
-        if !workspace_path_exists(&record) {
-            continue;
+        match eligibility(&record, &probe_failed, now_epoch_s, &pool) {
+            Eligibility::NotStuck | Eligibility::MissingDir => continue,
+            Eligibility::Preserved(reason) => {
+                report.preserved_unpushed += 1;
+                audit_preserved(database_path, &record, reason);
+                continue;
+            }
+            Eligibility::Eligible(_) => {}
         }
 
-        match prune_one(
-            runner,
-            process_table,
-            store,
-            database_path,
-            &record,
-            now_epoch_s,
-            reason,
-        ) {
+        match prune_one(runner, process_table, store, database_path, &record, now_epoch_s, &pool) {
             PruneOutcome::Pruned => report.pruned += 1,
             PruneOutcome::Recovered => report.recovered += 1,
             PruneOutcome::PreservedUnpushed => report.preserved_unpushed += 1,
@@ -140,6 +152,22 @@ pub(super) fn prune_stuck_workspaces(
         }
     }
     report
+}
+
+fn audit_preserved(database_path: Option<&Path>, record: &WorkspaceRecord, reason: StuckReason) {
+    eprintln!(
+        "cube: stuck prune: {}: holding unpushed work, leaving in place",
+        record.workspace_id,
+    );
+    audit!(
+        database_path,
+        "workspace.stuck_prune_skipped",
+        repo = record.repo,
+        workspace_id = record.workspace_id,
+        reason = "unpushed_work_preserved",
+        stuck_kind = reason.kind,
+        age_secs = reason.age_secs,
+    );
 }
 
 enum PruneOutcome {
@@ -156,7 +184,7 @@ fn prune_one(
     database_path: Option<&Path>,
     record: &WorkspaceRecord,
     now_epoch_s: i64,
-    reason: StuckReason,
+    pool: &config::PoolConfig,
 ) -> PruneOutcome {
     let Ok(lock_path) = repo_lock_path(&record.repo, database_path) else {
         return PruneOutcome::Skipped;
@@ -181,6 +209,31 @@ fn prune_one(
         record,
         started: now_epoch_s,
     };
+
+    // The pass listed rows minutes ago. Decide on the row as it is now that it
+    // is reserved: a lease and release in between may have cleaned it or
+    // marked it as holding unpushed work.
+    let fresh = match store.list_workspaces_filtered(&WorkspaceListFilter {
+        repo: Some(&record.repo),
+        workspace_id: Some(&record.workspace_id),
+        ..WorkspaceListFilter::default()
+    }) {
+        Ok(rows) => rows.into_iter().next(),
+        Err(_) => None,
+    };
+    let Some(fresh) = fresh else {
+        return PruneOutcome::Skipped;
+    };
+    let probe_failed = store.probe_failed_since_by_workspace().unwrap_or_default();
+    let reason = match eligibility(&fresh, &probe_failed, now_epoch_s, pool) {
+        Eligibility::Eligible(reason) => reason,
+        Eligibility::Preserved(reason) => {
+            audit_preserved(database_path, &fresh, reason);
+            return PruneOutcome::PreservedUnpushed;
+        }
+        Eligibility::NotStuck | Eligibility::MissingDir => return PruneOutcome::Skipped,
+    };
+    let record = &fresh;
 
     let reaped = ensure_no_live_processes_or(process_table, &record.workspace_id, &record.workspace_path, |refused| {
         audit_sweep(
@@ -235,7 +288,38 @@ fn prune_one(
             );
             return PruneOutcome::PreservedUnpushed;
         }
-        Recovered::No => {}
+        Recovered::Unverified => {
+            audit!(
+                database_path,
+                "workspace.stuck_prune_skipped",
+                repo = record.repo,
+                workspace_id = record.workspace_id,
+                reason = "recovery_unverified",
+                stuck_kind = reason.kind,
+                age_secs = reason.age_secs,
+            );
+            return PruneOutcome::Skipped;
+        }
+        Recovered::Uninspectable if record.last_release_reason.as_deref() == Some(DIRTY_RECLAIM_QUARANTINE_REASON) => {
+            // A quarantine from a dirty reclaim marks a tree that held work
+            // when its holder left; if jj cannot even read it, the removal
+            // path would destroy that work unseen.
+            eprintln!(
+                "cube: stuck prune: {}: dirty-reclaim quarantine that cannot be inspected, leaving in place",
+                record.workspace_id,
+            );
+            audit!(
+                database_path,
+                "workspace.stuck_prune_skipped",
+                repo = record.repo,
+                workspace_id = record.workspace_id,
+                reason = "uninspectable_dirty_quarantine",
+                stuck_kind = reason.kind,
+                age_secs = reason.age_secs,
+            );
+            return PruneOutcome::Skipped;
+        }
+        Recovered::Uninspectable | Recovered::ResetFailed => {}
     }
 
     let Some(repo_record) = store.get_repo(&record.repo).ok().flatten() else {
@@ -269,9 +353,18 @@ fn prune_one(
 }
 
 enum Recovered {
+    /// The workspace is usable again and stays.
     Yes,
-    No,
+    /// The reuse probe found work no remote holds.
     HoldsUnpushed,
+    /// Whether the workspace holds unpushed work could not be established
+    /// (reuse-probe or repo lookup failure, out of time). Never removed.
+    Unverified,
+    /// `jj status` cannot read the tree within the whole recovery budget, or
+    /// the directory is a husk.
+    Uninspectable,
+    /// The reuse probe showed nothing to lose, but the reset failed.
+    ResetFailed,
 }
 
 fn try_recover(
@@ -284,33 +377,34 @@ fn try_recover(
     match check_workspace_health_within(runner, database_path, &record.workspace_path, Some(deadline)) {
         Ok(WorkspaceHealthOutcome::Clean) => {
             let _ = store.clear_workspace_probe_failure(&record.repo, &record.workspace_id);
-            if matches!(
-                record.health_status,
-                Some(WorkspaceHealth::Dirty) | Some(WorkspaceHealth::Conflicted) | Some(WorkspaceHealth::Quarantined)
-            ) {
-                // On-disk is clean; drop the stale unhealthy cache so the
-                // workspace re-enters the pool without being removed.
-                let _ = store.gc_clear_workspace_unhealthy_state(&record.repo, &record.workspace_id);
+            // A clean `jj status` only says there are no uncommitted changes;
+            // committed work no remote holds also reads as clean. Only a row
+            // that was merely probe-failing is proven healthy by it.
+            if matches!(record.health_status, None | Some(WorkspaceHealth::Clean)) {
+                return Recovered::Yes;
             }
-            return Recovered::Yes;
         }
         Ok(WorkspaceHealthOutcome::DirtyWorkingCopy) | Ok(WorkspaceHealthOutcome::StaleWorkingCopy(_)) => {
             let _ = store.clear_workspace_probe_failure(&record.repo, &record.workspace_id);
         }
-        Ok(WorkspaceHealthOutcome::BrokenEmpty) => return Recovered::No,
+        Ok(WorkspaceHealthOutcome::BrokenEmpty) => return Recovered::Uninspectable,
         Err(error) => {
-            let now = crate::app::util::current_epoch_s().unwrap_or(0);
-            let _ = store.record_workspace_probe_failure(&record.repo, &record.workspace_id, now);
+            // A probe that never spawned (no budget left) says nothing about
+            // the workspace, so it does not start the probe-failure clock.
+            if !matches!(error, CubeError::DeadlineExceeded { .. }) {
+                let now = crate::app::util::current_epoch_s().unwrap_or(0);
+                let _ = store.record_workspace_probe_failure(&record.repo, &record.workspace_id, now);
+            }
             eprintln!(
                 "cube: stuck prune: {}: recovery health probe failed: {error}",
                 record.workspace_id,
             );
-            return Recovered::No;
+            return Recovered::Uninspectable;
         }
     }
 
     let Some(repo) = store.get_repo(&record.repo).ok().flatten() else {
-        return Recovered::No;
+        return Recovered::Unverified;
     };
     let status = match probe_workspace_reuse(
         runner,
@@ -320,19 +414,17 @@ fn try_recover(
         Some(deadline),
     ) {
         Ok(status) => status,
-        Err(error) if jj::is_time_budget_error(&error) => {
-            eprintln!(
-                "cube: stuck prune: {}: recovery reuse probe ran out of time: {error}",
-                record.workspace_id,
-            );
-            return Recovered::No;
-        }
         Err(error) => {
             eprintln!(
-                "cube: stuck prune: {}: recovery reuse probe failed: {error}",
+                "cube: stuck prune: {}: recovery reuse probe {}: {error}",
                 record.workspace_id,
+                if jj::is_time_budget_error(&error) {
+                    "ran out of time"
+                } else {
+                    "failed"
+                },
             );
-            return Recovered::No;
+            return Recovered::Unverified;
         }
     };
     if !status.is_reusable() {
@@ -350,7 +442,7 @@ fn try_recover(
             "cube: stuck prune: {}: recovery reset failed: {error}",
             record.workspace_id,
         );
-        return Recovered::No;
+        return Recovered::ResetFailed;
     }
     let _ = store.gc_clear_workspace_unhealthy_state(&record.repo, &record.workspace_id);
     Recovered::Yes

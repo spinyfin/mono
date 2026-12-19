@@ -68,7 +68,7 @@ use crate::command_runner::CommandRunner;
 use crate::metadata::{WorkspaceHealth, WorkspaceRecord};
 use crate::store::{EffectiveState, Store, WorkspaceListFilter};
 
-use crate::app::errors::Result;
+use crate::app::errors::{CubeError, Result};
 use crate::app::health::{WorkspaceHealthOutcome, check_workspace_health_within};
 use crate::app::jj::{self, workspace_path_exists};
 use crate::app::salvage::{
@@ -355,7 +355,9 @@ pub(super) fn reclaim_unhealthy_workspace_for_lease(
         //    examined: bookmarks belong to the shared store, not this tree.
         if !scan_probes.contains(ws_id) {
             match check_workspace_health_within(runner, database_path, &record.workspace_path, deadline) {
-                Ok(WorkspaceHealthOutcome::Clean) | Ok(WorkspaceHealthOutcome::DirtyWorkingCopy) => {}
+                Ok(WorkspaceHealthOutcome::Clean) | Ok(WorkspaceHealthOutcome::DirtyWorkingCopy) => {
+                    let _ = store.clear_workspace_probe_failure(repo, ws_id);
+                }
                 Ok(WorkspaceHealthOutcome::StaleWorkingCopy(_)) => {
                     record_skip(
                         database_path,
@@ -386,7 +388,10 @@ pub(super) fn reclaim_unhealthy_workspace_for_lease(
                     } else {
                         "health_check_error"
                     };
-                    if let Ok(now) = crate::app::util::current_epoch_s() {
+                    // A probe that never spawned says nothing about the workspace.
+                    if !matches!(error, CubeError::DeadlineExceeded { .. })
+                        && let Ok(now) = crate::app::util::current_epoch_s()
+                    {
                         let _ = store.record_workspace_probe_failure(repo, ws_id, now);
                     }
                     record_skip(

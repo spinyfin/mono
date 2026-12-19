@@ -1108,6 +1108,7 @@ impl Store {
                 SET
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
+                    probe_failed_since_epoch_s = NULL,
                     last_release_reason = 'quarantine-cleared'
                 WHERE repo = ?1
                   AND workspace_id = ?2
@@ -1699,10 +1700,9 @@ impl Store {
             "ALTER TABLE workspaces ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0",
         )?;
         // Clock of the first consecutive `jj status` failure on a free
-        // workspace. Cleared on a successful probe, claim, or release. The
+        // workspace, cleared on a successful probe, claim, or release. The
         // background stuck-prune pass uses it to age out workspaces whose
-        // health probe never completes (the lease scan used to skip those
-        // without recording anything).
+        // health probe never completes.
         try_add_column(
             &self.connection,
             "ALTER TABLE workspaces ADD COLUMN probe_failed_since_epoch_s INTEGER",

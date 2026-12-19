@@ -6,9 +6,15 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use super::reclaim_tests::ConfigGuard;
-use super::support::{ExpectedCommand, FakeRunner, audit_events, jj_status_clean, no_processes, with_database_path};
+use super::support::{
+    ExpectedCommand, FakeRunner, audit_events, head_status_command, head_status_output, jj_status_clean,
+    jj_status_dirty, no_processes, release_guard_reusable_command, unpushed_probe_command, with_database_path,
+};
+use workspace_procs_testing::{StaticProcessTable, fake_process};
 
-use crate::app::gc::{POOL_GC_LAST_AT_KEY, POOL_GC_STARTED_AT_KEY, maybe_trigger_pool_gc};
+use crate::app::gc::{
+    POOL_GC_LAST_AT_KEY, POOL_GC_STARTED_AT_KEY, POOL_GC_STUCK_PRUNE_PROGRESS_KEY, maybe_trigger_pool_gc,
+};
 use crate::app::reset::PRESERVED_UNPUSHED_RELEASE_REASON;
 use crate::app::stuck_prune::{has_stuck_prune_candidates, prune_stuck_workspaces};
 use crate::metadata::{RepoRecord, WorkspaceCandidate, WorkspaceHealth};
@@ -268,20 +274,47 @@ fn kill_switch_skips_the_pass() {
     assert!(!has_stuck_prune_candidates(&store, NOW));
 }
 
+fn reset_to_main(ws: &Path) -> Vec<ExpectedCommand> {
+    vec![
+        ExpectedCommand::ok(
+            ws.to_path_buf(),
+            "jj",
+            &["git", "remote", "list"],
+            "origin\tgit@github.com:spinyfin/mono.git\n",
+        ),
+        ExpectedCommand::ok(
+            ws.to_path_buf(),
+            "jj",
+            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
+            "",
+        ),
+        ExpectedCommand::ok(ws.to_path_buf(), "jj", &["new", "main@origin"], ""),
+    ]
+}
+
+fn fetch(ws: &Path) -> ExpectedCommand {
+    ExpectedCommand::ok(ws.to_path_buf(), "jj", &["git", "fetch"], "")
+}
+
+fn status(ws: &Path, output: &str) -> ExpectedCommand {
+    ExpectedCommand::ok(ws.to_path_buf(), "jj", &["status", "--no-pager"], output)
+}
+
 #[test]
-fn recovery_that_finds_a_clean_tree_keeps_the_workspace() {
+fn quarantined_workspace_that_probes_reusable_is_reset_and_kept() {
     let _config = prune_on();
     let (tempdir, database_path) = with_database_path();
     let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
     mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
 
     let ws = workspace_root.join("mono-agent-001");
-    let runner = FakeRunner::new(vec![ExpectedCommand::ok(
-        ws.clone(),
-        "jj",
-        &["status", "--no-pager"],
-        jj_status_clean(),
-    )]);
+    let mut commands = vec![
+        status(&ws, jj_status_clean()),
+        fetch(&ws),
+        release_guard_reusable_command(&ws),
+    ];
+    commands.extend(reset_to_main(&ws));
+    let runner = FakeRunner::new(commands);
     let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
     runner.assert_exhausted();
 
@@ -296,6 +329,287 @@ fn recovery_that_finds_a_clean_tree_keeps_the_workspace() {
         .find(|e| e["event"] == "workspace.stuck_prune_recovered")
         .expect("workspace.stuck_prune_recovered");
     assert_eq!(recovered["stuck_kind"], "quarantined");
+}
+
+#[test]
+fn probe_failing_workspace_with_a_clean_tree_is_kept_without_a_reuse_probe() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    store
+        .set_workspace_probe_failed_since("mono", "mono-agent-001", NOW - PROBE_FAIL_AGE)
+        .expect("stamp");
+
+    let ws = workspace_root.join("mono-agent-001");
+    let runner = FakeRunner::new(vec![status(&ws, jj_status_clean())]);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.recovered, 1);
+    assert!(ws.is_dir());
+    assert!(store.probe_failed_since_by_workspace().expect("map").is_empty());
+}
+
+#[test]
+fn clean_status_with_committed_unpushed_work_keeps_the_quarantine_and_the_workspace() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+    // Quarantined by a dirty reclaim, not by the unpushed-work release marker.
+    set_last_release_reason(&database_path, "mono-agent-001", "dirty_reclaim_quarantined");
+
+    let ws = workspace_root.join("mono-agent-001");
+    let runner = FakeRunner::new(vec![
+        status(&ws, jj_status_clean()),
+        fetch(&ws),
+        head_status_command(
+            &ws,
+            &head_status_output("abcd1234", true, "boss/exec_local", "boss/exec_local", ""),
+        ),
+        unpushed_probe_command(&ws, "abcd1234\t6e6b90bc\n"),
+    ]);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.recovered, 0);
+    assert_eq!(report.preserved_unpushed, 1);
+    assert!(ws.is_dir());
+    let after = store.get_workspace_by_path(&ws).expect("lookup").expect("row");
+    assert_eq!(after.health_status, Some(WorkspaceHealth::Quarantined));
+    let skipped = audit_events(&tempdir)
+        .into_iter()
+        .find(|e| e["event"] == "workspace.stuck_prune_skipped")
+        .expect("workspace.stuck_prune_skipped");
+    assert_eq!(skipped["reason"], "holds_unpushed_work");
+}
+
+#[test]
+fn reuse_probe_failure_leaves_the_workspace_in_place() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    store
+        .update_workspace_health("mono", "mono-agent-001", WorkspaceHealth::Dirty)
+        .expect("dirty");
+    store
+        .set_workspace_unhealthy_since("mono", "mono-agent-001", NOW - UNHEALTHY_AGE)
+        .expect("age");
+
+    let ws = workspace_root.join("mono-agent-001");
+    // The fetch cannot reach the remote, so nothing proves the tree holds no
+    // unpushed work; removing it would be a guess.
+    let runner = FakeRunner::new(vec![
+        status(&ws, jj_status_dirty()),
+        ExpectedCommand::failing(
+            ws.clone(),
+            "jj",
+            &["git", "fetch"],
+            "Error: failed to connect to remote",
+        ),
+    ]);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.pruned, 0);
+    assert!(ws.is_dir(), "an unverifiable workspace must stay on disk");
+    assert_eq!(store.list_workspaces("mono").expect("list").len(), 1);
+    let skipped = audit_events(&tempdir)
+        .into_iter()
+        .find(|e| e["event"] == "workspace.stuck_prune_skipped")
+        .expect("workspace.stuck_prune_skipped");
+    assert_eq!(skipped["reason"], "recovery_unverified");
+}
+
+#[test]
+fn dirty_workspace_that_probes_reusable_is_reset_and_recovered() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    store
+        .update_workspace_health("mono", "mono-agent-001", WorkspaceHealth::Dirty)
+        .expect("dirty");
+    store
+        .set_workspace_unhealthy_since("mono", "mono-agent-001", NOW - UNHEALTHY_AGE)
+        .expect("age");
+
+    let ws = workspace_root.join("mono-agent-001");
+    let mut commands = vec![
+        status(&ws, jj_status_dirty()),
+        fetch(&ws),
+        release_guard_reusable_command(&ws),
+    ];
+    commands.extend(reset_to_main(&ws));
+    let runner = FakeRunner::new(commands);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.recovered, 1);
+    assert!(ws.is_dir());
+    let after = store.get_workspace_by_path(&ws).expect("lookup").expect("row");
+    assert!(after.health_status.is_none());
+}
+
+#[test]
+fn uninspectable_dirty_reclaim_quarantine_is_not_removed() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+    set_last_release_reason(&database_path, "mono-agent-001", "dirty_reclaim_quarantined");
+
+    let ws = workspace_root.join("mono-agent-001");
+    let runner = FakeRunner::new(vec![health_probe_killed(&ws)]);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.pruned, 0);
+    assert!(ws.is_dir());
+    let skipped = audit_events(&tempdir)
+        .into_iter()
+        .find(|e| e["event"] == "workspace.stuck_prune_skipped")
+        .expect("workspace.stuck_prune_skipped");
+    assert_eq!(skipped["reason"], "uninspectable_dirty_quarantine");
+}
+
+#[test]
+fn environment_kill_switch_overrides_the_config_file() {
+    let _config = prune_on();
+    // SAFETY: test-only; ConfigGuard holds the mutex that serialises every
+    // test touching the process environment.
+    unsafe { std::env::set_var("CUBE_POOL_PRUNE_STUCK", "0") };
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+
+    let runner = FakeRunner::new(vec![]);
+    let report = prune_stuck_workspaces(&runner, &no_processes(), &store, Some(&database_path), NOW);
+    let candidates = has_stuck_prune_candidates(&store, NOW);
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("CUBE_POOL_PRUNE_STUCK") };
+    runner.assert_exhausted();
+
+    assert!(report.skipped_off);
+    assert!(workspace_root.join("mono-agent-001").is_dir());
+    assert!(!candidates);
+}
+
+#[test]
+fn leftover_processes_are_killed_before_the_workspace_is_removed() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let source = tempdir.path().join("source/mono");
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], Some(source.clone()));
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+
+    let ws = workspace_root.join("mono-agent-001");
+    let canonical = std::fs::canonicalize(&ws).expect("canonical workspace");
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "tool", canonical.to_str())], 900);
+    let runner = FakeRunner::new(vec![
+        health_probe_killed(&ws),
+        forget_registration(&workspace_root, &source, "mono-agent-001"),
+        bazel_root_probe(&source),
+    ]);
+    let report = prune_stuck_workspaces(&runner, &table, &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.pruned, 1);
+    assert!(!table.is_alive(40), "the occupant must be killed first");
+    assert!(!table.signals().is_empty());
+    assert!(!ws.exists());
+}
+
+#[test]
+fn a_surviving_occupant_blocks_removal() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+
+    let ws = workspace_root.join("mono-agent-001");
+    let canonical = std::fs::canonicalize(&ws).expect("canonical workspace");
+    let table = StaticProcessTable::new(vec![fake_process(40, 1, "tool", canonical.to_str())], 900);
+    table.immortal(40);
+    // No jj commands: removal is refused before recovery is attempted.
+    let runner = FakeRunner::new(vec![]);
+    let report = prune_stuck_workspaces(&runner, &table, &store, Some(&database_path), NOW);
+    runner.assert_exhausted();
+
+    assert_eq!(report.pruned, 0);
+    assert!(ws.is_dir());
+    assert_eq!(store.list_workspaces("mono").expect("list").len(), 1);
+}
+
+#[test]
+fn rows_the_pass_always_skips_are_not_backlog() {
+    let _config = prune_on();
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, &["mono-agent-001", "mono-agent-002"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+    set_last_release_reason(&database_path, "mono-agent-001", PRESERVED_UNPUSHED_RELEASE_REASON);
+    assert!(
+        !has_stuck_prune_candidates(&store, NOW),
+        "preserved work is the retention path's"
+    );
+
+    mark_quarantined(&store, "mono-agent-002", NOW - UNHEALTHY_AGE);
+    assert!(has_stuck_prune_candidates(&store, NOW));
+    std::fs::remove_dir_all(workspace_root.join("mono-agent-002")).expect("remove dir");
+    assert!(
+        !has_stuck_prune_candidates(&store, NOW),
+        "a missing directory is never pruned"
+    );
+}
+
+#[test]
+fn stuck_prune_without_progress_falls_back_to_the_daily_interval() {
+    let _config = prune_on();
+    crate::app::periodic_cleanup::SPAWN_REQUESTS.with(|requests| requests.borrow_mut().clear());
+    let (tempdir, database_path) = with_database_path();
+    let (mut store, _) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    let now = crate::app::util::current_epoch_s().expect("clock");
+    store
+        .set_workspace_probe_failed_since("mono", "mono-agent-001", now - PROBE_FAIL_AGE)
+        .expect("stamp");
+    store
+        .set_pool_metadata_i(POOL_GC_LAST_AT_KEY, now - 10 * 60)
+        .expect("last gc");
+    store
+        .set_pool_metadata_i(POOL_GC_STUCK_PRUNE_PROGRESS_KEY, 0)
+        .expect("no progress");
+
+    maybe_trigger_pool_gc(
+        &FakeRunner::failing_every_command(),
+        &no_processes(),
+        &mut store,
+        Some(&database_path),
+        now,
+    )
+    .expect("trigger");
+
+    assert_eq!(
+        store.get_pool_metadata_i(POOL_GC_STARTED_AT_KEY).unwrap(),
+        None,
+        "a prune pass that acted on nothing must not keep pool GC on the 5-minute loop"
+    );
+}
+
+#[test]
+fn clearing_a_quarantine_also_clears_the_probe_failure_clock() {
+    let (tempdir, database_path) = with_database_path();
+    let (store, _) = seed_pool(&tempdir, &database_path, &["mono-agent-001"], None);
+    mark_quarantined(&store, "mono-agent-001", NOW - UNHEALTHY_AGE);
+    store
+        .set_workspace_probe_failed_since("mono", "mono-agent-001", NOW - PROBE_FAIL_AGE)
+        .expect("stamp");
+
+    assert!(
+        store
+            .clear_workspace_quarantine("mono", "mono-agent-001")
+            .expect("clear")
+    );
+    assert!(store.probe_failed_since_by_workspace().expect("map").is_empty());
 }
 
 #[test]

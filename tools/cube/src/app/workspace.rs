@@ -799,7 +799,11 @@ pub(super) fn run_workspace_with_process_table(
                             workspace_id = ws_id,
                             error = err_str,
                         );
-                        let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
+                        // A probe that never spawned (the scan ran out of
+                        // budget) says nothing about this workspace.
+                        if !matches!(e, CubeError::DeadlineExceeded { .. }) {
+                            let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
+                        }
                         continue;
                     }
                 };
@@ -2449,8 +2453,14 @@ pub(super) fn run_workspace_with_process_table(
                             max_age_secs,
                             None,
                         );
-                        let pruned = prune_stuck_workspaces(runner, process_table, &store, database_path, now);
-                        (recycled, pruned.pruned)
+                        // The prune walks every repo, so a gc aimed at one
+                        // workspace must not run it.
+                        let pruned = if workspace.is_none() {
+                            prune_stuck_workspaces(runner, process_table, &store, database_path, now).pruned
+                        } else {
+                            0
+                        };
+                        (recycled, pruned)
                     }
                     Err(_) => (0, 0),
                 }
