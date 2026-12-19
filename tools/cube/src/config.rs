@@ -218,21 +218,32 @@ pub const DEFAULT_STUCK_PRUNE_UNHEALTHY_HOURS: u64 = 48;
 pub const DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS: u64 = 6;
 
 /// Default maximum wait for the per-shared-store Git remote-transport lock
-/// (`cube-git-transport.lock`).
+/// (`cube-git-transport.lock`) when no tighter caller deadline applies.
 ///
-/// Sized from 8,962 successful `lease.released` resets in Dec 2026: `reset_ms`
-/// measured 6.91s at p50, 20.51s at p90, 27.62s at p95, and 47.81s at p99,
-/// while a single contended `jj git push` attempt is bounded at 300s. 300s
-/// gives >6x margin over p99 fetch duration and covers waiting behind one full
-/// push attempt without letting a wedged holder block waiters forever.
+/// A contended `jj git push` attempt is bounded at 300s. This wait matches
+/// that bound so a fetch can sit behind one full push without spinning
+/// forever on a wedged holder. Successful December 2026 `lease.released`
+/// resets (`15,053`) measured `reset_ms` of 4.49s at p50, 15.96s at p90,
+/// 22.37s at p95, and 41.95s at p99, so 300s is `>7x` p99 fetch/reset
+/// latency. Lease-path fetches use
+/// [`DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS`] instead, so they stay
+/// inside the engine's 90s lease budget.
 pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS: u64 = 300;
+
+/// Maximum wait for `cube-git-transport.lock` on the lease-path fetch.
+///
+/// The engine bounds a lease at 90s. p99 successful release reset is 41.95s;
+/// 30s of lock wait plus that p99 still finishes inside the 90s budget
+/// (~18s of slack). The general 300s wait would make every concurrent lease
+/// on a contended store miss that budget.
+pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS: u64 = 30;
 
 /// Base backoff in milliseconds before retrying a transient `jj` network
 /// command (`2s` before attempt 1, `6s` before attempt 2 -> `8s` total span).
 ///
-/// Sized from 41 DNS/SSH blip episodes measured in Dec 2026: short blips
-/// clustered at 1–8s (median 9–10s), whereas zero backoff burned all three
-/// attempts inside the same wall-clock second (`<100ms`). Set to `0` via
+/// Sized from 148 December 2026 DNS/SSH failure episodes (60s gap
+/// threshold): `106 / 148` (`71.6%`) spanned `<= 8s`. The `2s` + `6s` span
+/// covers those short blips. Set to `0` via
 /// `[pool] network-retry-backoff-ms = 0` or `CUBE_NETWORK_RETRY_BACKOFF_MS=0`
 /// to restore immediate retries.
 pub const DEFAULT_NETWORK_RETRY_BACKOFF_MS: u64 = 2_000;
@@ -360,10 +371,21 @@ pub struct PoolConfig {
     /// tighter caller deadline applies. See [`DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS`].
     #[serde(rename = "git-transport-lock-wait-secs")]
     pub git_transport_lock_wait_secs: Option<u64>,
+    /// Maximum seconds the lease-path fetch waits for the shared-store Git
+    /// transport lock. See [`DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS`].
+    #[serde(rename = "git-transport-lock-wait-lease-secs")]
+    pub git_transport_lock_wait_lease_secs: Option<u64>,
     /// Base backoff in milliseconds between transient network retries (`0`
     /// disables backoff). See [`DEFAULT_NETWORK_RETRY_BACKOFF_MS`].
     #[serde(rename = "network-retry-backoff-ms")]
     pub network_retry_backoff_ms: Option<u64>,
+    /// Kill switch for the expanded transient-network signature list and for
+    /// returning post-`update-stale` command errors raw (so network retry can
+    /// see them). On unless set to `false` (or `CUBE_EXPANDED_NETWORK_RETRY=0`),
+    /// which restores the previous signature list and wraps every
+    /// post-`update-stale` error in `StaleRecoveryFailed`.
+    #[serde(rename = "expanded-network-retry")]
+    pub expanded_network_retry: Option<bool>,
     /// Kill switch for falling back to the shared store's already-fetched
     /// `<main>@<upstream>` during `cube workspace release` when `jj git fetch`
     /// fails transiently AND `@` is already disposable (`--force-reset`) or
@@ -485,6 +507,17 @@ impl PoolConfig {
         std::time::Duration::from_secs(secs)
     }
 
+    /// Maximum wait for the per-shared-store Git transport lock on the
+    /// lease-path fetch. `CUBE_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS` overrides
+    /// `cube.toml`. Never longer than [`Self::git_transport_lock_wait`].
+    pub fn git_transport_lock_wait_lease(&self) -> std::time::Duration {
+        let secs = env_u64("CUBE_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS")
+            .or(self.git_transport_lock_wait_lease_secs)
+            .unwrap_or(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS)
+            .max(1);
+        std::time::Duration::from_secs(secs).min(self.git_transport_lock_wait())
+    }
+
     /// Base backoff delay between transient network retries (`Duration::ZERO`
     /// disables backoff). `CUBE_NETWORK_RETRY_BACKOFF_MS` overrides `cube.toml`.
     pub fn network_retry_backoff_base(&self) -> std::time::Duration {
@@ -492,6 +525,15 @@ impl PoolConfig {
             .or(self.network_retry_backoff_ms)
             .unwrap_or(DEFAULT_NETWORK_RETRY_BACKOFF_MS);
         std::time::Duration::from_millis(ms)
+    }
+
+    /// Whether cube uses the expanded transient-network signature list and
+    /// returns post-`update-stale` command errors raw. On by default.
+    /// `CUBE_EXPANDED_NETWORK_RETRY=0` (or `false`/`off`) restores the previous
+    /// signature list and `StaleRecoveryFailed` wrapping.
+    pub fn expanded_network_retry(&self) -> bool {
+        let from_env = config_env_var("CUBE_EXPANDED_NETWORK_RETRY").and_then(|value| parse_switch(&value));
+        from_env.or(self.expanded_network_retry).unwrap_or(true)
     }
 
     /// Whether `cube workspace release` may complete a reset against cached
@@ -751,39 +793,57 @@ mod tests {
             std::time::Duration::from_secs(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS),
         );
         assert_eq!(
+            defaults.git_transport_lock_wait_lease(),
+            std::time::Duration::from_secs(DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS),
+        );
+        assert_eq!(
             defaults.network_retry_backoff_base(),
             std::time::Duration::from_millis(DEFAULT_NETWORK_RETRY_BACKOFF_MS),
         );
+        assert!(defaults.expanded_network_retry());
         assert!(defaults.release_cached_upstream_fallback());
 
         let cfg: CubeConfig = toml::from_str(
             "[pool]\n\
              serialize-git-transport = false\n\
              git-transport-lock-wait-secs = 45\n\
+             git-transport-lock-wait-lease-secs = 10\n\
              network-retry-backoff-ms = 0\n\
+             expanded-network-retry = false\n\
              release-cached-upstream-fallback = false\n",
         )
         .expect("parse");
         assert!(!cfg.pool.serialize_git_transport());
         assert_eq!(cfg.pool.git_transport_lock_wait(), std::time::Duration::from_secs(45));
+        assert_eq!(
+            cfg.pool.git_transport_lock_wait_lease(),
+            std::time::Duration::from_secs(10)
+        );
         assert_eq!(cfg.pool.network_retry_backoff_base(), std::time::Duration::ZERO);
+        assert!(!cfg.pool.expanded_network_retry());
         assert!(!cfg.pool.release_cached_upstream_fallback());
 
         let _env_s = ScopedTestConfigEnv::set("CUBE_SERIALIZE_GIT_TRANSPORT", "1");
         let _env_w = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "90");
+        let _env_l = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS", "12");
         let _env_b = ScopedTestConfigEnv::set("CUBE_NETWORK_RETRY_BACKOFF_MS", "500");
+        let _env_e = ScopedTestConfigEnv::set("CUBE_EXPANDED_NETWORK_RETRY", "true");
         let _env_f = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "true");
         assert!(cfg.pool.serialize_git_transport());
         assert_eq!(cfg.pool.git_transport_lock_wait(), std::time::Duration::from_secs(90));
         assert_eq!(
+            cfg.pool.git_transport_lock_wait_lease(),
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
             cfg.pool.network_retry_backoff_base(),
             std::time::Duration::from_millis(500)
         );
+        assert!(cfg.pool.expanded_network_retry());
         assert!(cfg.pool.release_cached_upstream_fallback());
     }
 
     #[test]
->>>>>>> Conflict 3 of 3 ends
     fn default_config_has_no_resolvers() {
         let cfg = CubeConfig::default();
         assert!(cfg.repo_resolvers.is_empty());

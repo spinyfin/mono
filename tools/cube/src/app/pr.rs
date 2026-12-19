@@ -14,6 +14,7 @@ use crate::app::change::resolve_body_file;
 use crate::app::checkleft_gate::run_checkleft_gate;
 use crate::app::errors::{CubeError, Result, RunResult};
 use crate::app::gh_pr;
+use crate::app::git_transport_lock::run_locked;
 use crate::app::jj::{is_bookkeeping_bookmark, run_jj, run_jj_push, track_untracked_remote_bookmark};
 use crate::app::pr_body::{SectionAction, apply_section};
 use crate::app::pr_confirm::{ConfirmSettings, PrConfirmation, confirm_pr_state};
@@ -887,13 +888,18 @@ pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<Ru
         )?;
 
         // Force push via git (jj git push has no --force-with-lease flag).
-        runner
-            .run(&RealCommandRunner::invocation(
+        // Hold the shared-store transport lock for the push subprocess only;
+        // do not route this through `run_jj_push` (its retry is not safe for
+        // `--force-with-lease`).
+        run_locked(
+            runner,
+            &RealCommandRunner::invocation(
                 &cwd,
                 "git",
                 &["push", "--force-with-lease", &github_remote, &head_branch],
-            ))
-            .map_err(|e| CubeError::InvalidArgument(format!("force-with-lease push of `{head_branch}` failed: {e}")))?;
+            ),
+        )
+        .map_err(|e| CubeError::InvalidArgument(format!("force-with-lease push of `{head_branch}` failed: {e}")))?;
     } else {
         // Normal fast-forward push: @ must be a descendant of the head GitHub
         // reports for the branch. A head this store has never seen cannot be an
@@ -940,13 +946,15 @@ pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<Ru
             .map_err(|e| CubeError::InvalidArgument(format!("failed to advance `{head_branch}` bookmark to @: {e}")))?;
 
         // Push the head branch (no --allow-new: the branch already exists remotely).
-        runner
-            .run(&RealCommandRunner::invocation(
+        run_locked(
+            runner,
+            &RealCommandRunner::invocation(
                 &cwd,
                 "jj",
                 &["git", "push", "-b", &head_branch, "--remote", &github_remote],
-            ))
-            .map_err(|e| CubeError::InvalidArgument(format!("failed to push `{head_branch}`: {e}")))?;
+            ),
+        )
+        .map_err(|e| CubeError::InvalidArgument(format!("failed to push `{head_branch}`: {e}")))?;
     }
 
     // Verify the push reached GitHub.

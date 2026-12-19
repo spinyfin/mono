@@ -143,7 +143,7 @@ pub trait CommandRunner {
 /// normal-latency command, short enough that a caller's own output-silence
 /// timeout (commonly ~120s) never fires on a command that is still making
 /// progress under lock contention.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Whole seconds to report for a timeout, rounded up: a 999ms budget that ran
 /// out is "within 1s", never "within 0s", which reads as a command that was

@@ -18,8 +18,9 @@ use super::support::{
 };
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
-use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed};
+use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed, run_locked};
 use crate::app::jj::{run_jj_network, run_jj_push};
+use crate::app::reset::{ResetFailureReason, ResetStep, reset_workspace_on_release};
 use crate::cli::Cli;
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 use crate::config::ScopedTestConfigEnv;
@@ -830,4 +831,338 @@ fn concurrent_fetches_and_pushes_on_colocated_shared_store_succeed_and_honour_of
         .expect("off switch must bypass held lock");
     assert!(bypassed.is_none());
     drop(held);
+}
+
+struct CountingRunner {
+    runs: std::sync::atomic::AtomicUsize,
+}
+
+impl CommandRunner for CountingRunner {
+    fn run(&self, _invocation: &CommandInvocation) -> Result<String> {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(String::new())
+    }
+}
+
+/// The four cube push paths (`pr push` force-with-lease, `pr push` jj,
+/// `workspace rebase`, `workspace push`) go through [`run_locked`] and must
+/// wait for `cube-git-transport.lock` before spawning the push subprocess.
+#[test]
+fn cube_push_paths_wait_for_held_transport_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("cube-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let upstream = dir.path().join("upstream.git");
+    git_cmd(dir.path(), &["init", "-q", "--bare", upstream.to_str().unwrap()]);
+    git_cmd(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let empty_tree = git_cmd(&upstream, &["mktree"]);
+    let c0 = git_cmd(&upstream, &["commit-tree", &empty_tree, "-m", "initial"]);
+    git_cmd(&upstream, &["update-ref", "refs/heads/main", &c0]);
+    let source = dir.path().join("source");
+    git_cmd(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), source.to_str().unwrap()],
+    );
+    let binary = PathBuf::from(JjRepo::binary());
+    let jj_config = dir.path().join("jj-config.toml");
+    let mut cfg_text = String::from("[user]\nname = \"Cube Test\"\nemail = \"cube@example.invalid\"\n");
+    if git_utils::jj_compat::detected_version(binary.as_os_str()).unwrap().0 < 30 {
+        cfg_text.push_str("[git]\nsubprocess = true\n");
+    }
+    std::fs::write(&jj_config, cfg_text).unwrap();
+    let runner = ColocatedJjRunner {
+        binary,
+        config: jj_config,
+        data_dir,
+    };
+    runner
+        .run(&RealCommandRunner::invocation(
+            &source,
+            "jj",
+            &["git", "init", "--colocate"],
+        ))
+        .expect("colocate init");
+
+    let _wait = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "1");
+    let fetch_inv = RealCommandRunner::invocation(&source, "jj", &["git", "fetch"]);
+    let held = acquire_for_cwd(&source, &fetch_inv, None, Duration::from_secs(5))
+        .expect("acquire")
+        .expect("real store lock");
+
+    let shapes = [
+        RealCommandRunner::invocation(&source, "git", &["push", "--force-with-lease", "origin", "main"]),
+        RealCommandRunner::invocation(&source, "jj", &["git", "push", "-b", "main", "--remote", "origin"]),
+        RealCommandRunner::invocation(
+            &source,
+            "jj",
+            &["git", "push", "-b", "boss/exec_push", "--remote", "origin"],
+        ),
+        RealCommandRunner::invocation(&source, "jj", &["git", "push", "-b", "head", "--remote", "origin"]),
+    ];
+    let counting = CountingRunner {
+        runs: std::sync::atomic::AtomicUsize::new(0),
+    };
+    for inv in &shapes {
+        let err = run_locked(&counting, inv).expect_err("held lock must block push");
+        assert!(
+            matches!(err, CubeError::GitTransportLockTimeout { wait_secs: 1, .. }),
+            "expected GitTransportLockTimeout for {:?}, got {err:?}",
+            inv.args
+        );
+    }
+    assert_eq!(
+        counting.runs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "push subprocess must not start while the lock is held"
+    );
+    drop(held);
+}
+
+#[test]
+fn injected_lock_wait_timeout_falls_back_when_safe_and_records_command_and_wait() {
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    seed_mono_repo(&workspace_root, &database_path);
+    let lease_id = lease_workspace_for_release(&workspace_path, &database_path);
+
+    let lock_timeout = || ExpectedCommand {
+        cwd: workspace_path.clone(),
+        program: "jj".to_string(),
+        args: vec!["git".to_string(), "fetch".to_string()],
+        result: Err(CubeError::GitTransportLockTimeout {
+            program: "jj".to_string(),
+            args: vec!["git".to_string(), "fetch".to_string()],
+            path: workspace_path.join("cube-git-transport.lock"),
+            wait_secs: 1,
+        }),
+        creates_dir: None,
+        duration: Duration::ZERO,
+    };
+
+    // force-reset: lock-wait timeout is eligible for cached-upstream fallback.
+    let runner = FakeRunner::new(vec![
+        lock_timeout(),
+        ExpectedCommand::ok(
+            workspace_path.clone(),
+            "jj",
+            &["git", "remote", "list"],
+            "origin\tgit@github.com:spinyfin/mono.git\n",
+        ),
+        ExpectedCommand::ok(
+            workspace_path.clone(),
+            "jj",
+            &["bookmark", "set", "main", "-r", "main@origin", "--allow-backwards"],
+            "",
+        ),
+        ExpectedCommand::ok(workspace_path.clone(), "jj", &["new", "main@origin"], ""),
+    ]);
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "release", "--lease", &lease_id, "--force-reset"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("release falls back after lock wait timeout");
+    runner.assert_exhausted();
+    assert_eq!(result.payload["reset_failed"], false);
+    let released = latest_release_event(tempdir.path());
+    assert_eq!(released["reset_used_cached_upstream"], true);
+
+    let reason = ResetFailureReason::from_step_and_error(
+        ResetStep::Fetch,
+        &CubeError::GitTransportLockTimeout {
+            program: "jj".to_string(),
+            args: vec!["git".to_string(), "fetch".to_string()],
+            path: workspace_path.join("cube-git-transport.lock"),
+            wait_secs: 1,
+        },
+    );
+    assert_eq!(reason.command.as_deref(), Some("jj git fetch"));
+    assert_eq!(reason.outcome, "timeout");
+    assert!(reason.timed_out);
+    assert_eq!(reason.timeout_secs, Some(1));
+}
+
+#[test]
+fn injected_update_stale_timeout_records_command_and_timeout() {
+    let _fallback_off = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "0");
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    seed_mono_repo(&workspace_root, &database_path);
+    let lease_id = lease_workspace_for_release(&workspace_path, &database_path);
+
+    let runner = FakeRunner::new(vec![
+        ExpectedCommand::stale(workspace_path.clone(), "jj", &["git", "fetch"]),
+        ExpectedCommand {
+            cwd: workspace_path.clone(),
+            program: "jj".to_string(),
+            args: vec!["workspace".to_string(), "update-stale".to_string()],
+            result: Err(CubeError::CommandTimedOut {
+                program: "jj".to_string(),
+                args: vec!["workspace".to_string(), "update-stale".to_string()],
+                timeout_secs: 120,
+            }),
+            creates_dir: None,
+            duration: Duration::ZERO,
+        },
+    ]);
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "release", "--lease", &lease_id, "--force-reset"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("release degrades on update-stale timeout");
+    runner.assert_exhausted();
+    let released = latest_release_event(tempdir.path());
+    assert_eq!(released["reset_failed"], true);
+    assert_eq!(released["reset_failure"]["step"], "fetch");
+    assert_eq!(released["reset_failure"]["command"], "jj workspace update-stale");
+    assert_eq!(released["reset_failure"]["outcome"], "timeout");
+    assert_eq!(released["reset_failure"]["timed_out"], true);
+    assert_eq!(released["reset_failure"]["timeout_secs"], 120);
+    assert_eq!(result.payload["reset_failure"]["command"], "jj workspace update-stale");
+}
+
+#[test]
+fn injected_retry_still_stale_records_retried_command() {
+    let _fallback_off = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "0");
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    seed_mono_repo(&workspace_root, &database_path);
+    let lease_id = lease_workspace_for_release(&workspace_path, &database_path);
+
+    let runner = FakeRunner::new(vec![
+        ExpectedCommand::stale(workspace_path.clone(), "jj", &["git", "fetch"]),
+        ExpectedCommand::ok(
+            workspace_path.clone(),
+            "jj",
+            &["workspace", "update-stale"],
+            "Working copy now at: abc1234",
+        ),
+        ExpectedCommand::stale(workspace_path.clone(), "jj", &["git", "fetch"]),
+    ]);
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "release", "--lease", &lease_id, "--force-reset"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("release degrades when retry stays stale");
+    runner.assert_exhausted();
+    let released = latest_release_event(tempdir.path());
+    assert_eq!(released["reset_failed"], true);
+    assert_eq!(released["reset_failure"]["step"], "fetch");
+    assert_eq!(released["reset_failure"]["command"], "jj git fetch");
+    assert_eq!(released["reset_failure"]["outcome"], "exit");
+    assert_eq!(released["reset_failure"]["timed_out"], false);
+    assert_eq!(result.payload["reset_failure"]["command"], "jj git fetch");
+}
+
+#[test]
+fn expanded_network_retry_off_wraps_post_update_stale_errors() {
+    let _legacy = ScopedTestConfigEnv::set("CUBE_EXPANDED_NETWORK_RETRY", "0");
+    let _fallback_off = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "0");
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    let workspace_path = workspace_root.join("mono-agent-001");
+    std::fs::create_dir_all(workspace_path.join(".jj")).expect("workspace dir");
+    seed_mono_repo(&workspace_root, &database_path);
+    let lease_id = lease_workspace_for_release(&workspace_path, &database_path);
+
+    let runner = FakeRunner::new(vec![
+        ExpectedCommand::stale(workspace_path.clone(), "jj", &["git", "fetch"]),
+        ExpectedCommand::ok(
+            workspace_path.clone(),
+            "jj",
+            &["workspace", "update-stale"],
+            "Working copy now at: abc1234",
+        ),
+        ExpectedCommand {
+            cwd: workspace_path.clone(),
+            program: "jj".to_string(),
+            args: vec!["git".to_string(), "fetch".to_string()],
+            result: Err(CubeError::CommandFailed {
+                program: "jj".to_string(),
+                args: vec!["git".to_string(), "fetch".to_string()],
+                status: Some(1),
+                stderr: "Error: failed to start SSH session: Failed getting banner; class=Ssh (23)".to_string(),
+            }),
+            creates_dir: None,
+            duration: Duration::ZERO,
+        },
+    ]);
+    let _result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "release", "--lease", &lease_id, "--force-reset"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("release degrades when wrapping is restored");
+    runner.assert_exhausted();
+    let released = latest_release_event(tempdir.path());
+    assert_eq!(released["reset_failed"], true);
+    assert_eq!(released["reset_failure"]["step"], "fetch");
+    // Wrapped: no network retry, so the banner error is recorded via StaleRecoveryFailed.
+    assert_eq!(released["reset_failure"]["command"], "jj git fetch");
+    assert_eq!(released["reset_failure"]["outcome"], "exit");
+}
+
+#[test]
+fn release_lock_wait_timeout_on_real_store_falls_back_when_force_reset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("cube-data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let upstream = dir.path().join("upstream.git");
+    git_cmd(dir.path(), &["init", "-q", "--bare", upstream.to_str().unwrap()]);
+    git_cmd(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let empty_tree = git_cmd(&upstream, &["mktree"]);
+    let c0 = git_cmd(&upstream, &["commit-tree", &empty_tree, "-m", "initial"]);
+    git_cmd(&upstream, &["update-ref", "refs/heads/main", &c0]);
+    let source = dir.path().join("source");
+    git_cmd(
+        dir.path(),
+        &["clone", "-q", upstream.to_str().unwrap(), source.to_str().unwrap()],
+    );
+    let binary = PathBuf::from(JjRepo::binary());
+    let jj_config = dir.path().join("jj-config.toml");
+    let mut cfg_text = String::from("[user]\nname = \"Cube Test\"\nemail = \"cube@example.invalid\"\n");
+    if git_utils::jj_compat::detected_version(binary.as_os_str()).unwrap().0 < 30 {
+        cfg_text.push_str("[git]\nsubprocess = true\n");
+    }
+    std::fs::write(&jj_config, cfg_text).unwrap();
+    let runner = ColocatedJjRunner {
+        binary,
+        config: jj_config,
+        data_dir,
+    };
+    runner
+        .run(&RealCommandRunner::invocation(
+            &source,
+            "jj",
+            &["git", "init", "--colocate"],
+        ))
+        .expect("colocate init");
+    runner
+        .run(&RealCommandRunner::invocation(
+            &source,
+            "jj",
+            &["bookmark", "set", "main", "-r", "@", "--allow-backwards"],
+        ))
+        .ok();
+
+    let _wait = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "1");
+    let fetch_inv = RealCommandRunner::invocation(&source, "jj", &["git", "fetch"]);
+    let held = acquire_for_cwd(&source, &fetch_inv, None, Duration::from_secs(5))
+        .expect("acquire")
+        .expect("real store lock");
+
+    let outcome = reset_workspace_on_release(&runner, None, &source, "main", true);
+    drop(held);
+    match outcome {
+        Ok(crate::app::reset::ReleaseResetOutcome::ResetCachedUpstream) => {}
+        other => panic!("expected cached-upstream fallback after lock wait timeout, got {other:?}"),
+    }
 }

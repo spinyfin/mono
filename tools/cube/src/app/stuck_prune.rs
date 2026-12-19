@@ -32,10 +32,12 @@ use crate::app::workspace::DIRTY_RECLAIM_QUARANTINE_REASON;
 
 /// Per-workspace recovery budget on this pass. Lease-path quarantine reclaim
 /// is 5s and routinely exhausts before `jj git fetch` starts (303
-/// budget-exhausted vs 30 cleared in the week of 2026-12-14). The network
-/// layer's total bound is 120s × 3 attempts = 360s; matching that is what
-/// makes "try recovery first" actually run a fetch.
-const STUCK_PRUNE_RECOVERY_BUDGET: Duration = Duration::from_secs(360);
+/// budget-exhausted vs 30 cleared in the week of 2026-12-14). Matching
+/// [`jj::network_cmd_total_bound`] is what makes "try recovery first"
+/// actually run a fetch, including lock wait and retry backoff.
+fn stuck_prune_recovery_budget() -> Duration {
+    jj::network_cmd_total_bound()
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(super) struct StuckPruneReport {
@@ -255,7 +257,7 @@ fn prune_one(
         }
     }
 
-    let deadline = Instant::now() + STUCK_PRUNE_RECOVERY_BUDGET;
+    let deadline = Instant::now() + stuck_prune_recovery_budget();
     match try_recover(runner, store, database_path, record, deadline) {
         Recovered::Yes => {
             eprintln!(
