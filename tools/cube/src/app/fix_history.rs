@@ -42,6 +42,7 @@ pub(super) fn publish_protected(
     let head = super::pr::jj_commit_id(runner, &ctx.cwd, &ctx.branch)?;
     let ancestor = super::pr::jj_commit_id(runner, &ctx.cwd, &format!("present({before}) & ancestors({head})"))?;
     if !ancestor.trim().is_empty() {
+        validate_outgoing_commits(runner, &ctx.cwd, before, &head)?;
         push_append(runner, &ctx.cwd, &ctx.github_remote, &ctx.branch, &head)?;
         return Ok(ProtectedPublish::Appended);
     }
@@ -117,6 +118,58 @@ pub(super) fn read_policy(runner: &dyn CommandRunner, cwd: &Path, boss: &str) ->
         rebase_required,
         rebase_required_reason,
     })
+}
+
+/// Mirror `jj git push`'s refusal of outgoing commits that still contain
+/// conflicts or have no description. `push_append` invokes raw `git push
+/// --no-force`, which does not know about jj conflicts or jj's description
+/// rule, and an append-only PR cannot easily undo a bad publish afterward.
+pub(super) fn validate_outgoing_commits(
+    runner: &dyn CommandRunner,
+    cwd: &Path,
+    before: &str,
+    head: &str,
+) -> Result<()> {
+    let revset = format!("({before}..{head}) & (conflicts() | description(exact:\"\"))");
+    let template = r#"commit_id.short() ++ "\t" ++ change_id.short() ++ "\t" ++ if(conflict, "conflict", "") ++ "\t" ++ if(description, "", "empty-description") ++ "\n""#;
+    let out = runner
+        .run(&RealCommandRunner::invocation(
+            cwd,
+            "jj",
+            &["log", "-r", &revset, "--no-graph", "-T", template],
+        ))
+        .map_err(|e| {
+            CubeError::InvalidArgument(format!("failed to inspect outgoing commits `{before}..{head}`: {e}"))
+        })?;
+
+    let mut problems = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split('\t');
+        let commit = parts.next().unwrap_or_default().trim();
+        let change = parts.next().unwrap_or_default().trim();
+        let conflict = parts.next().unwrap_or_default().trim();
+        let empty_desc = parts.next().unwrap_or_default().trim();
+        let mut reasons = Vec::new();
+        if !conflict.is_empty() {
+            reasons.push("has conflict");
+        }
+        if !empty_desc.is_empty() {
+            reasons.push("has no description");
+        }
+        if reasons.is_empty() {
+            reasons.push("invalid outgoing commit");
+        }
+        problems.push(format!("{commit} (change {change}): {}", reasons.join(", ")));
+    }
+
+    if problems.is_empty() {
+        return Ok(());
+    }
+
+    Err(CubeError::InvalidArgument(format!(
+        "refusing to push outgoing commit(s) in `{before}..{head}`: {}",
+        problems.join("; ")
+    )))
 }
 
 /// Git itself enforces fast-forward at the server, including a concurrent push

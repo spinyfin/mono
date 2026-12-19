@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use super::*;
 use crate::app::errors::CubeError;
-use crate::app::fix_history::{RevisionHistoryPolicy, push_append, read_policy, validate_rewrite_reason};
+use crate::app::fix_history::{
+    ProtectedPublish, RevisionHistoryPolicy, publish_protected, push_append, read_policy, validate_rewrite_reason,
+};
+use crate::app::pr::PrContext;
 use crate::app::tests::support::{ExpectedCommand, FakeRunner};
 use crate::command_runner::{CommandInvocation, CommandRunner};
 
@@ -199,4 +202,197 @@ fn push_append_does_not_retry_non_fast_forward_rejection() {
     assert!(err.to_string().contains("non-fast-forward"), "{err}");
     runner.inner.assert_exhausted();
     assert_eq!(runner.timeouts.borrow().len(), 1, "must not retry non-fast-forward");
+}
+
+/// Test runner for `publish_protected`: mocks `gh api` to return the remote
+/// head SHA, delegates `jj` and `git` commands to the fixture's hermetic
+/// runner, and records every `git` invocation so tests can assert no push was
+/// issued.
+struct ProtectedPublishRunner<'a> {
+    inner: &'a dyn CommandRunner,
+    remote_sha: String,
+    git_calls: RefCell<Vec<Vec<String>>>,
+}
+
+impl<'a> ProtectedPublishRunner<'a> {
+    fn new(inner: &'a dyn CommandRunner, remote_sha: impl Into<String>) -> Self {
+        Self {
+            inner,
+            remote_sha: remote_sha.into(),
+            git_calls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl CommandRunner for ProtectedPublishRunner<'_> {
+    fn run(&self, invocation: &CommandInvocation) -> crate::app::errors::Result<String> {
+        if invocation.program == "gh" {
+            return Ok(format!("{}\n", self.remote_sha));
+        }
+        if invocation.program == "git" {
+            self.git_calls.borrow_mut().push(invocation.args.clone());
+        }
+        self.inner.run(invocation)
+    }
+
+    fn run_with_timeout(
+        &self,
+        invocation: &CommandInvocation,
+        timeout: Duration,
+    ) -> crate::app::errors::Result<String> {
+        if invocation.program == "git" {
+            self.git_calls.borrow_mut().push(invocation.args.clone());
+        }
+        self.inner.run_with_timeout(invocation, timeout)
+    }
+}
+
+fn init_bare_remote_with_feat(f: &Fixture) -> (std::path::PathBuf, String, PrContext) {
+    let remote = f._dir.path().join("remote.git");
+    RealCommandRunner
+        .run(&RealCommandRunner::invocation(
+            f._dir.path(),
+            "git",
+            &["init", "--bare", remote.to_str().unwrap()],
+        ))
+        .unwrap();
+    let original = f
+        .jj(&f.ws, &["log", "-r", "feat", "--no-graph", "-T", "commit_id"])
+        .trim()
+        .to_string();
+    push_append(&f.runner, &f.ws, remote.to_str().unwrap(), "feat", &original).unwrap();
+    let ctx = PrContext {
+        cwd: f.ws.clone(),
+        github_remote: remote.to_str().unwrap().to_string(),
+        owner_repo: "spinyfin/mono".to_string(),
+        branch: "feat".to_string(),
+    };
+    (remote, original, ctx)
+}
+
+#[test]
+fn publish_protected_refuses_undescribed_commit_at_tip_and_below_tip_without_pushing() {
+    let f = Fixture::new();
+    let (_remote, original, ctx) = init_bare_remote_with_feat(&f);
+
+    // Case 1: undescribed commit at the branch tip.
+    f.jj(&f.ws, &["new", &original]);
+    std::fs::write(f.ws.join("undescribed.txt"), "work\n").unwrap();
+    f.jj(&f.ws, &["bookmark", "set", "feat", "-r", "@"]);
+    let undescribed_short = f
+        .jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id.short()"])
+        .trim()
+        .to_string();
+
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let err = publish_protected(&runner, &ctx, None, None)
+        .expect_err("undescribed tip commit must be refused before git push");
+    let msg = err.to_string();
+    assert!(msg.contains(&undescribed_short), "error should name commit: {msg}");
+    assert!(msg.contains("has no description"), "error should explain reason: {msg}");
+    assert!(
+        runner.git_calls.borrow().is_empty(),
+        "no git push may be issued for undescribed tip: {:?}",
+        runner.git_calls.borrow()
+    );
+
+    // Case 2: undescribed commit below a described tip commit.
+    f.jj(&f.ws, &["new", "-m", "Described tip commit"]);
+    std::fs::write(f.ws.join("described.txt"), "tip\n").unwrap();
+    f.jj(&f.ws, &["bookmark", "set", "feat", "-r", "@"]);
+
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let err = publish_protected(&runner, &ctx, None, None)
+        .expect_err("undescribed ancestor commit must be refused before git push");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&undescribed_short),
+        "error should name undescribed ancestor commit: {msg}"
+    );
+    assert!(msg.contains("has no description"), "error should explain reason: {msg}");
+    assert!(
+        runner.git_calls.borrow().is_empty(),
+        "no git push may be issued when an ancestor is undescribed: {:?}",
+        runner.git_calls.borrow()
+    );
+
+    // Once the ancestor is described, publish_protected appends cleanly.
+    f.jj(&f.ws, &["describe", "@-", "-m", "Describe the earlier commit"]);
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let outcome =
+        publish_protected(&runner, &ctx, None, None).expect("fully described non-conflicted commits should append");
+    assert_eq!(outcome, ProtectedPublish::Appended);
+    assert_eq!(runner.git_calls.borrow().len(), 1, "expected exactly one git push");
+}
+
+#[test]
+fn publish_protected_refuses_conflicted_commit_at_tip_and_below_tip_without_pushing() {
+    let f = Fixture::new();
+    let (_remote, original, ctx) = init_bare_remote_with_feat(&f);
+
+    // Create a sibling branch from main that edits the same file differently so
+    // merging it into `feat` produces a real jj conflict.
+    f.jj(&f.ws, &["new", "main", "-m", "Side change"]);
+    std::fs::write(f.ws.join("shared.txt"), "from side\n").unwrap();
+    let side = f
+        .jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+        .trim()
+        .to_string();
+
+    f.jj(&f.ws, &["new", &original, "-m", "Base edit on feat"]);
+    std::fs::write(f.ws.join("shared.txt"), "from feat\n").unwrap();
+    let feat_edit = f
+        .jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id"])
+        .trim()
+        .to_string();
+
+    // Case 1: conflicted merge commit at the tip.
+    f.jj(&f.ws, &["new", &feat_edit, &side, "-m", "Merge side with conflict"]);
+    f.jj(&f.ws, &["bookmark", "set", "feat", "-r", "@"]);
+    let conflicted_short = f
+        .jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "commit_id.short()"])
+        .trim()
+        .to_string();
+    assert_eq!(
+        f.jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "conflict"]).trim(),
+        "true",
+        "fixture setup must produce a real jj conflict"
+    );
+
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let err = publish_protected(&runner, &ctx, None, None)
+        .expect_err("conflicted tip commit must be refused before git push");
+    let msg = err.to_string();
+    assert!(msg.contains(&conflicted_short), "error should name commit: {msg}");
+    assert!(msg.contains("has conflict"), "error should explain reason: {msg}");
+    assert!(
+        runner.git_calls.borrow().is_empty(),
+        "no git push may be issued for conflicted tip: {:?}",
+        runner.git_calls.borrow()
+    );
+
+    // Case 2: conflict resolved in a child commit, leaving the conflicted commit below the tip.
+    f.jj(&f.ws, &["new", "-m", "Resolve conflict in child"]);
+    std::fs::write(f.ws.join("shared.txt"), "resolved\n").unwrap();
+    f.jj(&f.ws, &["bookmark", "set", "feat", "-r", "@"]);
+    assert_eq!(
+        f.jj(&f.ws, &["log", "-r", "@", "--no-graph", "-T", "conflict"]).trim(),
+        "false",
+        "tip commit should be conflict-free while ancestor remains conflicted"
+    );
+
+    let runner = ProtectedPublishRunner::new(&f.runner, &original);
+    let err = publish_protected(&runner, &ctx, None, None)
+        .expect_err("conflicted ancestor commit must be refused before git push");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&conflicted_short),
+        "error should name conflicted ancestor commit: {msg}"
+    );
+    assert!(msg.contains("has conflict"), "error should explain reason: {msg}");
+    assert!(
+        runner.git_calls.borrow().is_empty(),
+        "no git push may be issued when an ancestor is conflicted: {:?}",
+        runner.git_calls.borrow()
+    );
 }
