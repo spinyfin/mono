@@ -673,8 +673,7 @@ fn unescape_over_escaped(s: &str) -> String {
 /// effort heuristic, the kind conventions, the doc-stated edge guidance, and
 /// the `[effort-classification]` emission contract. See design §2 "Encodes
 /// coordinator policy".
-const SYSTEM_PROMPT: &str = concat!(
-    "\
+const SYSTEM_PROMPT: &str = "\
 You are the Boss Planner — a mini-coordinator. You read a merged software \
 design document and propose the project's implementation task graph: the \
 tasks to create, their effort levels and kinds, and the dependency edges \
@@ -804,10 +803,13 @@ kept it as one entry;\n\
 - any comparison against a target or typical entry count.\n\
 \n\
 Never split an entry. Missing footprint fields or estimates over 3 major \
-deliverables, ",
-    boss_protocol::pr_file_target!(),
-    " files, or 1,500 changed lines must be corrected by the design \
-author before planning. Preserve each entry's exact title in `name`; the \
+deliverables or 1,500 changed lines must be corrected by the design \
+author before planning. A purely mechanical file-count overage (moving \
+files, a crate extraction, a coordinated rename, with no behaviour \
+change) may stand when the entry records \
+`BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>`; other \
+file-count overages must be corrected by the design author. Preserve \
+each entry's exact title in `name`; the \
 engine attaches its declared file list and size estimate to the task brief.\n\
 \n\
 - **Unknown-format discovery may stay an `investigation` kind** when the \
@@ -932,8 +934,7 @@ Put a short free-text rationale in `notes`: which section you read, the \
 entry count you materialised, how you chose the edges (must cite doc-stated \
 dependencies), and anything a human reviewer should know. Never split an \
 entry; concerns about its scope belong here for the design author to address.\
-"
-);
+";
 
 #[cfg(test)]
 mod tests {
@@ -1100,6 +1101,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("exactly one task per enumerated entry"));
         assert!(SYSTEM_PROMPT.contains("not** reasons to split"));
         assert!(SYSTEM_PROMPT.contains("Never split an entry"));
+        assert!(SYSTEM_PROMPT.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"));
         assert!(SYSTEM_PROMPT.contains("Dependencies: none"));
         assert!(SYSTEM_PROMPT.contains("only what the doc states"));
         assert!(SYSTEM_PROMPT.contains("do not re-expand entries"));

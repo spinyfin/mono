@@ -66,7 +66,7 @@ pub(super) fn gate_text(run_done_seam_enabled: bool) -> String {
          What stays the same:\n\
          - The pre-push build and test gate is unchanged: still run the required local builds, tests, and compiler lint checks (such as Clippy) before pushing.\n\
          - You may still run individual checkleft checks locally while fixing a specific lint failure (or run `bin/checkleft fix` for formatting). What goes away is running a full pre-push `bin/checkleft run` before pushing. This does not waive a merge-queue CI verification contract that explicitly requires local lint evidence.\n\
-         - The root-cause fix rules and done criteria are unchanged: never bypass, exclude, or weaken a failing check. You are finished only when CI is green, or when a still-red target is shown with evidence to be pre-existing or environmental.\n\
+         - The root-cause fix rules and done criteria are unchanged: never bypass, exclude, or weaken a failing check, except a mechanical file-count refactor the target repo documents. You are finished only when CI is green, or when a still-red target is shown with evidence to be pre-existing or environmental.\n\
          \n\
          What to do instead:\n\
          1. Once your change is built and tested, push with `{cube} pr create` or `{cube} pr update` without running a pre-push `checkleft run`.\n\
