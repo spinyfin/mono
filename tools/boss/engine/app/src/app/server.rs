@@ -1606,8 +1606,8 @@ async fn serve_scoped(
             ))))
             .detection_stall(server_state.merge_detection_stall.clone())
             .ci_stall(server_state.ci_stall.clone())
-            .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
-            .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
+            .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory.clone())
+            .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher.clone())
             .build(),
         overrides.merge_poll_interval.unwrap_or(Duration::from_secs(60)),
         server_state.metrics.clone(),
@@ -1629,6 +1629,8 @@ async fn serve_scoped(
             .host(server_state.sweep_host.clone())
             .event_bus(server_state.event_bus.clone())
             .feature_flags(server_state.feature_flags.clone())
+            .maybe_ci_log_reader_factory(overrides.ci_log_reader_factory)
+            .maybe_pr_diff_fetcher(overrides.pr_diff_fetcher)
             .build(),
     );
     // An abandoned detection pass reaches the app's health banner as it
