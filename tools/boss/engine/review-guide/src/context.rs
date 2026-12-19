@@ -169,7 +169,7 @@ pub struct PostMergeReviewFollowup {
 #[builder(on(String, into))]
 pub struct GuideContext {
     pub root: RootTask,
-    /// Observed push boundaries, with work titles and full SHAs.
+    /// Recorded pushes, each a work title (when known) and a short commit link.
     #[builder(default)]
     pub push_references: Vec<String>,
     /// Resolved from the current automation record when generating the guide.
@@ -203,7 +203,12 @@ pub fn render_guide_context_in(format: GuideFormat, context: &GuideContext) -> S
     );
 
     if format == GuideFormat::Concise && !context.push_references.is_empty() {
-        out.push_str("#### Recorded push boundaries\n\nOnly observed boundaries are listed; do not infer missing pushes or treat rewritten history as an additive range. An unattributed push is not known to belong to any named work.\n\n");
+        out.push_str(
+            "#### Recorded pushes\n\nEach line is a push of this PR: a work title when one is known, and a short \
+             commit link. Copy those links when you cite a commit; keep the short hash as the link text. Explain \
+             what the PR does now. Mention an earlier push only when that helps, and then by what it did. When a \
+             line does not say it is on top of another, do not write the pushes as a sequence.\n\n",
+        );
         for reference in &context.push_references {
             let _ = writeln!(out, "- {}", one_line(reference));
         }
@@ -601,6 +606,24 @@ mod tests {
         assert!(rendered.contains("Retry policy types (done) — builds on (earlier piece)"));
         assert!(rendered.contains("Circuit breaker (todo) — enabled by this change (later piece)"));
         assert!(!rendered.contains("#### File-count allowance"));
+    }
+
+    #[test]
+    fn recorded_pushes_are_plain_language_short_links() {
+        let context = GuideContext::builder()
+            .root(root())
+            .push_references(vec![
+                "Fix timing: [bbbbbbb](https://github.com/acme/widget/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)"
+                    .to_owned(),
+            ])
+            .build();
+        let rendered = render_guide_context(&context);
+        assert!(rendered.contains("#### Recorded pushes"));
+        assert!(rendered.contains("do not write the pushes as a sequence"));
+        assert!(!rendered.contains("observed comparison"));
+        assert!(!rendered.contains("Recorded push boundaries"));
+        let previous = render_guide_context_in(GuideFormat::Previous, &context);
+        assert!(!previous.contains("Recorded pushes"));
     }
 
     #[test]

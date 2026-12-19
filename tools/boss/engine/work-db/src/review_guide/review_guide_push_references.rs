@@ -1,4 +1,4 @@
-//! Immutable observed push boundaries supplied to guide generators.
+//! Immutable push references supplied to guide generators.
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
@@ -45,29 +45,48 @@ pub(super) fn load(
                 return None;
             }
             let earlier = previous.replace((base.clone(), head.clone()));
-            // Only the first observed comparison is known to be the original work.
-            let title = title.unwrap_or_else(|| match earlier {
-                None => root_title.to_owned(),
-                Some(_) => "Unattributed push".to_owned(),
-            });
-            let observed = match earlier {
-                None => format!("observed comparison {base}..{head}"),
+            // Only the first stored comparison is known to be the original work.
+            let title = title.or_else(|| earlier.is_none().then(|| root_title.to_owned()));
+            let head_link = commit_link(repository, &head);
+            let body = match earlier {
+                None => head_link,
                 Some((earlier_base, earlier)) if earlier_base == base && commits_of(&comparison).contains(&earlier) => {
-                    format!("observed comparison {earlier}..{head}")
+                    format!("on top of {}, now {head_link}", commit_link(repository, &earlier))
                 }
-                Some((_, earlier)) => format!(
-                    "observed head {head} against merge base {base}; its relationship to the earlier head {earlier} is not established"
-                ),
+                Some(_) => head_link,
             };
-            Some(format!("{title}: {observed}; commit {repository}/commit/{head}"))
+            Some(match title {
+                Some(title) => format!("{title}: {body}"),
+                None => body,
+            })
         })
         .collect())
+}
+
+/// Markdown commit link whose text is the short hash and whose URL keeps the
+/// full SHA.
+fn commit_link(repository: &str, sha: &str) -> String {
+    format!("[{}]({repository}/commit/{sha})", short_sha(sha))
+}
+
+fn short_sha(sha: &str) -> &str {
+    let end = sha.len().min(7);
+    sha.get(..end).unwrap_or(sha)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::test_support::{create_product, open_db, review_guide_source_packet};
     use crate::{CreateChoreInput, PrSourceCaptureTrigger};
+
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const FIRST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SECOND: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const LATER: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const REWRITTEN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const MANUAL: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    const NEWER_BASE: &str = "1111111111111111111111111111111111111111";
+    const REPO: &str = "https://github.com/acme/widget";
 
     fn packet(base: &str, head: &str, commits: &[&str]) -> boss_pr_review_sources::SourcePacket {
         let mut packet = review_guide_source_packet(base, head);
@@ -86,9 +105,21 @@ mod tests {
         packet
     }
 
+    fn link(sha: &str) -> String {
+        format!("[{}]({REPO}/commit/{sha})", &sha[..7])
+    }
+
     /// Capture `packets` in order, attribute `revised` heads to one revision,
     /// and return the references pinned at `head`.
     fn references(packets: &[boss_pr_review_sources::SourcePacket], revised: &[&str], head: &str) -> String {
+        context(packets, revised, head).push_references.join("\n")
+    }
+
+    fn context(
+        packets: &[boss_pr_review_sources::SourcePacket],
+        revised: &[&str],
+        head: &str,
+    ) -> boss_review_guide::GuideContext {
         let (_dir, db) = open_db();
         let product = create_product(&db);
         let chore = |name: &str| {
@@ -106,51 +137,101 @@ mod tests {
                     .unwrap();
             }
         }
-        db.review_guide_task_context(&root.id, pr, head)
-            .unwrap()
-            .push_references
-            .join("\n")
+        db.review_guide_task_context(&root.id, pr, head).unwrap()
+    }
+
+    fn assert_reader_facing(text: &str) {
+        for term in boss_review_guide::CAPTURE_TERMS {
+            let pattern = regex::Regex::new(&format!("(?i){term}")).expect("capture term");
+            assert!(!pattern.is_match(text), "{term} leaked into {text}");
+        }
+        assert!(
+            !text.to_ascii_lowercase().contains("unattributed push"),
+            "unattributed push leaked into {text}"
+        );
+        let mut rest = text;
+        loop {
+            let (before, after) = match rest.find("https://") {
+                Some(start) => {
+                    let url_end = rest[start..]
+                        .find(|c: char| c.is_whitespace() || "<>)]`'\" ".contains(c))
+                        .map_or(rest.len(), |offset| start + offset);
+                    (&rest[..start], &rest[url_end..])
+                }
+                None => (rest, ""),
+            };
+            for run in before.split(|c: char| !c.is_ascii_hexdigit()) {
+                assert_ne!(run.len(), 40, "full hash outside a URL in {text}");
+            }
+            if after.is_empty() {
+                break;
+            }
+            rest = after;
+        }
     }
 
     #[test]
     fn pinned_context_names_pushes_and_excludes_later_changes() {
         let packets = [
-            packet("base", "first", &["first"]),
-            packet("base", "second", &["first", "second"]),
-            packet("base", "later", &["first", "second", "later"]),
+            packet(BASE, FIRST, &[FIRST]),
+            packet(BASE, SECOND, &[FIRST, SECOND]),
+            packet(BASE, LATER, &[FIRST, SECOND, LATER]),
         ];
-        let references = references(&packets, &["second"], "second");
-        assert!(references.contains("Fix timing: observed comparison base..first"));
-        assert!(references.contains("Assert disconnect duration: observed comparison first..second"));
-        assert!(references.contains("/commit/second"));
-        assert!(!references.contains("later"));
+        let references = references(&packets, &[SECOND], SECOND);
+        assert!(references.contains(&format!("Fix timing: {}", link(FIRST))));
+        assert!(references.contains(&format!(
+            "Assert disconnect duration: on top of {}, now {}",
+            link(FIRST),
+            link(SECOND)
+        )));
+        assert!(!references.contains(LATER));
+        let rendered = boss_review_guide::render_guide_context(&context(&packets, &[SECOND], SECOND));
+        assert_reader_facing(&rendered);
+        assert!(
+            rendered
+                .contains("When a line does not say it is on top of another, do not write the pushes as a sequence.")
+        );
     }
 
     #[test]
     fn rewritten_history_is_not_shown_as_a_range() {
         // An amend keeps the merge base; a rebase moves it.
-        for base in ["base", "newer-base"] {
-            let packets = [
-                packet("base", "first", &["first"]),
-                packet(base, "rewritten", &["rewritten"]),
-            ];
-            let references = references(&packets, &["rewritten"], "rewritten");
-            assert!(!references.contains("first..rewritten"), "{references}");
-            assert!(references.contains(&format!("observed head rewritten against merge base {base}")));
-            assert!(references.contains("earlier head first is not established"));
+        for base in [BASE, NEWER_BASE] {
+            let packets = [packet(BASE, FIRST, &[FIRST]), packet(base, REWRITTEN, &[REWRITTEN])];
+            let references = references(&packets, &[REWRITTEN], REWRITTEN);
+            assert!(!references.contains(&format!("{FIRST}..{REWRITTEN}")), "{references}");
+            assert!(!references.contains("on top of"), "{references}");
+            assert!(references.contains(&format!("Assert disconnect duration: {}", link(REWRITTEN))));
+            let rendered = boss_review_guide::render_guide_context(&context(&packets, &[REWRITTEN], REWRITTEN));
+            assert_reader_facing(&rendered);
         }
     }
 
     #[test]
     fn an_unattributed_intermediate_head_is_not_credited_to_the_original_work() {
         let packets = [
-            packet("base", "first", &["first"]),
-            packet("base", "manual", &["first", "manual"]),
-            packet("base", "second", &["first", "manual", "second"]),
+            packet(BASE, FIRST, &[FIRST]),
+            packet(BASE, MANUAL, &[FIRST, MANUAL]),
+            packet(BASE, SECOND, &[FIRST, MANUAL, SECOND]),
         ];
-        let references = references(&packets, &["second"], "second");
-        assert!(references.contains("Unattributed push: observed comparison first..manual"));
-        assert!(references.contains("Assert disconnect duration: observed comparison manual..second"));
+        let references = references(&packets, &[SECOND], SECOND);
+        assert!(references.contains(&format!("on top of {}, now {}", link(FIRST), link(MANUAL))));
+        assert!(references.contains(&format!(
+            "Assert disconnect duration: on top of {}, now {}",
+            link(MANUAL),
+            link(SECOND)
+        )));
         assert_eq!(references.matches("Fix timing").count(), 1);
+        assert!(!references.contains("Unattributed push"));
+        let rendered = boss_review_guide::render_guide_context(&context(&packets, &[SECOND], SECOND));
+        assert_reader_facing(&rendered);
+    }
+
+    #[test]
+    fn a_single_push_is_the_named_work_and_a_short_link() {
+        let packets = [packet(BASE, FIRST, &[FIRST])];
+        let rendered = boss_review_guide::render_guide_context(&context(&packets, &[], FIRST));
+        assert!(rendered.contains(&format!("Fix timing: {}", link(FIRST))));
+        assert_reader_facing(&rendered);
     }
 }
