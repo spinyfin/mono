@@ -16,6 +16,12 @@ def app_test_shards(srcs, principal_srcs, linkopts):
         name = "BossTestsShard%d" % (index + 3)
         library = "boss_mac_app_tests_shard%d_lib" % (index + 3)
         sources = sorted(srcs)[index::4]
+        diff_deps = []
+        if "Tests/BossTests/PRDiffNativeViewTests.swift" in sources:
+            diff_deps = [
+                "//lib/swift/diff-viewer/Sources/DiffModel",
+                "//lib/swift/diff-viewer/Sources/DiffViewer",
+            ]
         data = []
         if ("Tests/BossTests/TrekPortraitGridTests.swift" in sources or
             "Tests/BossTests/WorkCardStatusTests.swift" in sources):
@@ -36,7 +42,7 @@ def app_test_shards(srcs, principal_srcs, linkopts):
             copts = ["-DTEXTUAL_ENABLE_TEXT_SELECTION", "-DBOSS_BAZEL_TEST_BUILD"],
             linkopts = linkopts,
             module_name = name,
-            deps = [":boss_mac_app_lib", "//tools/boss/app-macos/Sources/PaneLayout"],
+            deps = [":boss_mac_app_lib", "//tools/boss/app-macos/Sources/PaneLayout"] + diff_deps,
             visibility = ["//visibility:private"],
         )
         macos_unit_test(

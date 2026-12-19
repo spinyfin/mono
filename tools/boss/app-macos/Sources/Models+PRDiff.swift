@@ -1,6 +1,6 @@
 import Foundation
 
-struct PRDiffSnapshot: Decodable, Equatable {
+struct PRDiffSnapshot: Decodable, Equatable, Sendable {
     let prUrl: String
     let baseSha: String
     let headSha: String
@@ -14,7 +14,7 @@ struct PRDiffSnapshot: Decodable, Equatable {
     }
 }
 
-struct PRDiffFile: Decodable, Equatable, Identifiable {
+struct PRDiffFile: Decodable, Hashable, Identifiable, Sendable {
     let path: String
     let additions: UInt64
     let deletions: UInt64

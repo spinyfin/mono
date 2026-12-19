@@ -16,6 +16,9 @@ swift_library(
         "-strict-concurrency=complete",
     ],
     module_name = "DiffViewer",
-    visibility = ["//lib/swift/diff-viewer:__subpackages__"],
+    visibility = [
+        "//lib/swift/diff-viewer:__subpackages__",
+        "//tools/boss/app-macos:__pkg__",
+    ],
     deps = ["//lib/swift/diff-viewer/Sources/DiffModel"],
 )

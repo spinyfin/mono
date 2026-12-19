@@ -144,6 +144,9 @@ swift_library(
     module_name = "Boss",
     deps = [
         ":mermaid_resources",
+        "//lib/swift/diff-viewer/Sources/DiffHighlighting",
+        "//lib/swift/diff-viewer/Sources/DiffModel",
+        "//lib/swift/diff-viewer/Sources/DiffViewer",
         "//tools/boss/app-macos/Sources/CrashWatchdog",
         "//tools/boss/app-macos/Sources/DiagnosticIO",
         "//tools/boss/app-macos/Sources/PaneLayout",

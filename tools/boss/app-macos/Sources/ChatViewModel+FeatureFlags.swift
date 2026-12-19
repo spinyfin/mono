@@ -71,6 +71,16 @@ extension ChatViewModel {
         featureFlags.first(where: { $0.name == "editorial_controls" })?.enabled ?? false
     }
 
+    /// Default-on emergency switch, observed by every open diff surface.
+    /// SwiftPM does not link the standalone viewer and always uses the legacy view.
+    var isNativeDiffViewerEnabled: Bool {
+        #if canImport(DiffViewer)
+        featureFlags.first(where: { $0.name == "native_diff_viewer" })?.enabled ?? true
+        #else
+        false
+        #endif
+    }
+
     /// Toggle a feature flag. Optimistically patches the cached
     /// snapshot so the UI feels instantaneous; the engine's
     /// `feature_flag_set` echo reconciles state once the on-disk
