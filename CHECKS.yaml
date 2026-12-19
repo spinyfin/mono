@@ -63,8 +63,8 @@ checks:
   # leaves room for a modular change (for example a new crate with its own
   # manifests); the engine's copy is `mono_pr_file_limit!` in
   # tools/boss/protocol/src/types/gatekeeper.rs, so change both together.
-  # Legitimate large surfaces
-  # (coordinated renames, unsplittable generated trees) use
+  # Mechanical refactors (file moves, crate extractions, coordinated
+  # renames) and unsplittable generated trees use
   # BYPASS_CHANGE_FILE_COUNT=<specific legitimate reason> in the commit
   # description — not a silent higher default. The PR description also works
   # for bypass directives, but only when the host can resolve it (GitHub API

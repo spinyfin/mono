@@ -187,7 +187,8 @@ closing the event:
   per consumer and dependency visibility, persisted/exposed fields 15-20 (25 with
   a crate). Aim for at most the per-PR file target in that section; split larger work into a project
   along storage, protocol/handler, and consumer boundaries. A bypass is never
-  the plan. Count ordered implementation phases as separate PRs.
+  the plan for feature work; a purely mechanical refactor may record the
+  target repo's documented mechanical file-count bypass as the plan. Count ordered implementation phases as separate PRs.
 - Both accept and forward require `--estimated-pr-count`,
   `--estimated-file-count`, and `--shape-rationale` with source/guidance evidence
   and split boundaries. `--single-pr-file-target` defaults to the planning target; lower it for a
@@ -312,8 +313,10 @@ different revision of the same pull request and then resumes the asking item.
 When a work item is over the `change/file-count` limit (worker `effort_escalation`
 for size, worker `live_blocked` / `declared_blocked` on size, or a split question
 about to be raised) and the worker did not already declare a split through the
-change-file-count protocol, propose AND enact the split yourself instead of
-forwarding or raising a split question to the owner:
+change-file-count protocol, do not forward or raise a split question to the owner.
+If the over-limit work is a mechanical refactor the target repo documents (file
+moves, crate extraction, coordinated rename, no behaviour change), leave it unsplit
+so the worker can apply that repo's mechanical file-count bypass. Otherwise propose AND enact the split yourself:
 - Design the split along capability boundaries using the repository's per-change
   sizing costs in `BOSS_COORDINATOR.md` and `tools/boss/docs/change-file-count-protocol.md`
   (aiming for the planning target stated there, below the file-count limit).

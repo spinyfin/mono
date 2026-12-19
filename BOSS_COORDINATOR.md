@@ -33,14 +33,14 @@ Never ask a worker or agent to launch the installed `/Applications/Boss.app`, `o
 
 ## Sizing rows against the changed-file limit
 
-Root `CHECKS.yaml` enforces `change/file-count` at 45 changed files per PR. Size rows so the expected PR fits under it with margin (aim for 40 or fewer); a bypass is never the plan of record for a row. Estimate the file count from what a change costs in this codebase, not from how many deliverables the row lists, before filing it or materialising a design's rows:
+Root `CHECKS.yaml` enforces `change/file-count` at 45 changed files per PR. Size feature-work rows so the expected PR fits under it with margin (aim for 40 or fewer). A purely mechanical row (moving files, a crate extraction, a coordinated rename, with no behaviour change) may be sized above the limit; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the row as the plan. Never choose a worse permanent source layout, API, or abstraction to fit the limit. Details: [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). Estimate the file count from what a change costs in this codebase, not from how many deliverables the row lists, before filing it or materialising a design's rows:
 
 - **New RPC verb or event variant:** ~12-15 files, about 8 of them one-line edits in exhaustive matches and allowlists (`client/src/replay.rs`, `engine/app/src/app/dispatch.rs`, `engine/rpc-session-queue/src/frontend_event_kind.rs`, `app/read_admission/lane.rs`, `worker-policy/src/policy.rs`, `worker-policy/src/sanitize.rs`, the tier-matrix tests).
 - **New column or migration:** 4 fixed files (the migration module, `work-db/src/schema_init.rs`, `schema_migration_registry.rs`, `lib.rs`) plus one per work-db module that writes the column (22 in one recent PR).
 - **New crate:** 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2-3 per consumer and a visibility line per dependency. `MODULE.bazel.lock` only changes when the crate adds or bumps a third-party dependency.
 - **A minimal persisted-and-exposed field:** ~15-20 files; ~25 when it needs a new crate.
 
-Natural split seams for Boss work, each its own row with a dependency edge: (a) storage plus migration; (b) protocol type plus engine verb/handler; (c) consumers (CLI, app). A new crate lands on its own first, with its build plumbing and a minimal surface, before anything depends on it. A row whose estimate exceeds roughly 40 files by these costs is split before it is filed. A review revision that would grow a PR past the limit is a signal the row was sized too large; it is not grounds to approve a bypass after the fact.
+Natural split seams for Boss work, each its own row with a dependency edge: (a) storage plus migration; (b) protocol type plus engine verb/handler; (c) consumers (CLI, app). A new crate lands on its own first, with its build plumbing and a minimal surface, before anything depends on it. A feature-work row whose estimate exceeds roughly 40 files by these costs is split before it is filed. A purely mechanical row may exceed the limit as above. A review revision that would grow a feature PR past the limit is a signal the row was sized too large.
 
 ## Cost and usage work
 
