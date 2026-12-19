@@ -286,6 +286,9 @@ mod tests {
                 .detail("disk full")
                 .build(),
         );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["coverage"]["gaps"][0]["kind"], "recording_failed");
+        assert_eq!(json["coverage"]["gaps"][0]["detail"], "disk full");
         let text = render(&report);
         assert!(
             text.contains("Clicks: 4 recorded presses, 1 presses on disabled controls"),

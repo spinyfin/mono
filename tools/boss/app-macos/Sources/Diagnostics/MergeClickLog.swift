@@ -277,10 +277,6 @@ final class MergeClickLedger: @unchecked Sendable {
     var itemContext: (@MainActor @Sendable (String) -> MergeClickItemContext?)?
     /// Test hook replacing input detection.
     var inputOverride: String?
-    var recordingFailure: (@MainActor @Sendable () -> Void)?
-    static let failureMessage = "Merge click history could not be saved. Click totals may be incomplete until recording recovers."
-    private var failureReported = false
-
     private let lock = NSLock()
     private(set) var journal: MergeClickJournal
     private var appSession = UUID().uuidString
@@ -308,7 +304,6 @@ final class MergeClickLedger: @unchecked Sendable {
         appSession = UUID().uuidString
         seq = 0
         sessionStarted = false
-        failureReported = false
         enabled = true
         pendingPress = [:]
         owner = [:]
@@ -545,14 +540,6 @@ final class MergeClickLedger: @unchecked Sendable {
             headSHA: head.flatMap { $0.isEmpty ? nil : $0 }, surface: surface, input: input, requestID: request,
             reason: reason, detail: detail
         )
-        let saved = journal.append(record)
-        if !saved && !failureReported, let report = recordingFailure {
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { report() }
-            } else {
-                Task { @MainActor in report() }
-            }
-        }
-        failureReported = !saved
+        journal.append(record)
     }
 }

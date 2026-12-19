@@ -1159,9 +1159,6 @@ final class ChatViewModel: ObservableObject {
         self.processController.livenessProbe = { [weak engine] in engine?.isReachable ?? false }
 
         commonInit()
-        MergeClickLedger.shared.recordingFailure = { [weak self] in
-            self?.workErrorMessage = MergeClickLedger.failureMessage
-        }
         // Lets a Merge press record the item's PR and reviewed head.
         MergeClickLedger.shared.itemContext = { [weak self] id in
             self?.task(withID: id).map { MergeClickItemContext(prURL: $0.prURL, headSHA: $0.lastReviewedSha) }
