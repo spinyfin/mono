@@ -18,6 +18,7 @@ mod lease_reclaim_tests;
 mod lease_scan_tests;
 mod lease_tests;
 mod list_status_tests;
+mod orphan_bazel_bases_tests;
 mod pr_body_tests;
 mod pr_bookmarks_tests;
 mod pr_confirm_tests;

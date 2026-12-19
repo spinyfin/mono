@@ -263,7 +263,7 @@ pub(super) fn cleanup_output_base_for_workspace(
     }
 }
 
-fn remove_owner_record(path: &Path) -> Result<bool> {
+pub(super) fn remove_owner_record(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -275,16 +275,28 @@ fn remove_owner_record(path: &Path) -> Result<bool> {
 }
 
 /// The set of output-base hashes that belong to a currently-registered
-/// workspace, as of right now. Recomputed fresh by the caller before each
-/// deletion decision in the orphan sweep — never trusted from an earlier
-/// snapshot, because a workspace can be provisioned mid-sweep.
+/// workspace (or canonical repo source checkout), as of right now. Recomputed
+/// fresh by the caller before each deletion decision in the orphan sweep —
+/// never trusted from an earlier snapshot, because a workspace can be
+/// provisioned mid-sweep.
 pub(super) fn live_output_base_hashes(store: &Store) -> std::collections::HashSet<String> {
-    store
+    let mut hashes: std::collections::HashSet<String> = store
         .list_workspaces_filtered(&WorkspaceListFilter::default())
         .unwrap_or_default()
         .iter()
-        .map(|r: &WorkspaceRecord| hash_workspace_path(&r.workspace_path))
-        .collect()
+        .flat_map(|r: &WorkspaceRecord| {
+            let norm = super::orphan_bazel_bases::normalize_existing_ancestors(&r.workspace_path);
+            [hash_workspace_path(&r.workspace_path), hash_workspace_path(&norm)]
+        })
+        .collect();
+    for repo in store.list_repos().unwrap_or_default() {
+        if let Some(source) = repo.source {
+            let norm = super::orphan_bazel_bases::normalize_existing_ancestors(&source);
+            hashes.insert(hash_workspace_path(&source));
+            hashes.insert(hash_workspace_path(&norm));
+        }
+    }
+    hashes
 }
 
 /// One base the sweep found orphaned and either removed or failed to remove.
@@ -340,8 +352,13 @@ pub(super) fn sweep_orphaned_output_bases(store: &Store, bazel_user_root: &Path,
             continue;
         }
         let Ok(file_type) = entry.file_type() else { continue };
-        let owner = name.ends_with(".cube-removing-owner");
-        if !(if owner { file_type.is_file() } else { file_type.is_dir() }) {
+        let is_owner_file = name.ends_with(".cube-removing-owner");
+        let is_removing_dir = name.ends_with(".cube-removing");
+        if !(if is_owner_file {
+            file_type.is_file()
+        } else {
+            file_type.is_dir()
+        }) {
             continue;
         }
         report.candidates_examined += 1;
@@ -351,7 +368,7 @@ pub(super) fn sweep_orphaned_output_bases(store: &Store, bazel_user_root: &Path,
         // workspace can be provisioned for the duration of a sweep over
         // hundreds of orphans, each removal taking 20-30s.
         let live = live_output_base_hashes(store);
-        if live.contains(hash) {
+        if live.contains(hash) || marker_owner_exists(bazel_user_root, hash, &path, is_owner_file, is_removing_dir) {
             report.skipped_now_live += 1;
             continue;
         }
@@ -362,14 +379,14 @@ pub(super) fn sweep_orphaned_output_bases(store: &Store, bazel_user_root: &Path,
         }
 
         // Preserve ownership evidence if removal of the retired tree fails.
-        if owner && bazel_user_root.join(format!("{hash}.cube-removing")).exists() {
+        if is_owner_file && bazel_user_root.join(format!("{hash}.cube-removing")).exists() {
             continue;
         }
-        let result = if owner {
+        let result = if is_owner_file {
             remove_owner_record(&path)
         } else {
             remove_output_base(&path).and_then(|removed| {
-                if name.ends_with(".cube-removing") {
+                if is_removing_dir {
                     remove_owner_record(&bazel_user_root.join(format!("{hash}.cube-removing-owner")))?;
                 }
                 Ok(removed)
@@ -393,6 +410,48 @@ pub(super) fn sweep_orphaned_output_bases(store: &Store, bazel_user_root: &Path,
     }
 
     report
+}
+
+fn marker_owner_exists(
+    bazel_user_root: &Path,
+    hash: &str,
+    path: &Path,
+    is_owner_file: bool,
+    is_removing_dir: bool,
+) -> bool {
+    let check_marker = |marker: &Path, fail_closed_on_invalid: bool| -> bool {
+        match super::orphan_bazel_bases::read_regular_marker_path(marker) {
+            Ok(None) => false,
+            Err(_) => fail_closed_on_invalid,
+            Ok(Some(owner_path)) => {
+                let norm = super::orphan_bazel_bases::normalize_existing_ancestors(&owner_path);
+                fs::symlink_metadata(&owner_path).is_ok() || fs::symlink_metadata(&norm).is_ok()
+            }
+        }
+    };
+
+    if is_owner_file {
+        let is_symlink = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        if is_symlink {
+            return true;
+        }
+        let active_base = bazel_user_root.join(hash);
+        if fs::symlink_metadata(&active_base).is_ok() {
+            return check_marker(path, true) || check_marker(&active_base.join("DO_NOT_BUILD_HERE"), true);
+        }
+        return check_marker(path, false);
+    }
+
+    let owner_record = bazel_user_root.join(format!("{hash}.cube-removing-owner"));
+    let dnbh = path.join("DO_NOT_BUILD_HERE");
+    if is_removing_dir {
+        let owner_is_symlink = fs::symlink_metadata(&owner_record).is_ok_and(|m| m.file_type().is_symlink());
+        return owner_is_symlink || check_marker(&owner_record, false) || check_marker(&dnbh, true);
+    }
+
+    // Active `<hash>` output base: check both markers and fail closed whenever
+    // either existing marker is corrupt, empty, a symlink, or unreadable.
+    check_marker(&owner_record, true) || check_marker(&dnbh, true)
 }
 
 #[cfg(test)]
