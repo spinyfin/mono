@@ -35,6 +35,29 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertEqual(lines.map { document.text(in: $0.byteRange) }, ["same", "old", "new"])
     }
 
+    func testARenameWithoutEditsShowsBothPathsAndARenameNotice() throws {
+        let file = PRDiffFile(path: "new.swift", additions: 0, deletions: 0, status: "renamed",
+                              omissionReason: nil, patch: nil, previousPath: "old.swift")
+        XCTAssertEqual(prDiffFileListTitle(file), "old.swift → new.swift")
+        let parsed = try XCTUnwrap(PRDiffDocumentAdapter.document(snapshot([file])).files.first)
+        XCTAssertEqual(parsed.status, .renamed)
+        XCTAssertNil(parsed.unavailable)
+        XCTAssertTrue(parsed.hunks.isEmpty)
+        XCTAssertEqual(parsed.id, DiffFileID(oldPath: "old.swift", newPath: "new.swift"))
+    }
+
+    func testARenameWithEditsKeepsThePatchAndBothPaths() throws {
+        let file = PRDiffFile(path: "new.swift", additions: 1, deletions: 1, status: "renamed",
+                              omissionReason: nil, patch: "@@ -1 +1 @@\n-old\n+new",
+                              previousPath: "old.swift")
+        XCTAssertEqual(prDiffFileListTitle(file), "old.swift → new.swift")
+        let parsed = try XCTUnwrap(PRDiffDocumentAdapter.document(snapshot([file])).files.first)
+        XCTAssertEqual(parsed.status, .renamed)
+        XCTAssertNil(parsed.unavailable)
+        XCTAssertEqual(parsed.hunks.count, 1)
+        XCTAssertEqual(parsed.id, DiffFileID(oldPath: "old.swift", newPath: "new.swift"))
+    }
+
     func testUnavailableFilesKeepBossExplanationEvenWithPartialPatch() throws {
         for reason in [nil, "binary", "oversized", "incomplete", "future-reason"] as [String?] {
             let file = PRDiffFile(path: "asset", additions: 0, deletions: 0, status: "added",

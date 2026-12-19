@@ -64,7 +64,7 @@ public final class DiffNSView: NSView {
     package let canvas = DiffCanvasView()
     package let stickyHeader = StickyHeaderView()
 
-    var model: DiffLayout? {
+    package var model: DiffLayout? {
         didSet {
             canvas.layoutModel = model
             stickyHeader.layoutModel = model
@@ -93,11 +93,17 @@ public final class DiffNSView: NSView {
     private var moveGeneration = 0
     /// True while detection is running off the main thread.
     private var moveDetectionPending = false
+    /// True after reload until the first layout has scheduled detection.
+    private var startMovesAfterLayout = false
+    /// Off-main-thread matching, last overlay only.
+    package private(set) var lastMoveDetectionMS: Double?
+    /// Main-thread overlay apply, last overlay only.
+    package private(set) var lastOverlayApplyMS: Double?
 
     /// False while changed words, line widths, colour, computed diffs or the
     /// move overlay are still on their way. First paint does not wait for this.
     public var isSettled: Bool {
-        !measuring && !moveDetectionPending
+        !measuring && !moveDetectionPending && !startMovesAfterLayout
             && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
     }
 
@@ -131,11 +137,13 @@ public final class DiffNSView: NSView {
 
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
         canvas.onClickMoveLabel = { [weak self] in self?.scroll(to: $0) }
+        canvas.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
         }
         stickyHeader.onClick = { [weak self] in self?.toggle(file: $0) }
+        stickyHeader.onClickSourceFile = { [weak self] in self?.scroll(to: $0) }
         canvas.onWiderContent = { [weak self] width in
             // Resizing during a draw is not allowed.
             Task { self?.widen(to: width) }
@@ -180,7 +188,7 @@ public final class DiffNSView: NSView {
         guard let model, let position = model.position(of: address) else { return }
         hunkCursor = nil
         request = nil
-        scrollClip(toY: clamped(model.offset(of: position)))
+        scrollClip(toY: clamped(model.offset(of: position) - model.metrics.fileHeaderHeight))
     }
 
     func show(file index: Int) {
@@ -285,7 +293,19 @@ public final class DiffNSView: NSView {
         canvas.words = words
         if let model { measure(model) }
         onMovesChange?(.empty)
-        startMoveDetection()
+        lastMoveDetectionMS = nil
+        lastOverlayApplyMS = nil
+        startMovesAfterLayout = showsMoves
+        if startMovesAfterLayout {
+            // Next turn, after this one has laid out and painted, so first
+            // paint does not wait for matching. Keep the flag set until then
+            // so `isSettled` stays false.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.startMovesAfterLayout else { return }
+                self.startMovesAfterLayout = false
+                self.startMoveDetection()
+            }
+        }
         reposition {
             updateGeometry()
             var offset: CGFloat = 0
@@ -431,6 +451,7 @@ public final class DiffNSView: NSView {
     private func cancelMoveDetection() {
         moveGeneration += 1
         moveDetectionPending = false
+        startMovesAfterLayout = false
     }
 
     /// Finds moves off the main thread after the first frame is on screen.
@@ -444,15 +465,20 @@ public final class DiffNSView: NSView {
         let sources = model.moveSources
         moveDetectionPending = true
         Task { [weak self] in
+            let detectStart = ContinuousClock.now
             let moves = await Task.detached(priority: .utility) {
                 DiffMoveDetection.detect(
                     sources: sources,
                     deadline: .now + DiffMoveDetection.defaultTimeBudget
                 )
             }.value
+            let detectionMS = (ContinuousClock.now - detectStart) / .milliseconds(1)
             guard let self, self.moveGeneration == generation else { return }
             self.moveDetectionPending = false
+            self.lastMoveDetectionMS = detectionMS
+            let applyStart = ContinuousClock.now
             self.applyMoves(self.showsMoves ? moves : .empty)
+            self.lastOverlayApplyMS = (ContinuousClock.now - applyStart) / .milliseconds(1)
         }
     }
 

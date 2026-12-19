@@ -47,6 +47,7 @@ final class DiffMoveDisplayTests: XCTestCase {
         XCTAssertTrue(view.moves.isEmpty)
         let height = view.canvas.frame.height
         _ = view.bitmap(scale: 1)
+        XCTAssertTrue(view.moves.isEmpty, "first paint must not wait for matching")
         try await settle(view)
         XCTAssertFalse(view.moves.isEmpty)
         XCTAssertEqual(view.canvas.frame.height, height)
@@ -108,6 +109,130 @@ final class DiffMoveDisplayTests: XCTestCase {
         window.close()
     }
 
+    func testClickingAMoveLabelLeavesTheDestinationBelowTheStickyHeader() async throws {
+        let document = DiffDocument(patch: Data(Self.deepDestination.utf8))
+        let destination = DiffLineAddress(file: document.files[1].id, side: .new, lineNumber: 41)
+        for mode in [DiffMode.unified, .sideBySide] {
+            let frame = NSRect(x: 0, y: 0, width: 900, height: 200)
+            let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let view = DiffNSView(frame: frame, theme: .light, mode: mode)
+            view.scrollView.scrollerStyle = .overlay
+            window.contentView = view
+            view.document = document
+            view.layoutSubtreeIfNeeded()
+            try await settle(view)
+            _ = view.bitmap(scale: 1)
+            let hit = try XCTUnwrap(view.canvas.moveLabelHits.first)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: view.canvas.convert(CGPoint(x: hit.frame.midX, y: hit.frame.midY), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 1, pressure: 1))
+            view.canvas.mouseDown(with: event)
+            let model = try XCTUnwrap(view.model)
+            let position = try XCTUnwrap(model.position(of: destination))
+            let rowTop = model.offset(of: position)
+            let clip = view.scrollView.contentView.bounds
+            XCTAssertGreaterThan(clip.minY, 1, "scroll must not be clamped at the top in \(mode)")
+            XCTAssertGreaterThanOrEqual(rowTop, clip.minY + model.metrics.fileHeaderHeight - 0.5)
+            XCTAssertLessThan(rowTop, clip.maxY)
+            window.close()
+        }
+    }
+
+    func testAMoveLabelClippedAtTheDividerIsNotHittableInTheOtherColumn() async throws {
+        let long = String(repeating: "clip_unique_moved_line_xx", count: 3)
+        let patch = """
+            diff --git a/left.rs b/left.rs
+            --- a/left.rs
+            +++ b/left.rs
+            @@ -1,4 +1,1 @@
+            -\(long)
+            -    let unique_clip_alpha = 1
+            -    let unique_clip_beta = 2
+            -    let unique_clip_gamma = 3
+             keep
+            diff --git a/right.rs b/right.rs
+            new file mode 100644
+            --- /dev/null
+            +++ b/right.rs
+            @@ -0,0 +1,4 @@
+            +\(long)
+            +    let unique_clip_alpha = 1
+            +    let unique_clip_beta = 2
+            +    let unique_clip_gamma = 3
+            """
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let view = try await makeView(document, mode: .sideBySide)
+        view.frame = NSRect(x: 0, y: 0, width: 400, height: 400)
+        view.layoutSubtreeIfNeeded()
+        _ = view.bitmap(scale: 1)
+        let divider = view.bounds.width / 2
+        for hit in view.canvas.moveLabelHits {
+            XCTAssertLessThanOrEqual(hit.frame.maxX, divider + 0.5, "\(hit.frame)")
+        }
+        let rightCode = CGPoint(x: divider + 40, y: metrics.fileHeaderHeight + metrics.hunkHeight + 4)
+        XCTAssertNil(view.canvas.moveLabelHits.first { $0.frame.contains(rightCode) })
+    }
+
+    func testAMoveLabelUnderTheGutterAfterHorizontalScrollIsNotHittable() async throws {
+        let padding = String(repeating: "wide_unique_padding_line_with_enough_letters ", count: 20)
+        let patch = """
+            diff --git a/wide.swift b/wide.swift
+            --- a/wide.swift
+            +++ b/wide.swift
+            @@ -1,5 +1,6 @@
+             keep
+            -fn moved_hscroll_helper() {
+            -    let unique_hscroll_alpha = 1
+            -    let unique_hscroll_beta = 2
+            -}
+            +fn moved_hscroll_helper() {
+            +    let unique_hscroll_alpha = 1
+            +    let unique_hscroll_beta = 2
+            +}
+            +\(padding)
+            """
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let view = try await makeView(document)
+        _ = view.bitmap(scale: 1)
+        view.scroll(by: CGPoint(x: 400, y: 0))
+        view.canvas.needsDisplay = true
+        _ = view.bitmap(scale: 1)
+        let gutter = try XCTUnwrap(view.model).gutterWidth
+        let originX = view.scrollView.contentView.bounds.minX
+        for hit in view.canvas.moveLabelHits {
+            XCTAssertGreaterThanOrEqual(hit.frame.minX, originX + gutter - 0.5, "\(hit.frame)")
+        }
+        let underGutter = CGPoint(x: originX + 8, y: metrics.fileHeaderHeight + metrics.hunkHeight + 4)
+        XCTAssertNil(view.canvas.moveLabelHits.first { $0.frame.contains(underGutter) })
+    }
+
+    func testClickingMostlyMovedFromJumpsToTheSourceFile() async throws {
+        let document = DiffDocument(patch: Data(Self.acrossFiles.utf8))
+        let frame = NSRect(x: 0, y: 0, width: 900, height: 240)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let view = DiffNSView(frame: frame, theme: .light)
+        view.scrollView.scrollerStyle = .overlay
+        window.contentView = view
+        view.document = document
+        view.layoutSubtreeIfNeeded()
+        try await settle(view)
+        view.scroll(to: document.files[1].id)
+        _ = view.bitmap(scale: 1)
+        let hit = try XCTUnwrap(view.canvas.sourceLabelHits.first)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: view.canvas.convert(CGPoint(x: hit.frame.midX, y: hit.frame.midY), to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: 1, pressure: 1))
+        view.canvas.mouseDown(with: event)
+        XCTAssertEqual(view.visibleFile, document.files[0].id)
+        window.close()
+    }
+
     func testCopyingMovedLinesWritesSourceText() async throws {
         let document = DiffDocument(patch: Data(Self.withinFile.utf8))
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -141,6 +266,7 @@ final class DiffMoveDisplayTests: XCTestCase {
         let joined = spoken.joined(separator: "\n")
         XCTAssertTrue(spoken.contains { $0.contains("moved to cost_runtime.rs") }, joined)
         XCTAssertTrue(spoken.contains { $0.contains("4 moved") }, joined)
+        XCTAssertTrue(spoken.contains { $0.contains("Mostly moved from cost.rs") }, joined)
     }
 
     func testApplyingMovesDoesNotChangeRowHeights() {
@@ -187,6 +313,28 @@ final class DiffMoveDisplayTests: XCTestCase {
         --- /dev/null
         +++ b/cost_runtime.rs
         @@ -0,0 +1,4 @@
+        +fn moved_cost_helper() {
+        +    let unique_cost_alpha = 1
+        +    let unique_cost_beta = 2
+        +}
+        """
+
+    private static let deepDestination = """
+        diff --git a/cost.rs b/cost.rs
+        --- a/cost.rs
+        +++ b/cost.rs
+        @@ -1,5 +1,1 @@
+         fn keep_cost() {}
+        -fn moved_cost_helper() {
+        -    let unique_cost_alpha = 1
+        -    let unique_cost_beta = 2
+        -}
+        diff --git a/cost_runtime.rs b/cost_runtime.rs
+        new file mode 100644
+        --- /dev/null
+        +++ b/cost_runtime.rs
+        @@ -0,0 +1,44 @@
+        \( (1...40).map { "+    let unique_pad_line_\($0)_with_enough_letters = \($0)" }.joined(separator: "\n") )
         +fn moved_cost_helper() {
         +    let unique_cost_alpha = 1
         +    let unique_cost_beta = 2

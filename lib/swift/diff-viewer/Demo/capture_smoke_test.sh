@@ -69,5 +69,6 @@ expect_keys() {
         fi
     done
 }
-expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch")" firstFrameMS scrollStep jump addedWithLayersMB
+expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch")" firstFrameMS scrollStep jump addedWithLayersMB showsMoves
+expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch" --moves off)" showsMoves
 expect_keys "$("$demo" bench "$TEST_TMPDIR/sample.patch" --base "$TEST_TMPDIR/old.swift")" contentsColouredMS

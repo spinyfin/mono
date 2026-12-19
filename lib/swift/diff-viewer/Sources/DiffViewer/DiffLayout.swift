@@ -138,9 +138,13 @@ package struct DiffLayout {
         projection.position(of: address)
     }
 
-    /// Address of a changed line in this layout, when it has a number on `side`.
-    package func address(of line: DiffLine, inFile index: Int, side: DiffSide) -> DiffLineAddress? {
-        line.address(in: diffFile(at: index).id, side: side)
+    /// "Mostly moved from …" for an added file whose additions are at least half moved.
+    package func mostlyMoved(ofFile index: Int) -> DiffMoveFileSummary? {
+        let file = diffFile(at: index)
+        guard file.status == .added, let summary = moves.fileSummary(for: file.id), summary.isMostlyMoved else {
+            return nil
+        }
+        return summary
     }
 
     package mutating func setCollapsed(_ isCollapsed: Bool, file: Int) {
@@ -247,7 +251,7 @@ package struct DiffLayout {
         if file.isBinary { return "Binary file not shown" }
         if let old = file.oldMode, let new = file.newMode, old != new { return "Mode changed from \(old) to \(new)" }
         switch file.status {
-        case .renamed: return "Renamed without changes"
+        case .renamed: return "Renamed, no changes"
         case .copied: return "Copied without changes"
         case .added, .deleted: return "Empty file"
         case .modified: return "No changes to show"

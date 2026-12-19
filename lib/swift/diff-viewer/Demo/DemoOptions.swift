@@ -35,7 +35,7 @@ struct DemoOptions {
       --base-dir <dir>         base files at the patch's old paths
 
     bench takes the two above, --appearance, --highlight, --mode, --size (default
-    1400x1000) and --scale. It prints the report unless --output is given.
+    1400x1000), --scale and --moves. It prints the report unless --output is given.
 
       --appearance light|dark  default light
       --mode unified|side-by-side
@@ -88,7 +88,7 @@ struct DemoOptions {
             guard let value = rest.popFirst() else { throw DemoError.usage("\(argument) needs a value") }
             let invalid = DemoError.usage("invalid value '\(value)' for \(argument)")
             let benchmarks = ["--output", "--appearance", "--base", "--base-dir", "--highlight", "--mode",
-                              "--size", "--scale"]
+                              "--size", "--scale", "--moves"]
             if command == .bench ? !benchmarks.contains(argument) : argument == "--highlight" {
                 throw DemoError.usage("\(command.rawValue) does not take '\(argument)'")
             }

@@ -29,7 +29,8 @@ struct RowPainter {
         context.saveGState()
         // Keeps a long line out of the column beside it.
         let left = visible.minX + column.minX + column.gutterWidth
-        context.clip(to: CGRect(x: left, y: row.minY, width: max(0, band.maxX - left), height: row.height))
+        let clipRect = CGRect(x: left, y: row.minY, width: max(0, band.maxX - left), height: row.height)
+        context.clip(to: clipRect)
         if let wordColor = colors.word {
             for range in laidOut.text.utf16Ranges(words) {
                 let start = CTLineGetOffsetForStringIndex(laidOut.line, range.lowerBound, nil)
@@ -58,12 +59,15 @@ struct RowPainter {
         if let moveLabel {
             width += metrics.advance
             let badge = drawBadge(moveLabel, x: codeX + width, in: row, color: theme.moveText)
-            labelFrame = badge.frame
+            let clipped = badge.frame.intersection(clipRect)
+            if clipped.width > 0.5, clipped.height > 0.5 {
+                labelFrame = clipped
+            }
             width += badge.width
         }
         context.restoreGState()
 
-        drawGutter(line, colors, in: column, of: row, baseline: baseline)
+        drawGutter(line, colors, moved: moved, in: column, of: row, baseline: baseline)
         return (width, labelFrame)
     }
 
@@ -95,10 +99,14 @@ struct RowPainter {
              theme.selectionBackground)
     }
 
-    private func drawGutter(_ line: DiffLine, _ colors: LineColors, in column: DiffColumn, of row: CGRect,
-                            baseline: CGFloat) {
+    private func drawGutter(_ line: DiffLine, _ colors: LineColors, moved: Bool, in column: DiffColumn,
+                            of row: CGRect, baseline: CGFloat) {
         let x = visible.minX + column.minX
         fill(CGRect(x: x, y: row.minY, width: column.gutterWidth, height: row.height), colors.gutter)
+        if moved {
+            // A shape, not a tint, so moved lines stay distinct without colour.
+            fill(CGRect(x: x + column.gutterWidth - 2, y: row.minY, width: 2, height: row.height), theme.text)
+        }
         let numbers = switch column.side {
         case .old: [line.oldLineNumber]
         case .new: [line.newLineNumber]
@@ -144,7 +152,9 @@ struct RowPainter {
     // MARK: Headers and notices
 
     /// `row` includes the space above the header, if the file has one.
-    func drawFileHeader(file index: Int, in row: CGRect) {
+    /// Returns the clickable "Mostly moved from" label when one was drawn.
+    @discardableResult
+    func drawFileHeader(file index: Int, in row: CGRect) -> (source: DiffFileID, frame: CGRect)? {
         let file = layout.diffFile(at: index)
         let band = CGRect(x: row.minX, y: row.maxY - metrics.fileHeaderHeight,
                           width: row.width, height: metrics.fileHeaderHeight)
@@ -186,6 +196,14 @@ struct RowPainter {
             draw(line, color, x: right, baseline: baseline)
             right -= metrics.advance
         }
+        var sourceHit: (source: DiffFileID, frame: CGRect)?
+        if let summary = layout.mostlyMoved(ofFile: index), let text = summary.label,
+           let origin = summary.primaryOrigin {
+            let badgeWidth = width(of: LineText.layOut(text, font: metrics.font)) + 8
+            right -= badgeWidth
+            sourceHit = (origin, drawBadge(text, x: right, in: band, color: theme.moveText).frame)
+            right -= metrics.advance
+        }
         var notes: [String] = []
         if let old = file.oldMode, let new = file.newMode, old != new { notes.append("\(old) → \(new)") }
         if let note = layout.headerNote(ofFile: index) { notes.append(note) }
@@ -201,6 +219,7 @@ struct RowPainter {
                                                   LineText.layOut("…", font: metrics.boldFont)) {
             draw(fitted, theme.text, x: x, baseline: baseline)
         }
+        return sourceHit
     }
 
     private static func badge(for status: DiffFileStatus) -> String {

@@ -37,6 +37,11 @@ struct BenchmarkReport: Encodable {
         /// From the first contents arriving to the visible rows coloured, when
         /// the run was given contents to ask for.
         let contentsColouredMS: Double?
+        /// Off the main thread. Nil when `--moves off`.
+        let moveDetectionMS: Double?
+        /// Applying the overlay on the main thread. Nil when `--moves off`.
+        let overlayApplyMS: Double?
+        let showsMoves: Bool
     }
 
     struct Timings: Encodable {
