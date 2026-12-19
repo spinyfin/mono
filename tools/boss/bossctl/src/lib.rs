@@ -529,6 +529,9 @@ enum DispatchAction {
         /// Set the Bedrock share percentage (omitted drivers default to 0).
         #[arg(long)]
         bedrock: Option<u8>,
+        /// Set one driver's level (`off`, `a_little`, `normal`, `a_lot`), e.g. `--level grok=a_lot`.
+        #[arg(long, value_name = "DRIVER=LEVEL", conflicts_with_all = ["set", "grok", "claude", "codex", "agy", "agy_3p", "kiro", "bedrock"])]
+        level: Option<String>,
     },
     /// Show or override per-driver short-window concurrency pacing caps.
     Pacing {
@@ -1671,6 +1674,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     agy_3p,
                     kiro,
                     bedrock,
+                    level,
                 },
         } => {
             traffic_split::run(
@@ -1685,6 +1689,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .maybe_agy_3p(agy_3p)
                     .maybe_kiro(kiro)
                     .maybe_bedrock(bedrock)
+                    .maybe_level(level)
                     .build(),
             )
             .await

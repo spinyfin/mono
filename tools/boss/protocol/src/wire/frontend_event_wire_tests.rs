@@ -2394,6 +2394,7 @@ fn tag_cases_8() -> Vec<TagCase> {
             event: FrontendEvent::DriverTrafficSplitResult {
                 split: DriverTrafficSplit::new(10, 60, 30, 0),
                 routing: DriverEffectiveRouting::default(),
+                levels: DriverTrafficLevelsStatus::default(),
             },
             expected_tag: "driver_traffic_split_result",
         },

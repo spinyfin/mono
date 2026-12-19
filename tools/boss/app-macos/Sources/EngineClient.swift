@@ -40,7 +40,9 @@ final class EngineClient: @unchecked Sendable {
     /// have completed an action, so a drop before their reply is not an
     /// uncertain delivery.
     static func isSideEffectFree(kind: String) -> Bool {
-        kind == "evaluate_dispatch_admission" || kind == "evaluate_editorial_rules"
+        kind == "evaluate_dispatch_admission"
+            || kind == "evaluate_editorial_rules"
+            || kind == "preview_driver_traffic_level"
     }
 
     /// "update_work_item" -> "update work item" for user-facing text.
@@ -62,7 +64,7 @@ final class EngineClient: @unchecked Sendable {
         "comments_dismiss", "comments_post_followup", "comments_update_anchor",
         "comments_approve_edit", "comments_dismiss_edit",
         "set_setting", "set_feature_flag", "set_experiment_state", "set_dispatch_paused",
-        "set_driver_traffic_split", "set_review_drivers", "set_offsite_backup", "set_product_editorial_rules",
+        "set_driver_traffic_split", "set_driver_traffic_level", "set_review_drivers", "set_offsite_backup", "set_product_editorial_rules",
         "set_product_external_tracker", "set_product_merge_mechanism", "set_host_enabled",
         "add_host", "remove_host", "add_host_tag", "remove_host_tag",
         "update_work_item", "move_work_item_on_board", "evaluate_dispatch_admission",
@@ -1769,7 +1771,8 @@ final class EngineClient: @unchecked Sendable {
             // Flattened routing fields are additive and default empty.
             let routing = DriverEffectiveRouting.decode(from: payload)
             let split = DriverTrafficSplit.decode(raw) ?? .engineDefault
-            emit(.driverTrafficSplitResult(split: split, routing: routing))
+            let levels = DriverTrafficLevelsStatus.decode(from: payload)
+            emit(.driverTrafficSplitResult(split: split, routing: routing, levels: levels))
         case "codex_sol_percentage":
             guard let percentage = (payload["percentage"] as? NSNumber)?.intValue,
                   (0...100).contains(percentage) else { return true }

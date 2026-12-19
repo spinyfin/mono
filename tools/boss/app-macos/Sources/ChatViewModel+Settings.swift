@@ -118,6 +118,69 @@ extension ChatViewModel {
         engine.sendSetDriverTrafficSplit(next)
     }
 
+    var displayedDriverTrafficSplit: DriverTrafficSplit {
+        driverTrafficPreviewSplit ?? driverTrafficSplit
+    }
+
+    var displayedDriverTrafficLevels: DriverTrafficLevelsStatus {
+        driverTrafficPreviewLevels ?? driverTrafficLevels
+    }
+
+    /// Apply a hover/focus preview, or clear it when the pointer leaves.
+    func previewDriverTrafficLevel(_ driver: DriverSlug, _ level: DriverTrafficLevel?) {
+        guard !driverTrafficLevelSetInFlight else { return }
+        guard let level else {
+            driverTrafficPreviewHover = nil
+            driverTrafficPreviewSplit = nil
+            driverTrafficPreviewLevels = nil
+            return
+        }
+        driverTrafficPreviewHover = (driver, level)
+        engine.sendPreviewDriverTrafficLevel(driver: driver, level: level)
+    }
+
+    /// Persist one driver's level. The engine converts the full set.
+    func setDriverTrafficLevel(_ driver: DriverSlug, to level: DriverTrafficLevel) {
+        driverTrafficLevelSetInFlight = true
+        driverTrafficPreviewHover = nil
+        driverTrafficPreviewSplit = nil
+        driverTrafficPreviewLevels = nil
+        pendingDriverTrafficLevelRequestId = engine.sendSetDriverTrafficLevel(driver: driver, level: level)
+    }
+
+    /// A refused `set_driver_traffic_level` (last driver on set to Off) must
+    /// clear the in-flight guard so later hover previews still apply.
+    func settleDriverTrafficLevelWorkError(message: String, requestId: String?) -> Bool {
+        guard let requestId, pendingDriverTrafficLevelRequestId == requestId else { return false }
+        pendingDriverTrafficLevelRequestId = nil
+        driverTrafficLevelSetInFlight = false
+        workErrorMessage = message
+        return true
+    }
+
+    func applyDriverTrafficSplitResult(
+        split: DriverTrafficSplit,
+        routing: DriverEffectiveRouting,
+        levels: DriverTrafficLevelsStatus
+    ) {
+        driverTrafficLevelsKnown = true
+        driverEffectiveRouting = routing
+        if levels.preview {
+            guard !driverTrafficLevelSetInFlight, driverTrafficPreviewHover != nil else { return }
+            driverTrafficPreviewSplit = split
+            driverTrafficPreviewLevels = levels
+            return
+        }
+        driverTrafficLevelSetInFlight = false
+        pendingDriverTrafficLevelRequestId = nil
+        driverTrafficSplit = split
+        driverTrafficLevels = levels
+        if driverTrafficPreviewHover == nil {
+            driverTrafficPreviewSplit = nil
+            driverTrafficPreviewLevels = nil
+        }
+    }
+
     /// User-initiated resume from the `dispatch_paused` health-banner
     /// issue. Drives the same `SetDispatchPaused { paused: false }`
     /// RPC `bossctl dispatch resume` uses; the engine owns the actual

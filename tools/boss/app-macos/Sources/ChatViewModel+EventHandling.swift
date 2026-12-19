@@ -384,6 +384,7 @@ extension ChatViewModel {
             failBoardRead(requestID: requestId)
             if settleOffsiteBackupError(message, requestID: requestId) { return }
             if settleStringSettingWorkError(message: message, requestId: requestId) { return }
+            if settleDriverTrafficLevelWorkError(message: message, requestId: requestId) { return }
             settleReviewDriversWorkError(requestId: requestId)
             // An error carrying the answer's own request id is not ambiguous:
             // settle it onto that card without blaming any other request.
@@ -640,9 +641,8 @@ extension ChatViewModel {
             engineHealthIssues = issues
             engineConditions = conditions
             engineConditionsEnabled = conditionsEnabled
-        case .driverTrafficSplitResult(let split, let routing):
-            driverTrafficSplit = split
-            driverEffectiveRouting = routing
+        case .driverTrafficSplitResult(let split, let routing, let levels):
+            applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels)
         case .codexSolPercentage(let percentage):
             codexSolPercentage = percentage
         case .reviewDriversResult(let current, let eligible):

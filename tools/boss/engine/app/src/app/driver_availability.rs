@@ -85,6 +85,7 @@ pub(super) fn traffic_split_event(availability: &DriverAvailability) -> Frontend
     FrontendEvent::DriverTrafficSplitResult {
         split: availability.configured,
         routing: availability.routing(),
+        levels: availability.levels.clone(),
     }
 }
 
@@ -195,6 +196,7 @@ impl ServerState {
                 FrontendEvent::DriverTrafficSplitResult {
                     split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
                     routing: DriverEffectiveRouting::default(),
+                    levels: self.work_db.driver_traffic_levels_status().unwrap_or_default(),
                 }
             }
         }

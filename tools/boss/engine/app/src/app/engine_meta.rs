@@ -1943,6 +1943,54 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     reply_driver_traffic_split(ctx, split, result, before, caller_class).await;
 }
 
+pub(super) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
+    let FrontendRequest::SetDriverTrafficLevel { driver, level } = req else {
+        unreachable!()
+    };
+    let before = ctx.work_db.get_driver_traffic_split().ok();
+    let caller_class = ctx
+        .server_state
+        .flag_change_caller_class(ctx.peer_pid, DEFAULT_FLAG_CHANGE_SOURCE);
+    let reset_streaks = ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::ZERO_SHARE_FAILURE_STREAK_RESET_FLAG);
+    let result = ctx
+        .work_db
+        .set_driver_traffic_level_with_streak_reset(&driver, level, reset_streaks);
+    let proposed = result.as_ref().copied().unwrap_or_else(|_| before.unwrap_or_default());
+    reply_driver_traffic_split(ctx, proposed, result, before, caller_class).await;
+}
+
+pub(super) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
+    let Dispatch {
+        server_state,
+        work_db,
+        sink,
+        request_id,
+        ..
+    } = ctx;
+    let FrontendRequest::PreviewDriverTrafficLevel { driver, level } = req else {
+        unreachable!()
+    };
+    match work_db.preview_driver_traffic_level(&driver, level) {
+        Ok((split, levels)) => {
+            let mut event = server_state.traffic_split_event();
+            if let FrontendEvent::DriverTrafficSplitResult {
+                split: configured,
+                levels: status,
+                ..
+            } = &mut event
+            {
+                *configured = split;
+                *status = levels;
+            }
+            send_response(&sink, &request_id, event);
+        }
+        Err(err) => send_work_error(&sink, &request_id, err),
+    }
+}
+
 fn log_driver_traffic_split(split: DriverTrafficSplit, err: Option<&dyn std::fmt::Display>) {
     if let Some(err) = err {
         tracing::warn!(

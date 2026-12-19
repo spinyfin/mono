@@ -71,6 +71,15 @@ extension ChatViewModel {
         featureFlags.first(where: { $0.name == "editorial_controls" })?.enabled ?? false
     }
 
+    /// Default-on emergency switch for Driver Traffic Off / A little / Normal / A lot.
+    /// An older engine that omits `levels` keeps the percentage steppers.
+    var isDriverTrafficLevelsEnabled: Bool {
+        let flagOn = featureFlags.first { $0.name == "driver_traffic_levels" }?.enabled ?? true
+        guard flagOn else { return false }
+        if !driverTrafficLevelsKnown { return true }
+        return driverTrafficLevels.levels != nil
+    }
+
     /// Default-on emergency switch, observed by every open diff surface.
     /// SwiftPM does not link the standalone viewer and always uses the legacy view.
     var isNativeDiffViewerEnabled: Bool {

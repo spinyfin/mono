@@ -1,5 +1,6 @@
 //! Payload field names, omission rules, and compatibility defaults.
 use super::*;
+use crate::DriverTrafficLevels;
 
 // --- Field-name grammar ----------------------------------------------------
 
@@ -20,6 +21,7 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     let v = serde_json::to_value(FrontendEvent::DriverTrafficSplitResult {
         split: DriverTrafficSplit::with_agy_3p(10, 20, 30, 35, 5),
         routing: DriverEffectiveRouting::default(),
+        levels: DriverTrafficLevelsStatus::default(),
     })
     .unwrap();
     assert_eq!(v["type"], "driver_traffic_split_result");
@@ -33,6 +35,50 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("all_unavailable").is_none(), "{v}");
     assert!(v.get("kiro_concurrency").is_none(), "{v}");
     assert!(v.get("bedrock_concurrency").is_none(), "{v}");
+    assert!(v.get("custom").is_none(), "{v}");
+    assert!(v.get("last_on").is_none(), "{v}");
+    assert!(v.get("levels").is_none(), "{v}");
+    assert!(v.get("preview").is_none(), "{v}");
+}
+
+#[test]
+fn driver_traffic_split_result_round_trips_levels_status() {
+    let levels = DriverTrafficLevels {
+        grok: DriverTrafficLevel::ALot,
+        agy: DriverTrafficLevel::Normal,
+        agy_3p: DriverTrafficLevel::Normal,
+        codex: DriverTrafficLevel::ALittle,
+        bedrock: DriverTrafficLevel::ALittle,
+        claude: DriverTrafficLevel::Off,
+        kiro: DriverTrafficLevel::Off,
+    };
+    let event = FrontendEvent::DriverTrafficSplitResult {
+        split: levels.to_split().unwrap(),
+        routing: DriverEffectiveRouting::default(),
+        levels: DriverTrafficLevelsStatus {
+            custom: false,
+            last_on: None,
+            levels: Some(levels),
+            preview: true,
+        },
+    };
+    let v = serde_json::to_value(&event).unwrap();
+    assert_eq!(v["split"]["grok"], 60);
+    assert_eq!(v["levels"]["grok"], "a_lot");
+    assert_eq!(v["levels"]["agy-3p"], "normal");
+    assert_eq!(v["preview"], true);
+    assert!(v.get("custom").is_none(), "{v}");
+    match serde_json::from_value::<FrontendEvent>(v).unwrap() {
+        FrontendEvent::DriverTrafficSplitResult {
+            split, levels: status, ..
+        } => {
+            assert_eq!(split.grok, 60);
+            assert_eq!(status.levels, Some(levels));
+            assert!(status.preview);
+            assert!(!status.custom);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -43,9 +89,10 @@ fn driver_traffic_split_result_decodes_legacy_payloads_without_routing_fields() 
     }))
     .unwrap();
     match event {
-        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => {
             assert_eq!(split, DriverTrafficSplit::new(10, 20, 30, 40));
             assert_eq!(routing, DriverEffectiveRouting::default());
+            assert_eq!(levels, DriverTrafficLevelsStatus::default());
         }
         other => panic!("{other:?}"),
     }
@@ -55,6 +102,7 @@ fn driver_traffic_split_result_decodes_legacy_payloads_without_routing_fields() 
 fn driver_traffic_split_result_round_trips_effective_routing() {
     let event = FrontendEvent::DriverTrafficSplitResult {
         split: DriverTrafficSplit::new(10, 20, 30, 40),
+        levels: DriverTrafficLevelsStatus::default(),
         routing: DriverEffectiveRouting {
             effective: Some(DriverTrafficSplit::new(0, 33, 67, 0)),
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
@@ -92,8 +140,9 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
         })
     );
     match serde_json::from_value::<FrontendEvent>(v).unwrap() {
-        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => {
             assert_eq!(split, DriverTrafficSplit::new(10, 20, 30, 40));
+            assert_eq!(levels, DriverTrafficLevelsStatus::default());
             assert_eq!(routing.effective, Some(DriverTrafficSplit::new(0, 33, 67, 0)));
             assert_eq!(
                 routing.exclusions,

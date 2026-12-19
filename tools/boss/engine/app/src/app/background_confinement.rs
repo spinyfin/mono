@@ -302,6 +302,7 @@ fn background_read(request: &FrontendRequest) -> bool {
             | R::GetDispatchState
             | R::GetDriverQuotaUsage { .. }
             | R::GetDriverTrafficSplit
+            | R::PreviewDriverTrafficLevel { .. }
             | R::GetHost { .. }
             | R::GetOffsiteBackup
             | R::GetReviewGuideContent { .. }

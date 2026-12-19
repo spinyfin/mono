@@ -91,7 +91,10 @@
 //! an allocated row is actually routed to its driver rather than the
 //! recorded decision being an inert audit trail.
 
-use boss_protocol::{DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficSplit};
+use boss_protocol::{
+    DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficLevelsStatus,
+    DriverTrafficSplit,
+};
 use sha2::{Digest, Sha256};
 
 use crate::*;
@@ -111,6 +114,10 @@ pub(crate) mod traffic_split_migration;
 /// operator edit is a single atomic write, so a concurrent dispatch can
 /// never read a half-applied edit that transits through an invalid split.
 const METADATA_KEY_DRIVER_TRAFFIC_SPLIT: &str = "driver_traffic_split";
+/// Optional JSON [`DriverTrafficLevels`]. Absent means the saved percentages
+/// are a custom split and Settings shows the closest levels until the first
+/// level click stores both.
+const METADATA_KEY_DRIVER_TRAFFIC_LEVELS: &str = "driver_traffic_levels";
 
 /// Live feature-flag mirror, read in the same transaction as allocation.
 pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bool> {
@@ -460,6 +467,44 @@ fn store_driver_traffic_split_conn(conn: &Connection, split: DriverTrafficSplit)
     Ok(split)
 }
 
+pub(crate) fn load_driver_traffic_levels_conn(conn: &Connection) -> Result<Option<DriverTrafficLevels>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![METADATA_KEY_DRIVER_TRAFFIC_LEVELS],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(&raw).ok())
+}
+
+fn store_driver_traffic_levels_conn(conn: &Connection, levels: DriverTrafficLevels) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![METADATA_KEY_DRIVER_TRAFFIC_LEVELS, serde_json::to_string(&levels)?],
+    )?;
+    Ok(())
+}
+
+fn delete_driver_traffic_levels_conn(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM metadata WHERE key = ?1",
+        params![METADATA_KEY_DRIVER_TRAFFIC_LEVELS],
+    )?;
+    Ok(())
+}
+
+fn levels_for_split(split: DriverTrafficSplit, stored: Option<DriverTrafficLevels>) -> DriverTrafficLevels {
+    match stored {
+        Some(levels) if levels.to_split().ok() == Some(split) => levels,
+        _ => DriverTrafficLevels::closest(split),
+    }
+}
+
 fn reset_zero_share_post_start_streaks_conn(conn: &Connection, split: DriverTrafficSplit) -> Result<usize> {
     crate::post_start_streak::preserve_reset_boundaries(conn)?;
     let mut cleared = 0;
@@ -516,11 +561,71 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let split = store_driver_traffic_split_conn(&tx, split)?;
+        delete_driver_traffic_levels_conn(&tx)?;
         if reset_streaks {
             reset_zero_share_post_start_streaks_conn(&tx, split)?;
         }
         tx.commit()?;
         Ok(split)
+    }
+
+    /// Persist one driver's level and the percentages that follow from the
+    /// full set. Stored levels that still match the current split are the
+    /// base; otherwise the closest tuple is used so a custom split converts
+    /// on the first click. The last driver that is on cannot be set to Off.
+    pub fn set_driver_traffic_level(&self, driver: &str, level: DriverTrafficLevel) -> Result<DriverTrafficSplit> {
+        self.set_driver_traffic_level_with_streak_reset(driver, level, true)
+    }
+
+    pub fn set_driver_traffic_level_with_streak_reset(
+        &self,
+        driver: &str,
+        level: DriverTrafficLevel,
+        reset_streaks: bool,
+    ) -> Result<DriverTrafficSplit> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let split = load_driver_traffic_split_conn(&tx)?;
+        let stored = load_driver_traffic_levels_conn(&tx)?;
+        let next = levels_for_split(split, stored).apply(driver, level)?;
+        let new_split = next.to_split()?;
+        store_driver_traffic_split_conn(&tx, new_split)?;
+        store_driver_traffic_levels_conn(&tx, next)?;
+        if reset_streaks {
+            reset_zero_share_post_start_streaks_conn(&tx, new_split)?;
+        }
+        tx.commit()?;
+        Ok(new_split)
+    }
+
+    /// Convert one driver's level without writing. Used for hover/focus
+    /// preview. Does not publish.
+    pub fn preview_driver_traffic_level(
+        &self,
+        driver: &str,
+        level: DriverTrafficLevel,
+    ) -> Result<(DriverTrafficSplit, DriverTrafficLevelsStatus)> {
+        let conn = self.connect()?;
+        let split = load_driver_traffic_split_conn(&conn)?;
+        let stored = load_driver_traffic_levels_conn(&conn)?;
+        let next = levels_for_split(split, stored).apply(driver, level)?;
+        let new_split = next.to_split()?;
+        Ok((
+            new_split,
+            DriverTrafficLevelsStatus {
+                custom: false,
+                last_on: next.last_on().map(str::to_owned),
+                levels: Some(next),
+                preview: true,
+            },
+        ))
+    }
+
+    pub fn driver_traffic_levels_status(&self) -> Result<DriverTrafficLevelsStatus> {
+        let conn = self.connect()?;
+        let split = load_driver_traffic_split_conn(&conn)?;
+        let stored = load_driver_traffic_levels_conn(&conn)?;
+        Ok(DriverTrafficLevelsStatus::from_stored(split, stored))
     }
 
     /// End current post-start failure streaks for any driver whose current
@@ -1804,6 +1909,9 @@ pub(crate) mod sol_selection {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod levels_tests;
 
 #[cfg(test)]
 mod launch_tests;

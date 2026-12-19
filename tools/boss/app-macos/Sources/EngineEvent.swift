@@ -270,7 +270,11 @@ indirect enum EngineEvent {
     /// to 100). `routing` is additive: older engines omit it, in which
     /// case it is empty. Effective shares are that split after quota
     /// holds, using the same allocation math.
-    case driverTrafficSplitResult(split: DriverTrafficSplit, routing: DriverEffectiveRouting)
+    case driverTrafficSplitResult(
+        split: DriverTrafficSplit,
+        routing: DriverEffectiveRouting,
+        levels: DriverTrafficLevelsStatus = .empty
+    )
     case codexSolPercentage(percentage: Int)
     /// Response to `get_review_drivers` / `set_review_drivers` and live
     /// broadcasts on `review.drivers`. `current` is the persisted pair;

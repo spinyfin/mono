@@ -109,6 +109,7 @@ enum ComponentCaptureRegistry {
         NavigatorDescriptionDatesComponentScene.scene,
         NavigatorSidebarComponentScene.scene,
         BedrockConcurrencyComponentScene.scene,
+        DriverTrafficLevelsComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

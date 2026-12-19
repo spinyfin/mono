@@ -697,6 +697,18 @@ final class ChatViewModel: ObservableObject {
     /// `driver_traffic_split_result`. Empty on older engines. Work-kind
     /// capabilities and explicit pins can restrict routing further.
     @Published var driverEffectiveRouting: DriverEffectiveRouting = .empty
+    /// Additive levels status from the same event. Empty until the engine
+    /// answers; missing `levels` means an older engine and the stepper control.
+    @Published var driverTrafficLevels: DriverTrafficLevelsStatus = .empty
+    /// Hover/focus preview overlay. Nil when showing the confirmed split.
+    @Published var driverTrafficPreviewSplit: DriverTrafficSplit?
+    @Published var driverTrafficPreviewLevels: DriverTrafficLevelsStatus?
+    /// True after the first `driver_traffic_split_result`, so a missing
+    /// `levels` object can fall back to steppers without flashing them first.
+    var driverTrafficLevelsKnown = false
+    var driverTrafficLevelSetInFlight = false
+    var pendingDriverTrafficLevelRequestId: String?
+    var driverTrafficPreviewHover: (DriverSlug, DriverTrafficLevel)?
     @Published var codexSolPercentage: Int = 100
 
     /// Configured two-driver pre-merge code-review pair and the engine's

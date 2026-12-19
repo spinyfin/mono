@@ -117,6 +117,31 @@ extension EngineClient {
         ])
     }
 
+    /// Persist one driver's Off / A little / Normal / A lot level. The engine
+    /// converts the full set into percentages. Replies with
+    /// `driver_traffic_split_result`. Returns the envelope request id so a
+    /// `work_error` (last driver on set to Off) can clear the in-flight set.
+    @discardableResult
+    func sendSetDriverTrafficLevel(driver: DriverSlug, level: DriverTrafficLevel) -> String? {
+        sendLine([
+            "type": "set_driver_traffic_level",
+            "driver": driver.rawValue,
+            "level": level.rawValue,
+        ], returnRetainedRequestId: true)
+    }
+
+    /// Hover/focus preview of one driver's level. Side-effect-free; the engine
+    /// does not persist. Replies with `driver_traffic_split_result` and
+    /// `preview: true`.
+    @discardableResult
+    func sendPreviewDriverTrafficLevel(driver: DriverSlug, level: DriverTrafficLevel) -> String? {
+        sendLine([
+            "type": "preview_driver_traffic_level",
+            "driver": driver.rawValue,
+            "level": level.rawValue,
+        ])
+    }
+
     /// Ask the engine for the per-driver provider quota snapshot — what
     /// each driver's own provider reports the maintainer has consumed of the
     /// current subscription window.

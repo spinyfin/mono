@@ -2092,6 +2092,16 @@ remaining_requests! {
         cap: Option<usize>,
     },
 
+    /// Preview one driver's traffic level without persisting. Replies with
+    /// [`FrontendEvent::DriverTrafficSplitResult`] whose flattened levels
+    /// status has `preview = true`. Does not publish on
+    /// `TOPIC_DRIVER_TRAFFIC_SPLIT`. The last driver that is on cannot be
+    /// previewed as Off.
+    PreviewDriverTrafficLevel {
+        driver: String,
+        level: DriverTrafficLevel,
+    },
+
     /// Boss-tier RPC: queue a probe prompt for `run_id` and deliver it at the
     /// earliest opportunity the worker's pane actually offers.
     ///
