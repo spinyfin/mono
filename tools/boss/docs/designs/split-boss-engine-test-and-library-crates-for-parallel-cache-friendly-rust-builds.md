@@ -877,11 +877,11 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/live_status.rs`
-- `tools/boss/engine/core/src/live_status_loop.rs`
-- `tools/boss/engine/core/src/worker_refresh_liveness.rs`
-- `tools/boss/engine/core/src/live_status_refresh_tests.rs`
-- `tools/boss/engine/core/src/live_status_codex_input_tests.rs`
+- `tools/boss/engine/live-status-runtime/src/live_status.rs`
+- `tools/boss/engine/live-status-runtime/src/live_status_loop.rs`
+- `tools/boss/engine/live-status-runtime/src/worker_refresh_liveness.rs`
+- `tools/boss/engine/live-status-runtime/src/live_status_refresh_tests.rs`
+- `tools/boss/engine/live-status-runtime/src/live_status_codex_input_tests.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/live-worker-state/BUILD.bazel`
 - `tools/boss/engine/utility-model/BUILD.bazel`

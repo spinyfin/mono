@@ -21,7 +21,11 @@ FORBIDDEN_LABELS = (
     "//tools/boss/engine/app:app_test",
 )
 
-REQUIRED_SOURCE_GROUP = "//tools/boss/engine/core:live_status_runtime_srcs"
+REQUIRED_SOURCES = (
+    "//tools/boss/engine/live-status-runtime:src/live_status.rs",
+    "//tools/boss/engine/live-status-runtime:src/live_status_loop.rs",
+    "//tools/boss/engine/live-status-runtime:src/worker_refresh_liveness.rs",
+)
 
 COMPILE_LIST_ATTRS = ("deps", "proc_macro_deps", "srcs", "compile_data")
 COMPILE_LABEL_ATTRS = ("crate", "crate_root", "actual")
@@ -92,15 +96,16 @@ def boundary_violations(nodes: dict[str, tuple[str, ...]]) -> list[str]:
     forbidden_forms = {
         form for label in FORBIDDEN_LABELS for form in label_forms(label)
     }
-    required_forms = set(label_forms(REQUIRED_SOURCE_GROUP))
-
     for root in ROOTS:
         if not any(form in nodes for form in label_forms(root)):
             errors.append(f"graph is missing root {root}; query/filter rotted")
             continue
         closure = compile_closure(nodes, root)
-        if not (closure & required_forms):
-            errors.append(f"{root} compile closure is missing {REQUIRED_SOURCE_GROUP}")
+        missing_required = [
+            label for label in REQUIRED_SOURCES if not (closure & set(label_forms(label)))
+        ]
+        for label in missing_required:
+            errors.append(f"{root} compile closure is missing {label}")
         for label in sorted(closure):
             if label in forbidden_forms:
                 errors.append(f"{root} compile closure contains forbidden upward dep {label}")
@@ -109,16 +114,17 @@ def boundary_violations(nodes: dict[str, tuple[str, ...]]) -> list[str]:
 
 def verify_guard() -> None:
     valid = {
-        root: (REQUIRED_SOURCE_GROUP,) for root in ROOTS
+        root: REQUIRED_SOURCES for root in ROOTS
     }
-    valid[REQUIRED_SOURCE_GROUP] = ()
+    for source in REQUIRED_SOURCES:
+        valid[source] = ()
     if boundary_violations(valid):
         raise AssertionError("guard rejected valid synthetic graph")
 
     for root in ROOTS:
         for forbidden in FORBIDDEN_LABELS:
             mutated = dict(valid)
-            mutated[root] = (REQUIRED_SOURCE_GROUP, forbidden)
+            mutated[root] = REQUIRED_SOURCES + (forbidden,)
             if not boundary_violations(mutated):
                 raise AssertionError(f"guard missed forbidden dep {forbidden} from {root}")
 

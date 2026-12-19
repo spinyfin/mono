@@ -254,7 +254,6 @@ pub use boss_engine_utility_model as utility_model;
 pub use boss_work_db as work;
 pub use work::work_dependencies;
 pub mod worker_readoption;
-#[path = "worker_refresh_liveness_adapter.rs"]
 pub mod worker_refresh_liveness;
 pub mod worker_registry;
 pub mod worker_sandbox_audit;
