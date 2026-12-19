@@ -331,10 +331,11 @@ impl ServerState {
         }
     }
 
-    /// Record that `probe_id`'s text was written into the pane, leaving any
-    /// evidence of what followed as it is: the turn the write starts can be
-    /// seen before the write is recorded.
-    pub(super) fn mark_probe_written(&self, probe_id: &str) {
+    /// Record early in-memory submission bookkeeping without persisting
+    /// durable delivery evidence. Used by transports that must mark the
+    /// lifecycle record before an async dispatch call whose outcome is not
+    /// yet confirmed.
+    pub(super) fn mark_probe_written_in_memory(&self, probe_id: &str) {
         if let Some(record) = self
             .pane
             .probe_lifecycle
@@ -344,6 +345,18 @@ impl ServerState {
         {
             record.submitted = Some(true);
         }
+    }
+
+    /// Record that `probe_id`'s text was written into the pane, leaving any
+    /// evidence of what followed as it is: the turn the write starts can be
+    /// seen before the write is recorded.
+    pub(super) fn mark_probe_written(&self, probe_id: &str) {
+        self.record_wait_resume_probe(
+            probe_id,
+            "written",
+            "pane write succeeded; awaiting observed turn resumption",
+        );
+        self.mark_probe_written_in_memory(probe_id);
     }
 
     pub(super) fn parked_confirm_timeout_for_run(&self, run_id: &str) -> Duration {

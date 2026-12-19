@@ -715,6 +715,16 @@ impl ServerState {
         slot_id: u8,
         text: &str,
     ) -> Result<(), PaneSendFailure> {
+        self.send_pane_text_checked_for_probe(run_id, slot_id, text, None).await
+    }
+
+    pub(super) async fn send_pane_text_checked_for_probe(
+        &self,
+        run_id: &str,
+        slot_id: u8,
+        text: &str,
+        probe_id: Option<&str>,
+    ) -> Result<(), PaneSendFailure> {
         let driver = self
             .pane_input_driver(run_id)
             .map_err(|err| PaneSendFailure::DriverLivenessUnavailable(format!("{err:#}")))?;
@@ -817,6 +827,18 @@ impl ServerState {
             control
                 .authorize_input(prepared_text.as_ref())
                 .map_err(PaneSendFailure::Tmux)?;
+        }
+        if let Some(probe_id) = probe_id
+            && let Err(error) = self.prepare_wait_resume_write(run_id, probe_id)
+        {
+            if let Some(control) = control.as_ref() {
+                control
+                    .revoke_input(prepared_text.as_ref())
+                    .map_err(|error| PaneSendFailure::Tmux(error.context(super::wait_resume::WaitResumePreflight)))?;
+            }
+            return Err(PaneSendFailure::Tmux(
+                error.context(super::wait_resume::WaitResumePreflight),
+            ));
         }
         let result = tmux
             .send_keys_with_submit_settle(&session_name, prepared_text.as_ref(), submit_settle)

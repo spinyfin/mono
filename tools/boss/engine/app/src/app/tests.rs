@@ -489,6 +489,7 @@ mod engine_health_report;
 mod engine_pool_config;
 mod experiment_eligibility;
 mod feature_flags;
+mod wait_resume;
 mod finding_decision_loop {
     use super::*;
     use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};

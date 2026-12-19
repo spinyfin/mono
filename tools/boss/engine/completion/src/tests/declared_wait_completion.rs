@@ -269,6 +269,108 @@ async fn wait_preserves_escalation_precedence_and_unpublished_revision_push_inte
 }
 
 #[tokio::test]
+async fn expired_idle_wait_preserves_operator_hold_and_blocker_precedence() {
+    use boss_engine_live_worker_state::LiveWorkerStateRegistry;
+    use boss_protocol::{StopReason, WorkerEvent};
+
+    for mode in ["operator_hold", "worker_blocker"] {
+        let workspace = tempdir().unwrap();
+        let (_dir, db, _, revision, execution_id) = revision_fixture(workspace.path(), PR, "oid_unknown");
+        let mut harness = staged_harness(db.clone(), &execution_id);
+        harness.handler.staged_pr_urls.forget(&execution_id);
+
+        // Live worker state shows an eligible idle boundary with `held = false`
+        // so the test specifically exercises hold_registry / blocker precedence.
+        let live = Arc::new(LiveWorkerStateRegistry::new());
+        live.register_spawn(1, &execution_id, "codex", 0, None);
+        live.apply_event(
+            1,
+            &WorkerEvent::Stop {
+                session_id: "s1".into(),
+                stop_hook_active: false,
+                stop_reason: StopReason::Completed,
+            },
+        );
+        assert!(live.wait_resume_token(&execution_id).is_some());
+        harness.handler = harness.handler.with_live_worker_states(live);
+
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        harness
+            .handler
+            .wait_registry
+            .declare_with(
+                crate::wait_registry::DeclareWaitInput::builder()
+                    .execution_id(&execution_id)
+                    .reason("waiting for CI")
+                    .duration_secs(60)
+                    .now_epoch_secs(now - 120)
+                    .proposal_id(format!("prop-{mode}"))
+                    .build(),
+            )
+            .unwrap();
+
+        match mode {
+            "operator_hold" => {
+                harness
+                    .handler
+                    .hold_registry
+                    .hold(&execution_id, Some("inspecting".into()), now);
+            }
+            "worker_blocker" => {
+                db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+                    execution_id: &execution_id,
+                    work_item_id: &revision,
+                    kind: ProposalKind::Blocked,
+                    payload_json: r#"{"reason":"awaiting human decision"}"#,
+                    idempotency_key: "expired-wait-blocker",
+                })
+                .unwrap()
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let outcome = harness.handler.on_stop(&execution_id).await;
+        match mode {
+            "operator_hold" => {
+                assert!(matches!(outcome, StopOutcome::Held { .. }), "{mode}: got {outcome:?}");
+                assert!(
+                    harness
+                        .publisher
+                        .publish_calls
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|event| event.3 == "worker_held"),
+                    "operator hold must publish worker_held"
+                );
+            }
+            "worker_blocker" => {
+                assert!(
+                    matches!(outcome, StopOutcome::EscalationPending { .. }),
+                    "{mode}: got {outcome:?}"
+                );
+                assert!(
+                    harness
+                        .publisher
+                        .publish_calls
+                        .lock()
+                        .await
+                        .iter()
+                        .any(|event| event.3 == "worker_escalation_pending"),
+                    "worker blocker must publish worker_escalation_pending"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            harness.probes.recheck_expired_wait_calls.lock().unwrap().is_empty(),
+            "{mode}: suppressed expired wait must not schedule fallback rechecks"
+        );
+    }
+}
+
+#[tokio::test]
 async fn restart_does_not_restore_cancelled_or_released_waits() {
     for release in [false, true] {
         let workspace = tempdir().unwrap();

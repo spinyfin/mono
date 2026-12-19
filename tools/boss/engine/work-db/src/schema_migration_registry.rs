@@ -728,6 +728,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: execution_wait_history::migrate,
         },
         Migration {
+            id: execution_wait_resume::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: execution_wait_resume::migrate,
+        },
+        Migration {
             id: "20261029_1900_execution_waiting_human_history".into(),
             legacy_version: None,
             apply: stuck_report::migrate_wait_history,

@@ -130,6 +130,7 @@ pub mod teardown_registry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod wait_registry;
+mod wait_resume;
 pub mod worker_escalation;
 pub mod workspace_lease_release;
 
@@ -1296,6 +1297,10 @@ pub fn parse_repo_slug(remote_url: &str) -> Result<String> {
 /// [`boss_protocol::ProbeDeliveryState`] by the injection path rather
 /// than dropped silently (see `dispatch_probe_on_stop` in `app.rs`).
 pub trait ProbeQueuer: Send + Sync {
+    /// Recheck a durable expired wait on the existing event, without creating
+    /// a completion question or interrupting an active worker.
+    fn recheck_expired_wait(&self, _run_id: &str) {}
+
     /// Push `text` onto the FIFO of probes for `run_id`. The engine
     /// types it into the pane via tmux `send-keys` as if the human had
     /// typed it, at the earliest point the worker's pane will take a write.

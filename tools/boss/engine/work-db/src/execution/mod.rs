@@ -8,6 +8,7 @@ pub(crate) mod execution_query;
 pub(crate) mod execution_recovery_rearm;
 pub(crate) mod execution_retention;
 pub(crate) mod execution_wait_history;
+pub(crate) mod execution_wait_resume;
 pub(crate) mod executions_runs;
 
 pub use execution_bookmarks::RecoverySource;
@@ -24,7 +25,10 @@ pub use execution_retention::{
     DEFAULT_RETENTION_KEEP_PER_WORK_ITEM, DEFAULT_RETENTION_MAX_AGE_SECS, ExecutionPruneOutcome,
     ExecutionRetentionPolicy,
 };
+pub use execution_wait_resume::WaitResumeRecord;
 pub use executions_runs::{CancelExecutionOpts, ProviderLimitRequeue};
 
 #[cfg(test)]
 mod execution_guardrails_tests;
+#[cfg(test)]
+mod execution_wait_resume_tests;

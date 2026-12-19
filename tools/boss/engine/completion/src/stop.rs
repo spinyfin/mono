@@ -964,6 +964,9 @@ impl WorkerCompletionHandler {
             );
         }
 
+        if let Some(outcome) = self.hold_for_expired_wait(execution_id) {
+            return outcome;
+        }
         // PR publication is progress, not completion: an accepted wait must
         // hold before proposal, staged-URL, or SHA-delta inference can close us.
         if self.feature_flags.is_enabled("completion_respects_declared_wait")

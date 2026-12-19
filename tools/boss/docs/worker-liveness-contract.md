@@ -304,8 +304,35 @@ Three things close the ordering hole:
   per-execution cap. The two-hour declaration limit, cumulative cap, expiry,
   teardown cleanup, and other safety checks still apply.
 
-  Expiry does not itself run a timer callback or fail the execution. The
-  merge poller retains a `WorkerWait` nudge intent and calls
+  Expiry does not itself run a timer callback or fail the execution. With
+  `declared_wait_resume` enabled (default on), the existing idle observation,
+  completion recheck, or 10-second liveness pass sends one non-interrupting
+  fallback prompt at or after expiry, without the completion ladder's extra
+  silence grace. The prompt asks the same worker to check its pending result
+  with its native tools. This is an idle-worker safety net: a wait declaration
+  is protection, not a completion service or a promise to wake the worker.
+  Native waits and live tools remain owned by the driver.
+
+  Delivery requires an ended turn with an idle tool checkpoint, a live
+  execution, no operator hold or unresolved worker blocker, and the latest
+  accepted wait generation. Unknown checkpoints and permission prompts are
+  ineligible. Reservation and the final transport preflight recheck activity,
+  renewed deadlines and completion. Human input that resumes an expired idle
+  wait consumes the fallback even if it wins before delivery.
+
+  `execution_wait_resumes` records the wait id, probe id, latest evidence time,
+  state and detail. `queued` and confirmed pre-write failures can retry on an
+  existing observation; `writing` or `written` cannot be blindly resent after
+  restart. Only observed main-session activity records `resumed`. A successful
+  transport write alone never clears `wait_overdue`. Trace messages prefixed
+  `declared wait resume:` distinguish skipped eligibility, queue ownership,
+  transport outcomes and actual resumption, with wait and probe identities.
+  Adoption restores the latest durable wait and its original deadline and
+  charged duration; it does not require an in-memory nudge intent.
+
+  Turning `declared_wait_resume` off at runtime withdraws queued fallbacks and
+  restores the previous completion path, leaving declared durations intact.
+  In that path the merge poller retains a `WorkerWait` nudge intent and calls
   `recheck_background_nudge` on subsequent sweeps. Once activity, mid-turn,
   live-child and build-wait guards permit it, that path re-enters
   `nudge_or_park`. Three identical nudges are allowed; the next eligible

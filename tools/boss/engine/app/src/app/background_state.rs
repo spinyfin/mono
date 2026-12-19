@@ -113,6 +113,11 @@ pub(super) struct BackgroundState {
     /// follow-up `ProbeReplied` push, and clients don't persist them.
     #[builder(default = AtomicU64::new(1))]
     pub(super) next_probe_id: AtomicU64,
+    /// Runs with a spawned wait-resume delivery task currently in flight,
+    /// so shared liveness sweeps deduplicate async delivery per run without
+    /// awaiting transport completion.
+    #[builder(default)]
+    pub(super) wait_resume_dispatching: StdMutex<std::collections::HashSet<String>>,
 }
 
 impl BackgroundState {

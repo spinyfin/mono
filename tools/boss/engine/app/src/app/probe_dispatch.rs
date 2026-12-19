@@ -48,7 +48,10 @@ pub(super) async fn write_claimed_probe(
     let parked = !posture.is_mid_turn();
     // Register before writing, so prompt evidence racing the write is retained.
     server_state.mark_in_flight_probe_awaiting_turn_start(run_id, &probe_id, &probe.text);
-    match server_state.send_pane_text_checked(run_id, slot_id, &probe.text).await {
+    match server_state
+        .send_pane_text_checked_for_probe(run_id, slot_id, &probe.text, Some(&probe_id))
+        .await
+    {
         Ok(()) => {
             // The claim is conditional on somebody being home: a pane write
             // returning Ok proves tmux accepted the keys, not that a process
@@ -90,7 +93,28 @@ pub(super) async fn write_claimed_probe(
             );
             ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Orphaned)
         }
+        Err(PaneSendFailure::Tmux(error)) if error.is::<super::wait_resume::WaitResumePreflight>() => {
+            server_state.release_wait_resume_preflight(run_id, probe, &format!("{error:#}"));
+            ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Dropped)
+        }
         Err(err) => {
+            let confirmed_pre_write = matches!(
+                &err,
+                PaneSendFailure::Tmux(error) if error.is::<boss_tmux::PreWriteFailure>()
+            );
+            if !confirmed_pre_write && server_state.wait_resume_write_uncertain(&probe_id) {
+                server_state.settle_uncertain_wait_resume_probe(
+                    run_id,
+                    &probe_id,
+                    format!("wait resume write may have reached the pane; not redelivered: {err:?}"),
+                );
+                return ProbeDispatchOutcome::Dispatched(ProbeDeliveryState::Unconfirmed);
+            }
+            server_state.record_wait_resume_probe(
+                &probe_id,
+                "queued",
+                &format!("delivery failed before pane write; retry on next observation: {err:?}"),
+            );
             tracing::warn!(
                 ?err,
                 run_id,
@@ -265,6 +289,17 @@ pub(super) async fn inject_claimed_probe(
     posture: PaneInputPosture,
     probe: super::probes::PendingProbe,
 ) -> ProbeDispatchOutcome {
+    if matches!(probe.origin, super::probes::ProbeOrigin::WaitResume(_)) {
+        return write_claimed_probe(
+            server_state,
+            run_id,
+            slot_id,
+            PaneInputPosture::Parked,
+            probe,
+            "idle wait fallback written; awaiting turn evidence",
+        )
+        .await;
+    }
     let (transcript_path, offset_bytes) = server_state.in_flight_probe_snapshot(run_id, &probe.probe_id);
     let probe = match spawn_reserved_interrupt_if_needed(server_state, run_id, slot_id, posture, probe) {
         InterruptSpawn::Spawned(outcome) => return outcome,

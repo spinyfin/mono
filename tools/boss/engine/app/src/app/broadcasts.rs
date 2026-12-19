@@ -24,6 +24,7 @@ impl ServerState {
         self: &Arc<Self>,
         now_epoch_secs: i64,
     ) -> Result<bool, tokio::task::JoinError> {
+        self.resume_expired_waits(now_epoch_secs).await;
         let server = Arc::clone(self);
         let hung_result = tokio::task::spawn_blocking(move || {
             let mut previous = match server.hung_workers.lock() {
