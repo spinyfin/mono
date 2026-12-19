@@ -7,7 +7,7 @@
 //!
 //! Deterministic dispatch-outcome coverage (does a forced request actually
 //! reach `running`, does a refused one leave no residue, is pool routing
-//! preserved) lives in `coordinator_tests::pause_bypass` against a fake
+//! preserved) lives in the `pause_bypass` module of `coordinator_admission_test` against a fake
 //! cube/runner — this file only exercises the RPC shape and refusals that
 //! never touch cube (dependency gating, the pause snapshot), which are
 //! deterministic even against the real spawn path this harness leaves

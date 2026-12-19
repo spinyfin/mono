@@ -11,7 +11,6 @@ load(
 load(":engine_binary.bzl", "ENGINE_BINARY_NAME")
 load(
     ":runtime.bzl",
-    "COORDINATOR_ADMISSION_TEST_SRCS",
     "CORE_TEST_ALIASES",
     "CORE_TEST_DEPS",
     "engine_fixture_aliases",
@@ -264,9 +263,10 @@ twin_test(
     shard_count = 12,
 )
 
-# Independent coordinator admission suite: compiles against the shared
-# compiled fixture rlibs (`runtime_test_support` + `engine-test-support`) with
-# no runtime production sources in its crate root.
+# Independent coordinator admission suite: sources live in
+# tests/coordinator_admission/ (crate root `main.rs`) and compile against
+# the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
+# No runtime production sources enter this crate.
 _COORDINATOR_ADMISSION_DEPS = [
     ":runtime_test_support",
     "//tools/boss/engine/engine-test-support",
@@ -280,9 +280,9 @@ rust_test(
     name = "coordinator_admission_test",
     size = "small",
     timeout = "moderate",
-    srcs = ["tests/coordinator_admission.rs"] + COORDINATOR_ADMISSION_TEST_SRCS,
+    srcs = glob(["tests/coordinator_admission/**/*.rs"]),
     aliases = engine_fixture_aliases(_COORDINATOR_ADMISSION_DEPS),
-    crate_root = "tests/coordinator_admission.rs",
+    crate_root = "tests/coordinator_admission/main.rs",
     data = ["@jj_test_tools//:jj"],
     edition = "2024",
     env = {
