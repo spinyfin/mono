@@ -56,8 +56,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        self.conflict_delivery_decision_with_mode(execution, pr_url, false, None)
-            .await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, None)).await
     }
 
     pub(super) async fn conflict_delivery_decision_for_no_op(
@@ -65,8 +64,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        self.conflict_delivery_decision_with_mode(execution, pr_url, true, None)
-            .await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, true, None)).await
     }
 
     /// Reuse the contribution gate's accepted evidence rather than applying a
@@ -77,8 +75,7 @@ impl WorkerCompletionHandler {
         pr_url: Option<&str>,
         contribution: Option<&RevisionContributionReason>,
     ) -> ConflictDeliveryDecision {
-        self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution)
-            .await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution)).await
     }
 
     async fn conflict_delivery_decision_with_mode(
@@ -109,8 +106,7 @@ impl WorkerCompletionHandler {
                 .feature_flags
                 .is_enabled(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG)
         {
-            return self
-                .ordinary_revision_delivery_decision(execution, pr_url, is_no_op, contribution)
+            return on_heap(|| self.ordinary_revision_delivery_decision(execution, pr_url, is_no_op, contribution))
                 .await;
         }
         // A conflict revision's verdict must describe the head the worker

@@ -725,13 +725,15 @@ impl WorkerCompletionHandler {
 
         let mut verified_head = None;
         if !merged {
-            match self
-                .conflict_delivery_decision_after_contribution(
+            // Keep the delivery future out of the Stop dispatch stack frame.
+            match on_heap(|| {
+                self.conflict_delivery_decision_after_contribution(
                     &execution,
                     Some(&pr_url),
                     accepted_contribution.as_ref(),
                 )
-                .await
+            })
+            .await
             {
                 ConflictDeliveryDecision::Failed(outcome) | ConflictDeliveryDecision::Unsettled(outcome) => {
                     return outcome;
