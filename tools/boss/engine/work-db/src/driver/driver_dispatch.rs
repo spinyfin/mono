@@ -1,0 +1,477 @@
+//! Per-driver dispatch hold as allocation sees it, for the Settings quota card.
+//!
+//! The engine is the only authority on whether a driver is held, why, and until
+//! when. This projection reuses [`super::driver_exhaustion::driver_availability`]
+//! plus the same credit freshness rules dispatch uses, so the card cannot
+//! disagree with the gate.
+
+use crate::*;
+use boss_protocol::{DRIVER_QUOTA_ORDER, DriverDispatchState, DriverDispatchStatus};
+
+pub(crate) fn driver_dispatch_statuses(conn: &Connection, now: i64) -> Result<Vec<DriverDispatchStatus>> {
+    let availability = super::driver_exhaustion::driver_availability(conn)?;
+    let raw = super::driver_exhaustion::load_exhaustion(conn)?;
+    DRIVER_QUOTA_ORDER
+        .iter()
+        .map(|driver| classify(conn, driver, now, &availability, &raw))
+        .collect()
+}
+
+fn classify(
+    conn: &Connection,
+    driver: &str,
+    now: i64,
+    availability: &DriverAvailability,
+    raw: &std::collections::BTreeMap<String, DriverExhaustion>,
+) -> Result<DriverDispatchStatus> {
+    let block = availability.blocked.iter().find(|block| block.driver == driver);
+    let pacing = availability.pacing.iter().find(|status| status.driver == driver);
+    let credits_fresh = credits_fresh(conn, driver, now)?;
+    let observed_usable = observed_usable(conn, driver)?;
+    let flag_on = coverage_enabled(conn, driver)?;
+    let raw_entry = raw.get(driver);
+    let message = raw_entry
+        .map(DriverExhaustion::effective_refusal_message)
+        .unwrap_or_else(|| block.map(|b| b.provider_message.as_str()).unwrap_or(""));
+
+    if let Some(block) = block {
+        if block.credentials || boss_engine_driver::provider_limit::is_auth_refusal_text(&block.provider_message) {
+            return Ok(status(
+                driver,
+                DriverDispatchState::Credentials,
+                "Sign in on the host. Authentication is checked automatically.",
+                None,
+            ));
+        }
+        if boss_engine_driver::provider_limit::is_credit_refusal_text(message) {
+            return Ok(status(
+                driver,
+                DriverDispatchState::BillingLimit,
+                "A billing or spending-limit failure holds dispatch. Credits cannot cover this refusal.",
+                until_if_reported(block),
+            ));
+        }
+        if raw_entry.is_some_and(|entry| entry.refusal_on_credits) {
+            return Ok(status(
+                driver,
+                DriverDispatchState::ProviderRefusal,
+                "The provider refused a request. New work waits for that hold to clear even if credits are reported.",
+                until_if_reported(block),
+            ));
+        }
+        if flag_on && observed_usable && !credits_fresh {
+            return Ok(status(
+                driver,
+                DriverDispatchState::WaitingForFreshCredits,
+                "Waiting for a fresh credit check. The last credit reading is too old to rely on.",
+                None,
+            ));
+        }
+        return Ok(status(
+            driver,
+            DriverDispatchState::QuotaHeld,
+            quota_held_explanation(driver, block),
+            until_if_reported(block),
+        ));
+    }
+
+    if pacing.and_then(|status| status.cap) == Some(0) {
+        return Ok(status(
+            driver,
+            DriverDispatchState::ManualCap,
+            "Paused: the short-window allowance has no capacity for new work. New work waits until that window resumes or goes to other eligible drivers.",
+            pacing.and_then(|status| status.resume_at_epoch_s),
+        ));
+    }
+
+    if credits_fresh && raw_entry.is_some_and(|entry| entry.until_epoch_s > now) {
+        return Ok(status(
+            driver,
+            DriverDispatchState::RunningOnCredits,
+            running_on_credits_explanation(driver),
+            None,
+        ));
+    }
+
+    if pacing.and_then(|status| status.cap).is_some() {
+        let cap = pacing.and_then(|status| status.cap).unwrap_or(0);
+        return Ok(status(
+            driver,
+            DriverDispatchState::Paced,
+            format!(
+                "Up to {cap} workers can run at once. Additional work waits for capacity or goes to other eligible drivers."
+            ),
+            None,
+        ));
+    }
+
+    Ok(status(
+        driver,
+        DriverDispatchState::Available,
+        "No worker cap is currently applied. Provider limits and routing rules still apply.",
+        None,
+    ))
+}
+
+fn status(
+    driver: &str,
+    state: DriverDispatchState,
+    explanation: impl Into<String>,
+    until_epoch_s: Option<i64>,
+) -> DriverDispatchStatus {
+    DriverDispatchStatus::builder()
+        .driver(driver)
+        .explanation(explanation)
+        .state(state)
+        .maybe_until_epoch_s(until_epoch_s)
+        .build()
+}
+
+fn until_if_reported(block: &ActiveDriverBlock) -> Option<i64> {
+    block.reset_reported.then_some(block.until_epoch_s)
+}
+
+fn quota_held_explanation(driver: &str, block: &ActiveDriverBlock) -> String {
+    let name = match driver {
+        "agy" => "Antigravity",
+        "agy-3p" => "Antigravity (Claude)",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        other => other,
+    };
+    if block.provider_message.trim().is_empty() {
+        format!(
+            "Paused: the current allowance has no capacity for new work. New {name} work waits until capacity returns or goes to other eligible drivers."
+        )
+    } else {
+        format!(
+            "Paused: {}. New {name} work waits until capacity returns or goes to other eligible drivers.",
+            block.provider_message.trim()
+        )
+    }
+}
+
+fn running_on_credits_explanation(driver: &str) -> String {
+    match driver {
+        "claude" => "Running on usage credits; plan quota does not pause dispatch.".to_owned(),
+        "codex" => "Running on ChatGPT credits; plan quota does not pause dispatch.".to_owned(),
+        _ => "Running on AI credits; subscription exhaustion does not hold dispatch.".to_owned(),
+    }
+}
+
+fn credits_fresh(conn: &Connection, driver: &str, now: i64) -> Result<bool> {
+    if super::agy_credits::is_agy(driver) {
+        return Ok(super::agy_credits::available(conn, now)?
+            .get(driver)
+            .copied()
+            .unwrap_or(false));
+    }
+    super::driver_exhaustion::credits::available(conn, driver, now)
+}
+
+fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
+    if super::agy_credits::is_agy(driver) {
+        return super::agy_credits::observed_usable(conn, driver);
+    }
+    super::driver_exhaustion::credits::observed_usable(conn, driver)
+}
+
+fn coverage_enabled(conn: &Connection, driver: &str) -> Result<bool> {
+    if super::agy_credits::is_agy(driver) {
+        return super::agy_credits::credit_aware(conn);
+    }
+    super::driver_exhaustion::credits::coverage_enabled(conn, driver)
+}
+
+#[work_db_boundary::instrument]
+impl WorkDb {
+    /// The same per-driver hold projection allocation uses, for the quota card.
+    pub fn driver_dispatch_statuses(&self) -> Result<Vec<DriverDispatchStatus>> {
+        let conn = self.connect()?;
+        let now = boss_engine_utils::epoch_time::now_epoch_secs();
+        driver_dispatch_statuses(&conn, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boss_engine_driver::{ProviderLimitKind, ProviderLimitSignal};
+    use boss_protocol::{
+        ClaudeUsageCredits, CodexCredits, DriverCreditState, DriverDispatchState, DriverQuotaEntry, DriverQuotaLimit,
+        DriverQuotaOutcome, DriverQuotaReading, DriverQuotaSnapshot, DriverQuotaWindow,
+    };
+
+    const DRIVERS: [&str; 4] = ["agy", "agy-3p", "claude", "codex"];
+
+    fn clock() -> i64 {
+        boss_engine_utils::epoch_time::now_epoch_secs()
+    }
+
+    fn weekly_limit(used: f64, reset: i64) -> DriverQuotaLimit {
+        DriverQuotaLimit::builder()
+            .id("weekly")
+            .label("weekly")
+            .applies_to_dispatch(true)
+            .used_percent(used)
+            .window(DriverQuotaWindow::Weekly)
+            .resets_at_epoch_s(reset)
+            .source("fixture")
+            .build()
+    }
+
+    fn five_hour_limit(used: f64, reset: i64) -> DriverQuotaLimit {
+        DriverQuotaLimit::builder()
+            .id("5h")
+            .label("5h")
+            .applies_to_dispatch(true)
+            .used_percent(used)
+            .window(DriverQuotaWindow::from_minutes(300))
+            .resets_at_epoch_s(reset)
+            .source("fixture")
+            .build()
+    }
+
+    fn credits(driver: &str, payable: bool, remaining: u64) -> DriverCreditState {
+        match driver {
+            "claude" => DriverCreditState {
+                enabled: Some(true),
+                remaining_credits: Some(remaining),
+                claude: Some(ClaudeUsageCredits {
+                    remaining_usd_cents: Some(if payable { 221_005 } else { 0 }),
+                    payable: Some(payable),
+                }),
+                codex: None,
+            },
+            "codex" => DriverCreditState {
+                enabled: None,
+                remaining_credits: Some(remaining),
+                claude: None,
+                codex: Some(CodexCredits {
+                    unlimited: false,
+                    payable,
+                }),
+            },
+            _ => DriverCreditState {
+                enabled: Some(true),
+                remaining_credits: Some(if payable { remaining } else { 0 }),
+                claude: None,
+                codex: None,
+            },
+        }
+    }
+
+    fn snapshot(
+        driver: &str,
+        observed: i64,
+        weekly_used: f64,
+        five_hour_used: Option<f64>,
+        credit: Option<DriverCreditState>,
+    ) -> DriverQuotaSnapshot {
+        let reset = observed + 4 * 86_400;
+        let mut windows = vec![weekly_limit(weekly_used, reset)];
+        if let Some(used) = five_hour_used {
+            windows.push(five_hour_limit(used, observed + 3_600));
+        }
+        let mut reading = DriverQuotaReading::from_windows(windows, 0);
+        reading.credits = credit;
+        DriverQuotaSnapshot {
+            entries: vec![DriverQuotaEntry {
+                driver: driver.into(),
+                observed_at_epoch_s: observed,
+                outcome: DriverQuotaOutcome::Reading(reading),
+            }],
+            generated_at_epoch_s: Some(observed),
+            ..Default::default()
+        }
+    }
+
+    fn status_for(db: &WorkDb, driver: &str) -> DriverDispatchStatus {
+        db.driver_dispatch_statuses()
+            .unwrap()
+            .into_iter()
+            .find(|status| status.driver == driver)
+            .unwrap_or_else(|| panic!("missing dispatch for {driver}"))
+    }
+
+    fn weekly_refusal(now: i64) -> ProviderLimitSignal {
+        ProviderLimitSignal {
+            kind: ProviderLimitKind::QuotaExhausted,
+            provider_message: "You've hit your weekly limit · resets in four days".into(),
+            reset_epoch_s: Some(now + 4 * 86_400),
+            retry_after_secs: None,
+        }
+    }
+
+    fn assert_matches_availability(db: &WorkDb, driver: &str, status: &DriverDispatchStatus) {
+        let availability = db.driver_availability().unwrap();
+        let blocked = availability.blocked.iter().any(|block| block.driver == driver);
+        let cap_zero = availability
+            .pacing
+            .iter()
+            .find(|pacing| pacing.driver == driver)
+            .and_then(|pacing| pacing.cap)
+            == Some(0);
+        assert_eq!(
+            status.state.holds_dispatch(),
+            blocked || cap_zero,
+            "{driver} hold {:?} blocked={blocked} cap_zero={cap_zero}",
+            status.state
+        );
+    }
+
+    #[test]
+    fn exhausted_weekly_dispatch_matches_hold_for_each_credit_case() {
+        for driver in DRIVERS {
+            let payable = credits(driver, true, 11_257);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 100.0, None, Some(payable)), now)
+                .unwrap();
+            let fresh = status_for(&db, driver);
+            assert_eq!(fresh.state, DriverDispatchState::RunningOnCredits, "{driver} fresh");
+            assert!(!fresh.state.holds_dispatch());
+            assert!(fresh.explanation.to_ascii_lowercase().contains("credit"));
+            assert_matches_availability(&db, driver, &fresh);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            let stale_at = now - 2_000;
+            db.record_quota_snapshot(&snapshot(driver, stale_at, 100.0, None, Some(payable)), stale_at)
+                .unwrap();
+            let stale = status_for(&db, driver);
+            assert_eq!(
+                stale.state,
+                DriverDispatchState::WaitingForFreshCredits,
+                "{driver} stale"
+            );
+            assert!(stale.state.holds_dispatch());
+            assert!(
+                stale.until_epoch_s.is_none(),
+                "{driver} stale must not advertise the subscription reset"
+            );
+            assert!(
+                stale.explanation.to_ascii_lowercase().contains("fresh"),
+                "{driver}: {}",
+                stale.explanation
+            );
+            assert_matches_availability(&db, driver, &stale);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(
+                &snapshot(driver, now, 100.0, None, Some(credits(driver, false, 0))),
+                now,
+            )
+            .unwrap();
+            let empty = status_for(&db, driver);
+            assert_eq!(empty.state, DriverDispatchState::QuotaHeld, "{driver} no credits");
+            assert!(empty.state.holds_dispatch());
+            assert_eq!(empty.until_epoch_s, Some(now + 4 * 86_400));
+            assert_matches_availability(&db, driver, &empty);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 100.0, None, Some(payable)), now)
+                .unwrap();
+            db.check_provider_before_launch("credit-run", driver).unwrap();
+            db.record_driver_exhaustion(driver, "credit-run", &weekly_refusal(now), now)
+                .unwrap();
+            let refused = status_for(&db, driver);
+            assert_eq!(
+                refused.state,
+                DriverDispatchState::ProviderRefusal,
+                "{driver} provider refusal"
+            );
+            assert!(refused.state.holds_dispatch());
+            assert!(
+                refused.explanation.to_ascii_lowercase().contains("refused"),
+                "{driver}: {}",
+                refused.explanation
+            );
+            assert_matches_availability(&db, driver, &refused);
+        }
+    }
+
+    #[test]
+    fn short_window_ceiling_is_manual_cap_when_weekly_has_headroom() {
+        for driver in DRIVERS {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 40.0, Some(96.0), None), now)
+                .unwrap();
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::ManualCap, "{driver}");
+            assert!(status.state.holds_dispatch());
+            assert!(status.until_epoch_s.is_some(), "{driver} resume instant");
+            assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    #[test]
+    fn exhausted_weekly_with_short_window_ceiling_stays_quota_held() {
+        for driver in DRIVERS {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 100.0, Some(96.0), None), now)
+                .unwrap();
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::QuotaHeld, "{driver}");
+            assert_eq!(status.until_epoch_s, Some(now + 4 * 86_400));
+            assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    #[test]
+    fn flag_off_with_usable_credits_is_quota_held_not_waiting_for_fresh() {
+        for driver in DRIVERS {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(
+                &snapshot(driver, now, 100.0, None, Some(credits(driver, true, 11_257))),
+                now,
+            )
+            .unwrap();
+            match driver {
+                "claude" => db.set_claude_credit_aware(false).unwrap(),
+                "codex" => db.set_codex_credit_aware(false).unwrap(),
+                _ => db.set_agy_credit_aware(false).unwrap(),
+            }
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::QuotaHeld, "{driver}");
+            assert!(!status.explanation.to_ascii_lowercase().contains("fresh"));
+            assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    #[test]
+    fn billing_refusal_on_credits_is_billing_limit() {
+        for driver in DRIVERS {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(
+                &snapshot(driver, now, 100.0, None, Some(credits(driver, true, 11_257))),
+                now,
+            )
+            .unwrap();
+            db.check_provider_before_launch("bill-run", driver).unwrap();
+            db.record_driver_exhaustion(
+                driver,
+                "bill-run",
+                &ProviderLimitSignal {
+                    kind: ProviderLimitKind::QuotaExhausted,
+                    provider_message: "payment required".into(),
+                    reset_epoch_s: Some(now + 3_600),
+                    retry_after_secs: None,
+                },
+                now,
+            )
+            .unwrap();
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::BillingLimit, "{driver}");
+            assert!(status.state.holds_dispatch());
+            assert_matches_availability(&db, driver, &status);
+        }
+    }
+}

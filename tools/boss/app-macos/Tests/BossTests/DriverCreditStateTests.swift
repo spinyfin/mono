@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class DriverCreditStateTests: XCTestCase {
-    func testCreditStatesKeepQuotaFiguresAndOnlyPositiveEnabledCreditsReleaseTheRow() throws {
+    func testCreditStatesKeepQuotaFiguresAndDoNotInferAPauseWithoutDispatch() throws {
         for (enabled, balance, available) in [(true, 20000, true), (true, 0, false), (false, 20000, false)] {
             let outcome = try XCTUnwrap(DriverQuotaOutcome.decode([
                 "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
@@ -15,19 +15,13 @@ final class DriverCreditStateTests: XCTestCase {
             XCTAssertEqual(reading.credits?.available, available)
             let entry = DriverQuotaEntry(driver: "agy-3p", observedAtEpochS: 1000, outcome: outcome)
             let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false)
-            XCTAssertEqual(row.creditsAvailable, available)
-            XCTAssertEqual(row.statusText == "Running on AI credits", available)
-            XCTAssertEqual(row.pauseUntil == nil, available)
+            XCTAssertEqual(row.statusText, "OK")
+            XCTAssertNil(row.pauseUntil)
             XCTAssertTrue(reading.credits!.summary.contains(enabled ? "Enabled" : "Disabled"))
-            XCTAssertEqual(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
-                                         creditAware: false).creditsAvailable, false)
-            XCTAssertEqual(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
-                                         providerHoldReported: true).statusText.hasPrefix("Paused by provider"), available)
-            XCTAssertFalse(DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 2801), checking: false).creditsAvailable)
         }
     }
 
-    func testCodexCreditsReportBalanceAndReleaseTheRowOnlyWhileFresh() throws {
+    func testCodexCreditsReportBalanceWithoutInferringAPause() throws {
         let now = Date(timeIntervalSince1970: 1000)
         for payable in [true, false] {
             var raw: [String: Any] = [
@@ -40,29 +34,11 @@ final class DriverCreditStateTests: XCTestCase {
             let outcome = try XCTUnwrap(DriverQuotaOutcome.decode(raw))
             let entry = DriverQuotaEntry(driver: "codex", observedAtEpochS: 1000, outcome: outcome)
             let row = DriverQuotaRow(entry: entry, now: now, checking: false)
-            XCTAssertEqual(row.statusText == "On credits", payable)
-            XCTAssertEqual(row.pauseUntil == nil, payable)
+            XCTAssertEqual(row.statusText, "OK")
+            XCTAssertNil(row.pauseUntil)
             let summary = try XCTUnwrap(row.creditSummary)
             XCTAssertTrue(summary.hasPrefix("ChatGPT credits: "))
             XCTAssertEqual(summary.contains("exhausted"), !payable)
-            let stale = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 2826), checking: false)
-            XCTAssertNotEqual(stale.statusText, "On credits")
-        }
-    }
-
-    func testQuotaConditionsKeepCountdownWithoutUsableCredits() throws {
-        let condition = EngineCondition(kind: "driver_quota_exhausted", scopeKind: "driver", scopeTarget: "agy-3p",
-            sinceEpochS: 1000, lastSeenEpochS: 1000, evidence: "Weekly quota exhausted", recommendedHandling: "Wait")
-        for (flag, balance) in [(true, 0), (false, 20000)] {
-            let outcome = try XCTUnwrap(DriverQuotaOutcome.decode([
-                "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
-                "resets_at_epoch_s": 5000, "credits": ["enabled": true, "remaining_credits": balance]
-            ]))
-            let entry = DriverQuotaEntry(driver: "agy-3p", observedAtEpochS: 1000, outcome: outcome)
-            let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
-                creditAware: flag, providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: [condition]))
-            XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
-            XCTAssertFalse(row.explanation.contains("provider refused"))
         }
     }
 
@@ -89,7 +65,47 @@ final class DriverCreditStateTests: XCTestCase {
             XCTAssertFalse(row.accessibilityValue.contains("AI Credit Overages"))
             XCTAssertEqual(row.accessibilityValue.contains("Running on usage credits"), fresh)
             XCTAssertEqual(reading.currentDisplayReason(now: now, observedAtEpochS: observed) != nil, fresh)
-            XCTAssertEqual(row.statusText == "On credits", fresh)
+            XCTAssertEqual(row.statusText, "OK")
+        }
+    }
+
+    func testCardStatusMatchesEngineDispatchForEveryCreditDriverAndHold() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let reset = 5_000
+        let cases: [(DriverDispatchState, String, Int?, String)] = [
+            (.runningOnCredits, "Running on credits", nil, "does not pause dispatch"),
+            (.waitingForFreshCredits, "Waiting for a fresh credit check", nil, "too old to rely on"),
+            (.quotaHeld, "Paused until ", reset, "no capacity"),
+            (.providerRefusal, "Paused by provider", reset, "refused a request"),
+            (.billingLimit, "Paused by provider", reset, "spending-limit"),
+            (.credentials, "Not signed in", nil, "Sign in on the host"),
+            (.manualCap, "Paused until ", reset, "short-window"),
+        ]
+        let pauseStates: Set<DriverDispatchState> = [.quotaHeld, .manualCap, .providerRefusal, .billingLimit]
+        for driver in ["agy", "agy-3p", "claude", "codex"] {
+            let outcome = try XCTUnwrap(DriverQuotaOutcome.decode([
+                "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
+                "resets_at_epoch_s": reset,
+                "credits": driver == "codex"
+                    ? ["remaining_credits": 11_257, "codex": ["unlimited": false, "payable": true]]
+                    : driver == "claude"
+                    ? ["enabled": true, "claude": ["remaining_usd_cents": 221_005, "payable": true]]
+                    : ["enabled": true, "remaining_credits": 11_257],
+            ]))
+            let entry = DriverQuotaEntry(driver: driver, observedAtEpochS: 1_000, outcome: outcome)
+            for (state, status, until, explanationNeedle) in cases {
+                let dispatch = DriverDispatchStatus(
+                    driver: driver, state: state,
+                    explanation: explanationNeedle, untilEpochS: until)
+                let row = DriverQuotaRow(entry: entry, now: now, checking: false, dispatch: dispatch)
+                XCTAssertTrue(row.statusText.hasPrefix(status), "\(driver) \(state) \(row.statusText)")
+                XCTAssertEqual(row.pauseUntil, pauseStates.contains(state) ? until : nil)
+                XCTAssertEqual(row.explanation, explanationNeedle)
+                XCTAssertEqual(row.statusIsHold, state.holdsDispatch)
+            }
+            let missing = DriverQuotaRow(entry: entry, now: now, checking: false)
+            XCTAssertEqual(missing.statusText, "OK", "\(driver) must not infer a pause without dispatch")
+            XCTAssertNil(missing.pauseUntil)
         }
     }
 

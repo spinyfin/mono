@@ -92,7 +92,11 @@ final class DriverQuotaSectionTests: XCTestCase {
     func testCompactSummaryUsesBindingLimitAndEngineWorkerCounts() {
         let now = Date(timeIntervalSince1970: 1000)
         let snapshot = BossDriverQuotaCapture.snapshot(now: 1000)
-        let row = DriverQuotaRow(entry: snapshot.entries[0], now: now, checking: true, pacing: snapshot.pacing[0])
+        let dispatch = DriverDispatchStatus(
+            driver: "agy", state: .quotaHeld,
+            explanation: "Paused: Gemini Models 5h quota exhausted (100% used).", untilEpochS: 7662)
+        let row = DriverQuotaRow(entry: snapshot.entries[0], now: now, checking: true,
+            pacing: snapshot.pacing[0], dispatch: dispatch)
         XCTAssertEqual(row.summaryWindow?.id, "gemini-5h")
         XCTAssertEqual(row.workersText, "0 of 0 workers")
         XCTAssertEqual(row.pauseUntil, 7662)
@@ -191,6 +195,34 @@ final class DriverQuotaSectionTests: XCTestCase {
             return XCTFail("expected a failure for codex")
         }
         XCTAssertEqual(kind, .timeout)
+        XCTAssertTrue(decoded.dispatch.isEmpty)
+    }
+
+    func testDecodesEngineDispatchHoldAndDoesNotInferPauseFromCredits() {
+        let decoded = snapshot([
+            "entries": [[
+                "driver": "agy-3p", "observed_at_epoch_s": 1000,
+                "outcome": [
+                    "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],
+                    "resets_at_epoch_s": 5000, "source": "agy --print /usage",
+                    "credits": ["enabled": true, "remaining_credits": 11_257],
+                ],
+            ]],
+            "dispatch": [[
+                "driver": "agy-3p", "state": "waiting_for_fresh_credits",
+                "explanation": "Waiting for a fresh credit check. The last credit reading is too old to rely on.",
+            ]],
+        ])
+        XCTAssertEqual(decoded.dispatch.first?.state, .waitingForFreshCredits)
+        let entry = decoded.entries[0]
+        let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
+            dispatch: decoded.dispatch.first)
+        XCTAssertEqual(row.statusText, "Waiting for a fresh credit check")
+        XCTAssertNil(row.pauseUntil)
+        XCTAssertTrue(row.statusIsHold)
+        let without = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false)
+        XCTAssertEqual(without.statusText, "OK")
+        XCTAssertNil(without.pauseUntil)
     }
 
     /// A malformed `reading` (no percentage) must be rejected outright.
@@ -393,7 +425,11 @@ final class DriverQuotaSectionTests: XCTestCase {
         var r = reading(percent: 100)
         r.resetsAtEpochS = Int(reset.timeIntervalSince1970)
         let entry = DriverQuotaEntry(driver: "claude", observedAtEpochS: Int(now.timeIntervalSince1970), outcome: .reading(r))
-        let row = DriverQuotaRow(entry: entry, now: now, checking: false)
+        let dispatch = DriverDispatchStatus(
+            driver: "claude", state: .quotaHeld,
+            explanation: "Paused until \(DriverQuotaReading.formattedResetInstant(reset, now: now))",
+            untilEpochS: Int(reset.timeIntervalSince1970))
+        let row = DriverQuotaRow(entry: entry, now: now, checking: false, dispatch: dispatch)
         let friendly = DriverQuotaReading.formattedResetInstant(reset, now: now)
         XCTAssertEqual(row.statusText, "Paused until \(friendly)")
         XCTAssertEqual(row.detailLine(for: r), "resets \(friendly)")
