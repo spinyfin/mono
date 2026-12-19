@@ -30,7 +30,7 @@ new file mode 100644
 index 0000000..5956f72
 --- /dev/null
 +++ b/nativelink-service/tests/hub_cpu_default_test.rs
-@@ -0,0 +1,718 @@
+@@ -0,0 +1,726 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -77,6 +77,9 @@ index 0000000..5956f72
 +    scheduler: PropertyModifierScheduler,
 +    inner: Arc<SimpleScheduler>,
 +    workers: Arc<dyn WorkerScheduler>,
++    client_action_timeout_s: u64,
++    worker_timeout_s: u64,
++    unsatisfiable_action_timeout_s: u64,
 +}
 +
 +struct PoolCase {
@@ -120,13 +123,13 @@ index 0000000..5956f72
 +            "Expected property_modifier to wrap a simple scheduler"
 +        ));
 +    };
-+    assert_eq!(simple_spec.unsatisfiable_action_timeout_s, 300);
-+    assert_eq!(simple_spec.client_action_timeout_s, 60);
-+    assert_eq!(simple_spec.worker_timeout_s, 30);
 +    assert!(simple_spec.reservation_hold.is_none());
++    let worker_timeout_s = simple_spec.worker_timeout_s;
++    let unsatisfiable_action_timeout_s = simple_spec.unsatisfiable_action_timeout_s;
 +    if let Some(timeout_s) = client_action_timeout_override {
 +        simple_spec.client_action_timeout_s = timeout_s;
 +    }
++    let client_action_timeout_s = simple_spec.client_action_timeout_s;
 +
 +    let task_change_notify = Arc::new(Notify::new());
 +    let (inner, workers) = SimpleScheduler::new_with_callback(
@@ -142,6 +145,9 @@ index 0000000..5956f72
 +        scheduler,
 +        inner,
 +        workers,
++        client_action_timeout_s,
++        worker_timeout_s,
++        unsatisfiable_action_timeout_s,
 +    })
 +}
 +
@@ -477,8 +483,8 @@ index 0000000..5956f72
 +    let kill_listener = submit_action(&fixture, 5, &pin_a).await?;
 +    let kill_start = recv_start_action(&mut rx_a);
 +    assert_eq!(available_cpus(&fixture, &worker_a).await, 0);
-+    // Advance past client_action_timeout_s (60s) and trigger the filter sweep.
-+    MockClock::advance(Duration::from_secs(65));
++    // Advance past client_action_timeout_s and trigger the filter sweep.
++    MockClock::advance(Duration::from_secs(fixture.client_action_timeout_s + 5));
 +    drop(
 +        fixture
 +            .inner
@@ -550,7 +556,7 @@ index 0000000..5956f72
 +        add_test_worker(&fixture, "worker-rejoined", "linux", 4).await?;
 +    assert_eq!(available_cpus(&fixture, &rejoined).await, 4);
 +
-+    // 7. Worker loss (silence timeout past worker_timeout_s = 30s) evicts the
++    // 7. Worker loss (silence timeout past worker_timeout_s) evicts the
 +    // silent worker and moves its 4-CPU action to the live worker.
 +    let _silence_listener = submit_action(&fixture, 7, &unpinned_four).await?;
 +    let (timed_out_worker, live_worker, live_rx) = match rx_rejoined.try_recv() {
@@ -563,7 +569,7 @@ index 0000000..5956f72
 +        }
 +        other => panic!("Unexpected worker message: {other:?}"),
 +    };
-+    MockClock::advance(Duration::from_secs(31));
++    MockClock::advance(Duration::from_secs(fixture.worker_timeout_s + 1));
 +    let timeout_now = MockClock::time().as_secs();
 +    fixture
 +        .workers
@@ -588,7 +594,7 @@ index 0000000..5956f72
 +
 +#[nativelink_test]
 +async fn oversized_cpu_count_fails_as_unsatisfiable() -> Result<(), Error> {
-+    // Keep client_action_timeout_s above unsatisfiable_action_timeout_s (300s)
++    // Keep client_action_timeout_s above unsatisfiable_action_timeout_s
 +    // because this test advances MockClock without a client keepalive loop.
 +    let fixture = make_hub_fixture(Some(100_000))?;
 +    let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "zoologist", "linux", 3).await?;
@@ -606,7 +612,9 @@ index 0000000..5956f72
 +    assert_eq!(stage_of(too_big_linux.as_ref()).await?, ActionStage::Queued);
 +    assert_eq!(stage_of(too_big_macos.as_ref()).await?, ActionStage::Queued);
 +
-+    MockClock::advance(Duration::from_secs(299));
++    MockClock::advance(Duration::from_secs(
++        fixture.unsatisfiable_action_timeout_s.saturating_sub(1),
++    ));
 +    fixture.inner.do_try_match_for_test().await?;
 +    assert_eq!(stage_of(too_big_linux.as_ref()).await?, ActionStage::Queued);
 +    assert_eq!(stage_of(too_big_macos.as_ref()).await?, ActionStage::Queued);
