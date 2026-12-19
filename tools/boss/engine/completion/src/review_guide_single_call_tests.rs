@@ -420,7 +420,14 @@ struct HashRegeneratingModel(AtomicUsize);
 
 #[async_trait]
 impl GuideModel for HashRegeneratingModel {
-    async fn complete(&self, _system: &str, prompt: &str) -> Result<GuideCompletion, String> {
+    async fn complete(
+        &self,
+        attribution: &UtilityAttribution,
+        _system: &str,
+        prompt: &str,
+    ) -> Result<GuideCompletion, String> {
+        assert!(attribution.owner_task_id.is_some());
+        assert!(attribution.experiment_arms.is_some());
         let call = self.0.fetch_add(1, Ordering::SeqCst);
         let text = if call == 0 {
             VALID_GUIDE.replace(
