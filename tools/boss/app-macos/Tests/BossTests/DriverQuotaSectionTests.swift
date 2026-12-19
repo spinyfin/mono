@@ -225,6 +225,47 @@ final class DriverQuotaSectionTests: XCTestCase {
         XCTAssertNil(without.pauseUntil)
     }
 
+    func testUnknownDispatchStateStillRendersAsAHold() {
+        let decoded = snapshot([
+            "entries": [[
+                "driver": "claude", "observed_at_epoch_s": 1000,
+                "outcome": [
+                    "state": "reading", "used_percent": 40, "window": ["kind": "weekly"],
+                    "source": "claude -p /usage",
+                ],
+            ]],
+            "dispatch": [[
+                "driver": "claude", "state": "future_hold",
+                "explanation": "Held until the provider window resumes.",
+                "until_epoch_s": 5000,
+            ]],
+        ])
+        XCTAssertEqual(decoded.dispatch.first?.state, .unknown)
+        XCTAssertEqual(decoded.dispatch.first?.explanation, "Held until the provider window resumes.")
+        XCTAssertEqual(decoded.dispatch.first?.untilEpochS, 5000)
+        let entry = decoded.entries[0]
+        let row = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
+            dispatch: decoded.dispatch.first)
+        XCTAssertTrue(row.statusText.hasPrefix("Paused until "))
+        XCTAssertEqual(row.pauseUntil, 5000)
+        XCTAssertTrue(row.statusIsHold)
+        XCTAssertEqual(row.explanation, "Held until the provider window resumes.")
+    }
+
+    func testOlderEngineCapZeroFallbackShowsPaused() {
+        let entry = DriverQuotaEntry(
+            driver: "claude", observedAtEpochS: 1000,
+            outcome: .reading(DriverQuotaReading(usedPercent: 40, window: .weekly, source: "fixture")))
+        let paused = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
+            pacing: DriverPacingStatus(driver: "claude", cap: 0, activeWorkers: 0,
+                reason: "Short-window allowance has no capacity"))
+        XCTAssertEqual(paused.statusText, "Paused")
+        let paced = DriverQuotaRow(entry: entry, now: Date(timeIntervalSince1970: 1000), checking: false,
+            pacing: DriverPacingStatus(driver: "claude", cap: 2, activeWorkers: 1,
+                reason: "Up to 2 workers"))
+        XCTAssertEqual(paced.statusText, "Paced")
+    }
+
     /// A malformed `reading` (no percentage) must be rejected outright.
     /// Half-decoding it into a zero is the exact failure mode this feature
     /// must not have.

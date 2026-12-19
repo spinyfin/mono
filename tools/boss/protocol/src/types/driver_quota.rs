@@ -349,9 +349,11 @@ pub enum DriverDispatchState {
     BillingLimit,
     /// Missing or failed host credentials / sign-in.
     Credentials,
-    /// Short-window pacing has cap 0 (time-held until resume).
-    ManualCap,
-    /// A non-zero concurrency cap is in effect.
+    /// CLI admission refused this driver (binary, version, or other non-auth hold).
+    CliAdmission,
+    /// Automatic short-window pacing has cap 0 (time-held until resume).
+    PacingHeld,
+    /// A non-zero concurrency cap is in effect, including a manual override.
     Paced,
 }
 
@@ -750,6 +752,15 @@ mod tests {
         let wire = serde_json::to_value(&snapshot).expect("serialize");
         assert_eq!(wire["dispatch"][0]["state"], "waiting_for_fresh_credits");
         assert!(wire["dispatch"][0].get("until_epoch_s").is_none());
+        for (state, slug) in [
+            (DriverDispatchState::PacingHeld, "pacing_held"),
+            (DriverDispatchState::CliAdmission, "cli_admission"),
+        ] {
+            let value = serde_json::to_value(state).unwrap();
+            assert_eq!(value, slug);
+            let back: DriverDispatchState = serde_json::from_value(value).unwrap();
+            assert_eq!(back, state);
+        }
     }
 
     #[test]

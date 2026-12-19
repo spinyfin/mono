@@ -668,6 +668,97 @@ async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers
     assert_eq!(sub_routing.pacing, reply_routing.pacing);
 }
 
+async fn next_quota_snapshot(sink: &SessionSink) -> boss_protocol::DriverQuotaSnapshot {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let FrontendEvent::DriverQuotaUsageResult { snapshot } = sink.next().await.unwrap().payload {
+                return snapshot;
+            }
+        }
+    })
+    .await
+    .expect("a quota snapshot push")
+}
+
+#[tokio::test]
+async fn dispatch_projection_change_publishes_quota_snapshot_without_credit_conditions() {
+    let (state, _dir) = test_server_state();
+    let subscriber = make_session_sink();
+    state
+        .topic_broker
+        .register_session("quota-reader", subscriber.clone())
+        .await;
+    state
+        .topic_broker
+        .subscribe("quota-reader", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let now = boss_engine_utils::epoch_time::now_epoch_secs();
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: now,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("weekly")
+                        .label("weekly")
+                        .applies_to_dispatch(true)
+                        .used_percent(40.0)
+                        .window(boss_protocol::DriverQuotaWindow::Weekly)
+                        .resets_at_epoch_s(now + 4 * 86_400)
+                        .source("claude -p /usage")
+                        .build(),
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("five_hour")
+                        .label("Current session")
+                        .applies_to_dispatch(true)
+                        .used_percent(96.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(now + 3600)
+                        .source("claude -p /usage")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(now),
+        ..Default::default()
+    };
+    super::super::engine_meta::apply_quota_availability(&state, &snapshot);
+    state.publish_driver_availability_if_changed().await;
+    let first = next_quota_snapshot(&subscriber).await;
+    let held = first.dispatch.iter().find(|status| status.driver == "claude").unwrap();
+    assert_eq!(held.state, boss_protocol::DriverDispatchState::PacingHeld);
+    assert!(held.state.holds_dispatch());
+    assert!(
+        crate::app::conditions::build_current_conditions(&state)
+            .iter()
+            .all(|condition| condition.kind != boss_protocol::ConditionKind::DriverCreditState),
+        "fixture must not introduce credit-state conditions"
+    );
+
+    crate::app::engine_meta::handle_set_driver_pacing_override(
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(make_session_sink())
+            .session_id("caller")
+            .request_id("lift-pacing")
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build(),
+        FrontendRequest::SetDriverPacingOverride {
+            driver: "claude".into(),
+            override_mode: boss_protocol::DriverPacingOverride::Cap { max_workers: 4 },
+        },
+    )
+    .await;
+    let lifted = next_quota_snapshot(&subscriber).await;
+    let paced = lifted.dispatch.iter().find(|status| status.driver == "claude").unwrap();
+    assert_eq!(paced.state, boss_protocol::DriverDispatchState::Paced);
+    assert!(!paced.state.holds_dispatch());
+}
+
 fn seed_zero_share_and_funded_post_start_streaks(db_path: &std::path::Path) -> Vec<String> {
     use boss_protocol::{CreateExecutionInput, DriverTrafficSplit, ExecutionKind, ExecutionStatus};
 

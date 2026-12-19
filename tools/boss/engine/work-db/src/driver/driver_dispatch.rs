@@ -11,9 +11,10 @@ use boss_protocol::{DRIVER_QUOTA_ORDER, DriverDispatchState, DriverDispatchStatu
 pub(crate) fn driver_dispatch_statuses(conn: &Connection, now: i64) -> Result<Vec<DriverDispatchStatus>> {
     let availability = super::driver_exhaustion::driver_availability(conn)?;
     let raw = super::driver_exhaustion::load_exhaustion(conn)?;
+    let refusals = crate::driver_cli_admission::refusals(conn)?;
     DRIVER_QUOTA_ORDER
         .iter()
-        .map(|driver| classify(conn, driver, now, &availability, &raw))
+        .map(|driver| classify(conn, driver, now, &availability, &raw, &refusals))
         .collect()
 }
 
@@ -23,6 +24,7 @@ fn classify(
     now: i64,
     availability: &DriverAvailability,
     raw: &std::collections::BTreeMap<String, DriverExhaustion>,
+    refusals: &std::collections::BTreeMap<String, String>,
 ) -> Result<DriverDispatchStatus> {
     let block = availability.blocked.iter().find(|block| block.driver == driver);
     let pacing = availability.pacing.iter().find(|status| status.driver == driver);
@@ -75,10 +77,27 @@ fn classify(
         ));
     }
 
+    if let Some(reason) = refusals.get(driver) {
+        if boss_engine_driver::provider_limit::is_auth_refusal_text(reason) {
+            return Ok(status(
+                driver,
+                DriverDispatchState::Credentials,
+                "Sign in on the host. Authentication is checked automatically.",
+                None,
+            ));
+        }
+        return Ok(status(
+            driver,
+            DriverDispatchState::CliAdmission,
+            format!("CLI admission refused: {reason}"),
+            None,
+        ));
+    }
+
     if pacing.and_then(|status| status.cap) == Some(0) {
         return Ok(status(
             driver,
-            DriverDispatchState::ManualCap,
+            DriverDispatchState::PacingHeld,
             "Paused: the short-window allowance has no capacity for new work. New work waits until that window resumes or goes to other eligible drivers.",
             pacing.and_then(|status| status.resume_at_epoch_s),
         ));
@@ -304,18 +323,14 @@ mod tests {
     }
 
     fn assert_matches_availability(db: &WorkDb, driver: &str, status: &DriverDispatchStatus) {
-        let availability = db.driver_availability().unwrap();
-        let blocked = availability.blocked.iter().any(|block| block.driver == driver);
-        let cap_zero = availability
-            .pacing
-            .iter()
-            .find(|pacing| pacing.driver == driver)
-            .and_then(|pacing| pacing.cap)
-            == Some(0);
+        let conn = db.connect().unwrap();
+        let admitted = crate::available_drivers_with_model(&conn, &[driver], None, None)
+            .map(|set| set.available.contains(&driver))
+            .unwrap_or(false);
         assert_eq!(
             status.state.holds_dispatch(),
-            blocked || cap_zero,
-            "{driver} hold {:?} blocked={blocked} cap_zero={cap_zero}",
+            !admitted,
+            "{driver} hold {:?} admitted={admitted}",
             status.state
         );
     }
@@ -395,17 +410,102 @@ mod tests {
     }
 
     #[test]
-    fn short_window_ceiling_is_manual_cap_when_weekly_has_headroom() {
+    fn short_window_ceiling_is_pacing_held_when_weekly_has_headroom() {
         for driver in DRIVERS {
             let (_dir, db) = crate::test_support::open_db();
             let now = clock();
             db.record_quota_snapshot(&snapshot(driver, now, 40.0, Some(96.0), None), now)
                 .unwrap();
             let status = status_for(&db, driver);
-            assert_eq!(status.state, DriverDispatchState::ManualCap, "{driver}");
+            assert_eq!(status.state, DriverDispatchState::PacingHeld, "{driver}");
             assert!(status.state.holds_dispatch());
             assert!(status.until_epoch_s.is_some(), "{driver} resume instant");
             assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    #[test]
+    fn exhausted_weekly_with_payable_credits_still_enforces_manual_cap() {
+        for driver in DRIVERS {
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(
+                &snapshot(driver, now, 100.0, None, Some(credits(driver, true, 11_257))),
+                now,
+            )
+            .unwrap();
+            db.set_driver_pacing_override(driver, boss_protocol::DriverPacingOverride::Cap { max_workers: 2 })
+                .unwrap();
+            let status = status_for(&db, driver);
+            assert_eq!(status.state, DriverDispatchState::RunningOnCredits, "{driver}");
+            assert!(!status.state.holds_dispatch());
+            let pacing = db
+                .driver_pacing_snapshot(now)
+                .unwrap()
+                .into_iter()
+                .find(|pacing| pacing.driver == driver)
+                .unwrap_or_else(|| panic!("missing pacing for {driver}"));
+            assert_eq!(pacing.cap, Some(2), "{driver}");
+            assert_eq!(
+                pacing.override_mode,
+                boss_protocol::DriverPacingOverride::Cap { max_workers: 2 },
+                "{driver}"
+            );
+            assert_matches_availability(&db, driver, &status);
+        }
+    }
+
+    #[test]
+    fn cli_admission_refusal_holds_funded_plan_and_clears_on_flag_off_or_recovery() {
+        for driver in DRIVERS {
+            let payable = credits(driver, true, 11_257);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 100.0, None, Some(payable)), now)
+                .unwrap();
+            db.record_driver_cli_admission(driver, Some("login required")).unwrap();
+            let auth = status_for(&db, driver);
+            assert_eq!(auth.state, DriverDispatchState::Credentials, "{driver} auth");
+            assert!(auth.state.holds_dispatch());
+            assert_matches_availability(&db, driver, &auth);
+
+            let (_dir, db) = crate::test_support::open_db();
+            let now = clock();
+            db.record_quota_snapshot(&snapshot(driver, now, 100.0, None, Some(payable)), now)
+                .unwrap();
+            db.record_driver_cli_admission(driver, Some("observed CLI 2; only CLI 1 admitted"))
+                .unwrap();
+            let refused = status_for(&db, driver);
+            assert_eq!(refused.state, DriverDispatchState::CliAdmission, "{driver} version");
+            assert!(refused.state.holds_dispatch());
+            assert!(
+                refused.explanation.contains("CLI 2"),
+                "{driver}: {}",
+                refused.explanation
+            );
+            assert_matches_availability(&db, driver, &refused);
+
+            db.set_driver_cli_admission_enabled(false).unwrap();
+            let flag_off = status_for(&db, driver);
+            assert_eq!(
+                flag_off.state,
+                DriverDispatchState::RunningOnCredits,
+                "{driver} flag-off"
+            );
+            assert!(!flag_off.state.holds_dispatch());
+            assert_matches_availability(&db, driver, &flag_off);
+
+            db.set_driver_cli_admission_enabled(true).unwrap();
+            db.record_driver_cli_admission(driver, None).unwrap();
+            let recovered = status_for(&db, driver);
+            assert_eq!(
+                recovered.state,
+                DriverDispatchState::RunningOnCredits,
+                "{driver} recovery"
+            );
+            assert!(!recovered.state.holds_dispatch());
+            assert_matches_availability(&db, driver, &recovered);
         }
     }
 

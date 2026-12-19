@@ -177,8 +177,8 @@ async fn credit_conditions_report_every_state_and_publish_spend_updates() {
             condition.evidence = "$2200.00 USD monthly headroom remaining".into();
             condition.last_seen_epoch_s += 900;
             assert_ne!(
-                driver_availability::AvailabilityFingerprint::of(&availability, &conditions, now),
-                driver_availability::AvailabilityFingerprint::of(&availability, &later, now)
+                driver_availability::AvailabilityFingerprint::of(&availability, &conditions, Vec::new(), now),
+                driver_availability::AvailabilityFingerprint::of(&availability, &later, Vec::new(), now)
             );
         }
     }

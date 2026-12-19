@@ -79,9 +79,13 @@ final class DriverCreditStateTests: XCTestCase {
             (.providerRefusal, "Paused by provider", reset, "refused a request"),
             (.billingLimit, "Paused by provider", reset, "spending-limit"),
             (.credentials, "Not signed in", nil, "Sign in on the host"),
-            (.manualCap, "Paused until ", reset, "short-window"),
+            (.cliAdmission, "CLI refused", nil, "CLI admission refused"),
+            (.pacingHeld, "Paused until ", reset, "short-window"),
+            (.unknown, "Paused until ", reset, "engine hold"),
         ]
-        let pauseStates: Set<DriverDispatchState> = [.quotaHeld, .manualCap, .providerRefusal, .billingLimit]
+        let pauseStates: Set<DriverDispatchState> = [
+            .quotaHeld, .pacingHeld, .providerRefusal, .billingLimit, .unknown,
+        ]
         for driver in ["agy", "agy-3p", "claude", "codex"] {
             let outcome = try XCTUnwrap(DriverQuotaOutcome.decode([
                 "state": "reading", "used_percent": 100, "window": ["kind": "weekly"],

@@ -192,8 +192,11 @@ enum DriverDispatchState: String, Equatable, Sendable {
     case providerRefusal = "provider_refusal"
     case billingLimit = "billing_limit"
     case credentials
-    case manualCap = "manual_cap"
+    case cliAdmission = "cli_admission"
+    case pacingHeld = "pacing_held"
     case paced
+    /// Engine/app skew: an unrecognised hold still renders as a hold.
+    case unknown
 
     var holdsDispatch: Bool {
         switch self {
@@ -213,12 +216,11 @@ struct DriverDispatchStatus: Equatable, Sendable {
     static func decode(_ raw: [String: Any]) -> DriverDispatchStatus? {
         guard let driver = raw["driver"] as? String, !driver.isEmpty,
               let explanation = raw["explanation"] as? String,
-              let stateRaw = raw["state"] as? String,
-              let state = DriverDispatchState(rawValue: stateRaw)
+              let stateRaw = raw["state"] as? String, !stateRaw.isEmpty
         else { return nil }
         return DriverDispatchStatus(
             driver: driver,
-            state: state,
+            state: DriverDispatchState(rawValue: stateRaw) ?? .unknown,
             explanation: explanation,
             untilEpochS: (raw["until_epoch_s"] as? NSNumber)?.intValue
         )
@@ -630,13 +632,8 @@ struct DriverQuotaRow: View {
     }
 
     var pauseUntil: Int? {
-        guard let dispatch else { return nil }
-        switch dispatch.state {
-        case .quotaHeld, .manualCap, .providerRefusal, .billingLimit:
-            return dispatch.untilEpochS
-        default:
-            return nil
-        }
+        guard let dispatch, dispatch.state.holdsDispatch else { return nil }
+        return dispatch.untilEpochS
     }
 
     var statusIsHold: Bool {
@@ -654,6 +651,7 @@ struct DriverQuotaRow: View {
             return entry.outcome.headline(checking: checking)
         case .pending, .reading:
             if let dispatch { return dispatchStatusText(dispatch) }
+            if pacing?.cap == 0 { return "Paused" }
             if pacing?.cap != nil { return "Paced" }
             if case .pending = entry.outcome { return "—" }
             return "OK"
@@ -668,7 +666,7 @@ struct DriverQuotaRow: View {
             return "Running on credits"
         case .waitingForFreshCredits:
             return "Waiting for a fresh credit check"
-        case .quotaHeld, .manualCap:
+        case .quotaHeld, .pacingHeld, .unknown:
             if let until = dispatch.untilEpochS, until > Int(now.timeIntervalSince1970) {
                 return "Paused until \(timeText(until))"
             }
@@ -677,6 +675,8 @@ struct DriverQuotaRow: View {
             return "Paused by provider"
         case .credentials:
             return "Not signed in"
+        case .cliAdmission:
+            return "CLI refused"
         case .paced:
             return "Paced"
         }
