@@ -690,7 +690,7 @@ struct WorkerSlotView: View, @MainActor Equatable {
 
     /// Second line in the titlebar — the engine's real-time
     /// live-status sentence (refreshed by the summarizer in
-    /// `engine/src/live_status.rs`). When no live status is
+    /// `tools/boss/engine/live-status-runtime/src/live_status.rs`). When no live status is
     /// available we fall through to the activity label and then to "idle"
     /// so the line still anchors the pane visually. A finished pane shows
     /// its work item's title instead. The static
