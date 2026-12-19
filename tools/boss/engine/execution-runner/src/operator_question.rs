@@ -221,7 +221,7 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
                  PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, \
                  report the count through the same proposal and push with the engine-returned \
                  small-overage directive. A revision of a mechanical extraction that already carries a \
-                 valid `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: ...` directive keeps that \
+                 valid mechanical-refactor directive keeps that \
                  directive while the revision stays within the move; content beyond the move goes in \
                  its own PR. For other (non-mechanical) changes, past the allowance band, or with the \
                  kill switch off, stop adding scope, finish the in-scope work that fits, and report \
