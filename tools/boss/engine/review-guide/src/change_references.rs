@@ -11,6 +11,13 @@ const MASK: u8 = 1;
 /// The label must be followed at once by an identifier, so that an unrelated
 /// source link elsewhere cannot excuse an opaque label.
 pub(crate) fn validate(raw: &str) -> Vec<GuideValidationIssue> {
+    let mut issues = vague_labels(raw);
+    issues.extend(bare_hashes(raw));
+    issues.extend(capture_wording(raw));
+    issues
+}
+
+fn vague_labels(raw: &str) -> Vec<GuideValidationIssue> {
     let labels = Regex::new(
         r"(?i)\bthe\s+(?:original\s+change|parent\s+task|earlier\s+attempt|prior\s+run|previous\s+run|review\s+revision|review-fix\s+revision)\b",
     )
@@ -23,6 +30,49 @@ pub(crate) fn validate(raw: &str) -> Vec<GuideValidationIssue> {
             phrase: raw[label.range()].to_owned(),
         })
         .collect()
+}
+
+/// Full 40-character hashes in visible text. Hashes that live only inside a
+/// URL (including code permalinks) are left alone.
+fn bare_hashes(raw: &str) -> Vec<GuideValidationIssue> {
+    let hashes = Regex::new(r"(?i)\b[0-9a-f]{40}\b").expect("static regex");
+    hashes
+        .find_iter(&mask_urls(raw))
+        .map(|found| GuideValidationIssue::BareCommitHash {
+            hash: raw[found.range()].to_owned(),
+        })
+        .collect()
+}
+
+const CAPTURE_TERMS: &[&str] = &[
+    "observed comparison",
+    "observed head",
+    "merge base",
+    "not established",
+    "additive sequence",
+];
+
+fn capture_wording(raw: &str) -> Vec<GuideValidationIssue> {
+    let lower = raw.to_ascii_lowercase();
+    CAPTURE_TERMS
+        .iter()
+        .filter_map(|term| {
+            lower.find(term).map(|start| GuideValidationIssue::CaptureWording {
+                phrase: raw[start..start + term.len()].to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// `raw` with URL destinations blanked, so a SHA in a permalink is not a
+/// visible hash. Byte offsets are kept.
+fn mask_urls(raw: &str) -> String {
+    let urls = Regex::new(r#"https://[^\s<>)\]`'" ]+"#).expect("static regex");
+    let mut bytes = raw.as_bytes().to_vec();
+    for found in urls.find_iter(raw) {
+        mask(&mut bytes[found.start()..found.end()]);
+    }
+    String::from_utf8(bytes).expect("only whole characters are masked")
 }
 
 /// `raw` with fenced blocks, inline code and quoted strings blanked out: text
@@ -287,5 +337,62 @@ mod tests {
             validate("A 5\" gap.\n\nThe original change fixes a \"timing\" bug.").len(),
             1
         );
+    }
+
+    const OBSERVED_COMPARISON: &str = "The original \"Launch Codex coordinator and research agents without routine permission prompts\" change (observed comparison f54beb0984a01edb7d5b91fd3afd2dc4ca67e080..46635021ef4f4b3df4cfa1bdbec4adc7dcb08f55) gives coordinators and fresh research children network and workspace/temporary-file access.";
+    const OBSERVED_HEADS: &str = "The current history adds consent and credential protection in f00cfc6cf8e048a1e21b6d944aef1f84d4475e8d; wrapper, nested-shell and bundled-flag handling plus mid-launch flag coverage in ff07958f1b52dc5ce032181b23365f738c012255; and substitution/eval inspection in c5ae4d51d35f188ce36fdd66f03e508a0929d4c5. Earlier observed heads are not established as an additive sequence.";
+    const SHORT_LINKS: &str = "The original \"Launch Codex coordinator and research agents without routine permission prompts\" change ([4663502](https://github.com/spinyfin/mono/commit/46635021ef4f4b3df4cfa1bdbec4adc7dcb08f55)) gives coordinators and fresh research children network and workspace/temporary-file access. The current history adds consent and credential protection in [f00cfc6](https://github.com/spinyfin/mono/commit/f00cfc6cf8e048a1e21b6d944aef1f84d4475e8d); wrapper, nested-shell and bundled-flag handling plus mid-launch flag coverage in [ff07958](https://github.com/spinyfin/mono/commit/ff07958f1b52dc5ce032181b23365f738c012255); and substitution/eval inspection in [c5ae4d5](https://github.com/spinyfin/mono/commit/c5ae4d51d35f188ce36fdd66f03e508a0929d4c5).";
+
+    #[test]
+    fn rejects_full_hashes_and_capture_wording_from_the_quoted_passages() {
+        let comparison = validate(OBSERVED_COMPARISON);
+        assert!(
+            comparison
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("observed comparison"))),
+            "{comparison:?}"
+        );
+        assert!(
+            comparison
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::BareCommitHash { .. })),
+            "{comparison:?}"
+        );
+        let heads = validate(OBSERVED_HEADS);
+        assert!(
+            heads
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::BareCommitHash { .. })),
+            "{heads:?}"
+        );
+        assert!(
+            heads
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("observed head"))),
+            "{heads:?}"
+        );
+        assert!(
+            heads
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("not established"))),
+            "{heads:?}"
+        );
+        assert!(
+            heads
+                .iter()
+                .any(|issue| matches!(issue, GuideValidationIssue::CaptureWording { phrase } if phrase.eq_ignore_ascii_case("additive sequence"))),
+            "{heads:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_the_same_changes_described_with_short_commit_links() {
+        assert!(validate(SHORT_LINKS).is_empty(), "{:?}", validate(SHORT_LINKS));
+    }
+
+    #[test]
+    fn a_full_hash_inside_a_permalink_is_not_bare() {
+        let permalink = "See [the helper](https://github.com/acme/widget/blob/f54beb0984a01edb7d5b91fd3afd2dc4ca67e080/src/retry.rs#L1-L2).";
+        assert!(validate(permalink).is_empty(), "{:?}", validate(permalink));
     }
 }

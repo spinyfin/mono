@@ -108,7 +108,7 @@ Keep `## Orientation` first, and follow it immediately with `## Changed since th
         #[test]
         fn update_template_is_versioned_and_pinned() {
             assert_eq!(UPDATE_PROMPT_VERSION, "review-guide-update-v10");
-            assert_eq!(crate::PROMPT_VERSION, "review-guide-v23");
+            assert_eq!(crate::PROMPT_VERSION, "review-guide-v24");
             assert_eq!(
                 format!("{:x}", Sha256::digest(UPDATE_PROMPT_TEMPLATE.as_bytes())),
                 "e5e8546e1ccdb85fb712e32787508d084537af826057915c62a745e22804b879"
@@ -159,7 +159,7 @@ use boss_pr_review_sources::{SourcePacket, SourceSide};
 /// version constant and prompt id — the desired-comparison key an attempt
 /// binds to includes the prompt version, so a prompt change never silently
 /// reinterprets an already-captured comparison's existing readable version.
-pub const PROMPT_VERSION: &str = "review-guide-v23";
+pub const PROMPT_VERSION: &str = "review-guide-v24";
 
 /// The exact production prompt template, byte-identical to the fenced block
 /// in `automatic-pr-review-guides.md`'s "Prompt contract" section. Only the
@@ -194,7 +194,7 @@ Read only what explaining the change requires. Start with one diff of all of it:
 /// newline) — matches the value recorded in the design doc, computed
 /// independently from the doc's own fenced block as a second source of
 /// truth. See `prompt_template_hash_is_pinned`.
-pub const PROMPT_TEMPLATE_SHA256: &str = "068698187b4ee010ba87143c7844c910bb058a071a8fc9cef86318c568635f17";
+pub const PROMPT_TEMPLATE_SHA256: &str = "b341589e359828c932384435b9a6728e1a8a917c65dccfa054630316660bb5b3";
 
 /// The metadata substituted into [`PROMPT_TEMPLATE`] for one comparison.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -384,6 +384,10 @@ pub enum GuideValidationIssue {
     MissingEvidence,
     /// An unresolvable label for another change.
     VagueChangeReference { phrase: String },
+    /// A 40-character commit hash written in visible text rather than a link.
+    BareCommitHash { hash: String },
+    /// Engine capture wording copied into the published guide.
+    CaptureWording { phrase: String },
     /// The Evidence section has a performance `Verdict:` line that is
     /// misplaced or incomplete.
     InvalidVerdict { reason: &'static str },
@@ -420,6 +424,14 @@ impl fmt::Display for GuideValidationIssue {
                  (links and backticks are fine), `in PR #N`, or a quoted work title. If it describes runtime behaviour \
                  and not a change, reword it to name what ran"
             ),
+            Self::BareCommitHash { hash } => write!(
+                f,
+                "the 40-character hash `{hash}` must be a Markdown link whose text is a short description or a short hash, not a bare full hash"
+            ),
+            Self::CaptureWording { phrase } => write!(
+                f,
+                "`{phrase}` is internal capture wording; describe the change in plain language and do not mention capture limits or unknown sequences"
+            ),
             Self::MissingEvidence => write!(f, "the guide must contain a nonempty `## Evidence` section"),
             Self::InvalidVerdict { reason } => write!(f, "the `## Evidence` verdict line is invalid: {reason}"),
             Self::InventedReference { href } => {
@@ -435,6 +447,16 @@ impl fmt::Display for GuideValidationIssue {
                 )
             }
         }
+    }
+}
+
+impl GuideValidationIssue {
+    /// Single-call generation retries once for wording a rewrite can fix.
+    pub fn earns_wording_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::VagueChangeReference { .. } | Self::BareCommitHash { .. } | Self::CaptureWording { .. }
+        )
     }
 }
 
@@ -737,6 +759,30 @@ mod tests {
             validate_guide_output_with_resolver(&raw, &packet(), ConciseCheckPolicy::Skipped, |_, _, _, _| true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_guide_with_the_quoted_capture_passages_is_rejected() {
+        let comparison = concise_guide_body(
+            "## Core implementation\nThe original \"Launch Codex coordinator and research agents without routine permission prompts\" change (observed comparison f54beb0984a01edb7d5b91fd3afd2dc4ca67e080..46635021ef4f4b3df4cfa1bdbec4adc7dcb08f55) gives coordinators and fresh research children network and workspace/temporary-file access.\n",
+        );
+        let heads = concise_guide_body(
+            "## Core implementation\nThe current history adds consent and credential protection in f00cfc6cf8e048a1e21b6d944aef1f84d4475e8d; wrapper, nested-shell and bundled-flag handling plus mid-launch flag coverage in ff07958f1b52dc5ce032181b23365f738c012255; and substitution/eval inspection in c5ae4d51d35f188ce36fdd66f03e508a0929d4c5. Earlier observed heads are not established as an additive sequence.\n",
+        );
+        for raw in [comparison, heads] {
+            let issues = validate_guide_output(&raw, &packet()).unwrap_err();
+            assert!(
+                issues.iter().any(|issue| matches!(
+                    issue,
+                    GuideValidationIssue::BareCommitHash { .. } | GuideValidationIssue::CaptureWording { .. }
+                )),
+                "{issues:?}"
+            );
+        }
+        let linked = concise_guide_body(
+            "## Core implementation\nThe original \"Launch Codex coordinator and research agents without routine permission prompts\" change ([4663502](https://github.com/spinyfin/mono/commit/46635021ef4f4b3df4cfa1bdbec4adc7dcb08f55)) gives coordinators network access. The current history adds consent in [f00cfc6](https://github.com/spinyfin/mono/commit/f00cfc6cf8e048a1e21b6d944aef1f84d4475e8d).\n",
+        );
+        validate_guide_output(&linked, &packet()).unwrap();
     }
 
     #[test]

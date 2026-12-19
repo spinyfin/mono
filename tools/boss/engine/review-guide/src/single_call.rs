@@ -33,7 +33,7 @@ use crate::{
 /// Version of the single-call prompt below. Bump it with any change to
 /// [`SINGLE_CALL_INSTRUCTIONS`] or to how the source material is rendered, so
 /// a stored guide says which wording produced it.
-pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v10";
+pub const SINGLE_CALL_PROMPT_VERSION: &str = "review-guide-single-call-v11";
 
 /// The `driver` an attempt records when its guide is written by one direct
 /// model call instead of an agent session. Such an attempt is `running` with no
@@ -604,11 +604,12 @@ mod tests {
     fn only_the_concise_format_lists_push_boundaries() {
         let packet = packet(Vec::new());
         let mut context = context();
-        context.push_references = vec!["Fix timing: observed comparison base..head".to_owned()];
+        context.push_references =
+            vec!["Fix timing: [abc1234](https://github.com/acme/widget/commit/abc1234)".to_owned()];
         let concise = render_single_call_prompt_in(GuideFormat::Concise, &packet, &context, "");
-        assert!(concise.contains("Recorded push boundaries"));
+        assert!(concise.contains("Recorded pushes"));
         let previous = render_single_call_prompt_in(GuideFormat::Previous, &packet, &context, "");
-        assert!(!previous.contains("Recorded push boundaries"));
+        assert!(!previous.contains("Recorded pushes"));
     }
 
     #[test]

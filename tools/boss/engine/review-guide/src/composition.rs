@@ -65,7 +65,7 @@ macro_rules! guide_format {
 /// Rules on screenshots, voice and sources.
 macro_rules! guide_rules {
     () => {
-        "Registered screenshots are engine attachments: cite relevant captions under Evidence; never inline images or attachment/localhost URLs, or ask for images in the PR body. Use third person; no process narration, guide limits or merge advice. Check PR descriptions and comments as claims; invent nothing. Name changes: link PR #number (title); give push SHAs/ranges and purpose; quote work titles, never ids. Bad: The original change fixes timing. Good: The original change (commits abc1234..def5678) fixes timing; the review revision (commit 9876fed) adds an assertion. Follow vague labels immediately with such references or a quoted title. Never invent push boundaries."
+        "Registered screenshots are engine attachments: cite relevant captions under Evidence; never inline images or attachment/localhost URLs, or ask for images in the PR body. Use third person; no process narration, guide limits or merge advice. Check PR descriptions and comments as claims; invent nothing. Name changes: link PR #number (title); cite a commit as a short-hash link, never a 40-character hash or range; quote work titles, never ids. Describe the PR. Bad: The original change fixes timing. Good: The original change ([abc1234](https://github.com/acme/widget/commit/abc1234)) fixes timing. Follow a vague label with such a link or a quoted title. Never invent pushes."
     };
 }
 
