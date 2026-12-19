@@ -1,20 +1,18 @@
 //! Peak context, compactions, inbound turns and experiment arms on coordinator
 //! usage slices.
 //!
-//! The recorded transcript is `run_cost/testdata/coordinator_session.jsonl`:
-//! two UTC hours of one coordinator session with a streamed message, a
-//! sidechain record, a repeated peer message, a task notification, a repeated
-//! compaction record and a second compaction.
+//! The recorded transcript is the `COORDINATOR_SESSION` fixture: two UTC hours
+//! of one coordinator session with a streamed message, a sidechain record, a
+//! repeated peer message, a task notification, a repeated compaction record
+//! and a second compaction.
 
 use super::tests::{live_record, setup_projects_dir};
 use super::*;
 use boss_protocol::COORDINATOR_USAGE_KIND;
+use boss_run_cost_capture_testdata::{CLAUDE_COMPACTED as COMPACTED_WORKER_RUN, COORDINATOR_SESSION as SESSION};
 use boss_usage_report::UsageRunRecord;
 use std::io::Write;
 use tempfile::TempDir;
-
-const SESSION: &str = include_str!("run_cost/testdata/coordinator_session.jsonl");
-const COMPACTED_WORKER_RUN: &str = include_str!("run_cost/testdata/claude_compacted.jsonl");
 
 // 2026-11-25T10:00:00Z and 11:00:00Z.
 const HOUR_10: i64 = 1_795_600_800;

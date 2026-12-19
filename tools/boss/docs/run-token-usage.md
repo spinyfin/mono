@@ -1,6 +1,6 @@
 # Per-run token usage
 
-Hook ingress calls `engine/app/src/app/transcript_persist.rs::persist_transcript_and_capture_cost`, which tails the raw provider transcript through `engine/core/src/run_cost.rs::RunCostCapture::capture_and_persist`. `engine/work-db/src/run_rows.rs::set_run_cost_snapshot` assigns the cumulative observation to the execution's agent-session `work_runs` row. Repeated hooks and replay after restart do not increment the stored totals. Completion is not required to retain usage: interrupted and orphaned runs keep their observed tokens too.
+Hook ingress calls `engine/app/src/app/transcript_persist.rs::persist_transcript_and_capture_cost`, which tails the raw provider transcript through `engine/run-cost-capture` (`RunCostCaptureCore`) and persists via `engine/core/src/run_cost_adapter.rs::RunCostCapture::capture_and_persist`. `engine/work-db/src/run_rows.rs::set_run_cost_snapshot` assigns the cumulative observation to the execution's agent-session `work_runs` row. Repeated hooks and replay after restart do not increment the stored totals. Completion is not required to retain usage: interrupted and orphaned runs keep their observed tokens too.
 
 ## Coverage
 
@@ -45,7 +45,7 @@ The text output prints a `Calls:` line under the totals and under every group, a
 
 ## Tool-call classes
 
-From the same transcript pass that captures usage and context shape, `engine/core/src/run_cost/tool_classes.rs` classifies each Claude Code, Codex and Antigravity tool call into eight classes, records the UTF-8 byte length of each class's tool results when first written back into the transcript (`result_bytes`, distinct from tokens carried across later rounds), and for polls sums the requested yield (`poll_requested_yield_ms`) and the observed wall-clock duration between call and output (`poll_wall_gap_ms`). The summary is stored as compact JSON in one nullable column on `work_runs` (`work_runs.tool_calls_json`, added by `20261128_2019_run_tool_classes`).
+From the same transcript pass that captures usage and context shape, `engine/run-cost-capture/src/run_cost/tool_classes.rs` classifies each Claude Code, Codex and Antigravity tool call into eight classes, records the UTF-8 byte length of each class's tool results when first written back into the transcript (`result_bytes`, distinct from tokens carried across later rounds), and for polls sums the requested yield (`poll_requested_yield_ms`) and the observed wall-clock duration between call and output (`poll_wall_gap_ms`). The summary is stored as compact JSON in one nullable column on `work_runs` (`work_runs.tool_calls_json`, added by `20261128_2019_run_tool_classes`).
 
 | Class           | Claude structured tools                             | Codex structured tools / cells                                                                                 | Antigravity tools          | Approximate shell command patterns (Claude `Bash`, Codex shell & Antigravity `run_command`)                                                                                                       |
 | --------------- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -72,7 +72,7 @@ In text output, `boss cost rows` prints a `Tools:` line under overall totals and
 
 ### Tokens by tool class
 
-A tool call ends a model round, and the next round in the same conversation exists to read its result and re-reads the whole context to do it. `engine/core/src/run_cost/round_attribution.rs` therefore charges each round's recorded tokens to the class of the call that caused it, the one the previous round issued, and stores the sums in the optional `round_tokens` field of `work_runs.tool_calls_json`.
+A tool call ends a model round, and the next round in the same conversation exists to read its result and re-reads the whole context to do it. `engine/run-cost-capture/src/run_cost/round_attribution.rs` therefore charges each round's recorded tokens to the class of the call that caused it, the one the previous round issued, and stores the sums in the optional `round_tokens` field of `work_runs.tool_calls_json`.
 
 | Driver      | Round                                                                  | Coverage                               |
 | ----------- | ---------------------------------------------------------------------- | -------------------------------------- |

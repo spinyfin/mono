@@ -1,10 +1,9 @@
 //! Transcript parsing and incremental per-run cost capture.
 //!
-//! Compiles the existing `run_cost` source paths in place without `WorkDb` or
-//! hub-custody dependencies; persistence, custody checks, and path discovery
-//! stay in `boss_engine_runtime::run_cost_adapter`.
+//! Owns provider transcript parsing and incremental tail capture without
+//! `WorkDb` or hub-custody dependencies; persistence, custody checks, and
+//! path discovery stay in `boss_engine_runtime::run_cost_adapter`.
 
-#[path = "../../core/src/run_cost.rs"]
 mod run_cost;
 
 pub use run_cost::{
