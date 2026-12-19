@@ -163,16 +163,23 @@ grep -q -x 'EnvironmentFile=%h/nativelink-macos-hub/hub.env' "$health_unit" ||
 # OSFamily differs from its own.
 settings "$hub" | grep -q -x 'OSFamily: "exact",' ||
   fail "hub.json5 must match OSFamily exactly: it is what keeps a macOS action off a Linux worker"
-# Every action gets an OSFamily before it is scheduled: the client's, or
-# "macos". The order matters. "add" overwrites, so the client's value is moved
-# aside first and put back afterwards; in any other order a Linux action is
-# scheduled as a macOS one, or an untagged action is offered to every worker.
+settings "$hub" | grep -q -x 'cpu_count: "minimum",' ||
+  fail "hub.json5 must treat cpu_count as a minimum property so reservations subtract from worker capacity"
+# Every action gets an OSFamily (the client's, or "macos") and a cpu_count
+# (the client's, or "1") before it is scheduled. The order matters. "add"
+# overwrites, so each client value is moved aside first and put back afterwards;
+# in any other order a Linux action is scheduled as a macOS one, an explicit
+# multi-CPU reservation is overwritten with 1, or an untagged action is offered
+# to every worker or takes 0 CPUs.
 expected_modifications='{ replace: { name: "OSFamily", new_name: "requested-OSFamily" } },
 { add: { name: "OSFamily", value: "macos" } },
-{ replace: { name: "requested-OSFamily", new_name: "OSFamily" } },'
+{ replace: { name: "requested-OSFamily", new_name: "OSFamily" } },
+{ replace: { name: "cpu_count", new_name: "requested-cpu_count" } },
+{ add: { name: "cpu_count", value: "1" } },
+{ replace: { name: "requested-cpu_count", new_name: "cpu_count" } },'
 actual_modifications="$(settings "$hub" | sed -n '/^modifications: \[$/,/^\],$/p' | sed '1d;$d')"
 if [[ "$actual_modifications" != "$expected_modifications" ]]; then
-  fail "hub.json5's property_modifier must default OSFamily to macos in three steps (move aside, add, put back); found: ${actual_modifications}"
+  fail "hub.json5's property_modifier must default OSFamily to macos and cpu_count to 1 in move-aside/add/put-back triples; found: ${actual_modifications}"
 fi
 # The macOS worker declares the value the default routes to, and a name a
 # build can pin. The key is one the hub does not list, so it restricts only
@@ -183,6 +190,8 @@ settings "$worker" | grep -q -x -F '"worker-host": { values: ["${NL_WORKER_NAME}
   fail "worker-macos.json5 must declare worker-host as its own name: a build pinned to one worker can otherwise land on the worker that declares none"
 grep -q -x '## Routing' "$readme" ||
   fail "README.md must keep its \"Routing\" section: hub.json5, the units and the Linux runbook point at it"
+grep -q -x '### Slots and CPU counts' "$readme" ||
+  fail "README.md must keep its \"Slots and CPU counts\" section: the Linux runbook points at it"
 
 grep -q -x 'Environment=NL_LOG=json' "$hub_unit" ||
   fail "the hub's unit must set NL_LOG=json: hub-health.sh reads that format"

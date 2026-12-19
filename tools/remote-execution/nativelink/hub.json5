@@ -118,22 +118,29 @@
   schedulers: [
     {
       name: "MAIN_SCHEDULER",
-      // One scheduler for both operating systems. What keeps a macOS action
-      // off a Linux worker, and the reverse, is the OSFamily property: each
-      // worker declares "macos" or "linux", and the scheduler below offers an
-      // action only to workers whose value equals the action's.
+      // One scheduler for both operating systems. Two properties are filled in
+      // here when the client omits them:
       //
-      // Linux builds send OSFamily=linux with every action (ci-remote-linux
-      // in .ci.bazelrc). macOS builds send no OSFamily at all, and an action
-      // without one would be offered to every worker. So this layer gives
-      // every action a value before it is scheduled: the one the client
-      // sent, or "macos" when it sent none.
+      // - OSFamily: what keeps a macOS action off a Linux worker and the
+      //   reverse. Each worker declares "macos" or "linux", and the scheduler
+      //   below offers an action only to workers whose value equals the
+      //   action's. Linux builds send OSFamily=linux (ci-remote-linux in
+      //   .ci.bazelrc). macOS builds send none, so untagged actions default to
+      //   "macos".
+      // - cpu_count: a "minimum" property subtracted from a worker while an
+      //   action runs and returned when it ends. Without a default, ordinary
+      //   actions reserve 0 CPUs and still fill every slot beside a multi-CPU
+      //   action (such as cpu_count=4). Defaulting omitted cpu_count to "1" on
+      //   both pools makes multi-CPU reservations take real capacity while
+      //   leaving behaviour unchanged when no action asks for more than 1
+      //   (every worker sets cpu_count equal to max_inflight_tasks).
       //
-      // The rewrite happens here, after the client has computed the action's
-      // digest, so it changes no cache key: macOS builds need no flag, and a
-      // checkout from before this change routes correctly.
+      // Both rewrites happen here, after the client has computed the action's
+      // digest, so neither changes any action cache key: macOS builds need no
+      // flag, and checkouts from before this change route and account
+      // correctly.
       //
-      // "add" overwrites, so the client's value is moved aside first and put
+      // "add" overwrites, so each client value is moved aside first and put
       // back over the default afterwards. A "replace" whose property is
       // absent does nothing.
       property_modifier: {
@@ -141,6 +148,9 @@
           { replace: { name: "OSFamily", new_name: "requested-OSFamily" } },
           { add: { name: "OSFamily", value: "macos" } },
           { replace: { name: "requested-OSFamily", new_name: "OSFamily" } },
+          { replace: { name: "cpu_count", new_name: "requested-cpu_count" } },
+          { add: { name: "cpu_count", value: "1" } },
+          { replace: { name: "requested-cpu_count", new_name: "cpu_count" } },
         ],
         scheduler: {
           simple: {

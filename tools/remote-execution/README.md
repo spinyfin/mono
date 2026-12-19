@@ -169,6 +169,22 @@ Measured on 2026-11-22 against a hub with this `hub.json5` and three workers on 
 
 **When one operating system's workers are all gone** and the other's are connected, that operating system's actions wait, and fail after `unsatisfiable_action_timeout_s`. With no worker connected at all they fail after `no_worker_action_timeout_s`.
 
+### Slots and CPU counts
+
+Every worker declares `cpu_count` equal to `max_inflight_tasks` (its slot count from `nativelink/release/hosts.json`: `worker-macos.json5` expands `${NL_WORKER_SLOTS}` into both, and `release/config.py` substitutes each Linux host's `slots` into both fields of `headcrash-worker/worker.json5`). The scheduler declares `cpu_count: "minimum"`, so NativeLink subtracts an action's `cpu_count` from a worker's available budget while the action is executing and returns it when the action completes, fails, times out, or is killed (evicting a lost worker removes its whole record and a reconnected worker starts at full capacity).
+
+The `property_modifier` layer in `hub.json5` defaults `cpu_count` to `"1"` for every arriving action that does not set one, on both the macOS and Linux pools, using the same move-aside, add, and restore sequence as `OSFamily`:
+
+| The client sends    | The scheduler sees | Capacity taken on the worker                                                     |
+| ------------------- | ------------------ | -------------------------------------------------------------------------------- |
+| no `cpu_count`      | `cpu_count=1`      | 1 CPU (1 slot); unchanged while no action asks for more than 1                   |
+| `cpu_count=N`       | `cpu_count=N`      | `N` CPUs; displaces `N - 1` ordinary 1-CPU actions on the same worker            |
+| `cpu_count` > fleet | the same           | nothing: fails with `FAILED_PRECONDITION` after `unsatisfiable_action_timeout_s` |
+
+Like the `OSFamily` default, this rewrite happens in the hub after the client has computed the action digest, so it changes no action cache key. While no action requests more than 1 CPU, the `cpu_count` and `max_inflight_tasks` limits reach zero together on every host in `release/hosts.json`. When an action requests more (for example `cpu_count=4` on a large compile), the default ensures ordinary actions also consume 1 CPU each instead of filling every remaining `max_inflight_tasks` slot beside it.
+
+**Multi-CPU starvation caveat.** `hub.json5` does not enable `reservation_hold`. Under a continuous stream of 1-CPU actions, a multi-CPU action waiting on full workers is tried first in each matching pass, finds fewer than `N` free CPUs, and is parked while newer 1-CPU actions immediately backfill freed single CPUs; it can wait indefinitely until `N` CPUs open together or `reservation_hold` is enabled in `hub.json5`.
+
 ## Version and patches
 
 Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`), and the hub and the workers are upgraded together: an older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on.

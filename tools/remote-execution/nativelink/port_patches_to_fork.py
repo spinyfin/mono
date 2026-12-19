@@ -103,6 +103,10 @@ LEDGER = {
         "Per-store hit, miss and served-byte counts for the hub dashboard",
         "Fork only for now",
         "a release reports the same counts, or the dashboard stops using them"),
+    "hub-cpu-default-test": (
+        "Regression tests for hub.json5 default cpu_count=1 and OSFamily routing",
+        "Fork only (tests mono's hub.json5)",
+        "hub.json5 scheduler tests move elsewhere"),
 }
 
 
