@@ -968,15 +968,16 @@ Likely changed files:
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/Cargo.toml`
 - `tools/boss/engine/app/src/app.rs`
-- `tools/boss/engine/app/src/app/session_queue.rs`
-- `tools/boss/engine/app/src/app/session_write.rs`
-- `tools/boss/engine/app/src/app/session_end.rs`
-- `tools/boss/engine/app/src/app/frontend_metrics.rs`
+- `tools/boss/engine/rpc-session-queue/src/session_queue.rs`
+- `tools/boss/engine/rpc-session-queue/src/session_write.rs`
+- `tools/boss/engine/rpc-session-queue/src/session_end.rs`
+- `tools/boss/engine/rpc-session-queue/src/frontend_metrics.rs`
 - `tools/boss/engine/app/src/app/frontend_connection.rs`
-- `tools/boss/engine/app/src/app/read_admission.rs`
-- `tools/boss/engine/app/src/app/read_admission/*.rs` (~6 files)
-- `tools/boss/engine/app/src/app/tests/session_sink_queue.rs`
-- `tools/boss/engine/app/src/app/tests/session_snapshot_queue.rs`
+- `tools/boss/engine/rpc-read-admission/src/read_admission.rs`
+- `tools/boss/engine/rpc-read-admission/src/read_admission/*.rs`
+- `tools/boss/engine/app/src/app/read_admission/*.rs` (lane, view, and app-owned tests)
+- `tools/boss/engine/rpc-session-queue/src/tests/session_sink_queue.rs`
+- `tools/boss/engine/rpc-session-queue/src/tests/session_snapshot_queue.rs`
 
 Estimated size: ~26 files / ~1050 changed lines
 

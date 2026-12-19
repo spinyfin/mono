@@ -5,24 +5,6 @@ load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
 
 exports_files(["Cargo.toml"])
 
-RPC_SESSION_QUEUE_SRCS = [
-    "src/app/frontend_event_kind.rs",
-    "src/app/frontend_metrics.rs",
-    "src/app/read_freshness.rs",
-    "src/app/session_end.rs",
-    "src/app/session_flow.rs",
-    "src/app/session_queue.rs",
-    "src/app/session_write.rs",
-    "src/app/tests/session_sink_queue.rs",
-    "src/app/tests/session_snapshot_queue.rs",
-]
-
-RPC_READ_ADMISSION_SRCS = [
-    "src/app/read_admission.rs",
-    "src/app/read_admission/diagnostics.rs",
-    "src/app/read_admission/tests.rs",
-]
-
 filegroup(
     name = "srcs",
     srcs = glob(["src/**/*.rs"]),
@@ -97,10 +79,7 @@ APP_DEPS = [
 
 rust_library(
     name = "app",
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = RPC_SESSION_QUEUE_SRCS + RPC_READ_ADMISSION_SRCS,
-    ),
+    srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_engine_app",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -190,18 +169,4 @@ rust_binary(
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
     deps = ["@mono_crates_rs//serde_json"],
-)
-
-# Implementation stays in place; only its focused owner compiles it.
-filegroup(
-    name = "rpc-session-queue_srcs",
-    srcs = RPC_SESSION_QUEUE_SRCS,
-    visibility = ["//tools/boss/engine/rpc-session-queue:__pkg__"],
-)
-
-# Implementation stays in place; only its focused owner compiles it.
-filegroup(
-    name = "rpc-read-admission_srcs",
-    srcs = RPC_READ_ADMISSION_SRCS,
-    visibility = ["//tools/boss/engine/rpc-read-admission:__pkg__"],
 )

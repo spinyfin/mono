@@ -7,25 +7,18 @@ use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, oneshot};
 
-#[path = "../../app/src/app/session_queue.rs"]
 pub mod session_queue;
 
-#[path = "../../app/src/app/session_write.rs"]
 pub mod session_write;
 
-#[path = "../../app/src/app/session_end.rs"]
 pub mod session_end;
 
-#[path = "../../app/src/app/read_freshness.rs"]
 pub mod read_freshness;
 
-#[path = "../../app/src/app/frontend_metrics.rs"]
 pub mod frontend_metrics;
 
-#[path = "../../app/src/app/frontend_event_kind.rs"]
 mod frontend_event_kind;
 
-#[path = "../../app/src/app/session_flow.rs"]
 pub mod session_flow;
 
 #[cfg(test)]

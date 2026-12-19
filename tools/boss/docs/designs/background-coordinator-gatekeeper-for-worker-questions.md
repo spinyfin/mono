@@ -379,7 +379,7 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/trust.rs`
 - `tools/boss/engine/app/src/app/process_signals.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/frontend_event_kind.rs`
+- `tools/boss/engine/rpc-session-queue/src/frontend_event_kind.rs`
 - `tools/boss/engine/app/src/app/read_admission/lane.rs`
 - `tools/boss/engine/app/src/app/gatekeeper.rs` (new)
 - `tools/boss/engine/app/src/app/engine_meta.rs`

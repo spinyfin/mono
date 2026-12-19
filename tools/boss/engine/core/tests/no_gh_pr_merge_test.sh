@@ -18,14 +18,14 @@ set -euo pipefail
 engine_dir="$TEST_SRCDIR/${TEST_WORKSPACE:-_main}/tools/boss/engine"
 allowed_file="merge_when_ready.rs"
 
-for d in core app; do
+for d in core app rpc-session-queue rpc-read-admission; do
   if [ -z "$(find "$engine_dir/$d/src" -name '*.rs' -print -quit 2>/dev/null)" ]; then
     echo "ERROR: no .rs files under $engine_dir/$d/src; the guard would scan nothing." >&2
     exit 1
   fi
 done
 
-matches="$(grep -rl '"pr", *"merge"' "$engine_dir/core/src" "$engine_dir/app/src" --include="*.rs" || true)"
+matches="$(grep -rl '"pr", *"merge"' "$engine_dir/core/src" "$engine_dir/app/src" "$engine_dir/rpc-session-queue/src" "$engine_dir/rpc-read-admission/src" --include="*.rs" || true)"
 bad="$(echo "$matches" | grep -v "/${allowed_file}\$" || true)"
 
 if [ -n "$bad" ]; then

@@ -656,7 +656,7 @@ Major deliverables:
 - `tools/boss/engine/worker-policy/src/sanitize.rs`
 - `tools/boss/engine/worker-policy/src/tier_matrix_tests.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
-- `tools/boss/engine/app/src/app/frontend_event_kind.rs`
+- `tools/boss/engine/rpc-session-queue/src/frontend_event_kind.rs`
 - `tools/boss/engine/app/src/app/read_admission/lane.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
 - `tools/boss/engine/app/src/app/coordinator_threads_cli.rs` (new)
