@@ -629,6 +629,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
+                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
@@ -990,6 +991,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
+                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {

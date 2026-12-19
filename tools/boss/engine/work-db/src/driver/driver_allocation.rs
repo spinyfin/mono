@@ -129,6 +129,16 @@ pub(crate) fn zero_share_capability_fallback_enabled(conn: &Connection) -> Resul
     metadata_flag_enabled(conn, "zero_share_capability_fallback")
 }
 
+/// Live kill switch for skipping traffic-split drivers that no enabled host
+/// can run. Absent or anything other than `"false"` is on.
+pub(crate) fn traffic_split_host_capability_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "traffic_split_host_capability")
+}
+
+pub(crate) fn host_capability_exclusion(driver: &str) -> String {
+    format!("{driver} excluded: no enabled host can run it")
+}
+
 fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
@@ -952,6 +962,11 @@ fn allocate_from_task_kind(
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
         );
     }
+    if traffic_split_host_capability_enabled(conn)?
+        && let Some(hosted) = crate::hosted_drivers_on_enabled_hosts(conn)?
+    {
+        eligible.retain(|driver| hosted.contains(*driver));
+    }
     let split = load_driver_traffic_split_conn(conn)?;
     let funded: Vec<_> = eligible
         .iter()
@@ -1227,6 +1242,15 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
             let refusals = crate::driver_cli_admission::refusals(conn)?;
+            if traffic_split_host_capability_enabled(conn)?
+                && let Some(hosted) = crate::hosted_drivers_on_enabled_hosts(conn)?
+            {
+                for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+                    if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+                        exclusions.push(host_capability_exclusion(driver));
+                    }
+                }
+            }
             for driver in exhausted_drivers {
                 if let Some(reason) = refusals.get(driver) {
                     exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
@@ -1810,3 +1834,6 @@ mod launch_tests;
 
 #[cfg(test)]
 mod capability_tests;
+
+#[cfg(test)]
+mod host_capability_tests;
