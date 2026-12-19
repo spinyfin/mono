@@ -41,6 +41,21 @@ public final class DiffNSView: NSView {
     /// Called when a different file reaches the top of the view.
     public var onVisibleFileChange: ((DiffFileID) -> Void)?
 
+    /// When false, moved lines keep ordinary added/removed styling. Changing it
+    /// restyles the current document; it does not reopen it.
+    public var showsMoves = true {
+        didSet {
+            if showsMoves != oldValue { updateMoveDisplay() }
+        }
+    }
+
+    /// Called when the move overlay is applied or cleared.
+    public var onMovesChange: ((DiffMoves) -> Void)?
+
+    /// The overlay currently shown. Empty while detection is still running or
+    /// when `showsMoves` is false.
+    public var moves: DiffMoves { model?.moves ?? .empty }
+
     /// The file at the top of the view, or the last one `scroll(to:)` asked for
     /// until the view scrolls again.
     public private(set) var visibleFile: DiffFileID?
@@ -74,10 +89,16 @@ public final class DiffNSView: NSView {
     /// belongs, so no file is reported for it.
     private(set) var isRepositioning = false
 
-    /// False while changed words, line widths, colour or computed diffs are
-    /// still on their way.
-    package var isSettled: Bool {
-        !measuring && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
+    /// Drops a stale overlay when the document or the option changes.
+    private var moveGeneration = 0
+    /// True while detection is running off the main thread.
+    private var moveDetectionPending = false
+
+    /// False while changed words, line widths, colour, computed diffs or the
+    /// move overlay are still on their way. First paint does not wait for this.
+    public var isSettled: Bool {
+        !measuring && !moveDetectionPending
+            && canvas.words?.isIdle != false && canvas.syntax?.isIdle != false
     }
 
     /// Stops contents fetches for this document. Called when SwiftUI removes
@@ -116,6 +137,7 @@ public final class DiffNSView: NSView {
         stickyHeader.scrollView = scrollView
 
         canvas.onClickHeader = { [weak self] in self?.toggle(file: $0) }
+        canvas.onClickMoveLabel = { [weak self] in self?.scroll(to: $0) }
         canvas.onMouseDown = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(self)
@@ -153,6 +175,19 @@ public final class DiffNSView: NSView {
             return
         }
         show(file: index)
+    }
+
+    /// Puts a line at the top of the view, expanding its file if it is collapsed.
+    public func scroll(to address: DiffLineAddress) {
+        guard let current = model else { return }
+        if let index = current.document.files.firstIndex(where: { $0.id == address.file }),
+           current.collapsed.contains(index) {
+            setCollapsed(false, index: index)
+        }
+        guard let model, let position = model.position(of: address) else { return }
+        hunkCursor = nil
+        request = nil
+        scrollClip(toY: clamped(model.offset(of: position)))
     }
 
     func show(file index: Int) {
@@ -239,10 +274,12 @@ public final class DiffNSView: NSView {
         canvas.resetAccessibility()
         cancelContents()
         canvas.syntax = nil
+        cancelMoveDetection()
         guard let document else {
             model = nil
             canvas.words = nil
             visibleFile = nil
+            applyMoves(.empty)
             updateGeometry()
             return
         }
@@ -254,6 +291,8 @@ public final class DiffNSView: NSView {
         words.onChange = { [weak self] in self?.canvas.contentArrived(in: $0) }
         canvas.words = words
         if let model { measure(model) }
+        onMovesChange?(.empty)
+        startMoveDetection()
         reposition {
             updateGeometry()
             var offset: CGFloat = 0
@@ -383,6 +422,62 @@ public final class DiffNSView: NSView {
         guard file != visibleFile else { return }
         visibleFile = file
         onVisibleFileChange?(file)
+    }
+
+    // MARK: Moves
+
+    private func updateMoveDisplay() {
+        if showsMoves {
+            startMoveDetection()
+        } else {
+            cancelMoveDetection()
+            applyMoves(.empty)
+        }
+    }
+
+    private func cancelMoveDetection() {
+        moveGeneration += 1
+        moveDetectionPending = false
+    }
+
+    /// Finds moves off the main thread after the first frame is on screen.
+    func startMoveDetection() {
+        cancelMoveDetection()
+        guard showsMoves, let model else {
+            applyMoves(.empty)
+            return
+        }
+        let generation = moveGeneration
+        let sources = model.moveSources
+        moveDetectionPending = true
+        Task { [weak self] in
+            let moves = await Task.detached(priority: .utility) {
+                DiffMoveDetection.detect(
+                    sources: sources,
+                    deadline: .now + DiffMoveDetection.defaultTimeBudget
+                )
+            }.value
+            guard let self, self.moveGeneration == generation else { return }
+            self.moveDetectionPending = false
+            self.applyMoves(self.showsMoves ? moves : .empty)
+        }
+    }
+
+    private func applyMoves(_ moves: DiffMoves) {
+        guard var model else {
+            onMovesChange?(moves)
+            return
+        }
+        guard model.moves != moves else {
+            onMovesChange?(moves)
+            return
+        }
+        model.setMoves(moves)
+        self.model = model
+        onMovesChange?(moves)
+        canvas.needsDisplay = true
+        stickyHeader.needsDisplay = true
+        canvas.resetAccessibility()
     }
 
     // MARK: Collapsing

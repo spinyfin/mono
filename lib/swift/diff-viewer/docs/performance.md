@@ -10,6 +10,19 @@ Results against the [design targets](../../../../tools/boss/docs/designs/standal
 
 **Elapsed-time targets remain unconfirmed under shared-machine load.** Some individual runs pass and others miss; the tables report both. Work bounds are unchanged. Uncoloured memory remains below the 30 MB large-patch and 100 MB stress-patch targets in both layouts.
 
+## Move detection
+
+Move matching runs off the main thread after the first frame, with a 200 ms wall-clock budget and a 5,000,000 comparison budget. Exceeding either budget leaves the plain added/removed diff. First paint does not wait for the overlay, and applying it does not change row heights.
+
+Recorded in `DiffModelTests` (`MoveDetectionTests`) on this change:
+
+| Input                                      | Result                                                                                               | Elapsed |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------- | ------: |
+| PR #5253 five-file extract (2,400 lines)   | `cost.rs`→`cost_runtime.rs` ≥400, `tests.rs`→`test_source.rs` 101, `history.rs`→`cost_runtime.rs` 90 | 7.39 ms |
+| Generated 200,000-line all-additions patch | empty overlay (no deletions, so additions are not tokenised)                                         | 7.44 ms |
+
+The 200k early-out exists so an additions-only stress patch does not walk 200k tokens. Times are from `MoveDetectionTests` on this change (Apple M2 Max); generating the 200k patch string is extra wall time outside detection.
+
 ## Conditions and method
 
 Apple M2 Max, 64 GB, macOS 27.0.1 (26A434), optimised build, 1400 × 1000 point viewport at 2×. Every command exited successfully. Each report is a fresh demo process with cold application/highlighter caches; Bazel action, disk and remote caches were preserved. Runs were sequential on the same machine. No quiet-machine wait was used; loads are recorded rather than treating quietness as a gate. There are two Swift runs per version and one run per patch/layout/highlight configuration, not repeated-run medians for the patch results.

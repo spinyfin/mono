@@ -47,6 +47,7 @@ struct DemoOptions {
       --scroll-to <path>       bring a file to the top
       --scroll-by <x>,<y>      then scroll by this many points
       --select <x>,<y>,<x>,<y> then select between two points of the view
+      --moves on|off           show moved code as moves, default on
       --runs <n>               times to compute the diff, default 20
     """
 
@@ -67,6 +68,7 @@ struct DemoOptions {
     var scrollTo: String?
     var scrollBy = CGPoint.zero
     var select: (from: CGPoint, to: CGPoint)?
+    var showsMoves = true
 
     init(arguments: [String], relativeTo directory: URL) throws {
         var rest = arguments[...]
@@ -131,6 +133,9 @@ struct DemoOptions {
                 let parts = value.split(separator: ",").compactMap { Double($0) }
                 guard parts.count == 4 else { throw invalid }
                 select = (CGPoint(x: parts[0], y: parts[1]), CGPoint(x: parts[2], y: parts[3]))
+            case "--moves":
+                guard ["on", "off"].contains(value) else { throw invalid }
+                showsMoves = value == "on"
             default:
                 throw DemoError.usage("unknown option '\(argument)'")
             }

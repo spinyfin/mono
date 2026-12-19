@@ -160,6 +160,26 @@ final class PRDiffNativeViewTests: XCTestCase {
                        PRDiffLayout.sideBySide.rawValue)
     }
 
+    func testMovesFlagClearsTheOverlayWithoutReloadingTheDocument() async throws {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.engine.simulateConnectedForTesting = true
+        model.featureFlags = [flag(true), movesFlag(true)]
+        let diff = PRDiffComponentScene.snapshot(state: "moves")
+        let reader = model.prDiffs.reader(for: diff.prUrl)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
+        defer { window.close() }
+        try await waitUntil { reader.requestID != nil }
+        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
+        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == false }
+        let paths = nativeView(window.contentView)?.document?.files.map(\.id)
+        model.setFeatureFlag(name: "native_diff_moves", enabled: false)
+        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == true }
+        XCTAssertEqual(nativeView(window.contentView)?.document?.files.map(\.id), paths)
+        XCTAssertNotNil(nativeView(window.contentView))
+    }
     func testSelectingAFileScrollsTheSharedDocumentAndScrollingUpdatesSelection() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
@@ -289,6 +309,11 @@ final class PRDiffNativeViewTests: XCTestCase {
 
     private func flag(_ enabled: Bool) -> FeatureFlag {
         FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
+                    defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
+    }
+
+    private func movesFlag(_ enabled: Bool) -> FeatureFlag {
+        FeatureFlag(name: "native_diff_moves", description: "", category: "app",
                     defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
     }
 
