@@ -70,9 +70,7 @@ impl From<TailError> for CaptureError {
     }
 }
 
-#[path = "run_cost/context_shape.rs"]
 mod context_shape;
-#[path = "run_cost/kiro_context.rs"]
 mod kiro_context;
 fn io_error_is_permanent(error: &io::Error) -> bool {
     matches!(
@@ -86,17 +84,12 @@ fn io_error_is_permanent(error: &io::Error) -> bool {
     )
 }
 
-#[path = "run_cost/active_time.rs"]
 pub mod active_time;
 pub use active_time::TurnSettlement;
 #[cfg(test)]
-#[path = "run_cost/active_time_tests.rs"]
 mod active_time_tests;
-#[path = "run_cost/native.rs"]
 mod native;
-#[path = "run_cost/round_attribution.rs"]
 mod round_attribution;
-#[path = "run_cost/tool_classes.rs"]
 mod tool_classes;
 
 pub use boss_cost_report::SYNTHETIC_MODEL;
@@ -1918,19 +1911,14 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "run_cost/native_tests.rs"]
 mod native_tests;
 
 #[cfg(test)]
-#[path = "run_cost/context_shape_tests.rs"]
 mod context_shape_tests;
 #[cfg(test)]
-#[path = "run_cost/kiro_context_tests.rs"]
 mod kiro_context_tests;
 
 #[cfg(test)]
-#[path = "run_cost/round_attribution_tests.rs"]
 mod round_attribution_tests;
 #[cfg(test)]
-#[path = "run_cost/tool_classes_tests.rs"]
 mod tool_classes_tests;

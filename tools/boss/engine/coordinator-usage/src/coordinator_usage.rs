@@ -46,9 +46,7 @@ use boss_work_db::{
     WorkDb,
 };
 
-#[path = "coordinator_usage/acp.rs"]
 pub mod acp;
-#[path = "coordinator_usage/codex.rs"]
 mod codex;
 
 /// Source identifier persisted on slices captured from Claude Code transcripts.
@@ -2627,9 +2625,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "coordinator_usage_context_tests.rs"]
 mod context_tests;
 
 #[cfg(test)]
-#[path = "coordinator_usage/persistence_tests.rs"]
 mod persistence_regressions;

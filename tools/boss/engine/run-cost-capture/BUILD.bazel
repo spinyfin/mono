@@ -14,13 +14,10 @@ DEPS = [
 ]
 
 # Owns provider transcript parsing and incremental run-cost tail capture.
-# Compiles the existing source paths in place without depending on `work-db`.
+# Persistence, custody checks, and path discovery stay in runtime.
 rust_library(
     name = "run-cost-capture",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/core:run_cost_capture_srcs",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_run_cost_capture",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -34,20 +31,36 @@ rust_library(
     ),
 )
 
+# Shared JSONL fixtures. Persistence tests in core and coordinator-usage tests
+# include these strings; this crate remains the single owner of the files.
+rust_library(
+    name = "run_cost_capture_testdata",
+    testonly = True,
+    srcs = ["testdata/lib.rs"],
+    compile_data = glob(["src/run_cost/testdata/*.jsonl"]),
+    crate_name = "boss_run_cost_capture_testdata",
+    crate_root = "testdata/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/coordinator-usage:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "kiro_credit_fixture",
+    srcs = ["src/run_cost/testdata/kiro.jsonl"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
+
 rust_test(
     name = "run-cost-capture_test",
     size = "small",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/core:run_cost_capture_srcs",
-        "//tools/boss/engine/core:run_cost_capture_test_srcs",
-    ],
-    compile_data = [
-        "//tools/boss/engine/core:run_cost_testdata",
+    compile_data = glob(["src/run_cost/testdata/*.jsonl"]) + [
         "//tools/boss/engine/driver:agy_claude_opus_capture",
         "//tools/boss/engine/driver:agy_claude_sonnet_capture",
     ],
-    crate_root = "src/lib.rs",
+    crate = ":run-cost-capture",
     edition = "2024",
     rustc_env = {
         "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",

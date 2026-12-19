@@ -6,18 +6,12 @@
 use boss_cost_report as cost_report;
 use boss_engine_runtime::run_cost::RunCostCapture;
 use boss_protocol::RunToolCalls;
+use boss_run_cost_capture_testdata::{AGY_PLANNER as AGY, CLAUDE_COMPACTED, GROK_TURNS as GROK, KIRO, KIRO_NATIVE};
 use boss_work_db::WorkDb;
 use boss_work_db::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
 use serde_json::{Value, json};
 
-#[path = "../src/run_cost/turn_timing_tests.rs"]
 mod turn_timing_tests;
-
-const CLAUDE_COMPACTED: &str = include_str!("../src/run_cost/testdata/claude_compacted.jsonl");
-const GROK: &str = include_str!("../src/run_cost/testdata/grok_turns.jsonl");
-const AGY: &str = include_str!("../src/run_cost/testdata/agy_planner.jsonl");
-const KIRO: &str = include_str!("../src/run_cost/testdata/kiro.jsonl");
-const KIRO_NATIVE: &str = include_str!("../src/run_cost/testdata/kiro_native.jsonl");
 
 fn bedrock_step(session: &str, part: &str) -> Value {
     json!({"session_id":session, "message_id":"message", "part_id":part,

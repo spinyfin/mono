@@ -565,5 +565,4 @@ fn slice(ts: i64, model: Option<String>) -> CoordinatorUsageSlice {
 }
 
 #[cfg(test)]
-#[path = "codex/tests.rs"]
 mod tests;

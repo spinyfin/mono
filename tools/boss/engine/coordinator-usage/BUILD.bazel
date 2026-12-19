@@ -12,14 +12,11 @@ DEPS = [
 ]
 
 # Owns interactive and background coordinator usage capture on top of
-# `run-cost-capture`, compiling the existing source paths in place without
-# importing runtime coordinator handoff or background-coordinator modules.
+# `run-cost-capture`, without importing runtime coordinator handoff or
+# background-coordinator modules.
 rust_library(
     name = "coordinator-usage",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/core:coordinator_usage_srcs",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_coordinator_usage",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -35,10 +32,7 @@ rust_library(
 rust_library(
     name = "coordinator_usage_test_support",
     testonly = True,
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/core:coordinator_usage_srcs",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     aliases = {
         "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
     },
@@ -55,21 +49,14 @@ rust_library(
 rust_test(
     name = "coordinator-usage_test",
     size = "small",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/core:coordinator_usage_srcs",
-        "//tools/boss/engine/core:coordinator_usage_test_srcs",
-    ],
     aliases = {
         "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
     },
-    compile_data = [
-        "//tools/boss/engine/core:coordinator_usage_testdata",
-    ],
-    crate_root = "src/lib.rs",
+    crate = ":coordinator_usage_test_support",
     edition = "2024",
     deps = DEPS + [
         "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/run-cost-capture:run_cost_capture_testdata",
         "//tools/boss/engine/settings",
         "//tools/boss/engine/usage-report",
         "//tools/boss/engine/work-db:work_db_test_support",

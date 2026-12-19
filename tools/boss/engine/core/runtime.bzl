@@ -91,14 +91,6 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
-                # Compiled in place by //tools/boss/engine/run-cost-capture and
-                # //tools/boss/engine/core:run_cost_persistence_test.
-                "src/run_cost.rs",
-                "src/run_cost/**/*.rs",
-                # Compiled in place by //tools/boss/engine/coordinator-usage.
-                "src/coordinator_usage.rs",
-                "src/coordinator_usage/**/*.rs",
-                "src/coordinator_usage_context_tests.rs",
             ],
         ),
         compile_data = native.glob([
@@ -117,7 +109,7 @@ def runtime_libraries():
             "//tools/boss/engine/driver:kiro_acceptance_permissions",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
-            "//tools/boss/engine/core:kiro_credit_fixture",
+            "//tools/boss/engine/run-cost-capture:kiro_credit_fixture",
             "remote/boss-remote-run.sh",
             # Read by boss_construct_scan.rs's self-test to assert the CHECKS.yaml
             # boss-ism pattern stays byte-identical to BOSS_ID_RE.
@@ -142,7 +134,7 @@ def runtime_libraries():
             "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",
             "KIRO_ACCEPTANCE_LIFECYCLE": "$(execpath //tools/boss/engine/driver:kiro_acceptance_lifecycle)",
             "KIRO_ACCEPTANCE_PERMISSIONS": "$(execpath //tools/boss/engine/driver:kiro_acceptance_permissions)",
-            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/core:kiro_credit_fixture)",
+            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/run-cost-capture:kiro_credit_fixture)",
             "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
             "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
             # Absolute path to the root CHECKS.yaml, read by

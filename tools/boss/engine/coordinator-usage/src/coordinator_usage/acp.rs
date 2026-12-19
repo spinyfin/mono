@@ -426,5 +426,4 @@ impl Capture {
 }
 
 #[cfg(test)]
-#[path = "acp/tests.rs"]
 mod tests;
