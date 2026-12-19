@@ -121,6 +121,78 @@ async fn fleet_merge_stall_registry_preserves_typed_evidence_and_clears() {
     );
 }
 
+#[tokio::test]
+async fn fleet_episode_sweep_does_not_repopulate_display_since_while_feed_is_off() {
+    let (state, _dir) = super::super::tests::test_server_state();
+    state
+        .work_db
+        .record_driver_cli_admission("claude", Some("version mismatch"))
+        .unwrap();
+    state
+        .merge_detection_stall
+        .send_replace(Some(boss_engine_merge_poller::DetectionStall {
+            consecutive_abandoned: 3,
+            first_abandoned_epoch_s: 100,
+            latest_abandoned_epoch_s: 1000,
+            budget: std::time::Duration::from_secs(180),
+            timings: boss_engine_merge_poller::PassTimings {
+                interrupted: false,
+                total: std::time::Duration::from_secs(180),
+                phases: Vec::new(),
+                in_flight: None,
+                probe_work: Default::default(),
+                ci_stall: Default::default(),
+            },
+        }));
+
+    let live = build_current_conditions(&state);
+    assert!(live.iter().any(|c| c.kind == ConditionKind::DriverCliAdmissionRefused));
+    assert!(live.iter().any(|c| c.kind == ConditionKind::MergeDetectionStalled));
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(tracked.contains(&ConditionKind::DriverCliAdmissionRefused));
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    record_fleet_episodes(&state).unwrap();
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(
+        tracked.contains(&ConditionKind::DriverCliAdmissionRefused),
+        "fleet sweep must leave display keys in place while the feed is on: {tracked:?}"
+    );
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    state.feature_flags.set(CURRENT_CONDITIONS_FEED_FLAG, false).unwrap();
+    assert!(build_current_conditions(&state).is_empty());
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(!tracked.contains(&ConditionKind::DriverCliAdmissionRefused));
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    record_fleet_episodes(&state).unwrap();
+    let fleet = build_fleet_registry_conditions(&state).unwrap();
+    assert!(fleet.iter().all(|c| is_fleet_review_kind(c.kind)));
+    assert!(fleet.iter().any(|c| c.kind == ConditionKind::MergeDetectionStalled));
+    assert!(fleet.iter().all(|c| c.kind != ConditionKind::DriverCliAdmissionRefused));
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(
+        !tracked.contains(&ConditionKind::DriverCliAdmissionRefused),
+        "fleet sweep must not restore display keys while the feed is off: {tracked:?}"
+    );
+    assert!(tracked.contains(&ConditionKind::MergeDetectionStalled));
+
+    let registry = build_registry_conditions(&state).unwrap();
+    assert!(registry.iter().any(|c| c.kind == ConditionKind::MergeDetectionStalled));
+    assert!(
+        registry
+            .iter()
+            .all(|c| c.kind != ConditionKind::DriverCliAdmissionRefused)
+    );
+
+    state.merge_detection_stall.send_replace(None);
+    record_fleet_episodes(&state).unwrap();
+    let tracked = state.condition_since_tracker.tracked_kinds();
+    assert!(!tracked.contains(&ConditionKind::MergeDetectionStalled));
+    assert!(!tracked.contains(&ConditionKind::DriverCliAdmissionRefused));
+}
+
 fn sample_window(id: &str, label: &str, used_percent: f64, resets_at_epoch_s: i64) -> DriverQuotaLimit {
     DriverQuotaLimit::builder()
         .id(id)
