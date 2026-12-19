@@ -532,8 +532,8 @@ mod tests {
         let guards = guard_commands(&config);
         assert_eq!(
             guards.len(),
-            6,
-            "CI + path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}"
+            5,
+            "path + launch + github-repo-admin + pr-redirect + checkleft: {config:?}"
         );
         assert!(guards[0].command.contains("BOSS_DATA_DIR="));
         assert!(guards[0].command.contains("boss-path-guard.py"));
@@ -563,8 +563,8 @@ mod tests {
         let guards = guard_commands(&config);
         assert_eq!(
             guards.len(),
-            6,
-            "CI + path + git store + launch + github-repo-admin + pr-redirect: {config:?}"
+            5,
+            "path + git store + launch + github-repo-admin + pr-redirect: {config:?}"
         );
         assert!(
             guards[1].command.contains("BOSS_WORKSPACE='/tmp/ws'"),
@@ -651,8 +651,8 @@ mod tests {
         let guards = guard_commands(&config);
         assert_eq!(
             guards.len(),
-            5,
-            "CI + launch + github-repo-admin + pr-redirect + revision: {config:?}"
+            4,
+            "launch + github-repo-admin + pr-redirect + revision: {config:?}"
         );
         assert!(
             guards[2].command.starts_with(&format!("{PR_REDIRECT_REVISION_ENV}=1 ")),
@@ -1311,27 +1311,6 @@ mod tests {
         ] {
             assert_eq!(decide(command)["decision"], "approve", "{command}");
         }
-    }
-
-    #[test]
-    fn ci_watch_guard_blocks_native_grok_command_payload() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let adapter = write_adapter_script(tmp.path());
-        let guards = guard_commands(&interception_config(|c| c.is_standard_worker = true));
-        let guard = guards
-            .iter()
-            .find(|guard| guard.command.contains("polls GitHub for CI"))
-            .unwrap();
-        let payload = json!({
-            "hookEventName": "pre_tool_use",
-            "toolName": "run_terminal_command",
-            "toolInput": {"command": "gh pr checks --watch"},
-        });
-        let (code, stdout, stderr) = run_adapter(&adapter, &guard.command, &payload, true);
-        assert_eq!(code, 0, "{stderr}");
-        let decision: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(decision["decision"], "deny");
-        assert!(stdout.contains("pr checks --wait"));
     }
 
     #[test]
