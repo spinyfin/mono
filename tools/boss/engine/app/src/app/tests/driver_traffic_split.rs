@@ -80,6 +80,7 @@ async fn fresh_quota_windows_update_routing_and_publish_one_shared_notice() {
     let FrontendEvent::DriverTrafficSplitResult {
         split: configured,
         routing,
+        ..
     } = envelope.payload
     else {
         panic!("split")
@@ -199,7 +200,7 @@ async fn get_driver_traffic_split_reports_effective_routing_without_editing_conf
     )
     .await;
     match next_split_event(&caller, Some("get-split")).await {
-        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing, .. } => {
             assert_eq!(split, configured);
             assert_eq!(split, state.work_db.get_driver_traffic_split().unwrap());
             assert_eq!(
@@ -270,7 +271,7 @@ async fn exhaustion_publishes_health_and_effective_split_to_subscribers() {
         other => panic!("{other:?}"),
     }
     match next_split_event(&split, None).await {
-        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing, .. } => {
             assert_eq!(split, boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25));
             assert_eq!(routing.effective.unwrap().agy, 0);
             assert!(!routing.all_unavailable);
@@ -345,7 +346,7 @@ async fn split_where(
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             let envelope = sink.next().await.unwrap();
-            if let FrontendEvent::DriverTrafficSplitResult { split, routing } = envelope.payload
+            if let FrontendEvent::DriverTrafficSplitResult { split, routing, .. } = envelope.payload
                 && accept(&routing)
             {
                 return (split, routing);

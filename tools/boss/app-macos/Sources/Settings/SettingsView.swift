@@ -169,7 +169,11 @@ private struct EngineConfigPane: View {
             )
 
             Section {
-                DriverTrafficSplitRow()
+                if chatModel.isDriverTrafficLevelsEnabled {
+                    DriverTrafficLevelsControl()
+                } else {
+                    DriverTrafficSplitRow()
+                }
                 Stepper(value: Binding(
                     get: { chatModel.codexSolPercentage },
                     set: { chatModel.setCodexSolPercentage($0) }
@@ -183,7 +187,7 @@ private struct EngineConfigPane: View {
                 Text("Driver Traffic")
             } footer: {
                 HStack(alignment: .top) {
-                    Text("Sets the percentage of new work sent to each driver. Quota exhaustion changes effective routing beside the steppers without editing these shares. PR reviews use the Code Review Drivers below, not this split.")
+                    Text("Sets how much new work each driver receives. Quota exhaustion changes effective routing beside each driver without editing these shares. PR reviews use the Code Review Drivers below, not this split.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -492,7 +496,7 @@ struct DriverTrafficSplitRow: View {
 }
 
 /// Bedrock's live concurrency cap, below the traffic shares it constrains.
-private struct BedrockConcurrencyNote: View {
+struct BedrockConcurrencyNote: View {
     let concurrency: BedrockConcurrencyLimit
 
     var body: some View {
@@ -517,7 +521,7 @@ private struct BedrockConcurrencyNote: View {
 /// `codex | claude | grok | agy | agy-3p | kiro | bedrock` order the engine lays its bucket line out in, so
 /// the picture matches the mechanism. A driver at 0 has a zero-width segment
 /// — visibly absent, which is the point.
-private struct DriverTrafficSplitBar: View {
+struct DriverTrafficSplitBar: View {
     let split: DriverTrafficSplit
 
     var body: some View {

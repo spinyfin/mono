@@ -7,7 +7,10 @@
 //! elapses without anyone reopening Settings.
 
 use super::*;
-use boss_protocol::{DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficSplit, EngineHealthIssue};
+use boss_protocol::{
+    DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficLevelsStatus, DriverTrafficSplit,
+    EngineHealthIssue,
+};
 use boss_work_db::DriverAvailability;
 
 const RESET_DEADLINE_ID: &str = "driver_availability_reset";
@@ -81,10 +84,14 @@ fn stabilize_near_limit_evidence(evidence: &str) -> String {
     format!("{head}% used, {reset_kind}; source: {source_suffix}")
 }
 
-pub(super) fn traffic_split_event(availability: &DriverAvailability) -> FrontendEvent {
+pub(super) fn traffic_split_event(
+    availability: &DriverAvailability,
+    levels: DriverTrafficLevelsStatus,
+) -> FrontendEvent {
     FrontendEvent::DriverTrafficSplitResult {
         split: availability.configured,
         routing: availability.routing(),
+        levels,
     }
 }
 
@@ -187,14 +194,26 @@ async fn recover_credential_holds(work_db: &WorkDb, quota: &Arc<boss_engine_driv
 }
 
 impl ServerState {
+    fn driver_traffic_levels_status_if_enabled(&self) -> DriverTrafficLevelsStatus {
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
+        {
+            return DriverTrafficLevelsStatus::default();
+        }
+        self.work_db.driver_traffic_levels_status().unwrap_or_default()
+    }
+
     pub(super) fn traffic_split_event(&self) -> FrontendEvent {
+        let levels = self.driver_traffic_levels_status_if_enabled();
         match self.work_db.driver_availability() {
-            Ok(availability) => traffic_split_event(&availability),
+            Ok(availability) => traffic_split_event(&availability, levels),
             Err(error) => {
                 tracing::warn!(?error, "driver availability: falling back to the configured split");
                 FrontendEvent::DriverTrafficSplitResult {
                     split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
                     routing: DriverEffectiveRouting::default(),
+                    levels,
                 }
             }
         }
@@ -255,7 +274,10 @@ impl ServerState {
             return;
         };
         self.broadcast_engine_health().await;
-        let envelope = FrontendEventEnvelope::push(traffic_split_event(&availability));
+        let envelope = FrontendEventEnvelope::push(traffic_split_event(
+            &availability,
+            self.driver_traffic_levels_status_if_enabled(),
+        ));
         self.topic_broker.publish(TOPIC_DRIVER_TRAFFIC_SPLIT, envelope).await;
         // Routing subscribers must also see credit rollback, expiry and real
         // refusals in the quota row without waiting for Preferences to reopen.

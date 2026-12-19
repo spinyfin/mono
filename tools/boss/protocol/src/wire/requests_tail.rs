@@ -537,6 +537,19 @@ macro_rules! remaining_requests {
                 override_mode: crate::types::DriverPacingOverride,
             },
 
+            /// Set one driver's traffic level (Off / A little / Normal / A lot).
+            /// The engine converts the full set of levels into percentages,
+            /// persists both, and replies with
+            /// [`FrontendEvent::DriverTrafficSplitResult`]. Changing one
+            /// driver's level never changes another driver's level. The last
+            /// driver that is on cannot be set to Off. Setting exact
+            /// percentages through [`Self::SetDriverTrafficSplit`] returns to
+            /// a custom split.
+            SetDriverTrafficLevel {
+                driver: String,
+                level: DriverTrafficLevel,
+            },
+
             /// Set the driver traffic split: how eligible `standard`-reasoning
             /// implementation work (`task_implementation`, `chore_implementation`,
             /// `revision_implementation`) is allocated across six shares for the
