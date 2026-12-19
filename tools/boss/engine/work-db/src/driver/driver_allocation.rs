@@ -963,7 +963,7 @@ fn allocate_from_task_kind(
         );
     }
     if traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::hosted_drivers_on_enabled_hosts(conn)?
+        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
     {
         eligible.retain(|driver| hosted.contains(*driver));
     }
@@ -1243,7 +1243,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
             let refusals = crate::driver_cli_admission::refusals(conn)?;
             if traffic_split_host_capability_enabled(conn)?
-                && let Some(hosted) = crate::hosted_drivers_on_enabled_hosts(conn)?
+                && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
             {
                 for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
                     if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
