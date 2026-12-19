@@ -59,6 +59,7 @@ extension ChatViewModel {
             prDiffs.receive(diff, requestID: requestID)
         case .connected:
             handleConnected()
+            if isAttentionHealthVisible { refreshAttentionHealth() }
             startGatekeeperDigestPolling()
             if gatekeeperDigestPendingRequestID == nil {
                 refreshGatekeeperDigest()
@@ -126,6 +127,7 @@ extension ChatViewModel {
             if refreshUnsentActions() { showDisconnectedActionNotice() }
             liveWorkerStates.markFeedUnavailable()
             stopBackgroundWorkPolling(clearSnapshot: true)
+            attentionHealthDisconnected()
             handleGatekeeperDigestDisconnected()
             isAppSessionRegistered = false
             subscribedWorkTopics.removeAll()
@@ -376,6 +378,7 @@ extension ChatViewModel {
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
+            if settleAttentionHealthError(message: message, requestID: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
@@ -543,6 +546,7 @@ extension ChatViewModel {
             }
             if coordinatorChat.handleRequestError(message, requestId: requestId) { return }
             if settleProducedTaskRevealError(message: message, requestId: requestId) { return }
+            if settleAttentionHealthError(message: message, requestID: requestId) { return }
             if settleGatekeeperRequestError(message: message, requestId: requestId) { return }
             if receiveWorkItemHistoryError(message: message, requestId: requestId) { return }
             if receiveTokenUsageError(message: message, requestId: requestId) { return }
@@ -1070,6 +1074,8 @@ extension ChatViewModel {
         case .commentsReviseDocResult(let outcome):
             commentBridge.handleCommentsReviseDocResult(outcome)
         // MARK: Gatekeeper Digest
+        case .attentionReport(let report, let requestId):
+            applyAttentionReport(report, requestID: requestId)
         case .gatekeeperDigest(let digest, let requestId):
             applyGatekeeperDigest(digest, requestId: requestId)
         case .gatekeeperEvent(let detail, let requestId):

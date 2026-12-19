@@ -868,6 +868,13 @@ final class ChatViewModel: ObservableObject {
     /// Engine-backed Gatekeeper Digest snapshot (recent `gatekeeper_events`
     /// with recorded actions plus rolling `bg_coordinator.notes`). Drives
     /// `CoordinatorPaneTitlebar`'s activity button and `GatekeeperDigestWindow`.
+    @Published var attentionHealthReport: AttentionReport?
+    @Published var attentionHealthWindow: AttentionHealthWindow = .days7
+    @Published var attentionHealthError: String?
+    @Published var attentionHealthRequestID: String?
+    var attentionHealthRequests: Set<String> = []
+    var isAttentionHealthVisible = false
+
     @Published var gatekeeperDigest: GatekeeperDigest = .empty
     /// Cached per-event details hydrated from `GetGatekeeperEvent` and digest
     /// snapshots, keyed by `gatekeeper_events.id`.

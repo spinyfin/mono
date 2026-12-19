@@ -1665,6 +1665,14 @@ extension EngineClient {
         ])
     }
 
+    @discardableResult
+    func sendGetAttentionReport(sinceEpochS: Int64) -> String? {
+        sendLine([
+            "type": "get_attention_report",
+            "since_epoch_s": sinceEpochS,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
     // MARK: Gatekeeper Digest (background-coordinator-gatekeeper-for-worker-questions.md)
 
     /// Fetch recent gatekeeper events (with actions) and rolling background

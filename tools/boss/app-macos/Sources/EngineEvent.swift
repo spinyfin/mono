@@ -523,6 +523,7 @@ indirect enum EngineEvent {
     // MARK: Background coordinator gatekeeper digest
     /// Reply to `get_gatekeeper_digest`: recent gatekeeper events with their
     /// recorded actions plus the rolling background-coordinator notes.
+    case attentionReport(report: AttentionReport, requestId: String?)
     case gatekeeperDigest(digest: GatekeeperDigest, requestId: String? = nil)
     /// Reply to `get_gatekeeper_event`: one event with its recorded actions.
     case gatekeeperEvent(detail: GatekeeperEventDetail, requestId: String? = nil)

@@ -2307,6 +2307,13 @@ final class EngineClient: @unchecked Sendable {
                 candidates: candidates,
                 requestId: envelopeRequestId
             ))
+        case "attention_report":
+            guard let reportPayload = payload["report"] as? [String: Any],
+                  let report = parseAttentionReport(reportPayload) else {
+                emit(.error(message: "Received an invalid attention health report.", requestId: envelopeRequestId))
+                break
+            }
+            emit(.attentionReport(report: report, requestId: envelopeRequestId))
         case "gatekeeper_digest":
             guard let digestPayload = payload["digest"] as? [String: Any],
                   let digest = parseGatekeeperDigest(digestPayload)
