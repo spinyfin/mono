@@ -63,9 +63,51 @@ pub struct KiroConcurrencyLimit {
     pub last_signal: String,
 }
 
+/// Live Bedrock concurrency cap. Unlike Kiro, Bedrock is never unlimited, so
+/// this is absent only when the `bedrock_concurrency_cap` kill switch is off
+/// (or on payloads from engines that predate it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct BedrockConcurrencyLimit {
+    /// Maximum concurrent Bedrock executions the router will newly admit.
+    pub limit: u32,
+    /// Configured ceiling the adaptive limiter may step `limit` up to.
+    pub max_limit: u32,
+    /// Live Bedrock claimed/running/waiting_human occupancy at this snapshot.
+    /// May exceed `limit` after a step-down: running workers are not stopped.
+    pub occupancy: u32,
+    /// Whether `bedrock_adaptive_concurrency` is on. Off pins `limit` to 1.
+    pub adaptive_enabled: bool,
+    /// Unix epoch seconds of the last throttling storm or terminal 429.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signal_epoch_s: Option<i64>,
+    /// Evidence from that last signal, clipped for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signal: Option<String>,
+}
+
+impl BedrockConcurrencyLimit {
+    /// No free slot: unpinned work that hashes to Bedrock overflows to other
+    /// eligible drivers, and pinned work waits.
+    pub fn at_limit(&self) -> bool {
+        self.occupancy >= self.limit
+    }
+
+    /// `1 / 1 active`, plus where new work goes when the cap is full.
+    pub fn summary(&self) -> String {
+        let active = format!("{} / {} active", self.occupancy, self.limit);
+        if self.at_limit() {
+            format!("{active} — overflow routed to eligible drivers")
+        } else {
+            active
+        }
+    }
+}
+
 /// Additive routing snapshot on [`crate::FrontendEvent::DriverTrafficSplitResult`].
 /// Missing on older payloads; defaults keep those decoding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, bon::Builder)]
+#[builder(on(String, into))]
 pub struct DriverEffectiveRouting {
     /// Configured split renormalised over drivers that are still
     /// allocatable. `None` when every funded driver is exhausted or
@@ -75,16 +117,21 @@ pub struct DriverEffectiveRouting {
     /// 0% shares and active quota / probe exclusions. Empty on older
     /// payloads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
     pub exclusions: Vec<String>,
     /// True when no funded driver remains allocatable.
     #[serde(default, skip_serializing_if = "crate::types::common::is_false")]
+    #[builder(default)]
     pub all_unavailable: bool,
     /// Present only while the Kiro credit-rate cap is active. Does not
     /// change configured shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiro_concurrency: Option<KiroConcurrencyLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bedrock_concurrency: Option<BedrockConcurrencyLimit>,
     /// Per-driver short-window concurrency pacing state and reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
     pub pacing: Vec<super::DriverPacingStatus>,
 }
 

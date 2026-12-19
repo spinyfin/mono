@@ -436,7 +436,9 @@ struct DriverQuotaSection: View {
                         chatModel.setDriverPacingOverride(driver: entry.driver, mode)
                     },
                     creditAware: chatModel.featureFlags.first(where: { $0.name == "agy_credit_aware" })?.enabled ?? true,
-                    providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: chatModel.engineConditions)
+                    providerHoldReported: DriverQuotaRow.hasProviderHold(driver: entry.driver, conditions: chatModel.engineConditions),
+                    bedrockConcurrency: entry.driver == DriverSlug.bedrock.rawValue
+                        ? chatModel.driverEffectiveRouting.bedrockConcurrency : nil
                 )
             }
             HStack(spacing: 8) {
@@ -541,6 +543,12 @@ struct DriverQuotaRow: View {
     var onSelectOverride: ((DriverPacingOverride) -> Void)? = nil
     var creditAware: Bool = true
     var providerHoldReported: Bool = false
+    /// Set on the Bedrock row only: the one live figure it has, as AWS
+    /// publishes no quota to probe.
+    var bedrockConcurrency: BedrockConcurrencyLimit? = nil
+
+    /// "Workers unknown" would contradict a row that reports live occupancy.
+    var showsWorkersText: Bool { pacing != nil || bedrockConcurrency == nil }
 
     static func hasProviderHold(driver: String, conditions: [EngineCondition]) -> Bool {
         ["agy", "agy-3p"].contains(driver) && conditions.contains {
@@ -659,7 +667,9 @@ struct DriverQuotaRow: View {
                 if checking {
                     ProgressView().controlSize(.small)
                 }
-                Text(workersText).monospacedDigit()
+                if showsWorkersText {
+                    Text(workersText).monospacedDigit()
+                }
                 overrideMenu
                 if case .unavailable = entry.outcome, let retry {
                     Button("Retry", action: retry)
@@ -696,12 +706,24 @@ struct DriverQuotaRow: View {
                     .font(.caption).foregroundStyle(.orange)
                     .help(FriendlyDate.absolute(epochSeconds: entry.observedAtEpochS) ?? "")
             }
+            if let bedrockConcurrency {
+                Text(bedrockConcurrency.summary)
+                    .font(.caption).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if case .notTracked = entry.outcome {
                 Text("Budget is enforced on AWS; no quota probe is available.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("Details") {
                 VStack(alignment: .leading, spacing: 6) {
+                    if let note = bedrockConcurrency?.limitNote {
+                        Text(note)
+                    }
+                    if let line = bedrockConcurrency?.lastSignalLine(now: now) {
+                        Text(line)
+                            .help(FriendlyDate.absolute(epochSeconds: bedrockConcurrency?.lastSignalEpochS) ?? "")
+                    }
                     if pacing != nil {
                         Text(explanation)
                             .help(DriverQuotaReading.absoluteResetInstant(pauseUntil) ?? explanation)
@@ -836,7 +858,11 @@ struct DriverQuotaRow: View {
         case .unavailable(let kind, let reason):
             return "unavailable: \(kind.shortLabel), \(reason)\(pacingClause)"
         case .pending, .notTracked:
-            return "\(entry.outcome.headline(checking: checking))\(pacingClause)"
+            let concurrencyClause = bedrockConcurrency.map { concurrency in
+                let details = [concurrency.limitNote, concurrency.lastSignalLine(now: now)].compactMap { $0 }
+                return "; " + ([concurrency.summary] + details).joined(separator: "; ")
+            } ?? ""
+            return "\(entry.outcome.headline(checking: checking))\(concurrencyClause)\(pacingClause)"
         }
     }
 }

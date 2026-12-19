@@ -32,6 +32,7 @@ fn driver_traffic_split_result_pins_nested_share_field_names() {
     assert!(v.get("exclusions").is_none(), "{v}");
     assert!(v.get("all_unavailable").is_none(), "{v}");
     assert!(v.get("kiro_concurrency").is_none(), "{v}");
+    assert!(v.get("bedrock_concurrency").is_none(), "{v}");
 }
 
 #[test]
@@ -59,6 +60,16 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             exclusions: vec!["agy excluded: quota exhausted until 2026-01-01T00:00:00Z".into()],
             all_unavailable: false,
             kiro_concurrency: None,
+            bedrock_concurrency: Some(
+                crate::BedrockConcurrencyLimit::builder()
+                    .limit(1)
+                    .max_limit(3)
+                    .occupancy(2)
+                    .adaptive_enabled(true)
+                    .last_signal_epoch_s(1_000)
+                    .last_signal("HTTP 429")
+                    .build(),
+            ),
             pacing: Vec::new(),
         },
     };
@@ -69,6 +80,17 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
         "agy excluded: quota exhausted until 2026-01-01T00:00:00Z"
     );
     assert!(v.get("all_unavailable").is_none(), "{v}");
+    assert_eq!(
+        v["bedrock_concurrency"],
+        serde_json::json!({
+            "limit": 1,
+            "max_limit": 3,
+            "occupancy": 2,
+            "adaptive_enabled": true,
+            "last_signal_epoch_s": 1_000,
+            "last_signal": "HTTP 429",
+        })
+    );
     match serde_json::from_value::<FrontendEvent>(v).unwrap() {
         FrontendEvent::DriverTrafficSplitResult { split, routing } => {
             assert_eq!(split, DriverTrafficSplit::new(10, 20, 30, 40));
@@ -79,6 +101,10 @@ fn driver_traffic_split_result_round_trips_effective_routing() {
             );
             assert!(!routing.all_unavailable);
             assert!(routing.kiro_concurrency.is_none());
+            assert_eq!(
+                routing.bedrock_concurrency.map(|cap| cap.summary()).as_deref(),
+                Some("2 / 1 active — overflow routed to eligible drivers")
+            );
         }
         other => panic!("{other:?}"),
     }

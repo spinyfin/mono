@@ -132,6 +132,7 @@ pub struct DriverAvailability {
     #[builder(default)]
     pub blocked: Vec<ActiveDriverBlock>,
     pub kiro_concurrency: Option<boss_protocol::KiroConcurrencyLimit>,
+    pub bedrock_concurrency: Option<boss_protocol::BedrockConcurrencyLimit>,
     #[builder(default)]
     pub pacing: Vec<boss_protocol::DriverPacingStatus>,
 }
@@ -143,6 +144,7 @@ impl DriverAvailability {
             exclusions: self.exclusions.clone(),
             all_unavailable: self.all_unavailable,
             kiro_concurrency: self.kiro_concurrency.clone(),
+            bedrock_concurrency: self.bedrock_concurrency.clone(),
             pacing: self.pacing.clone(),
         }
     }
@@ -1017,6 +1019,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         Err(_) => (None, true),
     };
     let kiro_concurrency = crate::kiro_concurrency::status(conn, now)?;
+    let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1024,6 +1027,7 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .exclusions(exclusions)
         .blocked(blocked)
         .maybe_kiro_concurrency(kiro_concurrency)
+        .maybe_bedrock_concurrency(bedrock_concurrency)
         .pacing(pacing)
         .build())
 }

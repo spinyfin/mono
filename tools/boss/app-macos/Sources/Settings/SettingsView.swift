@@ -465,6 +465,9 @@ struct DriverTrafficSplitRow: View {
                 }
                 .accessibilityLabel(accessibilityLabel(for: driver))
             }
+            if let bedrock = chatModel.driverEffectiveRouting.bedrockConcurrency {
+                BedrockConcurrencyNote(concurrency: bedrock)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -485,6 +488,28 @@ struct DriverTrafficSplitRow: View {
             return configured
         }
         return "\(configured), \(effectiveLabel)"
+    }
+}
+
+/// Bedrock's live concurrency cap, below the traffic shares it constrains.
+private struct BedrockConcurrencyNote: View {
+    let concurrency: BedrockConcurrencyLimit
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Bedrock concurrency: \(concurrency.summary)")
+            if let note = concurrency.limitNote {
+                Text(note)
+            }
+            if let line = concurrency.lastSignalLine(now: Date()) {
+                Text(line)
+                    .help(FriendlyDate.absolute(epochSeconds: concurrency.lastSignalEpochS) ?? "")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
     }
 }
 
