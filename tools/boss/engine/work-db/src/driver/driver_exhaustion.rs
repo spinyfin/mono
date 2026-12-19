@@ -1022,8 +1022,6 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
     };
     let kiro_concurrency = crate::kiro_concurrency::status(conn, now)?;
     let bedrock_concurrency = crate::kiro_concurrency::bedrock_limit_status(conn)?;
-    let stored_levels = crate::driver_allocation::load_driver_traffic_levels_conn(conn)?;
-    let levels = boss_protocol::DriverTrafficLevelsStatus::from_stored(configured, stored_levels);
     Ok(DriverAvailability::builder()
         .configured(configured)
         .maybe_effective(effective)
@@ -1033,7 +1031,6 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         .maybe_kiro_concurrency(kiro_concurrency)
         .maybe_bedrock_concurrency(bedrock_concurrency)
         .pacing(pacing)
-        .levels(levels)
         .build())
 }
 

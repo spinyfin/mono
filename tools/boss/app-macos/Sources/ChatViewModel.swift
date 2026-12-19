@@ -709,6 +709,7 @@ final class ChatViewModel: ObservableObject {
     var driverTrafficLevelSetInFlight = false
     var pendingDriverTrafficLevelRequestId: String?
     var driverTrafficPreviewHover: (DriverSlug, DriverTrafficLevel)?
+    var pendingDriverTrafficPreviewRequestId: String?
     @Published var codexSolPercentage: Int = 100
 
     /// Configured two-driver pre-merge code-review pair and the engine's

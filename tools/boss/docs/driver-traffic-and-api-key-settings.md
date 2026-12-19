@@ -207,9 +207,10 @@ exhaustion does not spill over automatically; allocation snapshots record
   `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...,kiro=...,bedrock=...`
   (omitted drivers default to `0` and totals other than `100` are rejected;
   exact `--set` returns the split to custom).
-  Once both `claude` and `agy-3p` hold positive shares, effective routing
-  automatically redistributes `claude`'s share across the remaining available
-  funded drivers (including `agy-3p`) when `claude` is held for quota.
+  Once both `claude` and `agy-3p` hold positive shares, Settings shows a
+  caption that both are on, and effective routing automatically redistributes
+  `claude`'s share across the remaining available funded drivers (including
+  `agy-3p`) when `claude` is held for quota.
 - **Observing.**
   - Effective split and 0% exclusions: `bossctl dispatch traffic-split --json`
     and **Settings → Engine → Driver Traffic**.

@@ -203,7 +203,9 @@ impl DriverTrafficLevels {
     }
 
     /// Closest level tuple to `split` by L1, then lexicographic rank in
-    /// bucket order (Off < A little < Normal < A lot). All-Off is skipped.
+    /// bucket order (Off < A little < Normal < A lot). A driver is Off iff
+    /// its share is 0%; positive-share drivers search A little / Normal /
+    /// A lot only. All-Off is skipped.
     pub fn closest(split: DriverTrafficSplit) -> Self {
         closest_levels(split)
     }
@@ -321,21 +323,24 @@ fn levels_to_split(levels: DriverTrafficLevels) -> Result<DriverTrafficSplit, Dr
 
 fn closest_levels(split: DriverTrafficSplit) -> DriverTrafficLevels {
     let target = shares_in_bucket_order(split);
+    let positive: Vec<usize> = (0..7).filter(|&i| target[i] > 0).collect();
+    debug_assert!(
+        !positive.is_empty(),
+        "a valid split always has at least one positive share"
+    );
+    let combinations = 3u32.pow(positive.len() as u32);
     let mut best_l1 = u16::MAX;
     let mut best_ranks = [u8::MAX; 7];
     let mut best = DriverTrafficLevels::default();
-    for n in 0..16_384u32 {
+    for n in 0..combinations {
         let mut ranks = [0u8; 7];
         let mut x = n;
-        for rank in &mut ranks {
-            *rank = (x % 4) as u8;
-            x /= 4;
-        }
-        if ranks.iter().all(|&rank| rank == 0) {
-            continue;
+        for &i in &positive {
+            ranks[i] = ((x % 3) + 1) as u8;
+            x /= 3;
         }
         let levels = levels_from_ranks(ranks);
-        let produced = levels.to_split().expect("non-all-Off levels convert to a split");
+        let produced = levels.to_split().expect("a positive-share driver is never all-Off");
         let produced_shares = shares_in_bucket_order(produced);
         let l1: u16 = (0..7).map(|i| u16::from(target[i].abs_diff(produced_shares[i]))).sum();
         if (l1, ranks) < (best_l1, best_ranks) {
@@ -446,6 +451,30 @@ mod tests {
         assert_eq!(after.bedrock, before.bedrock);
         assert_eq!(after.claude, before.claude);
         assert_eq!(after.kiro, before.kiro);
+    }
+
+    #[test]
+    fn closest_does_not_show_a_positive_share_as_off() {
+        let split = DriverTrafficSplit {
+            grok: 97,
+            claude: 3,
+            ..DriverTrafficSplit::new(0, 0, 0, 0)
+        };
+        let closest = DriverTrafficLevels::closest(split);
+        assert_ne!(closest.grok, DriverTrafficLevel::Off);
+        assert_ne!(closest.claude, DriverTrafficLevel::Off);
+        assert_eq!(closest.codex, DriverTrafficLevel::Off);
+        assert_eq!(closest.agy, DriverTrafficLevel::Off);
+        assert_eq!(closest.agy_3p, DriverTrafficLevel::Off);
+        assert_eq!(closest.kiro, DriverTrafficLevel::Off);
+        assert_eq!(closest.bedrock, DriverTrafficLevel::Off);
+        assert_eq!(closest.grok, DriverTrafficLevel::ALot);
+        assert_eq!(closest.claude, DriverTrafficLevel::ALittle);
+        assert!(closest.last_on().is_none());
+        let status = DriverTrafficLevelsStatus::from_stored(split, None);
+        assert!(status.custom);
+        assert!(status.last_on.is_none());
+        assert_eq!(status.levels, Some(closest));
     }
 
     #[test]

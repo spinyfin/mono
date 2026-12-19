@@ -7,7 +7,10 @@
 //! elapses without anyone reopening Settings.
 
 use super::*;
-use boss_protocol::{DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficSplit, EngineHealthIssue};
+use boss_protocol::{
+    DRIVER_QUOTA_EXHAUSTED_ISSUE_KIND, DriverEffectiveRouting, DriverTrafficLevelsStatus, DriverTrafficSplit,
+    EngineHealthIssue,
+};
 use boss_work_db::DriverAvailability;
 
 const RESET_DEADLINE_ID: &str = "driver_availability_reset";
@@ -188,15 +191,31 @@ async fn recover_credential_holds(work_db: &WorkDb, quota: &Arc<boss_engine_driv
 }
 
 impl ServerState {
+    fn driver_traffic_levels_status_if_enabled(&self) -> DriverTrafficLevelsStatus {
+        if !self
+            .feature_flags
+            .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
+        {
+            return DriverTrafficLevelsStatus::default();
+        }
+        self.work_db.driver_traffic_levels_status().unwrap_or_default()
+    }
+
     pub(super) fn traffic_split_event(&self) -> FrontendEvent {
         match self.work_db.driver_availability() {
-            Ok(availability) => traffic_split_event(&availability),
+            Ok(availability) => {
+                let mut event = traffic_split_event(&availability);
+                if let FrontendEvent::DriverTrafficSplitResult { levels, .. } = &mut event {
+                    *levels = self.driver_traffic_levels_status_if_enabled();
+                }
+                event
+            }
             Err(error) => {
                 tracing::warn!(?error, "driver availability: falling back to the configured split");
                 FrontendEvent::DriverTrafficSplitResult {
                     split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
                     routing: DriverEffectiveRouting::default(),
-                    levels: self.work_db.driver_traffic_levels_status().unwrap_or_default(),
+                    levels: self.driver_traffic_levels_status_if_enabled(),
                 }
             }
         }

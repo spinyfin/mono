@@ -132,14 +132,15 @@ extension EngineClient {
 
     /// Hover/focus preview of one driver's level. Side-effect-free; the engine
     /// does not persist. Replies with `driver_traffic_split_result` and
-    /// `preview: true`.
+    /// `preview: true`. Returns the envelope request id so a late reply for a
+    /// different hover can be ignored.
     @discardableResult
     func sendPreviewDriverTrafficLevel(driver: DriverSlug, level: DriverTrafficLevel) -> String? {
         sendLine([
             "type": "preview_driver_traffic_level",
             "driver": driver.rawValue,
             "level": level.rawValue,
-        ])
+        ], returnRetainedRequestId: true)
     }
 
     /// Ask the engine for the per-driver provider quota snapshot — what

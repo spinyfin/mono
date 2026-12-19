@@ -206,7 +206,39 @@ async fn flag_off_leaves_the_saved_split_and_exact_percentage_sets_working() {
     match next_event(&caller, Some("set-split")).await {
         FrontendEvent::DriverTrafficSplitResult { split, levels, .. } => {
             assert_eq!(split, next);
-            assert!(levels.custom);
+            assert_eq!(levels, boss_protocol::DriverTrafficLevelsStatus::default());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
+
+    crate::app::engine_meta::handle_set_driver_traffic_level(
+        dispatch(&state, caller.clone(), "set-level"),
+        FrontendRequest::SetDriverTrafficLevel {
+            driver: DRIVER_SLUG_BEDROCK.to_owned(),
+            level: DriverTrafficLevel::ALittle,
+        },
+    )
+    .await;
+    match next_event(&caller, Some("set-level")).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(message.contains("driver_traffic_levels is off"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(state.work_db.get_driver_traffic_split().unwrap(), next);
+
+    crate::app::engine_meta::handle_preview_driver_traffic_level(
+        dispatch(&state, caller.clone(), "preview-level"),
+        FrontendRequest::PreviewDriverTrafficLevel {
+            driver: DRIVER_SLUG_BEDROCK.to_owned(),
+            level: DriverTrafficLevel::ALittle,
+        },
+    )
+    .await;
+    match next_event(&caller, Some("preview-level")).await {
+        FrontendEvent::WorkError { message } => {
+            assert!(message.contains("driver_traffic_levels is off"), "{message}");
         }
         other => panic!("{other:?}"),
     }

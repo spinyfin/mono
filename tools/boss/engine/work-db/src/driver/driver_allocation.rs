@@ -613,11 +613,11 @@ impl WorkDb {
         Ok((
             new_split,
             DriverTrafficLevelsStatus {
-                custom: false,
                 last_on: next.last_on().map(str::to_owned),
                 levels: Some(next),
-                preview: true,
-            },
+                ..DriverTrafficLevelsStatus::default()
+            }
+            .with_preview(),
         ))
     }
 

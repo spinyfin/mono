@@ -1772,7 +1772,9 @@ final class EngineClient: @unchecked Sendable {
             let routing = DriverEffectiveRouting.decode(from: payload)
             let split = DriverTrafficSplit.decode(raw) ?? .engineDefault
             let levels = DriverTrafficLevelsStatus.decode(from: payload)
-            emit(.driverTrafficSplitResult(split: split, routing: routing, levels: levels))
+            emit(.driverTrafficSplitResult(
+                split: split, routing: routing, levels: levels, requestId: envelopeRequestId
+            ))
         case "codex_sol_percentage":
             guard let percentage = (payload["percentage"] as? NSNumber)?.intValue,
                   (0...100).contains(percentage) else { return true }

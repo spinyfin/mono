@@ -1943,10 +1943,29 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     reply_driver_traffic_split(ctx, split, result, before, caller_class).await;
 }
 
+fn driver_traffic_levels_flag_off_error(ctx: &Dispatch) -> bool {
+    if ctx
+        .server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
+    {
+        return false;
+    }
+    send_work_error(
+        &ctx.sink,
+        &ctx.request_id,
+        "driver_traffic_levels is off; set exact percentages instead",
+    );
+    true
+}
+
 pub(super) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::SetDriverTrafficLevel { driver, level } = req else {
         unreachable!()
     };
+    if driver_traffic_levels_flag_off_error(&ctx) {
+        return;
+    }
     let before = ctx.work_db.get_driver_traffic_split().ok();
     let caller_class = ctx
         .server_state
@@ -1973,6 +1992,17 @@ pub(super) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: Fron
     let FrontendRequest::PreviewDriverTrafficLevel { driver, level } = req else {
         unreachable!()
     };
+    if !server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::DRIVER_TRAFFIC_LEVELS_FLAG)
+    {
+        send_work_error(
+            &sink,
+            &request_id,
+            "driver_traffic_levels is off; set exact percentages instead",
+        );
+        return;
+    }
     match work_db.preview_driver_traffic_level(&driver, level) {
         Ok((split, levels)) => {
             let mut event = server_state.traffic_split_event();

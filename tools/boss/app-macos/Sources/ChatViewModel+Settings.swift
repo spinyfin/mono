@@ -127,25 +127,40 @@ extension ChatViewModel {
     }
 
     /// Apply a hover/focus preview, or clear it when the pointer leaves.
+    /// A nil `level` clears only when it matches the current hover so an
+    /// earlier radio's exit cannot wipe a newer preview.
     func previewDriverTrafficLevel(_ driver: DriverSlug, _ level: DriverTrafficLevel?) {
         guard !driverTrafficLevelSetInFlight else { return }
         guard let level else {
-            driverTrafficPreviewHover = nil
-            driverTrafficPreviewSplit = nil
-            driverTrafficPreviewLevels = nil
+            clearDriverTrafficLevelPreview(driver: driver, level: nil)
             return
         }
         driverTrafficPreviewHover = (driver, level)
-        engine.sendPreviewDriverTrafficLevel(driver: driver, level: level)
+        pendingDriverTrafficPreviewRequestId = engine.sendPreviewDriverTrafficLevel(driver: driver, level: level)
+    }
+
+    /// Ignore a leave that is not the current hover. Pass `level` from the
+    /// radio that exited; `nil` clears whatever is showing (Settings disappear).
+    func clearDriverTrafficLevelPreview(driver: DriverSlug? = nil, level: DriverTrafficLevel? = nil) {
+        if let driver, let level, driverTrafficPreviewHover.map({ $0 != driver || $1 != level }) == true {
+            return
+        }
+        driverTrafficPreviewHover = nil
+        driverTrafficPreviewSplit = nil
+        driverTrafficPreviewLevels = nil
+        pendingDriverTrafficPreviewRequestId = nil
     }
 
     /// Persist one driver's level. The engine converts the full set.
     func setDriverTrafficLevel(_ driver: DriverSlug, to level: DriverTrafficLevel) {
         driverTrafficLevelSetInFlight = true
-        driverTrafficPreviewHover = nil
-        driverTrafficPreviewSplit = nil
-        driverTrafficPreviewLevels = nil
-        pendingDriverTrafficLevelRequestId = engine.sendSetDriverTrafficLevel(driver: driver, level: level)
+        clearDriverTrafficLevelPreview()
+        if let requestId = engine.sendSetDriverTrafficLevel(driver: driver, level: level) {
+            pendingDriverTrafficLevelRequestId = requestId
+        } else {
+            pendingDriverTrafficLevelRequestId = nil
+            driverTrafficLevelSetInFlight = false
+        }
     }
 
     /// A refused `set_driver_traffic_level` (last driver on set to Off) must
@@ -161,12 +176,18 @@ extension ChatViewModel {
     func applyDriverTrafficSplitResult(
         split: DriverTrafficSplit,
         routing: DriverEffectiveRouting,
-        levels: DriverTrafficLevelsStatus
+        levels: DriverTrafficLevelsStatus,
+        requestId: String? = nil
     ) {
         driverTrafficLevelsKnown = true
         driverEffectiveRouting = routing
         if levels.preview {
-            guard !driverTrafficLevelSetInFlight, driverTrafficPreviewHover != nil else { return }
+            guard !driverTrafficLevelSetInFlight,
+                  let hover = driverTrafficPreviewHover,
+                  requestId == pendingDriverTrafficPreviewRequestId,
+                  levels.levels?.level(for: hover.0) == hover.1 else {
+                return
+            }
             driverTrafficPreviewSplit = split
             driverTrafficPreviewLevels = levels
             return
@@ -175,9 +196,16 @@ extension ChatViewModel {
         pendingDriverTrafficLevelRequestId = nil
         driverTrafficSplit = split
         driverTrafficLevels = levels
-        if driverTrafficPreviewHover == nil {
+        if let hover = driverTrafficPreviewHover {
             driverTrafficPreviewSplit = nil
             driverTrafficPreviewLevels = nil
+            pendingDriverTrafficPreviewRequestId = engine.sendPreviewDriverTrafficLevel(
+                driver: hover.0, level: hover.1
+            )
+        } else {
+            driverTrafficPreviewSplit = nil
+            driverTrafficPreviewLevels = nil
+            pendingDriverTrafficPreviewRequestId = nil
         }
     }
 

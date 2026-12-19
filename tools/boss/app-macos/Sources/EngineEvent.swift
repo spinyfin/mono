@@ -273,7 +273,8 @@ indirect enum EngineEvent {
     case driverTrafficSplitResult(
         split: DriverTrafficSplit,
         routing: DriverEffectiveRouting,
-        levels: DriverTrafficLevelsStatus = .empty
+        levels: DriverTrafficLevelsStatus = .empty,
+        requestId: String? = nil
     )
     case codexSolPercentage(percentage: Int)
     /// Response to `get_review_drivers` / `set_review_drivers` and live

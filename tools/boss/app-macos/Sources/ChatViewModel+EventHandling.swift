@@ -641,8 +641,8 @@ extension ChatViewModel {
             engineHealthIssues = issues
             engineConditions = conditions
             engineConditionsEnabled = conditionsEnabled
-        case .driverTrafficSplitResult(let split, let routing, let levels):
-            applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels)
+        case .driverTrafficSplitResult(let split, let routing, let levels, let requestId):
+            applyDriverTrafficSplitResult(split: split, routing: routing, levels: levels, requestId: requestId)
         case .codexSolPercentage(let percentage):
             codexSolPercentage = percentage
         case .reviewDriversResult(let current, let eligible):

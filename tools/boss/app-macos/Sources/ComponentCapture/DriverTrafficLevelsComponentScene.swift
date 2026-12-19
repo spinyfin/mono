@@ -12,6 +12,7 @@ enum DriverTrafficLevelsComponentScene {
         "hover",
         "custom",
         "last-on",
+        "claude-agy3p",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -49,6 +50,13 @@ enum DriverTrafficLevelsComponentScene {
     static let lastOnLevels = DriverTrafficLevels(
         claude: .off, codex: .off, grok: .aLot, agy: .off,
         agy3p: .off, kiro: .off, bedrock: .off
+    )
+    static let claudeAgy3pSplit = DriverTrafficSplit(
+        grok: 40, claude: 30, codex: 0, agy: 0, agy3p: 30, kiro: 0, bedrock: 0
+    )
+    static let claudeAgy3pLevels = DriverTrafficLevels(
+        claude: .normal, codex: .off, grok: .aLot, agy: .off,
+        agy3p: .normal, kiro: .off, bedrock: .off
     )
 
     static func makeView(state: String, size: CGSize) -> some View {
@@ -88,6 +96,12 @@ enum DriverTrafficLevelsComponentScene {
             model.driverTrafficSplit = lastOnSplit
             model.driverTrafficLevels = DriverTrafficLevelsStatus(
                 custom: false, lastOn: "grok", levels: lastOnLevels, preview: false
+            )
+            model.driverTrafficLevelsKnown = true
+        case "claude-agy3p":
+            model.driverTrafficSplit = claudeAgy3pSplit
+            model.driverTrafficLevels = DriverTrafficLevelsStatus(
+                custom: false, lastOn: nil, levels: claudeAgy3pLevels, preview: false
             )
             model.driverTrafficLevelsKnown = true
         default:

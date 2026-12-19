@@ -19,7 +19,7 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         client.onEvent = { event in
             switch event {
             case .connected: connected.fulfill()
-            case .driverTrafficSplitResult(let split, _, _):
+            case .driverTrafficSplitResult(let split, _, _, _):
                 values.withLock { $0.append(split) }
                 received.fulfill()
             default: break
@@ -71,7 +71,7 @@ final class EngineClientLifecycleOrderingTests: XCTestCase {
         client.onEvent = { event in
             switch event {
             case .connected: connected.fulfill()
-            case .driverTrafficSplitResult(let split, let routing, _):
+            case .driverTrafficSplitResult(let split, let routing, _, _):
                 values.withLock { $0.append((split, routing)) }
                 received.fulfill()
             default: break
