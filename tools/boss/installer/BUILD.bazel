@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/boss/engine/core:bundled_binaries.bzl", "BUNDLED_BIN_EXECUTABLES")
@@ -7,6 +8,7 @@ load(
     "ENGINE_BINARY_NAME",
 )
 load(":pkg.bzl", "boss_pkg_payload", "boss_pkg_unsigned", "boss_short_version_plist", "build_info_rs", "build_provenance_rs")
+load(":placeholder_identity_test.bzl", "placeholder_identity_test", "placeholder_with_stamp_fails_test", "real_identity_test")
 load(":stamp.bzl", "stamp_flag", "stamp_inputs_analysis_test")
 
 package(default_visibility = ["//visibility:private"])
@@ -124,7 +126,11 @@ sh_test(
         "sign-boss-app.sh",
         "sign-standalone-tool.sh",
         "testdata/fake_apple_tools.sh",
+        ":build_provenance_rs_placeholder",
     ],
+    # The signer refuses an engine that carries the CI placeholder identity;
+    # the test reads that identity from the generated file, not a copy.
+    env = {"PLACEHOLDER_PROVENANCE_RS": "$(rootpath :build_provenance_rs_placeholder)"},
 )
 
 # The same script's signing plan for the real staged Boss.app, so a bundle
@@ -252,11 +258,13 @@ sh_test(
         "$(location //tools/boss/build-info:version_probe)",
         "$(location //tools/boss/build-info:version_probe_stamped)",
         "$(location //tools/boss/engine/core:engine_fixture_test)",
+        "$(location :build_provenance_rs_placeholder)",
     ],
     data = [
         ":build_info_rs",
         ":build_info_rs_stamped",
         ":build_provenance_rs",
+        ":build_provenance_rs_placeholder",
         ":version_plist_stamped",
         ":version_plist_unstamped",
         "//tools/boss/bossctl",
@@ -318,6 +326,45 @@ build_provenance_rs(
     name = "build_provenance_rs",
     out = "build_provenance_generated.rs",
     visibility = ["//tools/boss/build-provenance:__pkg__"],
+)
+
+# CI verification steps pass --//tools/boss/installer:placeholder_build_identity
+# (see .buildkite/steps/bazel-step-flags.sh) so :build_provenance_rs compiles a
+# constant, obviously fake identity instead of the commit sha: the engine,
+# engine_fixture_test and their Clippy actions then stay cache hits across
+# commits. Release (--stamp) and local builds leave it off and keep the real
+# identity; the flag combined with --stamp fails analysis, and
+# sign-boss-app.sh refuses to package an engine carrying the placeholder.
+bool_flag(
+    name = "placeholder_build_identity",
+    build_setting_default = False,
+)
+
+# Always-placeholder sibling of :build_provenance_rs: the file a CI verification
+# build compiles, for the tests that check its content and for sign_boss_app_test.
+build_provenance_rs(
+    name = "build_provenance_rs_placeholder",
+    testonly = True,
+    out = "build_provenance_placeholder.rs",
+    placeholder = 1,
+)
+
+# The flag-on configuration takes no workspace-status input and writes the
+# placeholder; the flag-off one still reads the commit sha; flag-on with
+# --stamp refuses to analyse. Each pins its own flags (config_settings).
+placeholder_identity_test(
+    name = "build_provenance_rs_ci_placeholder_test",
+    target_under_test = ":build_provenance_rs",
+)
+
+real_identity_test(
+    name = "build_provenance_rs_local_real_identity_test",
+    target_under_test = ":build_provenance_rs",
+)
+
+placeholder_with_stamp_fails_test(
+    name = "build_provenance_rs_placeholder_with_stamp_fails_test",
+    target_under_test = ":build_provenance_rs",
 )
 
 # Always-stamped sibling of :build_provenance_rs, the positive control for

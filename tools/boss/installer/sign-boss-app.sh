@@ -95,6 +95,10 @@ readonly SCRIPT_DIR
 readonly APP_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/app.entitlements"
 readonly ADAPTER_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/adapter.entitlements"
 readonly CODEX_CLI_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/codex-cli.entitlements"
+# The commit identity CI verification builds compile into the engine binaries
+# instead of the real sha (PLACEHOLDER_BUILD_GIT_SHA in pkg.bzl;
+# sign_boss_app_test reads it from the generated file, so this cannot drift).
+readonly PLACEHOLDER_BUILD_IDENTITY="ci-placeholder-build-identity"
 
 WORK=""
 IDENTITY=""
@@ -619,6 +623,26 @@ inspect_app() {
     die "main executable missing: ${app}/Contents/MacOS/${APP_EXECUTABLE}"
 }
 
+# A verification build's engine reports a fake commit and must never ship: a
+# user would run it, and nothing could tell which commit it came from. Stop
+# before anything is signed when a bundled binary carries the placeholder.
+refuse_placeholder_identity() {
+  local app="$1"
+  local bin_dir="${app}/Contents/Resources/bin" file rc
+  [[ -d "${bin_dir}" ]] || return 0
+  while IFS= read -r -d '' file; do
+    rc=0
+    LC_ALL=C grep -qaF -- "${PLACEHOLDER_BUILD_IDENTITY}" "${file}" || rc=$?
+    case "${rc}" in
+      0)
+        die "${file#"${app}"/} carries the CI placeholder build identity '${PLACEHOLDER_BUILD_IDENTITY}', so it was built for CI verification, not release. Nothing was signed. Build with --config=release, and do not pass --//tools/boss/installer:placeholder_build_identity."
+        ;;
+      1) ;;
+      *) die "could not scan ${file#"${app}"/} for the CI placeholder build identity (grep exit ${rc}); refusing to sign what was not checked." ;;
+    esac
+  done < <(find "${bin_dir}" -type f -print0)
+}
+
 is_macho() {
   local file="$1" magic
   [[ -r "${file}" ]] || die "cannot read ${file} to decide whether it needs a signature"
@@ -733,6 +757,7 @@ sign_app() {
   local app="$1"
   resolve_identity
   inspect_app "${app}"
+  refuse_placeholder_identity "${app}"
   [[ -f "${APP_ENTITLEMENTS}" ]] || die "missing entitlements file: ${APP_ENTITLEMENTS}"
   [[ -f "${ADAPTER_ENTITLEMENTS}" ]] || die "missing entitlements file: ${ADAPTER_ENTITLEMENTS}"
   [[ -f "${CODEX_CLI_ENTITLEMENTS}" ]] || die "missing entitlements file: ${CODEX_CLI_ENTITLEMENTS}"

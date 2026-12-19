@@ -19,7 +19,8 @@ generated Rust file is compiled only into the `boss_build_info` leaf crate;
 and embed the tag-derived version.
 """
 
-load(":stamp.bzl", "attrs_with_stamp", "is_stamping_enabled")
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load(":stamp.bzl", "StampSettingInfo", "attrs_with_stamp", "is_stamping_enabled")
 
 # Placeholder version compiled into non-release (unstamped) builds. Constant so
 # the generated file's action key is independent of git tags.
@@ -31,6 +32,14 @@ UNSTAMPED_BOSS_VERSION = "0.0.0-dev"
 # them.
 UNSTAMPED_BOSS_BASE_VERSION = "0.0.0"
 UNSTAMPED_BOSS_FULL_VERSION = "0.0.0-dev-unstamped"
+
+# The commit sha a CI verification build compiles into the engine binaries
+# instead of the real one (see `build_provenance_rs`). Deliberately not a
+# sha: it is constant, obviously fake, and unmistakable in a binary, which is
+# what lets `sign-boss-app.sh` refuse to package an engine that carries it.
+# That script spells the same string out; //tools/boss/installer:sign_boss_app_test
+# reads it from the generated placeholder file, so the two cannot drift.
+PLACEHOLDER_BUILD_GIT_SHA = "ci-placeholder-build-identity"
 
 # ── boss_pkg_payload ──────────────────────────────────────────────────────────
 
@@ -271,9 +280,50 @@ not depend on this file.
 
 # ── build_provenance_rs ───────────────────────────────────────────────────────
 
+def _placeholder_identity_requested(ctx):
+    """True when this target must compile the constant placeholder identity.
+
+    `placeholder = 1` always does; `placeholder = -1` follows
+    `--//tools/boss/installer:placeholder_build_identity`; `placeholder = 0`
+    never does. An always-stamped target (`stamp = 1`) keeps the real identity.
+    A `--stamp` build with the flag on fails here rather than producing an
+    engine that carries the placeholder: `--config=release` is the one build
+    whose identity must be real.
+    """
+    if ctx.attr.stamp == 1 or ctx.attr.placeholder == 0:
+        return False
+    if ctx.attr.placeholder == 1:
+        return True
+    if not ctx.attr._placeholder_identity_flag[BuildSettingInfo].value:
+        return False
+    if ctx.attr._stamp_flag[StampSettingInfo].value:
+        fail(
+            "%s: --//tools/boss/installer:placeholder_build_identity cannot be combined with --stamp. " % ctx.label +
+            "The placeholder identity is for CI verification builds only; a stamped (release) build must embed the real one.",
+        )
+    return True
+
 def _build_provenance_rs_impl(ctx):
     """Emits a Rust source file with the version, sha, dirty flag and build time."""
     output = ctx.actions.declare_file(ctx.attr.out)
+
+    # CI verification builds compile a constant identity. The sha changes on
+    # every commit and this file is compiled into the engine binaries, so a
+    # real sha makes the engine, engine_fixture_test and their Clippy actions
+    # re-run for a docs-only commit. The placeholder is written without taking
+    # stable-status.txt (or volatile-status.txt) as an input, so the output is
+    # a function of nothing but this rule.
+    if _placeholder_identity_requested(ctx):
+        ctx.actions.write(
+            output = output,
+            content = (
+                "pub const VERSION: &str = \"" + UNSTAMPED_BOSS_VERSION + "\";\n" +
+                "pub const GIT_SHA: &str = \"" + PLACEHOLDER_BUILD_GIT_SHA + "\";\n" +
+                "pub const GIT_DIRTY: bool = false;\n" +
+                "pub const BUILD_TIME: &str = \"unknown\";\n"
+            ),
+        )
+        return [DefaultInfo(files = depset([output]))]
 
     # ctx.info_file (stable-status.txt) carries the commit-derived facts;
     # ctx.version_file (volatile-status.txt) carries the wall-clock build
@@ -355,6 +405,20 @@ build_provenance_rs = rule(
             mandatory = True,
             doc = "Output filename for the generated Rust source file.",
         ),
+        "placeholder": attr.int(
+            default = -1,
+            values = [1, 0, -1],
+            doc = """Whether to compile the constant placeholder identity.
+
+            - 1: always (test fixtures)
+            - 0: never; use the real commit identity even in a CI verification build
+            - -1: follow `--//tools/boss/installer:placeholder_build_identity` (default)
+            """,
+        ),
+        "_placeholder_identity_flag": attr.label(
+            default = Label("//tools/boss/installer:placeholder_build_identity"),
+            providers = [BuildSettingInfo],
+        ),
     }),
     doc = """
 Generates a Rust source file containing the engine's build provenance.
@@ -364,6 +428,15 @@ Emits:
   pub const GIT_SHA: &str = "<full commit sha>";
   pub const GIT_DIRTY: bool = <true|false>;
   pub const BUILD_TIME: &str = "unknown" (unstamped) or "<ISO-8601 UTC>" (stamped);
+
+With `--//tools/boss/installer:placeholder_build_identity` (CI verification
+steps set it; see .buildkite/steps/bazel-step-flags.sh) the file is instead the
+constant `0.0.0-dev` / `PLACEHOLDER_BUILD_GIT_SHA` / `false` / `unknown`, and the
+action takes no workspace-status input, so a new commit changes nothing the
+engine binaries compile. Release (`--stamp`) and ordinary local builds leave the
+flag off and keep the real identity; the flag combined with `--stamp` fails
+analysis, and `sign-boss-app.sh` refuses to package an engine that carries the
+placeholder.
 
 Unlike `build_info_rs` (which deliberately stamps "unknown" for the sha to
 protect engine_lib's compile cache), this rule feeds a dedicated,

@@ -33,6 +33,20 @@ fake_tools="${installer}/testdata/fake_apple_tools.sh"
 entitlements="${installer}/entitlements/app.entitlements"
 root="${TEST_TMPDIR:?}/sign-boss-app"
 
+# The identity a CI verification build compiles into the engine binaries, read
+# from the file the build generates so the test cannot drift from the signer's
+# copy of it.
+placeholder_rs="${workspace}/${PLACEHOLDER_PROVENANCE_RS:?}"
+if [[ ! -f "${placeholder_rs}" ]]; then
+  echo "FAIL: missing test input ${placeholder_rs}" >&2
+  exit 1
+fi
+placeholder_identity="$(sed -n 's/^pub const GIT_SHA: &str = "\(.*\)";$/\1/p' "${placeholder_rs}")"
+if [[ -z "${placeholder_identity}" ]]; then
+  echo "FAIL: no GIT_SHA in ${placeholder_rs}" >&2
+  exit 1
+fi
+
 for required in "${signer}" "${fake_tools}" "${entitlements}"; do
   if [[ ! -f "${required}" ]]; then
     echo "FAIL: missing test input ${required}" >&2
@@ -950,6 +964,36 @@ run_signer sign "${case_dir}/Boss.app"
 expect_rc 1
 expect_out "has bundle identifier 'dev.spinyfin.somethingelse', expected '${BUNDLE_ID}'"
 refute_log "--options runtime"
+
+# A release must never ship an engine built for CI verification: it reports a
+# fake commit. Whatever the binary, the refusal comes before anything is signed.
+begin "sign: an engine carrying the CI placeholder build identity is refused"
+make_app "${case_dir}"
+macho "${case_dir}/Boss.app/Contents/Resources/bin/engine" "engine one ${placeholder_identity}"
+run_signer sign "${case_dir}/Boss.app"
+expect_rc 1
+expect_out "Contents/Resources/bin/engine carries the CI placeholder build identity '${placeholder_identity}'"
+expect_out "Nothing was signed."
+refute_log "--options runtime"
+refute_out "signed and verified"
+
+begin "sign: the placeholder is refused in any bundled binary, not only the engine"
+make_app "${case_dir}"
+macho "${case_dir}/Boss.app/Contents/Resources/bin/libexec/helper tool" "helper ${placeholder_identity}"
+run_signer sign "${case_dir}/Boss.app"
+expect_rc 1
+expect_out "carries the CI placeholder build identity"
+refute_log "--options runtime"
+
+begin "sign: a release zip holding a placeholder engine is never produced"
+make_app "${case_dir}/build" "one ${placeholder_identity}"
+make_zip "${case_dir}/build" "${case_dir}/Boss.zip"
+run_signer release-zip "${case_dir}/Boss.zip" "${case_dir}/signed/Boss.zip"
+expect_rc 1
+expect_out "carries the CI placeholder build identity"
+refute_log "--options runtime"
+refute_log "notarytool submit"
+expect_no_zip "${case_dir}/signed/Boss.zip"
 
 begin "sign: a Mach-O inside a nested bundle is refused, not half-signed"
 make_app "${case_dir}"

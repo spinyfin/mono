@@ -23,9 +23,20 @@
 #                             keeps checkleft's Wasmtime runtime in opt via a
 #                             target-level transition)
 #   CI_BAZEL_VERIFY_ONLY=1  → --config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true
+#                             --//tools/boss/installer:placeholder_build_identity=true
 #                             (matches bazel_verify_only)
 #   unset                   → --compilation_mode=fastbuild
 #                             (fallback for a step that sets neither variable)
+# The last flag makes the engine binaries compile a constant, obviously fake
+# build identity (commit sha) instead of the real one, so a new commit does not
+# recompile, relink or re-run Clippy on `engine` / `engine_fixture_test`. Release
+# builds (--config=release) and local builds never get it; combined with --stamp
+# it fails analysis, and sign-boss-app.sh refuses to package an engine carrying it.
+#
+# OFF SWITCH: set CI_BAZEL_REAL_BUILD_IDENTITY=1 in a verification step's
+# environment (before sourcing ci-env.sh) to drop that flag and restore the real
+# commit identity in that step's builds. It is the only setting involved.
+#
 # Release steps set CI_BAZEL_STEP_FLAGS=--compilation_mode=opt to match
 # `bazel build -c opt`. --config=release and credential --defines stay on
 # the Boss.app compile only: they stamp the binary and embed secrets, and must
@@ -41,7 +52,11 @@ ci_resolve_bazel_step_flags() {
     return 0
   fi
   if [[ "${CI_BAZEL_VERIFY_ONLY:-}" == "1" ]]; then
-    printf '%s\n' "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
+    local flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
+    if [[ "${CI_BAZEL_REAL_BUILD_IDENTITY:-}" != "1" ]]; then
+      flags="${flags} --//tools/boss/installer:placeholder_build_identity=true"
+    fi
+    printf '%s\n' "$flags"
     return 0
   fi
   printf '%s\n' "--compilation_mode=fastbuild"
