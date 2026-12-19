@@ -635,6 +635,19 @@ async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers
     let claude = routing.pacing.iter().find(|p| p.driver == "claude").unwrap();
     assert_eq!(claude.cap, Some(0));
 
+    // The initial dispatch projection also publishes a quota snapshot on this
+    // topic. Consume it before checking the subsequent override's split push.
+    let initial_quota = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverQuotaUsageResult { snapshot } = initial_quota.payload else {
+        panic!("expected initial quota snapshot push");
+    };
+    let claude_dispatch = snapshot
+        .dispatch
+        .iter()
+        .find(|status| status.driver == "claude")
+        .unwrap();
+    assert_eq!(claude_dispatch.state, boss_protocol::DriverDispatchState::PacingHeld);
+
     crate::app::engine_meta::handle_set_driver_pacing_override(
         dispatch("override-cap"),
         FrontendRequest::SetDriverPacingOverride {
