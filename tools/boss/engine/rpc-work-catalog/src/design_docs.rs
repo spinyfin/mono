@@ -469,6 +469,8 @@ fn content_is_stale(content: &DesignDocContent) -> bool {
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_source;
+
 #[cfg(test)]
-#[path = "design_docs/tests.rs"]
 mod tests;

@@ -4,23 +4,23 @@ use boss_github::trees::TreeBlob;
 use boss_github::trees::{BlobFetch, RepoTree, TreeApiError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-pub(super) const FLUNGE: &str = "git@github.com:brianduff/flunge.git";
-pub(super) const PATH: &str = "docs/a.md";
-pub(super) const GIT_REF: &str = "main";
+pub const FLUNGE: &str = "git@github.com:brianduff/flunge.git";
+pub const PATH: &str = "docs/a.md";
+pub const GIT_REF: &str = "main";
 
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct FakeSource {
-    pub(super) blob: StdMutex<String>,
-    pub(super) blob_etag: StdMutex<Option<String>>,
-    pub(super) blob_calls: AtomicUsize,
-    pub(super) blob_error: StdMutex<Option<TreeApiError>>,
-    pub(super) blob_not_modified: StdMutex<bool>,
-    pub(super) blob_error_script: StdMutex<Vec<TreeApiError>>,
+pub struct FakeSource {
+    pub blob: StdMutex<String>,
+    pub blob_etag: StdMutex<Option<String>>,
+    pub blob_calls: AtomicUsize,
+    pub blob_error: StdMutex<Option<TreeApiError>>,
+    pub blob_not_modified: StdMutex<bool>,
+    pub blob_error_script: StdMutex<Vec<TreeApiError>>,
 }
 
 impl FakeSource {
-    pub(super) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             blob: StdMutex::new("# doc".to_owned()),
             ..Default::default()
@@ -85,10 +85,10 @@ impl GitHubTreeSource for FakeSource {
 
 /// Delegates to [`FakeSource`] but parks every blob fetch until released,
 /// modelling a slow document source.
-pub(super) struct GatedSource {
-    pub(super) inner: Arc<FakeSource>,
-    pub(super) gate: Arc<tokio::sync::Semaphore>,
-    pub(super) started: AtomicUsize,
+pub struct GatedSource {
+    pub inner: Arc<FakeSource>,
+    pub gate: Arc<tokio::sync::Semaphore>,
+    pub started: AtomicUsize,
 }
 
 #[async_trait]

@@ -39,20 +39,11 @@ async fn publish_work_invalidation(
         .await
 }
 
-#[path = "../../app/src/app/dependencies.rs"]
 pub mod dependencies;
-#[path = "../../app/src/app/design_docs.rs"]
 pub mod design_docs;
-#[path = "../../app/src/app/ideas.rs"]
 pub mod ideas;
-#[path = "../../app/src/app/products.rs"]
 pub mod products;
-#[path = "../../app/src/app/projects.rs"]
 pub mod projects;
-
-#[cfg(test)]
-#[path = "../../rpc-handler-context/src/test_support.rs"]
-mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -126,7 +117,10 @@ mod tests {
         }
     }
 
-    fn context(services: &Arc<Services>, sink: &Arc<test_support::RecordingSink>) -> Dispatch {
+    fn context(
+        services: &Arc<Services>,
+        sink: &Arc<boss_rpc_handler_context::test_support::RecordingSink>,
+    ) -> Dispatch {
         Dispatch::builder()
             .services(services.clone())
             .work_db(services.db.clone())
@@ -144,7 +138,7 @@ mod tests {
             revision: AtomicU64::new(40),
             publications: Mutex::new(Vec::new()),
         });
-        let sink = test_support::make_session_sink();
+        let sink = boss_rpc_handler_context::test_support::make_session_sink();
         products::handle_create_product(
             context(&services, &sink),
             FrontendRequest::CreateProduct {

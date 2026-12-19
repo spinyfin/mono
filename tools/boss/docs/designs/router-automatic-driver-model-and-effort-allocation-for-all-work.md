@@ -1748,7 +1748,7 @@ Likely changed files:
 - `tools/boss/protocol/src/wire/requests.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/request_contract_tests.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/bossctl/src/valuation.rs` (new)
 - `tools/boss/bossctl/src/lib.rs`
 - `tools/boss/cli/src/cost_cmds.rs`

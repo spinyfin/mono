@@ -65,6 +65,7 @@ pub trait WorkPublisher: Send + Sync {
         request_id: &str,
         source: &str,
     ) -> String;
+    async fn observe_rpc(&self, _peer_pid: Option<i32>, _item: &WorkItem, _operation: &str, _started: bool) {}
 }
 
 pub fn send_response(sink: &(impl ResponseSink + ?Sized), request_id: &str, payload: FrontendEvent) {
@@ -97,6 +98,9 @@ pub fn send_work_error(sink: &(impl ResponseSink + ?Sized), request_id: &str, er
 pub fn send_push(sink: &(impl ResponseSink + ?Sized), payload: FrontendEvent) {
     sink.enqueue(FrontendEventEnvelope::push(payload));
 }
+
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub fn work_item_id(item: &WorkItem) -> String {
     match item {

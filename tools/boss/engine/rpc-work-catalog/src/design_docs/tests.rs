@@ -8,9 +8,7 @@ use boss_protocol::{DesignDocContent, FrontendEventEnvelope};
 
 use super::*;
 
-#[path = "test_source.rs"]
-mod test_source;
-use test_source::*;
+use super::test_source::*;
 impl FakeSource {
     fn blob_calls(&self) -> usize {
         self.blob_calls.load(Ordering::SeqCst)
@@ -27,11 +25,11 @@ fn zero_policy() -> RetryPolicy {
     RetryPolicy::new(3, Duration::ZERO, Duration::ZERO)
 }
 
-fn make_sink() -> Arc<crate::test_support::RecordingSink> {
-    crate::test_support::make_session_sink()
+fn make_sink() -> Arc<boss_rpc_handler_context::test_support::RecordingSink> {
+    boss_rpc_handler_context::test_support::make_session_sink()
 }
 
-async fn drain(sink: &crate::test_support::RecordingSink) -> Vec<FrontendEventEnvelope> {
+async fn drain(sink: &boss_rpc_handler_context::test_support::RecordingSink) -> Vec<FrontendEventEnvelope> {
     sink.close();
     let mut out = Vec::new();
     while let Some(env) = sink.next().await {
@@ -215,7 +213,7 @@ fn key(path: &str) -> DocKey {
 fn owner(
     registry: &Arc<RevalidationRegistry>,
     path: &str,
-    sink: &Arc<crate::test_support::RecordingSink>,
+    sink: &Arc<boss_rpc_handler_context::test_support::RecordingSink>,
 ) -> RevalidationGuard {
     let sink: Arc<SessionSink> = sink.clone();
     match registry.try_begin(key(path), &sink) {

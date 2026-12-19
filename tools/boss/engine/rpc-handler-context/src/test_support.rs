@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use boss_protocol::FrontendEventEnvelope;
-use boss_rpc_handler_context::ResponseSink;
+
+use crate::ResponseSink;
 
 #[derive(Default)]
 pub struct RecordingSink {

@@ -2368,6 +2368,7 @@ dependencies = [
  "bon",
  "boss-protocol",
  "boss-work-db",
+ "tokio",
 ]
 
 [[package]]
@@ -2412,6 +2413,7 @@ dependencies = [
  "boss-frame-lanes",
  "boss-metrics",
  "boss-protocol",
+ "boss-rpc-handler-context",
  "serde",
  "serde_json",
  "tokio",

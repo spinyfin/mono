@@ -9,6 +9,7 @@ boss-work-db = { path = "../work-db" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
+tokio = { workspace = true, optional = true }
 
 [features]
-test-support = ["boss-work-db/test-support"]
+test-support = ["boss-work-db/test-support", "dep:tokio"]

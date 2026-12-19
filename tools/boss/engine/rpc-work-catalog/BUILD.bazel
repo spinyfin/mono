@@ -1,6 +1,8 @@
 load("@mono_crates_rs//boss-rpc-work-catalog:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
+exports_files(["Cargo.toml"])
+
 _DEPS = [
     "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/work-db",
@@ -24,12 +26,17 @@ _TEST_SUPPORT_DEPS = [d for d in _DEPS if d not in [
     "//tools/boss/engine/work-db:work_db_test_support",
 ]
 
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/design_docs/test_source.rs",
+        "src/design_docs/tests.rs",
+    ],
+)
+
 rust_library(
     name = "rpc-work-catalog",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/app:rpc-work-catalog_srcs",
-    ],
+    srcs = _SRCS,
     crate_name = "boss_rpc_work_catalog",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -44,12 +51,7 @@ rust_test(
     name = "rpc-work-catalog_test",
     size = "small",
     timeout = "moderate",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/app:rpc-work-catalog_srcs",
-        "//tools/boss/engine/app:rpc-work-catalog_test_srcs",
-        "//tools/boss/engine/rpc-handler-context:src/test_support.rs",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     aliases = _TEST_SUPPORT_ALIASES,
     crate_name = "boss_rpc_work_catalog",
     crate_root = "src/lib.rs",
@@ -66,17 +68,22 @@ rust_test(
 rust_library(
     name = "rpc_work_catalog_test_support",
     testonly = True,
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/app:rpc-work-catalog_srcs",
-    ],
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/design_docs/tests.rs"],
+    ),
     aliases = _TEST_SUPPORT_ALIASES,
     crate_features = ["test-support"],
     crate_name = "boss_rpc_work_catalog_test_support",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//tools/boss/engine/app:__pkg__"],
-    deps = _TEST_SUPPORT_DEPS + all_crate_deps(
+    deps = _TEST_SUPPORT_DEPS + [
+        "//tools/boss/github",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//bon",
+        "@mono_crates_rs//tokio",
+    ] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),

@@ -1,9 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 
-#[path = "../../rpc-handler-context/src/test_support.rs"]
-mod test_support;
-pub(crate) use test_support::make_session_sink;
+pub(crate) use boss_rpc_handler_context::test_support::make_session_sink;
 
 pub(crate) struct TestServices {
     pub work_db: Arc<WorkDb>,
