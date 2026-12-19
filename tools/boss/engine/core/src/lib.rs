@@ -258,7 +258,7 @@ pub mod worker_readoption;
 pub mod worker_refresh_liveness;
 pub mod worker_registry;
 pub mod worker_sandbox_audit;
-pub use boss_worker_settings::worker_setup;
+pub use boss_worker_settings::workspace_files as worker_setup;
 pub mod worker_throttle;
 pub mod workspace_lease_release;
 pub mod wrapper_distribution;

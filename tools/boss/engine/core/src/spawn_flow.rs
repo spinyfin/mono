@@ -33,7 +33,7 @@ use crate::driver::{AgentDriver, Capability, ProgressFidelity, ProgressIngress, 
 use crate::live_worker_state::LiveWorkerStateRegistry;
 use crate::protocol::{AttachWorkerPaneInput, EngineToAppError, EngineToAppRequest, EngineToAppResponse, EnvVar};
 use crate::worker_registry::WorkerRegistry;
-use boss_worker_settings::worker_setup::{WorkerKind, WorkerSetupInput, write_workspace_files_with_options};
+use boss_worker_settings::workspace_files::{WorkerKind, WorkerSetupInput, write_workspace_files_with_options};
 
 /// Sanitized PATH for worker panes. Excludes `~/bin` (where the
 /// `bossctl` symlink lives in this user's setup) and any other

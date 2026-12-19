@@ -6,7 +6,7 @@
 //! It also permits synchronous effort-escalation proposals. The
 //! *capability-restricted dispatch* itself — the `dontAsk` permission mode, the
 //! `permissions.allow` allowlist, and the deny belt — lives in
-//! [`crate::worker_setup`], keyed on [`crate::worker_setup::WorkerKind::AnswerAgent`],
+//! [`crate::workspace_files`], keyed on [`crate::workspace_files::WorkerKind::AnswerAgent`],
 //! so the whole permission surface is assembled in one place. The two are
 //! linked by [`THREAD_REPLY_COMMAND`] (the thread-reply mutation) so the
 //! allowlist and the prose can never drift apart.
@@ -58,7 +58,7 @@ pub const THREAD_REPLY_COMMAND: &str = crate::driver::capability_rules::ANSWER_A
 ///
 /// Returned in place of the Standard worker `CLAUDE.md` (which is
 /// PR-deliverable-oriented and would be actively wrong here) by
-/// [`crate::worker_setup::render_claude_md`] when
+/// [`crate::workspace_files::render_claude_md`] when
 /// `worker_kind == WorkerKind::AnswerAgent`.
 pub fn render_answer_agent_claude_md(
     lease_id: &str,

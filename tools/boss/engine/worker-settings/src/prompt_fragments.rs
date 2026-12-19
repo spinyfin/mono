@@ -10,7 +10,7 @@
 //! *intentionally* different boundaries wording keep their own copy —
 //! [`crate::answer_agent`] widens the first rule to "inside or outside"
 //! (a strictly read-only agent) and omits the probes section,
-//! and [`crate::worker_setup`] names a concrete sibling-workspace path and
+//! and [`crate::workspace_files`] names a concrete sibling-workspace path and
 //! adds a work-taxonomy sentence. Do not fold those onto this fragment
 //! without matching each site's semantics.
 //!

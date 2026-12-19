@@ -383,13 +383,13 @@ run.\n\n",
     section
 }
 
-/// Render the CLAUDE.md for a triage worker ([`crate::worker_setup::WorkerKind::Triage`]).
+/// Render the CLAUDE.md for a triage worker ([`crate::workspace_files::WorkerKind::Triage`]).
 ///
 /// A triage worker is **not** an implementer: its deliverable is a decision
 /// marker, never a pull request. It therefore MUST NOT receive the standard
 /// implementation-worker CLAUDE.md (rendered by
-/// [`crate::worker_setup::render_claude_md`] for
-/// [`crate::worker_setup::WorkerKind::Standard`]), which states "a task is not
+/// [`crate::workspace_files::render_claude_md`] for
+/// [`crate::workspace_files::WorkerKind::Standard`]), which states "a task is not
 /// complete until a PR exists / PR creation is your terminal act / print the
 /// PR URL as the last line of your final response". Those instructions
 /// directly contradict the triage marker contract in

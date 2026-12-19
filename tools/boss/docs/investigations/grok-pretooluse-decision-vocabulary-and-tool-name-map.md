@@ -9,7 +9,7 @@
 
 ## Why this investigation exists
 
-Boss's five `PreToolUse` guard scripts emit `{"decision": "block"}` / `{"decision": "approve"}` (`tools/boss/engine/core/src/worker_setup.rs` and the inline scripts in `tools/boss/engine/driver/src/claude.rs`). The gating spike proved only that `{"decision":"deny"}` and stderr-plus-exit-2 block under Grok; `"block"` and `"approve"` were unverified.
+Boss's five `PreToolUse` guard scripts emit `{"decision": "block"}` / `{"decision": "approve"}` (`tools/boss/engine/worker-settings/src/workspace_files.rs` and the inline scripts in `tools/boss/engine/driver/src/claude.rs`). The gating spike proved only that `{"decision":"deny"}` and stderr-plus-exit-2 block under Grok; `"block"` and `"approve"` were unverified.
 
 If `"block"` is not recognised as a deny, every adapted guard can run, log, report success, and still **permit** the command — a failure mode indistinguishable from healthy operation.
 

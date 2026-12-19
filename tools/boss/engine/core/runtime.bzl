@@ -152,10 +152,6 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
-                "src/build_info.rs",
-                "src/worker_setup.rs",
-                "src/worker_setup/**/*.rs",
-                "src/worker_setup_tests/**/*.rs",
             ],
         ),
         compile_data = native.glob([
@@ -219,7 +215,7 @@ def runtime_libraries():
             # entries, read by the planner parser regression test.
             "BOSS_ENGINE_APP_RPC_DESIGN_DOC": "$(execpath //tools/boss/docs:engine_app_rpc_design_doc)",
             # Canonical `bazel run` command for the engine target, so worker-facing
-            # guidance (worker_setup.rs, agent_launch_guard.rs) can't drift from
+            # guidance (worker_prompt.rs, agent_launch_guard.rs) can't drift from
             # the real target label the way the pre-split `//tools/boss/engine:engine`
             # string did.
             "BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND,

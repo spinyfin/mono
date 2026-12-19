@@ -3,7 +3,6 @@
 use crate::{ci_failure, operator_question, worker_rules_sections};
 use std::path::PathBuf;
 
-#[path = "worker_terminal.rs"]
 mod terminal;
 pub use terminal::WorkerTerminalProtocol;
 
