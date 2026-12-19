@@ -473,10 +473,10 @@ final class PRFileContentsProviderTests: XCTestCase {
         let retry = try XCTUnwrap(pending.withLock { state -> (String, String)? in
             state.first { $0.value == "f07.swift" }
         })
-        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: retry.0))
-        pending.withLock { $0.removeValue(forKey: retry.0) }
         provider.prefer([PRDiffDocumentAdapter.fileID(files[0])], in: snapshot)
         let sentBeforePark = sent.value.filter { $0 == "f07.swift" }.count
+        XCTAssertTrue(provider.fail("GitHub API rate limit exceeded", requestID: retry.0))
+        pending.withLock { $0.removeValue(forKey: retry.0) }
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(sent.value.filter { $0 == "f07.swift" }.count, sentBeforePark,
                        "a retry must not send while the file is off-screen")
