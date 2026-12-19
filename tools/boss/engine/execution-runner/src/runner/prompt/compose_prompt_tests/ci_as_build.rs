@@ -332,7 +332,7 @@ fn the_end_turn_kill_switch_restores_the_in_turn_ci_watch() {
     let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let restored = crate::turn_end_wording::restore_in_turn_polling(&treated);
     assert!(
-        restored.contains(super::super::ci_as_build::CI_WAIT_COMMAND),
+        restored.contains("\"$BOSS_BIN\" pr checks --wait --timeout 2h"),
         "{restored}"
     );
     assert!(

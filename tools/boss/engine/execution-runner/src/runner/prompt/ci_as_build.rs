@@ -7,10 +7,6 @@ use std::path::Path;
 
 use crate::turn_end_wording::{CI_AS_BUILD_CLOSE, CI_FOLLOW_BELOW, CI_RECHECK, CI_WAIT};
 
-/// The one command a worker waits on CI with when in-turn waiting is restored.
-/// Shared with the CI-remediation and checkleft workflows.
-pub(super) const CI_WAIT_COMMAND: &str = r#""$BOSS_BIN" pr checks --wait --timeout 2h"#;
-
 /// Whether this launch's repository is one the CI workflow applies to: a
 /// Bazel workspace whose PRs run Buildkite CI, composed on the local
 /// filesystem. A remote workspace cannot be probed for the Buildkite marker
