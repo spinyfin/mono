@@ -22,8 +22,10 @@ enum PRDiffHighlighter {
 struct PRDiffNativeView: View {
     let snapshot: PRDiffSnapshot
     let layout: PRDiffLayout
+    var showsMoves = true
     @Binding var scrollTarget: DiffFileID?
     let onVisibleFileChange: (DiffFileID) -> Void
+    var onMovesChange: ((DiffMoves) -> Void)? = nil
     @State private var prepared: Prepared?
 
     private struct Prepared {
@@ -38,7 +40,9 @@ struct PRDiffNativeView: View {
                          mode: layout == .sideBySide ? .sideBySide : .unified,
                          highlighter: PRDiffHighlighter.shared,
                          scrollTarget: $scrollTarget,
-                         onVisibleFileChange: onVisibleFileChange)
+                         onVisibleFileChange: onVisibleFileChange,
+                         showsMoves: showsMoves,
+                         onMovesChange: onMovesChange)
                     .accessibilityIdentifier("pr-diff-native")
             } else {
                 ProgressView("Preparing diff…")

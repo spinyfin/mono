@@ -10,6 +10,27 @@ Results against the [design targets](../../../../tools/boss/docs/designs/standal
 
 **Elapsed-time targets remain unconfirmed under shared-machine load.** Some individual runs pass and others miss; the tables report both. Work bounds are unchanged. Uncoloured memory remains below the 30 MB large-patch and 100 MB stress-patch targets in both layouts.
 
+## Move detection
+
+Move matching runs off the main thread after the first frame, with a 200 ms wall-clock budget and a 5,000,000 comparison budget. Exceeding either budget leaves the plain added/removed diff. First paint does not wait for the overlay, and applying it does not change row heights. The existing demo `bench` command honours `--moves on|off` and reports `moveDetectionMS`, `overlayApplyMS`, `firstFrameMS`, and `longestMainThreadBlockMS`.
+
+**Verdict: no measurable change** to first paint or the longest main-thread block when the overlay is on. Detection is after the first draw; unit tests no longer assert wall-clock limits.
+
+Recorded 2026-12-19 with `bazel run -c opt //lib/swift/diff-viewer/Demo:diff_viewer_demo -- bench … --highlight off` on Apple M2 Max, macOS 27.0.1 (26A434), 1400×1000 at 2×, unified, colouring off. The mixed patch is 200,000 hunk lines (100k deletions + 100k additions): 90,000 unique 1:1 moves, 9,800 unique-only lines per side, and 200 copies of one decoy line on both sides.
+
+| Input / `--moves` | Load | First frame | Longest block | Detection | Overlay apply |
+| ----------------- | ---: | ----------: | ------------: | --------: | ------------: |
+| Mixed 200k / on   |  3.7 |        84.1 |          6.68 |     212.3 |             0 |
+| Mixed 200k / off  | 5.84 |       65.25 |          6.61 |         — |             — |
+| PR #5253 / on     | 5.45 |       17.93 |         15.31 |     10.09 |          0.03 |
+| PR #5253 / off    | 4.77 |       20.16 |         17.41 |         — |             — |
+
+Times are milliseconds. The mixed-on detection (212.3 ms) exceeded the 200 ms budget, so the overlay was empty as specified; overlay apply of that empty result is 0 ms. First-frame 84.1 vs 65.25 on that patch tracks parse (76.47 vs 58.47) under different one-minute loads, not matching. Longest main-thread block is 6.68 vs 6.61. On the PR #5253 extract, first frame and longest block are not worse with moves on, detection is 10.09 ms, and overlay apply is 0.03 ms.
+
+`DiffMoveDisplayTests.testTheOverlayArrivesAfterFirstPaintWithoutChangingHeight` still checks that the first bitmap is empty of moves and that height is unchanged after the overlay arrives. Pair counts for the extract (`cost.rs`→`cost_runtime.rs` 439, `tests.rs`→`test_source.rs` 101, `history.rs`→`cost_runtime.rs` 90) live in `MoveDetectionTests`, not in elapsed-time assertions. The 439 is the 437-line `cost.rs` deletion hunk plus two remainder lines recovered after a longer overlapping run is accepted; trivial stretches stay excluded.
+
+An additions-only 200,000-line patch still yields no tokens to match (`collectTokens` returns before matching). That case is a correctness test, not a timing claim.
+
 ## Conditions and method
 
 Apple M2 Max, 64 GB, macOS 27.0.1 (26A434), optimised build, 1400 × 1000 point viewport at 2×. Every command exited successfully. Each report is a fresh demo process with cold application/highlighter caches; Bazel action, disk and remote caches were preserved. Runs were sequential on the same machine. No quiet-machine wait was used; loads are recorded rather than treating quietness as a gate. There are two Swift runs per version and one run per patch/layout/highlight configuration, not repeated-run medians for the patch results.

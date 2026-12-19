@@ -27,6 +27,9 @@ enum PRDiffDocumentAdapter {
         let source: DiffFileSource
         if let patch = file.patch, !patch.isEmpty, file.omissionReason == nil {
             source = .patch(patch)
+        } else if file.status == "renamed", file.omissionReason == nil {
+            // A rename with no patch is still a rename, not a missing file.
+            source = .patch("")
         } else {
             source = .unavailable(message: file.placeholder, canCompute: false)
         }
