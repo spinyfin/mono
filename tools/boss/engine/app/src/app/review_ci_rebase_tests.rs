@@ -429,12 +429,8 @@ fn test_server(
     (state, temp)
 }
 
-fn enable_conflict_deferral_ab_split(state: &ServerState) {
+fn enable_conflict_deferral(state: &ServerState) {
     state.feature_flags.set("conflict_resolution_deferral", true).unwrap();
-    state
-        .feature_flags
-        .set("conflict_resolution_deferral_ab_split", true)
-        .unwrap();
 }
 
 fn dispatch_ctx(server_state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> Dispatch {
@@ -528,14 +524,10 @@ async fn expect_rebasing_reply(sink: &SessionSink) {
 
 /// (a) `blocked: ci_failure` + behind base → mechanical rebase runs, arms merge
 /// (`--auto`), green CI clears `ci_failure` so the item proceeds to merge normally.
-/// Exercised across both arms of the conflict-deferral A/B experiment (even PR =
-/// Control, odd PR = Deferred).
+/// Exercised for both odd and even PR numbers, which are all deferred alike.
 #[tokio::test]
-async fn ci_failure_behind_base_rebases_and_merges_when_green_in_both_arms() {
-    for (pr_number, expected_arm) in [
-        (400u64, ConflictDeferralArm::Control),
-        (401u64, ConflictDeferralArm::Deferred),
-    ] {
+async fn ci_failure_behind_base_rebases_and_merges_when_green_for_odd_and_even_prs() {
+    for pr_number in [400u64, 401u64] {
         let server = MockServer::start().await;
         let pr_url = format!("https://github.com/spinyfin/mono/pull/{pr_number}");
         let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-rebased"));
@@ -548,8 +540,11 @@ async fn ci_failure_behind_base_rebases_and_merges_when_green_in_both_arms() {
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral_ab_split(&state);
-        assert_eq!(state.feature_flags.conflict_deferral_arm(Some(pr_number)), expected_arm);
+        enable_conflict_deferral(&state);
+        assert_eq!(
+            state.feature_flags.conflict_deferral_arm(),
+            ConflictDeferralArm::Deferred
+        );
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-fail-behind", &pr_url, false, false);
         let sink = make_session_sink();
@@ -638,7 +633,7 @@ async fn ci_failure_exhausted_behind_base_rebases_and_merges_when_green() {
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral_ab_split(&state);
+        enable_conflict_deferral(&state);
 
         let (_product_id, chore_id) = seed_ci_blocked_chore(&state.work_db, "ci-exh-behind", pr_url, true, trunk);
         let sink = make_session_sink();
@@ -870,13 +865,10 @@ async fn rebased_head_still_red_returns_to_ci_failure_handling_with_reason_and_n
 
 /// (e) Rebase hits a genuine conflict → hands off to the existing conflict
 /// ladder (spawns conflict-resolution revision, records standing merge
-/// continuation, identical in both conflict-deferral arms).
+/// continuation, identical for odd and even PR numbers).
 #[tokio::test]
-async fn rebase_conflict_hands_off_to_existing_conflict_ladder_in_both_arms() {
-    for (pr_number, expected_arm) in [
-        (406u64, ConflictDeferralArm::Control),
-        (407u64, ConflictDeferralArm::Deferred),
-    ] {
+async fn rebase_conflict_hands_off_to_existing_conflict_ladder_for_odd_and_even_prs() {
+    for pr_number in [406u64, 407u64] {
         let server = MockServer::start().await;
         let pr_url = format!("https://github.com/spinyfin/mono/pull/{pr_number}");
         let direct_executor = Arc::new(FakeDirectMergeExecutor::returning("head-resolved"));
@@ -888,8 +880,11 @@ async fn rebase_conflict_hands_off_to_existing_conflict_ladder_in_both_arms() {
             cube.clone(),
             probe.clone(),
         );
-        enable_conflict_deferral_ab_split(&state);
-        assert_eq!(state.feature_flags.conflict_deferral_arm(Some(pr_number)), expected_arm);
+        enable_conflict_deferral(&state);
+        assert_eq!(
+            state.feature_flags.conflict_deferral_arm(),
+            ConflictDeferralArm::Deferred
+        );
 
         let (_product_id, chore_id) =
             seed_ci_blocked_chore(&state.work_db, "ci-conflict-handoff", &pr_url, true, false);
