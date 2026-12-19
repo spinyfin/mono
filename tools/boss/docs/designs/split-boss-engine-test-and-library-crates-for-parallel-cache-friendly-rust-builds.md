@@ -173,7 +173,7 @@ Fail the required CI check when any of these occurs:
 
 1. An owned compilation unit exceeds its reviewed ceiling, or a changed source appears in several independent production owners. A library and its own private-unit variant are one logical owner; they still have separate compile-size reports.
 2. A new test target inherits a large app/runtime root, or includes that root indirectly through `srcs`, `crate_root`, `include!`, or a module path. Merely spelling `rust_test(srcs = ...)` is not sufficient compliance.
-3. A relocated test source is still declared in a production Rustc source set, a reachable source is undeclared, or an extracted implementation imports the upper app/runtime/facade. Follow actual module roots and declared graph edges across old filesystem paths.
+3. A relocated test source is still declared in a production Rustc source set, a reachable source is undeclared, or an extracted implementation imports the upper app/runtime/facade. Follow actual module roots and declared graph edges. Fail when a stale glob or module declaration in the old package still lists a file that moved.
 4. A covered test/source disappears from ownership during transfer, or a fixture alias graph mixes incompatible crate variants. Derive membership from real source/target graphs and libtest lists, never a hand-written count or enum inventory.
 
 The test runs in ordinary `bazel-build-test` and integrity target sets, is not `manual`, and is independently selected by the repository check wiring when engine/build ownership changes. Wire a required external check through the existing checkleft mechanism if necessary; do not depend on an optional comment bot. Missing graph inputs, unsupported module syntax, or unresolved ownership fail closed with a diagnostic. Include mutation tests for alias hiding, a renamed large root, broadened globs, hidden `include!`, duplicate ownership and a new unregistered crate. These parser tests complement actual configured-action checks; they do not replace them.
@@ -196,7 +196,7 @@ Clippy is part of the cost model. Every new test root adds a Clippy front end an
 
 - **Privacy and footprint:** the complete access classification is an explicit investigation gate. Existing app tests access private `ServerState`, nested handlers and sibling helpers. A narrow test API may be more expensive than expected; the plan must be amended before an oversized conversion, not after starting it. The API design is selected here; no blanket visibility widening is authorized.
 - **Residual compile cost:** private inline tests and whole-library fixture variants remain real work. The final report must measure them, state any missed target, and revise the design if further cuts are necessary. Renaming a surviving giant action is not success.
-- **In-place ownership:** old source paths are intentional. Module-root and configured-action checks must prevent broad globs from recapturing them. Rust visibility remains narrow at crate/package boundaries; filesystem location does not grant ownership.
+- **Stale old-package declarations:** after a move, a glob or module path left in the old package can recapture transferred files and compile them twice. Module-root and configured-action checks must fail when the old package still lists a moved file. Rust visibility remains narrow at crate/package boundaries; filesystem location does not grant ownership.
 - **Behavioral equivalence:** preserve transaction atomicity, commit-before-publication, shutdown/cancellation, response ordering, and process isolation. A fixture that simulates routing is not equivalent to the real server. Library extractions must have exercising production callers and real composition tests in the same PR.
 - **Concurrent changes:** the scale-test removal and credential project may change target names or aliases. Rebase each PR on the default branch and preserve their changes; no stacked PR or dependency on an unmerged implementation is required by this design.
 - **Activation:** this design ships inert until implementation PRs land. Structural build/test extractions require no production runtime flag. If an implementation changes admission, dispatch, background activity, or external-service behavior, it has exceeded the behavior-preserving boundary and must separately satisfy the default-on engine kill-switch policy.
@@ -315,6 +315,10 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/BUILD.bazel`
 - `tools/boss/engine/engine-test-support/Cargo.toml`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
+- `tools/boss/engine/coordinator-admission/BUILD.bazel`
+- `tools/boss/engine/coordinator-admission/Cargo.toml`
+- `tools/boss/engine/coordinator-admission/src/lib.rs`
+- `tools/boss/engine/coordinator-admission/src/**/*.rs` (~14 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -322,14 +326,11 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/core/src/test_support.rs`
-- `tools/boss/engine/core/tests/coordinator_admission.rs`
-- `tools/boss/engine/core/src/coordinator_tests/helpers.rs`
 - `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~14 files)
 
-Estimated size: ~27 files / ~1400 changed lines
+Estimated size: ~29 files / ~1400 changed lines
 
-Reasoning: Files: 13 for the new crate and shared wiring plus all 14 transferred test files. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
+Reasoning: Files: the `engine-test-support` crate, the `coordinator-admission` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 14 transferred test files), plus old-package wiring. Estimates count every transferred file. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
 
 Scope: in-scope
 
@@ -359,21 +360,23 @@ Likely changed files:
 - `tools/boss/engine/app-test-support/BUILD.bazel`
 - `tools/boss/engine/app-test-support/Cargo.toml`
 - `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/app-test-support/src/server.rs`
+- `tools/boss/engine/frontend-session/BUILD.bazel`
+- `tools/boss/engine/frontend-session/Cargo.toml`
+- `tools/boss/engine/frontend-session/src/lib.rs`
+- `tools/boss/engine/frontend-session/src/**/*.rs` (~8 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app-test-support/src/server.rs`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app/tests/frontend_session.rs`
 - `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/app/src/app/tests/{app_channel,invalidation_routing,peer_disconnect,read_freshness,server_fixture,session_*}.rs` (~8 files)
 
-Estimated size: ~21 files / ~1450 changed lines
+Estimated size: ~24 files / ~1450 changed lines
 
-Reasoning: Files: 13 for the new crate and shared wiring plus all eight session test files. It stays separate from the engine fixtures: the two fixture libraries together are about 2,850 changed lines and each is a contract other rows consume.
+Reasoning: Files: the `app-test-support` crate, the `frontend-session` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all eight transferred session test files), plus old-package wiring. Estimates count every transferred file. It stays separate from the engine fixtures: the two fixture libraries together are about 2,850 changed lines and each is a contract other rows consume.
 
 Scope: in-scope
 
@@ -401,20 +404,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/worker-pane-lifecycle/BUILD.bazel`
+- `tools/boss/engine/worker-pane-lifecycle/Cargo.toml`
+- `tools/boss/engine/worker-pane-lifecycle/src/lib.rs`
+- `tools/boss/engine/worker-pane-lifecycle/src/**/*.rs` (~18 files)
+- `tools/boss/engine/probe-progress/BUILD.bazel`
+- `tools/boss/engine/probe-progress/Cargo.toml`
+- `tools/boss/engine/probe-progress/src/lib.rs`
+- `tools/boss/engine/probe-progress/src/**/*.rs` (~14 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/worker_pane_lifecycle.rs`
-- `tools/boss/engine/app/tests/probe_progress.rs`
-- `tools/boss/engine/app/src/app/tests/{worker_pane_*,worker_readoption*,worker_process_reaping,worker_tier,tmux_*,viewer_reconcile,unpark_reconcile,shutdown_workers,reveal_deadline,open_document,answer_agent_lifecycle,transient_recovery_slot_release}.rs` (~18 files)
-- `tools/boss/engine/app/src/app/tests/{probe_*,probe_interrupt/*,worker_probe_dispatch,semantic_progress_ingress,resumed_turn_activity,driver_start_signal,hung_progress_broadcast,awaiting_input_status}.rs` (~14 files)
 
-Estimated size: ~40 files / ~1250 changed lines
+Estimated size: ~44 files / ~1250 changed lines
 
-Reasoning: Merged because both suites cover one worker-pane boundary and share tmux and slot fixtures; landing them apart edits the same shared wiring twice. Files: eight wiring files plus all 32 test files, so 40 is the upper bound; 28 of the 32 need an import or private-field edit today.
+Reasoning: Merged because both suites cover one worker-pane boundary and share tmux and slot fixtures; landing them apart edits the same shared wiring twice. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and every transferred test file) plus old-package wiring. Estimates count every transferred file. This is a mechanical move of those suites into their crate folders; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: worker pane lifecycle and probe progress test suites`.
 
 Scope: in-scope
 
@@ -441,21 +448,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/proposal-lifecycle/BUILD.bazel`
+- `tools/boss/engine/proposal-lifecycle/Cargo.toml`
+- `tools/boss/engine/proposal-lifecycle/src/lib.rs`
+- `tools/boss/engine/proposal-lifecycle/src/**/*.rs` (~15 files)
+- `tools/boss/engine/proposal-questions/BUILD.bazel`
+- `tools/boss/engine/proposal-questions/Cargo.toml`
+- `tools/boss/engine/proposal-questions/src/lib.rs`
+- `tools/boss/engine/proposal-questions/src/**/*.rs` (~21 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/proposal_lifecycle.rs`
-- `tools/boss/engine/app/tests/proposal_questions.rs`
-- `tools/boss/engine/app/src/app/tests/proposals.rs`
-- `tools/boss/engine/app/src/app/tests/proposals/**/*.rs` (~19 files)
-- `tools/boss/engine/app/src/app/tests/{no_op_declarations,unobserved_proposals,create_revision_actor,parked_delivery,revision_no_op_live_seam_reproduction,run_done_finalize_retry,mismatch_answer_dispatch,gatekeeper_adversarial,gatekeeper_adversarial/*}.rs` (~8 files)
 
-Estimated size: ~36 files / ~950 changed lines
+Estimated size: ~44 files / ~950 changed lines
 
-Reasoning: Merged because both suites come from one proposal test tree and were separate rows only to fit the old 25-file target. Files: eight wiring files plus 28 of the 36 test files. 19 of them name a crate path or an unshared private field today, and nine more are allowed for imports that now arrive through the parent module. If every file changed the PR would be 44 files, still inside the 45-file limit.
+Reasoning: Merged because both suites come from one proposal test tree and were separate rows only to fit the old 25-file target. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 36 transferred test files) plus old-package wiring. Estimates count every transferred file. This is a mechanical move of the proposal test tree into those crates; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: proposal lifecycle and questions test suites`. The 44-file count is over the 40-file planning target and inside the 45-file limit.
 
 Scope: in-scope
 
@@ -482,19 +492,23 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/coordinator-recovery/BUILD.bazel`
+- `tools/boss/engine/coordinator-recovery/Cargo.toml`
+- `tools/boss/engine/coordinator-recovery/src/lib.rs`
+- `tools/boss/engine/coordinator-recovery/src/**/*.rs` (~16 files)
+- `tools/boss/engine/coordinator-launch/BUILD.bazel`
+- `tools/boss/engine/coordinator-launch/Cargo.toml`
+- `tools/boss/engine/coordinator-launch/src/lib.rs`
+- `tools/boss/engine/coordinator-launch/src/**/*.rs` (~14 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/coordinator_recovery.rs`
-- `tools/boss/engine/core/tests/coordinator_launch.rs`
-- `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~30 files)
 
-Estimated size: ~38 files / ~1200 changed lines
+Estimated size: ~39 files / ~1200 changed lines
 
-Reasoning: Merged because both suites come from one test tree with one helper module, and the second half is what empties that tree. Files: eight wiring files plus all 30 remaining test files; 29 of them name a crate path today, on about 320 lines.
+Reasoning: Merged because both suites come from one test tree with one helper module, and the second half is what empties that tree. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 30 remaining transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -521,20 +535,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/review-service-rpc/BUILD.bazel`
+- `tools/boss/engine/review-service-rpc/Cargo.toml`
+- `tools/boss/engine/review-service-rpc/src/lib.rs`
+- `tools/boss/engine/review-service-rpc/src/**/*.rs` (~11 files)
+- `tools/boss/engine/policy-rpc/BUILD.bazel`
+- `tools/boss/engine/policy-rpc/Cargo.toml`
+- `tools/boss/engine/policy-rpc/src/lib.rs`
+- `tools/boss/engine/policy-rpc/src/**/*.rs` (~17 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/review_service_rpc.rs`
-- `tools/boss/engine/app/tests/policy_rpc.rs`
-- `tools/boss/engine/app/src/app/tests/{attachments,context,credentials,engine_health_report,engine_pool_config,frontend_metrics,pr_status,review_drivers,review_guide*,spoke_projection}.rs` (~11 files)
-- `tools/boss/engine/app/src/app/tests/{approval_prompt,automation_payloads,blocking_dialog,driver_traffic_split,experiment_eligibility,feature_flags,guardrail_events,metadata_persistence,t0*,task_*,trust_authorization}.rs` (~17 files)
 
-Estimated size: ~36 files / ~1100 changed lines
+Estimated size: ~40 files / ~1100 changed lines
 
-Reasoning: Merged because both are request/response tests of individual RPC handlers through the same test server. They remain two compile groups because together they are about 21,000 lines. Files: eight wiring files plus all 28 test files; 26 of them need an edit today.
+Reasoning: Merged because both are request/response tests of individual RPC handlers through the same test server. They remain two compile groups because together they are about 21,000 lines. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 28 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -561,18 +579,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/board-dispatch/BUILD.bazel`
+- `tools/boss/engine/board-dispatch/Cargo.toml`
+- `tools/boss/engine/board-dispatch/src/lib.rs`
+- `tools/boss/engine/board-dispatch/src/**/*.rs` (~13 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/board_dispatch.rs`
-- `tools/boss/engine/app/src/app/tests/{board_drag_*,dispatch_focus,dispatch_pause,pause_*,project_archive_cascade,selected_product,transition_dispatch_gap,work_tree_delta}.rs` (~13 files)
 
-Estimated size: ~20 files / ~650 changed lines
+Estimated size: ~22 files / ~650 changed lines
 
-Reasoning: Board and dispatch behavior is its own capability; pairing it with an unrelated suite would only lower the row count. Files: seven wiring files plus all 13 test files; 12 need an edit today.
+Reasoning: Board and dispatch behavior is its own capability; pairing it with an unrelated suite would only lower the row count. Files: the `board-dispatch` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 13 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -599,18 +619,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/coordinator-conversation/BUILD.bazel`
+- `tools/boss/engine/coordinator-conversation/Cargo.toml`
+- `tools/boss/engine/coordinator-conversation/src/lib.rs`
+- `tools/boss/engine/coordinator-conversation/src/**/*.rs` (~16 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/coordinator_conversation.rs`
-- `tools/boss/engine/app/src/app/tests/{coordinator_*,coordinator_reset/*,bg_*,background_confinement}.rs` (~16 files)
 
-Estimated size: ~23 files / ~700 changed lines
+Estimated size: ~25 files / ~700 changed lines
 
-Reasoning: A single conversation capability that already fills one suite at about 13,100 lines. Files: seven wiring files plus all 16 test files; 13 need an edit today.
+Reasoning: A single conversation capability that already fills one suite at about 13,100 lines. Files: the `coordinator-conversation` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 16 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -644,9 +666,11 @@ Likely changed files:
 - `tools/boss/engine/rpc-reporting/BUILD.bazel`
 - `tools/boss/engine/rpc-reporting/Cargo.toml`
 - `tools/boss/engine/rpc-reporting/src/lib.rs`
+- `tools/boss/engine/rpc-reporting/src/**/*.rs` (~3 files)
 - `tools/boss/engine/rpc-work-catalog/BUILD.bazel`
 - `tools/boss/engine/rpc-work-catalog/Cargo.toml`
 - `tools/boss/engine/rpc-work-catalog/src/lib.rs`
+- `tools/boss/engine/rpc-work-catalog/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -655,15 +679,13 @@ Likely changed files:
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/handler_helpers.rs`
-- `tools/boss/engine/app/src/app/{cost,history,attention_report}*.rs` (~3 files)
-- `tools/boss/engine/app/src/app/{products,projects,ideas,dependencies,design_docs}*.rs` (~5 files)
 - `tools/boss/engine/work-db/BUILD.bazel`
 - `tools/boss/engine/usage-report/BUILD.bazel`
 - `tools/boss/engine/design-docs/BUILD.bazel`
 
 Estimated size: ~28 files / ~1350 changed lines
 
-Reasoning: Merged because both owners need the same request context; as separate rows each would define it or wait for the other. Files: nine for three new crates, three shared manifests and budgets, five app wiring files, eight handler files and three visibility lists.
+Reasoning: Merged because both owners need the same request context; as separate rows each would define it or wait for the other. Files: three new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred handler files in each crate folder) plus old-package wiring and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -690,19 +712,23 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/storage-lifecycle/BUILD.bazel`
+- `tools/boss/engine/storage-lifecycle/Cargo.toml`
+- `tools/boss/engine/storage-lifecycle/src/lib.rs`
+- `tools/boss/engine/storage-lifecycle/src/**/*.rs` (~12 files)
+- `tools/boss/engine/storage-review/BUILD.bazel`
+- `tools/boss/engine/storage-review/Cargo.toml`
+- `tools/boss/engine/storage-review/src/lib.rs`
+- `tools/boss/engine/storage-review/src/**/*.rs` (~12 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/storage_lifecycle.rs`
-- `tools/boss/engine/core/tests/storage_review.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/*.rs` (~23 files)
 
-Estimated size: ~31 files / ~900 changed lines
+Estimated size: ~35 files / ~900 changed lines
 
-Reasoning: Merged because both suites come from one test tree with one module file and were separate rows only to fit the old 25-file target. Files: eight wiring files plus all 23 test files, nearly all of which name a crate path today (about 190 lines).
+Reasoning: Merged because both suites come from one test tree with one module file and were separate rows only to fit the old 25-file target. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 24 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -733,9 +759,11 @@ Likely changed files:
 - `tools/boss/engine/run-cost-capture/BUILD.bazel`
 - `tools/boss/engine/run-cost-capture/Cargo.toml`
 - `tools/boss/engine/run-cost-capture/src/lib.rs`
+- `tools/boss/engine/run-cost-capture/src/**/*.rs` (~9 files)
 - `tools/boss/engine/coordinator-usage/BUILD.bazel`
 - `tools/boss/engine/coordinator-usage/Cargo.toml`
 - `tools/boss/engine/coordinator-usage/src/lib.rs`
+- `tools/boss/engine/coordinator-usage/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -743,12 +771,7 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/run_cost.rs`
-- `tools/boss/engine/core/src/run_cost/**/*.rs` (~8 files)
 - `tools/boss/engine/core/src/run_cost_adapter.rs`
-- `tools/boss/engine/core/src/coordinator_usage.rs`
-- `tools/boss/engine/core/src/coordinator_usage/**/*.rs` (~5 files)
-- `tools/boss/engine/core/src/coordinator_usage_context_tests.rs`
 - `tools/boss/engine/core/src/coordinator_handoff.rs`
 - `tools/boss/engine/core/src/bg_coordinator.rs`
 - `tools/boss/engine/cost-report/BUILD.bazel`
@@ -756,7 +779,7 @@ Likely changed files:
 
 Estimated size: ~34 files / ~1300 changed lines
 
-Reasoning: Merged because coordinator usage is the first consumer of the capture API; landing them together proves that interface and removes a serial wait between two rows. Files: nine for two new crates, shared manifests and budgets, four runtime wiring files, nine run-cost files, one adapter, seven usage files, two callers and two visibility lists.
+Reasoning: Merged because coordinator usage is the first consumer of the capture API; landing them together proves that interface and removes a serial wait between two rows. Files: two new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred capture and usage files in each crate folder) plus persistence adapters kept in runtime, callers, shared manifests, and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -786,6 +809,7 @@ Likely changed files:
 - `tools/boss/engine/worker-settings/BUILD.bazel`
 - `tools/boss/engine/worker-settings/Cargo.toml`
 - `tools/boss/engine/worker-settings/src/lib.rs`
+- `tools/boss/engine/worker-settings/src/**/*.rs` (~27 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -793,15 +817,12 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/worker_setup.rs`
-- `tools/boss/engine/core/src/worker_setup/*.rs` (~4 files)
-- `tools/boss/engine/core/src/worker_setup_tests/*.rs` (~13 files)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/execution-runner/BUILD.bazel`
 
-Estimated size: ~30 files / ~800 changed lines
+Estimated size: ~39 files / ~800 changed lines
 
-Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, the 18 of 27 source and test files that name an outside path or need wider visibility, and two visibility lists. The old 22-file estimate missed most of the private tests.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: the `worker-settings` crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 27 transferred source and private-test files) plus old-package wiring and visibility lists. Estimates count every transferred file, including files that move unchanged. The old 22-file and 30-file estimates counted only files that needed an edit.
 
 Scope: in-scope
 
@@ -828,19 +849,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/conflict-reconciliation/BUILD.bazel`
+- `tools/boss/engine/conflict-reconciliation/Cargo.toml`
+- `tools/boss/engine/conflict-reconciliation/src/lib.rs`
+- `tools/boss/engine/conflict-reconciliation/src/**/*.rs` (~19 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/conflict_reconciliation.rs`
 - `tools/boss/engine/core/src/conflict_watch.rs`
-- `tools/boss/engine/core/src/conflict_watch_tests/mod.rs`
-- `tools/boss/engine/core/src/conflict_watch_tests/*.rs` (~18 files)
 
-Estimated size: ~26 files / ~850 changed lines
+Estimated size: ~28 files / ~850 changed lines
 
-Reasoning: Kept apart from the completion and merge adapters: together the two suites would reach about 43 files, over the 40-file target, and they test different services. Files: six wiring files, the owning module and all 19 test files; 17 need an edit today.
+Reasoning: Kept apart from the completion and merge adapters: together the two suites would reach about 43 files, over the 40-file planning target, and they test different services. Files: the `conflict-reconciliation` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 19 transferred test files) plus old-package wiring and the owning module. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -870,6 +892,7 @@ Likely changed files:
 - `tools/boss/engine/live-status-runtime/BUILD.bazel`
 - `tools/boss/engine/live-status-runtime/Cargo.toml`
 - `tools/boss/engine/live-status-runtime/src/lib.rs`
+- `tools/boss/engine/live-status-runtime/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -877,18 +900,13 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/live_status.rs`
-- `tools/boss/engine/core/src/live_status_loop.rs`
-- `tools/boss/engine/core/src/worker_refresh_liveness.rs`
-- `tools/boss/engine/core/src/live_status_refresh_tests.rs`
-- `tools/boss/engine/core/src/live_status_codex_input_tests.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/live-worker-state/BUILD.bazel`
 - `tools/boss/engine/utility-model/BUILD.bazel`
 
 Estimated size: ~18 files / ~800 changed lines
 
-Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, five status source and test files, the app caller and two visibility lists.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: the `live-status-runtime` crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all five transferred source and private-test files) plus old-package wiring, the app caller, and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -915,20 +933,19 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/completion-merge/BUILD.bazel`
+- `tools/boss/engine/completion-merge/Cargo.toml`
+- `tools/boss/engine/completion-merge/src/lib.rs`
+- `tools/boss/engine/completion-merge/src/**/*.rs` (~17 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/completion_merge.rs`
-- `tools/boss/engine/core/src/completion_integration_tests.rs`
-- `tools/boss/engine/core/src/merge_poller_integration_tests.rs`
-- `tools/boss/engine/core/src/completion_integration_tests/*.rs` (~8 files)
-- `tools/boss/engine/core/src/merge_poller_integration_tests/*.rs` (~7 files)
 
-Estimated size: ~23 files / ~650 changed lines
+Estimated size: ~25 files / ~650 changed lines
 
-Reasoning: Already one suite over two adapter trees. Files: six wiring files plus all 17 module and test files; about 14 need an edit today.
+Reasoning: Already one suite over two adapter trees. Files: the `completion-merge` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 17 transferred module and test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -959,9 +976,11 @@ Likely changed files:
 - `tools/boss/engine/rpc-session-queue/BUILD.bazel`
 - `tools/boss/engine/rpc-session-queue/Cargo.toml`
 - `tools/boss/engine/rpc-session-queue/src/lib.rs`
+- `tools/boss/engine/rpc-session-queue/src/**/*.rs` (~7 files)
 - `tools/boss/engine/rpc-read-admission/BUILD.bazel`
 - `tools/boss/engine/rpc-read-admission/Cargo.toml`
 - `tools/boss/engine/rpc-read-admission/src/lib.rs`
+- `tools/boss/engine/rpc-read-admission/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -981,7 +1000,7 @@ Likely changed files:
 
 Estimated size: ~26 files / ~1050 changed lines
 
-Reasoning: Merged because both are small WorkDb-free parts of one connection path with the same app caller. They stay two crates so a queue edit leaves admission cached. Files: nine for two new crates, shared manifests and budgets, three app wiring files, five queue and connection files, seven admission files and two queue tests.
+Reasoning: Merged because both are small WorkDb-free parts of one connection path with the same app caller. They stay two crates so a queue edit leaves admission cached. Files: two new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred queue, connection, admission, and queue-test files in each crate folder) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 

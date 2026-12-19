@@ -112,6 +112,7 @@ fn assert_combined_gate(label: &str, prompt: &str) {
         "without a full local rebuild or a pre-push `checkleft run`",
         super::super::ci_as_build::RULES_FILE_NO_CI_WAIT_PHRASE,
         super::super::ci_as_build::RULES_FILE_AFTER_REBASE_PHRASE,
+        "except a mechanical file-count refactor the target repo documents",
     ] {
         assert!(prompt.contains(wanted), "{label}: missing {wanted}");
     }

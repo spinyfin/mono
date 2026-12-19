@@ -41,7 +41,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              A still-red compile is a reason to stop without delivery, not a reason to push, even if the \
              failure looks pre-existing or environmental. Only the full test suite is deferred to CI; \
              a successful `bazel build` and a passing run of the tests affected by the conflicted files are preconditions for this push. Bazel \
-             remains the source of truth: do not bypass or weaken checks, and still stop for required \
+             remains the source of truth: do not bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required \
              approval to relax a check, missing credentials or authorization, genuine instruction \
              conflicts or contradictory requirements."
         }
@@ -52,7 +52,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              A still-red command is a reason to stop without delivery, not a reason to push, even if the \
              failure looks pre-existing or environmental. A successful run of those documented commands is \
              a precondition for this push. The repo's own checks remain the source of truth: do not \
-             bypass or weaken checks, and still stop for required approval to relax a check, missing \
+             bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required approval to relax a check, missing \
              credentials or authorization, genuine instruction conflicts or contradictory requirements."
         }
         (true, None) => {
@@ -62,7 +62,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              A still-red command is a reason to stop without delivery, not a reason to push, even if the \
              failure looks pre-existing or environmental. A successful run of the matching commands is \
              a precondition for this push. Those checks remain the source of truth: do not \
-             bypass or weaken checks, and still stop for required approval to relax a check, missing \
+             bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required approval to relax a check, missing \
              credentials or authorization, genuine instruction conflicts or contradictory requirements."
         }
         (false, Some(true)) => {
@@ -79,7 +79,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \
              PR body; merely calling it flaky is not evidence. Bazel remains the source of truth: do not \
-             bypass or weaken checks, and still stop for required approval to relax a check, missing \
+             bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required approval to relax a check, missing \
              credentials or authorization, genuine instruction conflicts or contradictory requirements."
         }
         (false, Some(false)) => {
@@ -96,7 +96,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \
              PR body; merely calling it flaky is not evidence. The repo's own checks remain the source of truth: do not \
-             bypass or weaken checks, and still stop for required approval to relax a check, missing \
+             bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required approval to relax a check, missing \
              credentials or authorization, genuine instruction conflicts or contradictory requirements."
         }
         (false, None) => {
@@ -113,7 +113,7 @@ fn run_done_gate_exception(conflict_resolution: bool, bazel_workspace: Option<bo
              base reproduction, a passing rerun/isolation run, or a concrete code-path argument showing why \
              your change cannot cause it), recording the target, failure, attempts and evidence in the \
              PR body; merely calling it flaky is not evidence. The checks you discovered on this execution host remain the source of truth: do not \
-             bypass or weaken checks, and still stop for required approval to relax a check, missing \
+             bypass or weaken checks, except a mechanical file-count refactor the target repo documents, and still stop for required approval to relax a check, missing \
              credentials or authorization, genuine instruction conflicts or contradictory requirements."
         }
     }

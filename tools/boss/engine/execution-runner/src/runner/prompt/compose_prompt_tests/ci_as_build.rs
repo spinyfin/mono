@@ -109,6 +109,7 @@ fn treated_implementation_runs_push_then_wait_for_ci_instead_of_a_full_local_gat
             "pre-existing or environmental",
             "individual targets locally",
             "cube runs `checkleft run` in its push gate; do not run a separate pass first",
+            "except a mechanical file-count refactor the target repo documents",
         ] {
             assert!(prompt.contains(wanted), "{kind:?}: missing {wanted}");
         }

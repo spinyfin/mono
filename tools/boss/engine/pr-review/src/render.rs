@@ -1303,7 +1303,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                headings present).\n\
              \n"
         ].concat(),
-        ReviewScope::DocsOnly => "## Review rubric — docs-only PR\n\
+        ReviewScope::DocsOnly => concat!("## Review rubric — docs-only PR\n\
              \n\
              This PR contains only documentation files. Apply the **light \
              rubric** — skip code-review concerns (correctness, regressions, \
@@ -1325,12 +1325,17 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
                ~M changed lines. Inspect the referenced code and callers: are the file \
                list and line estimate plausible, including tests, build wiring, and \
                mechanical edits? Flag missing or implausibly low estimates. Entries \
-               over 3 major deliverables or 1,500 changed lines must be \
+               over 3 major deliverables, ",
+             boss_protocol::pr_file_target!(),
+             " files, or 1,500 changed lines must be \
                split by the design author along capability boundaries before approval. \
-               A purely mechanical file-count overage (moving files, a crate extraction, \
-               a coordinated rename, with no behaviour change) may stand when the entry \
-               records `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>`; \
-               other file-count overages must be split. \
+               A purely mechanical file-count overage the target repo documents (moving files, a crate extraction, \
+               a coordinated rename, with no behaviour change) still fails automatic materialization \
+               and follow-up shape: those checks reject or reshape every entry over the file target. \
+               Record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the entry \
+               and have the coordinator file that single row with `boss task create` / `boss chore create`; \
+               other file-count overages must be split. When the target repo does not document that \
+               exception, keep the normal split rule. \
                The one exception is an optional `Generated deletions: ~K lines (<path>, <path>)` \
                line for whole-file deletions of generated lockfiles (package-lock.json, \
                pnpm-lock.yaml, yarn.lock, Cargo.lock, MODULE.bazel.lock, go.sum, poetry.lock, \
@@ -1340,7 +1345,7 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
              \n\
              Do NOT apply the code rubric (correctness, regressions, \
              architecture, tests, edge cases) to this docs-only PR.\n\
-             \n"
+             \n")
         .to_owned(),
     }
 }
@@ -2337,6 +2342,16 @@ mod tests {
         assert!(prompt.contains("Task footprint plausibility"));
         assert!(prompt.contains("Inspect the referenced code and callers"));
         assert!(prompt.contains("1,500 changed lines"));
+        assert!(
+            prompt.contains(&format!(
+                "{} files, or 1,500 changed lines",
+                boss_protocol::PR_FILE_TARGET
+            )),
+            "docs-only rubric must name the file target derived from boss_protocol::PR_FILE_TARGET"
+        );
+        assert!(prompt.contains("the target repo documents"));
+        assert!(prompt.contains("still fails automatic materialization"));
+        assert!(prompt.contains("boss task create"));
         assert!(prompt.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"));
         // Code rubric must NOT appear in docs-only prompt.
         assert!(!prompt.contains("code PR"));

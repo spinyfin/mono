@@ -187,8 +187,11 @@ closing the event:
   per consumer and dependency visibility, persisted/exposed fields 15-20 (25 with
   a crate). Aim for at most the per-PR file target in that section; split larger work into a project
   along storage, protocol/handler, and consumer boundaries. A bypass is never
-  the plan for feature work; a purely mechanical refactor may record the
-  target repo's documented mechanical file-count bypass as the plan. Count ordered implementation phases as separate PRs.
+  the plan for feature work. Automatic follow-up shape still turns an estimate
+  above the file target into a project, including a mechanical refactor: do not
+  accept an over-target follow-up as a single-PR chore. File a single mechanical
+  row the target repo documents with `boss chore create` / `boss task create`
+  instead of accepting it through this triage path. Count ordered implementation phases as separate PRs.
 - Both accept and forward require `--estimated-pr-count`,
   `--estimated-file-count`, and `--shape-rationale` with source/guidance evidence
   and split boundaries. `--single-pr-file-target` defaults to the planning target; lower it for a
@@ -316,7 +319,11 @@ about to be raised) and the worker did not already declare a split through the
 change-file-count protocol, do not forward or raise a split question to the owner.
 If the over-limit work is a mechanical refactor the target repo documents (file
 moves, crate extraction, coordinated rename, no behaviour change), leave it unsplit
-so the worker can apply that repo's mechanical file-count bypass. Otherwise propose AND enact the split yourself:
+so the worker can apply that repo's mechanical file-count bypass: close the event
+with `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json`
+(use `--answer "<the resume option>"` when a pending question must resume the worker),
+and state in the summary that the repo's documented mechanical bypass applies.
+Otherwise propose AND enact the split yourself:
 - Design the split along capability boundaries using the repository's per-change
   sizing costs in `BOSS_COORDINATOR.md` and `tools/boss/docs/change-file-count-protocol.md`
   (aiming for the planning target stated there, below the file-count limit).

@@ -692,6 +692,20 @@ fn file_count_protocol_is_gated_to_multi_file_implementation_kinds_only() {
             "[{}] revision re-check expected={expects_revision_recheck}",
             case.label,
         );
+        assert_eq!(
+            rules.contains(
+                "A revision of a mechanical extraction that already carries a valid `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: ...` directive keeps that directive while the revision stays within the move"
+            ),
+            expects_revision_recheck,
+            "[{}] revision mechanical-extraction exception expected={expects_revision_recheck}",
+            case.label,
+        );
+        assert_eq!(
+            rules.contains("For other (non-mechanical) changes, past the allowance band"),
+            expects_revision_recheck,
+            "[{}] revision split paragraph must be scoped to non-mechanical changes: expected={expects_revision_recheck}",
+            case.label,
+        );
         // Single-file / non-design non-multi-file kinds should not mention `change/file-count` at all.
         if !expects_protocol && case.execution.kind != ExecutionKind::ProjectDesign {
             assert!(

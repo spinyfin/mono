@@ -220,10 +220,13 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
                 "\nThe cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass. If addressing review pushes the \
                  PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, \
                  report the count through the same proposal and push with the engine-returned \
-                 small-overage directive. Past the allowance band, or with the kill switch off, stop \
-                 adding scope, finish the in-scope work that fits, and report the proposed split \
-                 through the same proposal, recommending Split; never silently grow the PR. An earlier \
-                 approval or allowance covers only the file count it was given.\n",
+                 small-overage directive. A revision of a mechanical extraction that already carries a \
+                 valid `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: ...` directive keeps that \
+                 directive while the revision stays within the move; content beyond the move goes in \
+                 its own PR. For other (non-mechanical) changes, past the allowance band, or with the \
+                 kill switch off, stop adding scope, finish the in-scope work that fits, and report \
+                 the proposed split through the same proposal, recommending Split; never silently grow \
+                 the PR. An earlier approval or allowance covers only the file count it was given.\n",
             );
         }
     }
