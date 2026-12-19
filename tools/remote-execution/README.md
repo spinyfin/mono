@@ -191,7 +191,7 @@ An action that asks for no `cpu_count` counts as one slot on the worker it runs 
 
 **Local builds.** Execution properties are ignored by local execution, so a build that runs the compile locally is unchanged. The property is part of the action's cache key, so each action that now carries it re-executes once after the merge, and a revert re-executes them once more.
 
-**Risk.** The queue. All 65 Linux slots were full in every one-minute sample from 17:40 to 17:49 on the day measured, with up to 274 actions queued, and Linux slots were at least 95% full for 32% of the previous 7 days. A reserved compile that waits for 4 free units, or for one of the 4 hosts that can serve it, makes the queue longer for it. Keep the change only if the total build time improves, not just the compile time.
+**Risk.** The queue. All 65 Linux slots were full in every one-minute sample from 17:40 to 17:49 on the day measured, with up to 274 actions queued, and Linux slots were at least 95% full for 32% of the previous 7 days. A reserved compile that waits for 4 free units, or for one of the 3 Linux hosts (or the macOS workers, per pool) that can serve it, makes the queue longer for it. Keep the change only if the total build time improves, not just the compile time.
 
 **Compare before and after** (same query before and after the merge, over comparable days):
 
@@ -199,7 +199,7 @@ An action that asks for no `cpu_count` counts as one slot on the worker it runs 
 - **The compiles' own queue and execution time.** For one build, add `--execution_log_json_file=<path>` and read each `Rustc` action of the four targets above: its `metrics.queueTime` and `metrics.executionWallTime`, and the `platform` it ran with. Over a period, Prometheus has the same split for every action: `histogram_quantile(0.5, sum by (le) (rate(nativelink_execution_queue_time_seconds_bucket[1h])))` for queue time, and `histogram_quantile(0.5, sum by (le) (rate(nativelink_execution_stage_duration_seconds_bucket{execution_stage="execution"}[1h])))` for executing time.
 - **Linux queue depth and slot use.** `nativelink_workload_queue_depth` (by `platform`) and `nativelink_workload_queue_wait_seconds_bucket`, from the same dashboards; slot use is `sum(nativelink_pool_worker_running_actions{os="linux"}) / sum(nativelink_pool_worker_slots{os="linux"})`. Compare at the same hours as the baseline, and the share of samples above 0.95.
 
-**Rollback.** Revert the change that added the `exec_properties` lines and `rust_compile_reservation.bzl`; there is nothing to deploy and no host to touch. To stop the reservation without reverting, set `LARGE_RUST_COMPILE_CPUS` to `"1"`: the compiles then ask for the same one CPU as every other action.
+**Rollback.** Revert the change that added the `exec_properties` lines and `rust_compile_reservation.bzl`; there is nothing to deploy and no host to touch. To stop the reservation without reverting, set `LARGE_RUST_COMPILE_CPUS` to `"1"`: the compiles then reserve one `cpu_count` unit, which makes `diziet` and `zoologist` eligible again but leaves the `exec_properties` lines in place; a revert removes `cpu_count` from these actions altogether.
 
 ## Version and patches
 
