@@ -24,7 +24,7 @@ fail() {
 # STEP_FLAGS into each other. Each optional argument is a VAR=value assignment.
 resolve_with() {
   (
-    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS
+    unset CI_BAZEL_VERIFY_ONLY CI_BAZEL_CHECKLEFT CI_BAZEL_STEP_FLAGS CI_BAZEL_REAL_BUILD_IDENTITY
     local assign
     for assign in "$@"; do
       export "${assign?}"
@@ -49,9 +49,15 @@ expect_resolve() {
 }
 
 expect_resolve "--compilation_mode=fastbuild" "default (unspecified)"
-expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
+expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true" \
   "CI_BAZEL_VERIFY_ONLY=1 matches bazel_verify_only" \
   "CI_BAZEL_VERIFY_ONLY=1"
+# The off switch drops only the placeholder build identity and nothing else.
+expect_resolve "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
+  "CI_BAZEL_REAL_BUILD_IDENTITY=1 restores the real build identity" \
+  "CI_BAZEL_VERIFY_ONLY=1" "CI_BAZEL_REAL_BUILD_IDENTITY=1"
+# Only verify-only steps get the placeholder: checkleft and release steps build
+# binaries that may ship, and an explicit step flag set is used as given.
 expect_resolve "--compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" \
   "CI_BAZEL_CHECKLEFT=1 selects shared fastbuild + pipelined configuration" \
   "CI_BAZEL_CHECKLEFT=1"
@@ -92,7 +98,7 @@ cp "$flags_sh" "${flag_fixture}/bazel-step-flags.sh"
 } > "${flag_fixture}/ci-env.sh"
 
 base_flags="--config=ci-linux --experimental_disk_cache_gc_max_size=137G"
-verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true"
+verify_step_flags="--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true"
 default_step_flags="--compilation_mode=fastbuild"
 
 # env -i prevents inherited functions or flags from masking missing wiring.

@@ -17,6 +17,12 @@
 //! that edge; the history is in
 //! `tools/boss/docs/investigations/docs-only-pr-reexecutes-engine-tests-2026-10-21.md`.
 //!
+//! CI verification builds pass
+//! `--//tools/boss/installer:placeholder_build_identity=true`, which swaps the
+//! generated source for a constant, obviously fake identity so the engine
+//! binaries stop depending on the commit at all. Release and local builds keep
+//! the real sha; the release signer refuses a bundle carrying the placeholder.
+//!
 //! `build_info_rs`'s own doc comment (`tools/boss/installer/pkg.bzl`)
 //! explains why `BOSS_GIT_SHA` / `BOSS_BUILD_TIME` are deliberately left as
 //! the literal `"unknown"` in the shared, `include!`d-into-every-binary

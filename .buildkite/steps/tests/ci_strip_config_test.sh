@@ -126,11 +126,11 @@ fi
 # search of bazel-step-flags.sh (its header comment contains the same text).
 verify_only_flags="$(
   export CI_BAZEL_VERIFY_ONLY=1
-  unset CI_BAZEL_STEP_FLAGS CI_BAZEL_CHECKLEFT
+  unset CI_BAZEL_STEP_FLAGS CI_BAZEL_CHECKLEFT CI_BAZEL_REAL_BUILD_IDENTITY
   ci_resolve_bazel_step_flags
 )"
-if [[ "$verify_only_flags" != "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true" ]]; then
-  fail "CI_BAZEL_VERIFY_ONLY=1 must emit ci-strip + fastbuild + pipelined_compilation, got '${verify_only_flags}'"
+if [[ "$verify_only_flags" != "--config=ci-strip --compilation_mode=fastbuild --@rules_rust//rust/settings:pipelined_compilation=true --//tools/boss/installer:placeholder_build_identity=true" ]]; then
+  fail "CI_BAZEL_VERIFY_ONLY=1 must emit ci-strip + fastbuild + pipelined_compilation + the placeholder build identity, got '${verify_only_flags}'"
 fi
 
 # A release step must never pick the strip config up through the shared

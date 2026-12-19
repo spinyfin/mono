@@ -21,6 +21,8 @@
 #   $8 — unstamped //tools/boss/build-info:version_probe
 #   $9 — always-stamped //tools/boss/build-info:version_probe_stamped
 #   $10 — //tools/boss/engine/core:engine_fixture_test (same main.rs as engine)
+#   $11 — always-placeholder build_provenance_rs, the file a CI verification
+#         build (--//tools/boss/installer:placeholder_build_identity) compiles
 set -euo pipefail
 
 unstamped_rs="$1"
@@ -33,6 +35,7 @@ unstamped_provenance_rs="$7"
 unstamped_probe="$8"
 stamped_probe="$9"
 engine_bin="${10}"
+placeholder_provenance_rs="${11}"
 
 expect_line() {
   local file="$1" line="$2"
@@ -114,6 +117,19 @@ expect_line "$unstamped_provenance_rs" 'pub const VERSION: &str = "0.0.0-dev";'
 # The build time differs on every build; compiling it into an unstamped engine
 # would relink the binary at an unchanged commit and defeat the remote cache.
 expect_line "$unstamped_provenance_rs" 'pub const BUILD_TIME: &str = "unknown";'
+
+# The CI placeholder identity: constant, obviously fake, never a commit sha, the
+# dirty flag or a time. It must not look like a real sha, or a release guard
+# could not tell it from one.
+expect_line "$placeholder_provenance_rs" 'pub const VERSION: &str = "0.0.0-dev";'
+expect_line "$placeholder_provenance_rs" 'pub const GIT_SHA: &str = "ci-placeholder-build-identity";'
+expect_line "$placeholder_provenance_rs" 'pub const GIT_DIRTY: bool = false;'
+expect_line "$placeholder_provenance_rs" 'pub const BUILD_TIME: &str = "unknown";'
+if grep -qE '[0-9a-f]{40}' "$placeholder_provenance_rs"; then
+  echo "ERROR: placeholder provenance contains a 40-hex commit sha:" >&2
+  cat -v "$placeholder_provenance_rs" >&2
+  exit 1
+fi
 
 boss_version="$("$boss_bin" --version)"
 if [[ "$boss_version" != "boss 0.0.0-dev" ]]; then

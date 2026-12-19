@@ -69,7 +69,11 @@ build --remote_download_outputs=minimal
 # engine_lib, or their tests. build_info_rs is compiled only into that
 # leaf crate; engine_lib never sees it. build_provenance_rs still reads
 # the sha on every build — that crate is a leaf linked only by the
-# engine binaries.
+# engine binaries — except under CI verification steps, which pass
+# --//tools/boss/installer:placeholder_build_identity=true (see
+# .buildkite/steps/bazel-step-flags.sh) to compile a constant fake identity so
+# a new commit does not rebuild the engine. --config=release and local builds
+# leave that flag off.
 #
 # --stamp is deliberately OFF for ordinary builds. rules_rust's rust_binary
 # defaults to `stamp = -1` (follow --stamp), and a stamped Rustc action takes
