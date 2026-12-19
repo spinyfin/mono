@@ -9,12 +9,12 @@ use crate::{audit, reuse_guard};
 
 use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
+#[cfg(test)]
+use crate::app::jj::network_cmd_timeout;
 use crate::app::jj::{
     budgeted_timeout, jj_needs_colocate_init, jj_update_stale_recovery_kind, run_jj_network_within, run_jj_within,
 };
 use crate::app::reset::{ReleaseResetError, ResetStep};
-#[cfg(test)]
-use crate::app::jj::network_cmd_timeout;
 
 /// Outcome of a pre-lease health check on a free workspace.
 #[derive(Debug, Clone)]

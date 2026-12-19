@@ -674,7 +674,6 @@ impl PoolConfig {
         (secs.min(MAX_PROBE_BACKOFF_SECS as u64)) as i64
     }
 
-
     /// The free-workspace high-water mark for `repo`: its own override, else
     /// the configured default, else [`DEFAULT_MAX_FREE_WORKSPACES`].
     ///
