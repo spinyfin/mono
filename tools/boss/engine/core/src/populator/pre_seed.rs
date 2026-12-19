@@ -1,17 +1,13 @@
 use boss_protocol::ProjectPlanReviewStatus;
 
-use super::{Populator, PopulatorSteps, WorkDb};
+use super::{Populator, WorkDb};
 
 impl Populator {
     pub(super) fn approved_plan_allows_existing(
         db: &WorkDb,
-        steps: &dyn PopulatorSteps,
         project_id: &str,
         design_task_id: Option<&str>,
     ) -> anyhow::Result<bool> {
-        if !steps.approved_plan_existing_tasks_enabled() {
-            return Ok(false);
-        }
         let stored = match design_task_id {
             Some(id) => db.project_plan_for_design_task(id)?,
             None => db.project_plan_for_project(project_id)?,

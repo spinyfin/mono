@@ -148,11 +148,6 @@ pub trait PopulatorSteps: Send + Sync {
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         true
     }
-
-    /// Allow approved stored plans to merge with existing project tasks.
-    fn approved_plan_existing_tasks_enabled(&self) -> bool {
-        true
-    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -166,8 +161,6 @@ pub struct LivePopulatorSteps {
     pub background_coordinator_enabled: bool,
     /// Live value of the `stored_plan_merge_validation` feature flag.
     pub stored_plan_merge_validation_enabled: bool,
-    /// Live value of the `approved_plan_existing_tasks` kill switch.
-    pub approved_plan_existing_tasks_enabled: bool,
 }
 
 #[async_trait]
@@ -198,10 +191,6 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         self.stored_plan_merge_validation_enabled
-    }
-
-    fn approved_plan_existing_tasks_enabled(&self) -> bool {
-        self.approved_plan_existing_tasks_enabled
     }
 }
 
@@ -514,7 +503,7 @@ impl Populator {
 
         let project = db.get_project(project_id)?;
         let product_id = project.product_id.clone();
-        let force = force || Self::approved_plan_allows_existing(db, steps, project_id, None)?;
+        let force = force || Self::approved_plan_allows_existing(db, project_id, None)?;
         let project_tasks = db.list_project_task_briefs(project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -566,8 +555,7 @@ impl Populator {
         // 2. Approved plans may include existing prerequisites or rows that
         //    already exist. Let validation check the combined graph and the
         //    Materializer deduplicate names, just as for an operator retry.
-        let force =
-            force || Self::approved_plan_allows_existing(db, steps, &ctx.project_id, Some(&ctx.design_task_id))?;
+        let force = force || Self::approved_plan_allows_existing(db, &ctx.project_id, Some(&ctx.design_task_id))?;
         let project_tasks = db.list_project_task_briefs(&ctx.project_id)?;
         let existing_impl = project_tasks
             .iter()
@@ -1399,9 +1387,6 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
         stored_plan_merge_validation_enabled: config
             .feature_flags
             .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
-        approved_plan_existing_tasks_enabled: config
-            .feature_flags
-            .is_enabled(boss_feature_flags::APPROVED_PLAN_EXISTING_TASKS_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
