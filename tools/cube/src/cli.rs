@@ -134,6 +134,8 @@ pub enum RepoCommand {
     ///
     /// Before starting, upkeep checks whether any `jj` process is operating on
     /// this store and skips (retrying within the hour) when busy.
+    /// `CUBE_STORE_GC=0` turns off automatic store upkeep (detached daily
+    /// children and the hourly retry/trigger); this verb is unchanged.
     /// `CUBE_STORE_GC_PER_STORE_QUIET=0` restores the host-wide `ps` probe.
     Gc {
         /// Stable repo identifier such as `mono`.

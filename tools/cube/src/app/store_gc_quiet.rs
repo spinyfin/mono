@@ -18,6 +18,12 @@ use workspace_procs::{LiveProcess, WorkspaceProcessTable};
 use crate::app::errors::{CubeError, Result};
 use crate::lock::shared_repo_dir;
 
+/// `0`, `false`, `off` or `no` turns off automatic store upkeep: the pool
+/// pass does not start detached `cube repo gc` children, and a busy store
+/// does not make the next lease run a full pool-GC pass early. Anything
+/// else, or unset, is on. Manual `cube repo gc` is unchanged.
+pub(crate) const STORE_GC_ENV: &str = "CUBE_STORE_GC";
+
 /// `0`, `false`, `off` or `no` restores the host-wide `ps` probe instead of
 /// per-store process inspection. Anything else, or unset, is on.
 pub(crate) const PER_STORE_QUIET_ENV: &str = "CUBE_STORE_GC_PER_STORE_QUIET";
@@ -34,6 +40,14 @@ pub(crate) fn switch_on(value: Option<&str>) -> bool {
     )
 }
 
+pub(crate) fn store_gc_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = STORE_GC_IN_TEST.get() {
+        return on;
+    }
+    switch_on(std::env::var(STORE_GC_ENV).ok().as_deref())
+}
+
 pub(crate) fn per_store_quiet_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = PER_STORE_QUIET_IN_TEST.get() {
@@ -44,7 +58,27 @@ pub(crate) fn per_store_quiet_enabled() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static STORE_GC_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static PER_STORE_QUIET_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`STORE_GC_ENV`]'s switch for the calling test's thread until it is
+/// dropped. The environment itself is shared by every test in the binary.
+#[cfg(test)]
+pub(crate) struct StoreGcInTest(Option<bool>);
+
+#[cfg(test)]
+impl StoreGcInTest {
+    pub(crate) fn set(on: bool) -> Self {
+        Self(STORE_GC_IN_TEST.replace(Some(on)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoreGcInTest {
+    fn drop(&mut self) {
+        STORE_GC_IN_TEST.set(self.0);
+    }
 }
 
 /// Sets [`PER_STORE_QUIET_ENV`]'s switch for the calling test's thread until it
@@ -325,5 +359,10 @@ mod tests {
         for off in ["0", "false", "FALSE", " off ", "no"] {
             assert!(!switch_on(Some(off)), "{off:?} turns the switch off");
         }
+        let _on = StoreGcInTest::set(true);
+        assert!(store_gc_enabled());
+        drop(_on);
+        let _off = StoreGcInTest::set(false);
+        assert!(!store_gc_enabled());
     }
 }
