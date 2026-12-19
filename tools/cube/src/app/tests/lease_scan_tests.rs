@@ -3,9 +3,9 @@ use clap::Parser;
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
 use crate::app::lease_scan::{PROBE_BACKOFF_INITIAL_SECS, free_health_cursor_key};
-use crate::config::DEFAULT_PROBE_BACKOFF_INITIAL_SECS;
 use crate::app::util::pin_clock;
 use crate::cli::Cli;
+use crate::config::DEFAULT_PROBE_BACKOFF_INITIAL_SECS;
 use crate::metadata::WorkspaceCandidate;
 use crate::store::{Store, WorkspaceListFilter};
 
@@ -310,8 +310,7 @@ fn probe_backoff_escalates_exponentially_and_reports_skip_reason_in_audit_and_li
             .next()
             .unwrap();
         assert_eq!(row.probe_failures, 2);
-        let second_skip_secs =
-            (2 * PROBE_BACKOFF_INITIAL_SECS).max(2 * DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
+        let second_skip_secs = (2 * PROBE_BACKOFF_INITIAL_SECS).max(2 * DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
         assert_eq!(row.probe_backoff_until_epoch_s, Some(t1 + second_skip_secs));
     }
 

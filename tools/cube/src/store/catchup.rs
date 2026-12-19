@@ -108,9 +108,7 @@ impl Store {
         let base = initial_backoff_secs.max(1);
         let cap = max_backoff_secs.max(base);
         let backoff_secs = base.saturating_mul(1_i64 << shift).min(cap);
-        let backoff_until_epoch_s = now_epoch_s
-            .saturating_add(backoff_secs)
-            .max(current_until.unwrap_or(0));
+        let backoff_until_epoch_s = now_epoch_s.saturating_add(backoff_secs).max(current_until.unwrap_or(0));
 
         transaction
             .execute(
@@ -640,5 +638,198 @@ impl Store {
             )
             .map_err(CubeError::Storage)?;
         Ok(updated > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use crate::metadata::{RepoRecord, WorkspaceCandidate};
+    use crate::store::{CleanupResult, CleanupStatus, Store};
+
+    fn open_store() -> (TempDir, Store) {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open_at(tempdir.path().join("state.db")).expect("store");
+        (tempdir, store)
+    }
+
+    fn seed_two_workspaces(tempdir: &TempDir, store: &mut Store) {
+        let workspace_root = tempdir.path().join("workspaces");
+        store
+            .upsert_repo(&RepoRecord {
+                repo: "mono".to_string(),
+                origin: "git@github.com:spinyfin/mono.git".to_string(),
+                main_branch: "main".to_string(),
+                workspace_root: workspace_root.clone(),
+                workspace_prefix: "mono-agent-".to_string(),
+                source: None,
+                clone_command: None,
+            })
+            .expect("repo");
+        let candidates: Vec<WorkspaceCandidate> = ["mono-agent-001", "mono-agent-002"]
+            .iter()
+            .map(|id| WorkspaceCandidate {
+                workspace_id: id.to_string(),
+                workspace_path: workspace_root.join(id),
+            })
+            .collect();
+        store.sync_workspaces("mono", &candidates).expect("sync");
+    }
+
+    #[test]
+    fn catchup_reservation_never_steals_or_clears_repo_cleanup_marks() {
+        let (tempdir, mut store) = open_store();
+        seed_two_workspaces(&tempdir, &mut store);
+
+        assert!(
+            store
+                .begin_workspace_cleanup("mono", "mono-agent-001", 100, 0)
+                .expect("begin cleanup")
+        );
+        assert!(
+            !store
+                .begin_catchup_reservation("mono", "mono-agent-001", 200, 0)
+                .expect("catchup"),
+            "live repo cleanup must not be taken over"
+        );
+        assert!(
+            !store
+                .begin_catchup_reservation("mono", "mono-agent-001", 200, 150)
+                .expect("stale catchup"),
+            "stale repo-cleanup running mark must not be taken over by catch-up"
+        );
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            Some(CleanupStatus::Running)
+        );
+
+        store
+            .finish_workspace_cleanup("mono", "mono-agent-001", CleanupResult::Failed, 100, 110)
+            .expect("fail");
+        assert!(
+            !store
+                .begin_catchup_reservation("mono", "mono-agent-001", 200, 0)
+                .expect("catchup vs failed"),
+            "failed repo cleanup must not be taken over"
+        );
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            Some(CleanupStatus::Failed)
+        );
+        assert!(
+            !store
+                .finish_catchup_reservation("mono", "mono-agent-001", 100)
+                .expect("finish catchup"),
+            "catch-up finish must not clear a repo-cleanup mark"
+        );
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            Some(CleanupStatus::Failed)
+        );
+    }
+
+    #[test]
+    fn repo_cleanup_never_steals_a_catchup_reservation() {
+        let (tempdir, mut store) = open_store();
+        seed_two_workspaces(&tempdir, &mut store);
+
+        assert!(
+            store
+                .begin_catchup_reservation("mono", "mono-agent-001", 100, 0)
+                .expect("begin catchup")
+        );
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            Some(CleanupStatus::Catchup)
+        );
+        assert!(
+            !store
+                .begin_workspace_cleanup("mono", "mono-agent-001", 200, 0)
+                .expect("fresh cleanup")
+        );
+        assert!(
+            !store
+                .begin_workspace_cleanup("mono", "mono-agent-001", 200, 150)
+                .expect("stale cleanup"),
+            "stale catch-up mark must not be taken over as repo cleanup"
+        );
+        store
+            .finish_workspace_cleanup("mono", "mono-agent-001", CleanupResult::Skipped, 100, 110)
+            .expect("skipped cleanup finish");
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            Some(CleanupStatus::Catchup),
+            "cleanup Skipped must not clear a catch-up reservation"
+        );
+        assert!(
+            store
+                .begin_catchup_reservation("mono", "mono-agent-001", 200, 150)
+                .expect("stale catchup takeover")
+        );
+        assert!(
+            store
+                .finish_catchup_reservation("mono", "mono-agent-001", 200)
+                .expect("finish")
+        );
+        assert_eq!(
+            store
+                .get_workspace_cleanup_status("mono", "mono-agent-001")
+                .expect("status"),
+            None
+        );
+    }
+
+    #[test]
+    fn catchup_fail_backoff_excludes_the_row_until_retry_after() {
+        let (tempdir, mut store) = open_store();
+        seed_two_workspaces(&tempdir, &mut store);
+
+        store
+            .record_workspace_probe_timeout("mono", "mono-agent-001", 50, 60, 3_600)
+            .expect("urgent");
+        let retry = store
+            .record_workspace_catchup_failed("mono", "mono-agent-001", 100, 60, 1_800)
+            .expect("fail")
+            .expect("recorded");
+        assert_eq!(retry.fail_count, 1);
+        assert_eq!(retry.retry_after_epoch_s, 160);
+
+        let listed = store
+            .list_idle_catchup_candidates(Some("mono"), 150, 0)
+            .expect("list before retry");
+        assert!(
+            listed.iter().all(|c| c.workspace_id != "mono-agent-001"),
+            "failed workspace must be excluded until retry_after"
+        );
+        assert!(
+            store
+                .latest_urgent_catchup_timeout_epoch_s(150, 0)
+                .expect("urgent")
+                .is_none(),
+            "urgent trigger must ignore a workspace still in fail backoff"
+        );
+
+        let listed = store
+            .list_idle_catchup_candidates(Some("mono"), 160, 0)
+            .expect("list at retry");
+        assert!(
+            listed.iter().any(|c| c.workspace_id == "mono-agent-001"),
+            "workspace returns as a candidate once retry_after elapses"
+        );
+        assert_eq!(
+            store.latest_urgent_catchup_timeout_epoch_s(160, 0).expect("urgent"),
+            Some(50)
+        );
     }
 }

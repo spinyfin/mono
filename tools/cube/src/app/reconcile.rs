@@ -349,8 +349,7 @@ pub(super) fn reconcile_free_workspace_health(
             &record.workspace_path,
             probe_deadline,
             RECONCILE_HEALTH_PROBE_BUDGET,
-        )
-        {
+        ) {
             Ok(o) => o,
             Err(CubeError::DeadlineExceeded { .. }) => {
                 eprintln!("cube: health reconcile: time budget exhausted, deferring remaining candidates to next pass");
