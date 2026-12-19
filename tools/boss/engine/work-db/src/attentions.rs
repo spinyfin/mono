@@ -1747,11 +1747,13 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// standalone product-level chore. Otherwise, the followup becomes a task in
 /// the effective project, or a chore when there is no project.
 ///
-/// When the source work item has an unmerged PR, same-product follow-ups gain
-/// an atomic `blocks` edge onto the PR-owning task (unless that task is already
+/// When the source work item has an unmerged PR, follow-ups gain an atomic
+/// `blocks` edge onto the PR-owning task (unless that task is already
 /// `archived`, which cannot serve as a `blocks` prerequisite) so they wait for
-/// it to reach a satisfied status (`done` / `archived`). Cross-product
-/// follow-ups (for which this path creates no dependency edge) are created with
+/// it to reach a satisfied status (`done` / `archived`). That includes
+/// cross-product follow-ups: the edge is created whenever the source can gate
+/// them. Only when the source cannot be a `blocks` prerequisite (typically
+/// archived, with the PR still unmerged) is the follow-up created with
 /// `autostart = false` and a description note stating that work must wait for
 /// the source PR to merge.
 fn action_followup_group(
