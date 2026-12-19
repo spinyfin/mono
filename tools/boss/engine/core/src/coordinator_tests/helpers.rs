@@ -1,12 +1,12 @@
 //! Shared fixtures for the remaining in-crate `coordinator` test modules
-//! (`coordinator_recovery` and `coordinator_launch`). The canonical compiled
-//! coordinator fixture for independent suites lives in
-//! `boss_engine_test_support::coordinator`; this transitional copy stays only
-//! while the remaining modules still compile inside `engine_lib_test` (which
-//! cannot depend on `runtime_test_support` without linking two copies of the
-//! runtime crate and serializing behind its metadata build). The `pub(super) use`
-//! re-exports below let every test module pull the whole vocabulary in with
-//! `use super::helpers::*;`.
+//! (`coordinator_recovery` and `coordinator_launch`). Admission tests in
+//! `core/tests/coordinator_admission/` use
+//! `boss_engine_test_support::coordinator` instead. This transitional copy
+//! stays only while the remaining modules still compile inside
+//! `engine_lib_test` (which cannot depend on `runtime_test_support` without
+//! linking two copies of the runtime crate and serializing behind its
+//! metadata build). The `pub(super) use` re-exports below let every test
+//! module pull the whole vocabulary in with `use super::helpers::*;`.
 
 #![allow(unused_imports)]
 

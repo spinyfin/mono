@@ -127,26 +127,6 @@ def engine_fixture_aliases(deps):
             aliases[dep] = ENGINE_FIXTURE_ALIASES[canonical]
     return aliases
 
-# Transferred into `//tools/boss/engine/core:coordinator_admission_test`.
-# Excluded from `runtime`, `runtime_test_support`, and `engine_lib_test` so
-# admission-test edits do not invalidate runtime compilation.
-COORDINATOR_ADMISSION_TEST_SRCS = [
-    "src/coordinator_tests/claimed_dispatch.rs",
-    "src/coordinator_tests/engine_rebase_hold.rs",
-    "src/coordinator_tests/focus_mode.rs",
-    "src/coordinator_tests/focus_mode/explicit_launch.rs",
-    "src/coordinator_tests/launch_during_dispatch.rs",
-    "src/coordinator_tests/lease_pending.rs",
-    "src/coordinator_tests/overflow.rs",
-    "src/coordinator_tests/pause_admission.rs",
-    "src/coordinator_tests/pause_all_spawns.rs",
-    "src/coordinator_tests/pause_bypass.rs",
-    "src/coordinator_tests/pool.rs",
-    "src/coordinator_tests/pool_contract.rs",
-    "src/coordinator_tests/progression_pool.rs",
-    "src/coordinator_tests/review_pause.rs",
-]
-
 def runtime_libraries():
     """Declare production runtime and its test-only fixture variant in core."""
     attrs = dict(
@@ -159,7 +139,7 @@ def runtime_libraries():
                 # Crate root of the `engine` rust_binary in `core/BUILD.bazel`, not the library.
                 "src/main.rs",
                 "src/facade.rs",
-            ] + COORDINATOR_ADMISSION_TEST_SRCS,
+            ],
         ),
         compile_data = native.glob([
             "src/run_cost/testdata/*.jsonl",

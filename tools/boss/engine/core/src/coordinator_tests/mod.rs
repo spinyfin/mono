@@ -1,7 +1,8 @@
 //! Integration tests for the dispatch coordinator (`boss_engine_dispatch`)
 //! driven against the engine's real lifecycle services, grouped by the concern
-//! each module exercises. Admission modules live in the independent
-//! `//tools/boss/engine/core:coordinator_admission_test` suite; shared fixtures
+//! each module exercises. Admission modules live in
+//! `core/tests/coordinator_admission/`
+//! (`//tools/boss/engine/core:coordinator_admission_test`); shared fixtures
 //! for the remaining recovery and launch modules live in [`helpers`].
 
 mod answer_agent_positioning;
