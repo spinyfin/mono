@@ -401,7 +401,10 @@ pub fn compose_turn_prompt(
         "Evaluate this effort-escalation event and resolve it through boss gatekeeper resolve. \
          Never raise an owner card asking whether to build an over-limit (`change/file-count`) change as one large \
          pull request or split it: if the item is a mechanical refactor the target repo documents, leave it unsplit \
-         so the worker can apply that repo's mechanical file-count bypass; if it exceeds the file-count limit for \
+         so the worker can apply that repo's mechanical file-count bypass, close the event with \
+         `boss gatekeeper resolve <event-id> --outcome answer --summary-file scratch/outcome.json` \
+         (use `--answer \"<the resume option>\"` when a pending question must resume the worker), and state \
+         that the repo's documented mechanical bypass applies; if it exceeds the file-count limit for \
          any other reason and the worker has not already declared an over-limit split, design the capability-boundary \
          split yourself (using `BOSS_COORDINATOR.md` and \
          `tools/boss/docs/change-file-count-protocol.md`) and enact the 2-way or multi-piece chain atomically in one \
@@ -943,8 +946,18 @@ mod followup_prompt_tests {
         let sys = super::super::environment::SYSTEM_PROMPT;
         assert!(sys.contains("propose AND enact the split yourself"));
         assert!(sys.contains("mechanical refactor the target repo documents"));
+        assert!(sys.contains("--outcome answer --summary-file scratch/outcome.json"));
+        assert!(sys.contains("the repo's documented mechanical bypass applies"));
         assert!(sys.contains("--outcome split --split-plan-file"));
         assert!(sys.contains("never offer an answer button whose described effect is not\n  actually wired"));
+        assert!(
+            before_fence.contains("--outcome answer --summary-file scratch/outcome.json"),
+            "over-limit mechanical branch must name the resolve outcome: {before_fence}"
+        );
+        assert!(
+            before_fence.contains("the repo's documented mechanical bypass applies"),
+            "{before_fence}"
+        );
 
         db.set_gatekeeper_over_limit_split_guard(false).unwrap();
         let off_prompt = compose_turn_prompt(&db, &event, None, None).unwrap();
