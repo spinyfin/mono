@@ -23,6 +23,67 @@ fn large_effort_addendum_is_shared_across_drivers() {
     }
 }
 
+/// Probe and launch must resolve the same binary for every registered driver.
+/// A PATH copy of a bundled runtime is never treated as present, and an env
+/// override is the same variable launch honours.
+#[test]
+fn every_registered_driver_probe_and_launch_resolve_the_same_binary() {
+    let registry = registry::DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("slug came from the registry");
+        match driver.local_binary_lookup() {
+            LocalBinaryLookup::Path(binary) => {
+                assert_eq!(
+                    binary,
+                    driver.descriptor().binary,
+                    "{slug} Path lookup must use the descriptor binary launch execs"
+                );
+            }
+            LocalBinaryLookup::OverrideThenPath { binary, env } => {
+                assert_eq!(
+                    binary,
+                    driver.descriptor().binary,
+                    "{slug} override lookup must use the descriptor binary"
+                );
+                match slug {
+                    "agy" | "agy-3p" => assert_eq!(
+                        env,
+                        crate::agy::AGY_BIN_ENV,
+                        "{slug} must honour the same env launch uses"
+                    ),
+                    other => panic!("{other} declared OverrideThenPath; wire the launch env into this invariant"),
+                }
+            }
+            LocalBinaryLookup::Bundled { resolve } => {
+                assert_eq!(
+                    driver.descriptor().binary,
+                    "opencode",
+                    "{slug} bundled lookup must be the opencode runtime"
+                );
+                assert_eq!(
+                    driver.descriptor().harness,
+                    HARNESS_OPENCODE,
+                    "{slug} bundled lookup must be the opencode harness"
+                );
+                assert_eq!(
+                    resolve(),
+                    crate::opencode::resolve_runtime(),
+                    "{slug} bundled lookup must resolve the same path launch uses"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bedrock_harness_off_follows_codex_path_lookup() {
+    let _guard = test_support::bedrock_opencode_override(false);
+    let registry = registry::DriverRegistry::default();
+    let driver = registry.get("bedrock").expect("bedrock is registered");
+    assert_eq!(driver.descriptor().binary, "codex");
+    assert_eq!(driver.local_binary_lookup(), LocalBinaryLookup::Path("codex"));
+}
+
 /// The trait default must be the *safe* answer. A new driver that says
 /// nothing about mid-turn stdin gets `Rejects`, so the engine never writes
 /// into a pane whose foreground process might leave the bytes in the tty

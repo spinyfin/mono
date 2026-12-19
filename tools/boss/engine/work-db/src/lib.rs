@@ -1038,6 +1038,7 @@ pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_B
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
 pub use guard_reasons::*;
+pub(crate) use host_storage::hosted_drivers_on_enabled_hosts;
 pub use host_storage::{HOST_HEALTH_FAILURE_THRESHOLD, Host, HostCapability, HostHealthOutcome};
 pub use host_timing::{
     BeginEngineHostSessionOutcome, EngineAvailabilityInterval, EngineAvailabilityKind, EngineHostSession,

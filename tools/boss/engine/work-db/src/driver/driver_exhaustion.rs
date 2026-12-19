@@ -987,6 +987,16 @@ pub(crate) fn driver_availability(conn: &Connection) -> Result<DriverAvailabilit
         available.retain(|driver| *driver != boss_protocol::DRIVER_SLUG_BEDROCK);
         exclusions.push("bedrock excluded: traffic allocation disabled".to_owned());
     }
+    if crate::driver_allocation::traffic_split_host_capability_enabled(conn)?
+        && let Some(hosted) = crate::hosted_drivers_on_enabled_hosts(conn)?
+    {
+        for driver in boss_protocol::DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+            if configured.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+                available.retain(|candidate| *candidate != driver);
+                exclusions.push(crate::driver_allocation::host_capability_exclusion(driver));
+            }
+        }
+    }
     crate::driver_quota_failures::annotate(conn, &mut exclusions)?;
     let pacing = if crate::driver_pacing::short_window_pacing_enabled(conn)? {
         let pacing = crate::driver_pacing::driver_pacing_statuses_conn(conn, now, false)?;
