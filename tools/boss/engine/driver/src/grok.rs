@@ -703,7 +703,7 @@ impl AgentDriver for GrokDriver {
     fn tool_use_interception_wiring(&self, _config: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
         // Dead in practice for Grok: `progress_observation_wiring` declares
         // `HookWiringDestination::DriverOwned`, so `settings_value`
-        // (`core/src/worker_setup.rs`) never calls this method — it only
+        // (`worker-settings/src/workspace_files.rs`) never calls this method — it only
         // layers interception guards into the settings file for
         // `WorkerSettingsFile`-destination drivers. The real Grok guard
         // wiring lives in `hooks::write_hooks`, called from

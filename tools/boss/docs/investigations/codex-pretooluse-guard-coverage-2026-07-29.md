@@ -158,7 +158,7 @@ Codex reported both blocks to the model and executed neither. A second turn atte
 
 ## Apparatus — stronger than the original capture in two ways
 
-1. **The `CODEX_HOME` was materialised by production code, not by hand.** A throwaway `#[test]` (added, run, reverted — the working tree carries no trace of it) called `write_hooks_and_attest` (`engine/driver/src/codex.rs:1125`) directly, with a `ToolUseInterceptionConfig` for a local Standard worker. That materialised the trace shim, five wrappers, and `config.toml`, and ran the real `arm_and_attest` — including the live `codex app-server` `hooks/list` observation. The two `GuardSource::Existing` scripts were the real `PATH_GUARD_SCRIPT` / `CHECKLEFT_PUSH_GUARD_SCRIPT` bodies extracted verbatim from `engine/core/src/worker_setup.rs:1081` and `:1315`.
+1. **The `CODEX_HOME` was materialised by production code, not by hand.** A throwaway `#[test]` (added, run, reverted — the working tree carries no trace of it) called `write_hooks_and_attest` (`engine/driver/src/codex.rs:1125`) directly, with a `ToolUseInterceptionConfig` for a local Standard worker. That materialised the trace shim, five wrappers, and `config.toml`, and ran the real `arm_and_attest` — including the live `codex app-server` `hooks/list` observation. The two `GuardSource::Existing` scripts were the real `PATH_GUARD_SCRIPT` / `CHECKLEFT_PUSH_GUARD_SCRIPT` bodies extracted verbatim from `engine/worker-settings/src/workspace_files.rs:1081` and `:1315`.
 
 2. **No `--dangerously-bypass-hook-trust`.** The original capture used it deliberately, leaving trust provisioning out of scope. These runs did not: all five hooks were stamped and observed `trusted` through Boss's own gate before a single turn ran.
 

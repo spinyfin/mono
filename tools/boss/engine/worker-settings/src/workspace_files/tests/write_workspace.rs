@@ -470,7 +470,7 @@ fn assert_written_terminal_rules(
         render_claude_md(input, &preamble, driver.descriptor().config_dir),
         driver.descriptor().name,
     );
-    let expected = boss_execution_runner::turn_end_wording::apply(&expected, &crate::driver::LaunchOptions::default());
+    let expected = crate::turn_end_wording::apply(&expected, &crate::driver::LaunchOptions::default());
     assert_eq!(text, expected);
     assert_eq!(
         text.contains("## Worker completion protocol"),

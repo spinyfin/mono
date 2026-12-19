@@ -33,7 +33,7 @@ This inspection validates the proposed direction; it is not a comparative experi
 | Surface                    | Verified source                                                                                                                                                                         | Consequence                                                                                                                                                                                     |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Publication prompt         | `engine/execution-runner/src/runner/prompt.rs:598`, `:1087`                                                                                                                             | Teaches the PR JSON artifact and selects terminal wording by seam state.                                                                                                                        |
-| Generated rules            | `engine/execution-runner/src/worker_rules_sections.rs:28`                                                                                                                               | Still requires printing the URL last.                                                                                                                                                           |
+| Generated rules            | `engine/worker-settings/src/worker_rules_sections.rs:28`                                                                                                                                | Still requires printing the URL last.                                                                                                                                                           |
 | Proposal CLI               | `cli/src/propose.rs:134`, `:674`, `:1320`                                                                                                                                               | `pr-created --url` already exists; no new command or RPC is needed.                                                                                                                             |
 | Proposal consumption       | `engine/completion/src/stop.rs:905`, `recheck.rs:66`                                                                                                                                    | Reads the durable proposal only with both proposal flags enabled.                                                                                                                               |
 | Terminal acceptance        | `engine/app/src/app/proposals.rs:1203`                                                                                                                                                  | An applied declaration is not terminal when either controlling flag is off.                                                                                                                     |
@@ -160,12 +160,12 @@ Likely changed files:
 
 - `tools/boss/engine/execution-runner/src/runner/prompt.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/run_done.rs`
-- `tools/boss/engine/execution-runner/src/worker_rules_sections.rs`
+- `tools/boss/engine/worker-settings/src/worker_rules_sections.rs`
 - `tools/boss/engine/execution-runner/src/runner/pane_spawn.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/proposal_guidance.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests/invocation.rs`
 - `tools/boss/engine/execution-runner/src/runner/prompt/compose_prompt_tests.rs`
-- `tools/boss/engine/core/src/worker_setup_tests/claude_md.rs`
+- `tools/boss/engine/worker-settings/src/workspace_files/tests/claude_md.rs`
 - `tools/boss/engine/core/src/conformance/goldens/claude_md_standard.md.golden`
 - `tools/boss/engine/core/src/conformance/goldens/claude_md_standard_slim.md.golden`
 - `tools/boss/engine/feature-flags/src/flags/worker_proposals.rs`

@@ -3,11 +3,6 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
-SOURCES = glob(["src/**/*.rs"]) + [
-    "//tools/boss/engine/core:worker_settings_sources",
-    "//tools/boss/engine/execution-runner:worker_settings_sources",
-]
-
 DEPS = [
     "//lib/rust/bazel_support",
     "//tools/boss/engine/driver",
@@ -26,7 +21,7 @@ DEPS = [
 
 rust_library(
     name = "worker-settings",
-    srcs = SOURCES,
+    srcs = glob(["src/**/*.rs"]),
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -40,7 +35,7 @@ rust_library(
 rust_library(
     name = "worker_settings_test_support",
     testonly = True,
-    srcs = SOURCES,
+    srcs = glob(["src/**/*.rs"]),
     crate_features = ["test-support"],
     crate_name = "boss_worker_settings",
     crate_root = "src/lib.rs",

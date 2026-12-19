@@ -76,18 +76,14 @@ use crate::driver::{
 };
 use crate::ssh_transport::shell_quote;
 
-#[path = "worker_setup/bazel_output.rs"]
 mod bazel_output;
-#[path = "worker_setup/deny_rules.rs"]
 mod deny_rules;
 pub use deny_rules::{
     answer_agent_allow_rules, answer_agent_deny_rules, progression_allow_rules, progression_deny_rules,
     review_guide_allow_rules, review_guide_deny_rules, reviewer_deny_rules, triage_deny_rules,
 };
-#[path = "worker_setup/experiment_guards.rs"]
 mod experiment_guards;
 pub use experiment_guards::{ensure_read_range_guard_script_in, read_range_guard_script_path};
-#[path = "worker_setup/git_store_guard.rs"]
 mod git_store_guard;
 pub use git_store_guard::{ensure_git_store_guard_script_in, git_store_guard_script_path};
 
@@ -1617,5 +1613,4 @@ fn heal_single_settings_json(settings_path: &Path, new_boss_event_path: &Path) -
 }
 
 #[cfg(test)]
-#[path = "worker_setup_tests/mod.rs"]
 mod tests;

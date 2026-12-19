@@ -1496,7 +1496,7 @@ mod tests {
 
     /// Minimal standalone copy of the path guard's canonical-prefix logic is
     /// unnecessary — reuse the exact script content the design cites
-    /// (`core/src/worker_setup.rs` `PATH_GUARD_SCRIPT`) so this test proves
+    /// (`worker-settings/src/workspace_files.rs` `PATH_GUARD_SCRIPT`) so this test proves
     /// the *real* guard blocks, not a stand-in. `core` is a higher-level
     /// crate this one must not depend on, so the script body is duplicated
     /// verbatim here for the test fixture only (never used at runtime: the

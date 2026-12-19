@@ -168,7 +168,7 @@ impl StagedRevisionPushCache {
 /// Returns `true` for:
 /// - `cube pr update …` (and the deprecated `cube pr ensure` alias) — the
 ///   sanctioned way every worker pushes to an existing PR today. The
-///   worker-facing contract (`worker_setup.rs`) forbids bare `jj git push`
+///   worker-facing contract (`worker-settings/src/worker_prompt.rs`) forbids bare `jj git push`
 ///   via a `PreToolUse` hook, so this is the command a compliant revision
 ///   worker's Bash tool call actually shows; the push itself happens inside
 ///   the `cube` subprocess and is invisible to the hook stream.

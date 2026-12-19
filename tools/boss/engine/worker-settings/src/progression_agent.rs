@@ -6,7 +6,7 @@
 //! it is spawned with. The capability-restricted permission surface itself —
 //! the forced `dontAsk` mode, the `permissions.allow` allowlist and the deny
 //! belt — lives in `boss_engine::worker_setup`, keyed on
-//! [`crate::worker_setup::WorkerKind::Progression`], so the whole permission
+//! [`crate::workspace_files::WorkerKind::Progression`], so the whole permission
 //! surface is assembled in one place.
 //!
 //! The agent holds no cube workspace lease and no code checkout. Its working
@@ -17,7 +17,7 @@
 ///
 /// Returned in place of the Standard worker rules (which teach PR creation,
 /// leases and checkouts, and would be actively wrong here) by
-/// [`crate::worker_setup::render_claude_md`] when
+/// [`crate::workspace_files::render_claude_md`] when
 /// `worker_kind == WorkerKind::Progression`.
 pub fn render_progression_claude_md(scratch_dir: &str, boss: &str) -> String {
     format!(
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn grok_restricted_kinds_are_taught_the_bare_boss_spelling() {
-        use crate::worker_setup::{WorkerKind, worker_boss_invocation};
+        use crate::workspace_files::{WorkerKind, worker_boss_invocation};
         for kind in [
             WorkerKind::AnswerAgent,
             WorkerKind::ReviewGuide,

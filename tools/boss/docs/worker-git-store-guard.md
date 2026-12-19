@@ -167,9 +167,9 @@ store gate lets those reads through because `show` and `diff` are read-only.
 - Script and decision matrix: `tools/boss/engine/driver/src/git_store_guard.rs`
   (including its inline `tests` module).
 - Content-addressed materialisation next to the worker settings file:
-  `tools/boss/engine/core/src/worker_setup/git_store_guard.rs`; the
+  `tools/boss/engine/worker-settings/src/workspace_files/git_store_guard.rs`; the
   engine-side wiring tests are in the `git_store_guard_tests` module of
-  `tools/boss/engine/core/src/worker_setup_tests/settings_hooks.rs`.
+  `tools/boss/engine/worker-settings/src/workspace_files/tests/settings_hooks.rs`.
 - Per-driver arming: `claude.rs` (`tool_use_interception_wiring`),
   `codex.rs` (`materialize_guards`), `grok/hooks.rs` (`guard_commands`), each
   with an end-to-end refusal test through that driver's own hook path.

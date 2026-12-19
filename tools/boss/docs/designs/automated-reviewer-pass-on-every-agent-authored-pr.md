@@ -576,7 +576,7 @@ is reviewed (over-review, the safe direction).
 
 ### 9. Read-only enforcement
 
-Three layers as built (`engine/core/src/worker_setup.rs`):
+Three layers as built (`engine/worker-settings/src/workspace_files.rs`):
 
 1. **Worker kind.** A `WorkerKind` enum (`Standard | Reviewer | Triage |
 AnswerAgent`) selects per-kind spawn behavior.
