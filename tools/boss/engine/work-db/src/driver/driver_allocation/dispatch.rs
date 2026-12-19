@@ -101,7 +101,6 @@ pub(crate) fn refresh_execution_driver_decision_conn(
                 return Err(err);
             }
         };
-    let decision = routing.decision;
     // Launch deferral parks with source `driver_quota` or `driver_cli_admission` while keeping the
     // previous Allocation/pin decision. When the driver returns, refresh
     // produces the same decision; clear the stale wait label before the
@@ -126,26 +125,22 @@ pub(crate) fn refresh_execution_driver_decision_conn(
             i32::from(previous.as_ref().is_some_and(|p| p.reason == REASON_ALLOCATION_WAIT)),
         ],
     )?;
-    if previous.as_ref() == Some(&decision) {
-        stamp_allocated_driver(conn, execution_id, &decision)?;
-        return Ok(Some(decision));
+    if previous.as_ref() == Some(&routing.decision) {
+        stamp_allocated_driver(conn, execution_id, &routing.decision)?;
+        return Ok(Some(routing.decision));
     }
     record_execution_driver_decision_with_overflow(
         conn,
         execution_id,
         &execution.work_item_id,
-        &decision,
         &now_string(),
-        &routing.exhausted_drivers,
-        routing.overflow_from,
-        routing.trial_key,
-        routing.trial_arm,
+        &routing,
     )?;
     tracing::info!(
         execution_id,
         ?previous,
-        ?decision,
+        decision = ?routing.decision,
         "revalidated driver allocation before launch"
     );
-    Ok(Some(decision))
+    Ok(Some(routing.decision))
 }
