@@ -1116,17 +1116,22 @@ mod tests {
             .find(|c| c.id == root.id)
             .expect("root chore in tree");
         assert!(projected_root.has_in_progress_revision);
-        assert!(projected_root.in_revision_blocked_only);
+        // R2's live writer keeps it gating R3, and counts as running work on
+        // the root, so the parent is not blocked-only and does not get
+        // `revision_block_state`. The two prerequisites live on R3.
+        assert!(!projected_root.in_revision_blocked_only);
+        assert!(projected_root.revision_block_state.is_none());
 
-        let rev_block = projected_root
-            .revision_block_state
+        let projected_r3 = tree.tasks.iter().find(|t| t.id == r3.id).expect("r3 in tree");
+        let block_state = projected_r3
+            .block_state
             .as_ref()
-            .expect("revision_block_state should be populated");
-        assert_eq!(rev_block.summary, "Revision: needs attention");
-        assert!(rev_block.needs_human_action);
-        assert_eq!(rev_block.prerequisites.len(), 2);
+            .expect("blocked R3 should carry block_state");
+        assert_eq!(block_state.summary, "Revision: needs attention");
+        assert!(block_state.needs_human_action);
+        assert_eq!(block_state.prerequisites.len(), 2);
 
-        let pr_prereq = rev_block
+        let pr_prereq = block_state
             .prerequisites
             .iter()
             .find(|p| p.work_item_id == other_chore.id)
@@ -1139,7 +1144,7 @@ mod tests {
         assert_eq!(pr_prereq.human_action_label.as_deref(), Some("needs your merge"));
         assert!(pr_prereq.needs_human_action);
 
-        let r2_prereq = rev_block
+        let r2_prereq = block_state
             .prerequisites
             .iter()
             .find(|p| p.work_item_id == r2.id)
@@ -1147,18 +1152,18 @@ mod tests {
         assert_eq!(r2_prereq.summary, "Waiting for revision R2 (Address review) to finish");
         assert!(!r2_prereq.needs_human_action);
 
-        // Standalone R3 also gets its own `block_state`.
-        let projected_r3 = tree.tasks.iter().find(|t| t.id == r3.id).expect("r3 in tree");
-        assert_eq!(projected_r3.block_state.as_ref(), Some(rev_block));
-
         // Single-item read (`get_work_item`) and runtime patch (`get_work_runtime_patch`) must agree.
         let WorkItem::Chore(single_root) = db.get_work_item(&root.id).unwrap() else {
             panic!("expected chore");
         };
         assert_eq!(single_root.revision_block_state, projected_root.revision_block_state);
+        let WorkItem::Task(single_r3) = db.get_work_item(&r3.id).unwrap() else {
+            panic!("expected task");
+        };
+        assert_eq!(single_r3.block_state, projected_r3.block_state);
 
         let patch = db
-            .get_work_runtime_patch(&product.id, std::slice::from_ref(&root.id))
+            .get_work_runtime_patch(&product.id, &[root.id.clone(), r3.id.clone()])
             .unwrap();
         let patched_root = patch
             .items
@@ -1169,6 +1174,15 @@ mod tests {
             })
             .expect("root in runtime patch");
         assert_eq!(patched_root.revision_block_state, projected_root.revision_block_state);
+        let patched_r3 = patch
+            .items
+            .iter()
+            .find_map(|entry| match &entry.item {
+                WorkItem::Chore(t) | WorkItem::Task(t) if t.id == r3.id => Some(t),
+                _ => None,
+            })
+            .expect("r3 in runtime patch");
+        assert_eq!(patched_r3.block_state, projected_r3.block_state);
     }
 
     #[test]

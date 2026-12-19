@@ -1628,7 +1628,7 @@ pub(crate) fn project_prereq_task(conn: &Connection, task: &mut Task) -> Result<
         tracing::warn!(?err, task_id = %task.id, "project_prereq_task: ai_review_state failed; ignoring");
     }
     crate::merge_conflict_merging::project(conn, &mut tasks, &mut chores);
-    attach_review_section(&mut tasks, &mut chores);
+    attach_review_section(conn, &mut tasks, &mut chores);
     if let Some(projected) = tasks.iter().chain(chores.iter()).find(|t| t.id == task.id) {
         copy_derived_projection_fields(task, projected);
     }

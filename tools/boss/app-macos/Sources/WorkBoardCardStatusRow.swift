@@ -150,6 +150,18 @@ extension WorkBoardCardStatusRow {
                 model.selectNavigatorRoot(task.id, askID: revision?.id)
                 model.navigator.tab = revision != nil ? .activity : .history
             },
+            onRevealPrerequisite: { prereq in
+                if prereq.workItemID.hasPrefix("proj_") {
+                    model.revealProject(prereq.workItemID, productID: prereq.productID)
+                    return
+                }
+                switch model.revealWorkCard(prereq.workItemID, productID: prereq.productID) {
+                case .revealed, .deferred:
+                    break
+                case .unreachable(let reason):
+                    model.workErrorMessage = "Couldn't reveal prerequisite: \(reason)"
+                }
+            },
             onGrantCiFixAttempt: actions.onGrantCiFixAttempt
         )
     }
@@ -223,10 +235,10 @@ private struct WorkBoardCardStatusButton: View, @MainActor Equatable {
                 onFocusAgent: onFocusAgent.map { action in { runId in presented = nil; action(runId) } },
                 onRevealFindings: onRevealFindings.map { action in { presented = nil; action() } },
                 onRevealRevision: onRevealRevision.map { action in { presented = nil; action() } },
-                onRevealPrerequisite: onRevealPrerequisite.map { action in { prereq in presented = nil; action(prereq) } },
                 onGrantCiFixAttempt: onGrantCiFixAttempt,
                 onStartAIReview: onStartAIReview,
-                mergeActions: mergeActions.preceded { presented = nil }
+                mergeActions: mergeActions.preceded { presented = nil },
+                onRevealPrerequisite: onRevealPrerequisite.map { action in { prereq in presented = nil; action(prereq) } }
             )
         }
         .onHover { hovering in
