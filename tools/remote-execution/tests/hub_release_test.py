@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -1279,3 +1280,557 @@ class HubReleaseTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"require a main-branch", result.stderr)
+
+    # --- Hub start-up time, stop-during-startup and leftover pending fences -------------
+
+    def _hub_inst(self, release, cfg, runtime, clock, status_get, **overrides):
+        data_dir = Path(cfg["data_dir"])
+        kwargs = dict(
+            scheduler=self._mock_scheduler(),
+            run_probe=False,
+            status_get_fn=status_get,
+            statvfs_fn=lambda _: _fake_statvfs(3_936_818_806_784, 5_000_000_000),
+            st_dev_fn=lambda p: 1 if str(p).startswith(str(data_dir)) else 2,
+            version_fn=lambda _: "nativelink 1.8.6+test",
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        kwargs.update(overrides)
+        return hub_install.HubInstallation(release, cfg, self.fleet, runtime, **kwargs)
+
+    @staticmethod
+    def _startup_status(clock, runtime, ready_after):
+        """A /status that answers 200 `ready_after[n]` seconds after the nth start.
+
+        None means that start never becomes ready. Before any start the hub that is
+        already running is ready.
+        """
+        starts = []
+        runtime.start_hook = lambda _pid: starts.append(clock.now)
+
+        def get(_url, timeout=10):
+            if not starts:
+                return 200, "ok"
+            delay = ready_after[min(len(starts), len(ready_after)) - 1]
+            if delay is not None and clock.now - starts[-1] >= delay:
+                return 200, "ok"
+            return 0, "<urlopen error [Errno 111] Connection refused>"
+
+        return get
+
+    def test_deploy_waits_for_a_hub_that_takes_longer_than_a_minute_to_become_ready(self):
+        install_dir, data_dir, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(
+            version="36800-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        status = self._startup_status(clock, runtime, [66])
+        inst = self._hub_inst(release, cfg, runtime, clock, status)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            inst.deploy()
+        out = stdout.getvalue()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v2")
+        self.assertEqual(runtime.events.count("stop"), 1)
+        self.assertEqual(runtime.events.count("start"), 1)
+        self.assertIn("still starting after 30s", out)
+        self.assertIn("Hub /status returned 200 after 66s", out)
+        saved = json.loads(inst.state_path.read_text())
+        self.assertEqual(saved["version"], "36800-" + "a" * 40)
+        self.assertNotIn("pending", saved)
+
+    def test_old_fixed_sixty_second_ceiling_rolled_back_the_same_slow_hub(self):
+        _, _, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(
+            version="36801-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        status = self._startup_status(clock, runtime, [66, 5])
+        inst = self._hub_inst(release, cfg, runtime, clock, status, status_timeout_seconds=60.0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "within 60.0s"):
+                inst.deploy()
+
+    def test_never_ready_candidate_is_rolled_back_with_a_rollback_wait_that_fits_a_slow_start(self):
+        install_dir, _, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        old_env = (install_dir / "hub.env").read_text()
+        _, release = self._pack_linux(
+            version="36802-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        # The candidate never listens; the restored hub needs 62 s, as measured.
+        status = self._startup_status(clock, runtime, [None, 62])
+        inst = self._hub_inst(release, cfg, runtime, clock, status)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(
+                install.RestoredAfterFailure, f"within {hub_install.HUB_STATUS_TIMEOUT_SECONDS}s"
+            ):
+                inst.deploy()
+        self.assertIn("rolling back automatically", stderr.getvalue())
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        self.assertEqual((install_dir / "hub.env").read_text(), old_env)
+        self.assertEqual(
+            [e for e in runtime.events if e in ("stop", "start")], ["stop", "start", "stop", "start"]
+        )
+        self.assertGreaterEqual(clock.now, hub_install.HUB_STATUS_TIMEOUT_SECONDS + 62)
+        saved = json.loads(inst.state_path.read_text())
+        self.assertNotIn("pending", saved)
+        self.assertNotIn("pending_release", saved)
+
+    def test_rollback_wait_has_its_own_ceiling(self):
+        _, _, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(
+            version="36803-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        status = self._startup_status(clock, runtime, [None, 62])
+        inst = self._hub_inst(
+            release, cfg, runtime, clock, status,
+            status_timeout_seconds=30.0, recover_status_timeout_seconds=300.0,
+        )
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(install.RestoredAfterFailure, "within 30.0s"):
+                inst.deploy()
+        # The candidate gave up after 30 s; the rollback still waited out the 62 s start.
+        self.assertGreaterEqual(clock.now, 30 + 62)
+
+    def test_leftover_pending_fence_is_settled_in_the_next_deploy_without_an_extra_restart(self):
+        install_dir, _, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        hub_state = self.root / "hub-pending.json"
+        _, release1 = self._pack_linux(
+            version="38198-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        _, release2 = self._pack_linux(
+            version="38199-" + "b" * 40, hub_bin_content="hub-bin-v3", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        # Both the candidate and the restored hub need more than the old 60 s.
+        status = self._startup_status(clock, runtime, [66, 62])
+
+        def transport_for(**overrides):
+            def make(release, pending_release, tx_id, pending_tx_id):
+                return self._hub_inst(
+                    release, cfg, runtime, clock, status,
+                    pending_release=pending_release, tx_id=tx_id,
+                    pending_tx_id=pending_tx_id, **overrides,
+                )
+
+            return _InProcessHubTransport(make)
+
+        # First window: the installer of the failed rollout (60 s ceilings) cannot
+        # confirm its own rollback, so the fence stays behind.
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError):
+                controller.rollout_hub(
+                    cfg, release1, transport_for(status_timeout_seconds=60.0), hub_state
+                )
+        self.assertTrue(hub_state.exists())
+        left_behind = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertIn("pending", left_behind)
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        # The restored hub finishes starting and serves.
+        clock.now += 600
+
+        # Next approved window, with the real timeouts: one deploy settles and deploys.
+        runtime.events.clear()
+        status = self._startup_status(clock, runtime, [66])
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            controller.rollout_hub(cfg, release2, transport_for(), hub_state)
+        self.assertIn("Settled the interrupted hub transaction without restarting", stdout.getvalue())
+        self.assertFalse(hub_state.exists())
+        self.assertEqual(
+            [e for e in runtime.events if e in ("stop", "start")], ["stop", "start"],
+            "settling the stale fence must not restart the hub; only the deploy does",
+        )
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v3")
+        saved = json.loads((install_dir / "hub-release-state.json").read_text())
+        self.assertNotIn("pending", saved)
+        self.assertNotIn("pending_release", saved)
+        self.assertEqual(saved["version"], "38199-" + "b" * 40)
+        self.assertIn(str(release1), saved["owned_releases"])
+
+    def _leave_pending_fence(self):
+        install_dir, _, cfg, runtime, _ = self._setup_installed_hub(binary_content="hub-bin-v1")
+        _, release = self._pack_linux(
+            version="36810-" + "a" * 40, hub_bin_content="hub-bin-v2", hub_cfg_override=cfg
+        )
+        clock = _FakeClock()
+        inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (200, "ok"))
+        snapshot = inst.snapshot()
+        state = {"version": "imported", "pending": snapshot, "pending_release": str(release)}
+        install.save(inst.state_path, state)
+        return install_dir, cfg, runtime, release, clock
+
+    def test_settle_pending_and_rollback_hub_do_not_restart_a_hub_already_on_the_snapshot(self):
+        for command in ("settle_pending", "recover_pending", "rollback"):
+            with self.subTest(command=command):
+                self.setUp()
+                install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+                runtime.events.clear()
+                inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (200, "ok"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    getattr(inst, command)()
+                self.assertNotIn("stop", runtime.events)
+                self.assertNotIn("start", runtime.events)
+                saved = json.loads(inst.state_path.read_text())
+                self.assertNotIn("pending", saved)
+                self.assertNotIn("pending_release", saved)
+                self.assertIn(str(release), saved["owned_releases"])
+                self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+
+    def test_no_restart_rollback_restarts_an_inactive_slots_exporter(self):
+        install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+        runtime.exporter_up = False
+        runtime.events.clear()
+        inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (200, "ok"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            inst.rollback()
+        self.assertNotIn("stop", runtime.events)
+        self.assertNotIn("start", runtime.events)
+        self.assertEqual([e for e in runtime.events if e == "restart_exporter"], ["restart_exporter"])
+        self.assertTrue(runtime.exporter_up)
+        self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+
+    def test_settle_pending_refuses_unless_the_running_hub_is_the_recorded_installation(self):
+        cases = {
+            "running binary differs": lambda d, rt: setattr(rt, "running_sha", "0" * 64),
+            "installed file differs": lambda d, rt: (d / "nativelink").write_text("partial-write"),
+            "hub stopped": lambda d, rt: setattr(rt, "active", False),
+            "running env differs": lambda d, rt: setattr(rt, "running_env_map", {"NL_HUB_DATA": "/x"}),
+        }
+        for label, break_it in cases.items():
+            with self.subTest(case=label):
+                self.setUp()
+                install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+                break_it(install_dir, runtime)
+                runtime.events.clear()
+                inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (200, "ok"))
+                with self.assertRaisesRegex(RuntimeError, "run rollback-hub before deploying"):
+                    inst.settle_pending()
+                self.assertEqual(runtime.events, [])
+                self.assertIn("pending", json.loads(inst.state_path.read_text()))
+
+        with self.subTest(case="status not 200"):
+            self.setUp()
+            install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+            inst = self._hub_inst(release, cfg, runtime, clock, lambda *_a, **_k: (503, "starting"))
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "run rollback-hub before deploying"):
+                    inst.settle_pending()
+            self.assertEqual(runtime.events, [])
+
+    def test_rollback_hub_still_restarts_when_the_running_hub_is_not_the_snapshot(self):
+        install_dir, cfg, runtime, release, clock = self._leave_pending_fence()
+        (install_dir / "nativelink").write_text("partial-write")
+        runtime.events.clear()
+        status = self._startup_status(clock, runtime, [66])
+        inst = self._hub_inst(release, cfg, runtime, clock, status)
+        with contextlib.redirect_stdout(io.StringIO()):
+            inst.recover_pending()
+        self.assertEqual((install_dir / "nativelink").read_text(), "hub-bin-v1")
+        self.assertEqual([e for e in runtime.events if e in ("stop", "start")], ["stop", "start"])
+        self.assertNotIn("pending", json.loads(inst.state_path.read_text()))
+
+    def test_controller_refuses_a_leftover_fence_that_cannot_be_settled_without_restart(self):
+        hub_state = self.root / "hub-pending.json"
+        hub_state.write_text(json.dumps({"host": "headcrash", "release": "/r/1", "tx_id": "t"}))
+        release = Path(self.hub_cfg["install_dir"]) / ("releases/36820-" + "a" * 40)
+        transport = Mock()
+        transport.hub_install.side_effect = subprocess.CalledProcessError(1, "ssh")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "run rollback-hub first"):
+                controller.rollout_hub(self.hub_cfg, release, transport, hub_state)
+        self.assertTrue(hub_state.exists())
+        transport.hub_install.assert_called_once_with(
+            self.hub_cfg, "settle_pending", release, pending_release=Path("/r/1")
+        )
+
+    def test_deploy_hub_cli_reaches_rollout_with_leftover_pending_fence(self):
+        version = "38200-" + "c" * 40
+        archive, _ = self._pack_linux(version=version, hub_bin_content="hub-bin-v2")
+        artifacts_dir = self.root / version
+        artifacts_dir.mkdir()
+        (artifacts_dir / "linux-x86_64.tar.gz").write_bytes(archive.read_bytes())
+        (artifacts_dir / "linux-x86_64.tar.gz.sha256").write_bytes(
+            archive.with_suffix(".gz.sha256").read_bytes()
+        )
+        state_dir = self.root / "controller-state"
+        state_dir.mkdir()
+        hub_state = state_dir / "hub-pending.json"
+        hub_state.write_text(json.dumps({"host": "headcrash", "release": "/r/old", "tx_id": "t"}))
+        transport = Mock()
+        staged = Path("/staged/release")
+        transport.stage_hub.return_value = staged
+        seen = {}
+
+        def capture_rollout(hub_cfg, release, transport_arg, hub_state_path, **kwargs):
+            seen["hub_cfg"] = hub_cfg
+            seen["release"] = release
+            seen["hub_state_path"] = hub_state_path
+            seen["fence_exists"] = hub_state_path.exists()
+            seen["kwargs"] = kwargs
+
+        with (
+            patch.object(controller, "controller_state_dir", return_value=state_dir),
+            patch.object(controller, "_load_hub_cfg", return_value=self.hub_cfg),
+            patch.object(controller, "Transport", return_value=transport),
+            patch.object(controller, "rollout_hub", side_effect=capture_rollout) as rollout,
+        ):
+            controller.main([
+                "deploy-hub",
+                "--artifacts", str(artifacts_dir),
+                "--identity", str(self.root / "id"),
+                "--known-hosts", str(self.root / "kh"),
+            ])
+        rollout.assert_called_once()
+        self.assertTrue(seen["fence_exists"])
+        self.assertEqual(seen["hub_state_path"], hub_state)
+        self.assertEqual(seen["release"], staged)
+        self.assertEqual(seen["kwargs"].get("worker_state_path"), state_dir / "pending.json")
+        transport.stage_hub.assert_called_once()
+        transport.record_latest.assert_called_once()
+
+    def _fake_systemd(self, ignore_sigterm):
+        """Put a fake sudo/systemctl on PATH that runs a real hub process."""
+        state = self.root / "fake-systemd"
+        state.mkdir()
+        bindir = state / "bin"
+        bindir.mkdir()
+        (state / "hub.py").write_text(
+            "import os, signal, time\n"
+            "if os.environ.get('HUB_IGNORE_SIGTERM') == '1':\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "open(os.path.join(os.environ['FAKE_HUB_DIR'], 'ready'), 'w').close()\n"
+            "time.sleep(600)\n"
+        )
+        (bindir / "sudo").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        (bindir / "systemctl").write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, subprocess, sys, time\n"
+            "state = os.environ['FAKE_HUB_DIR']\n"
+            "pidfile = os.path.join(state, 'pid')\n"
+            "def pid():\n"
+            "    try:\n"
+            "        return int(open(pidfile).read())\n"
+            "    except (OSError, ValueError):\n"
+            "        return 0\n"
+            "def alive():\n"
+            "    p = pid()\n"
+            "    if p <= 0:\n"
+            "        return False\n"
+            "    try:\n"
+            "        os.kill(p, 0)\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "    try:\n"
+            "        ps = subprocess.run(['ps', '-o', 'stat=', '-p', str(p)],\n"
+            "                            capture_output=True, text=True)\n"
+            "    except OSError:\n"
+            "        return True\n"
+            "    return not (ps.returncode == 0 and ps.stdout.strip().startswith('Z'))\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] == 'start':\n"
+            "    child = subprocess.Popen([sys.executable, os.path.join(state, 'hub.py')],\n"
+            "                             start_new_session=True,\n"
+            "                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    open(pidfile, 'w').write(str(child.pid))\n"
+            "    ready = os.path.join(state, 'ready')\n"
+            "    deadline = time.time() + 10\n"
+            "    while time.time() < deadline:\n"
+            "        if os.path.isfile(ready):\n"
+            "            break\n"
+            "        if child.poll() is not None:\n"
+            "            sys.exit(1)\n"
+            "        time.sleep(0.05)\n"
+            "    else:\n"
+            "        sys.exit(1)\n"
+            "elif args[0] == 'stop':\n"
+            "    if alive():\n"
+            "        os.kill(pid(), signal.SIGTERM)\n"
+            "elif args[0] == 'kill':\n"
+            "    if alive():\n"
+            "        os.kill(pid(), signal.SIGKILL)\n"
+            "        for _ in range(100):\n"
+            "            if not alive():\n"
+            "                break\n"
+            "            time.sleep(0.05)\n"
+            "elif args[0] == 'is-active':\n"
+            "    sys.exit(0 if alive() else 3)\n"
+            "elif args[0] == 'show':\n"
+            "    prop = args[args.index('-p') + 1]\n"
+            "    if prop == 'MainPID':\n"
+            "        print(pid() if alive() else 0)\n"
+            "    else:\n"
+            "        print('active' if alive() else 'inactive')\n"
+        )
+        for script in bindir.iterdir():
+            script.chmod(0o755)
+        env = {
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_HUB_DIR": str(state),
+            "HUB_IGNORE_SIGTERM": "1" if ignore_sigterm else "0",
+        }
+        patcher = patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def reap():
+            try:
+                os.kill(int((state / "pid").read_text()), 9)
+            except (OSError, ValueError):
+                pass
+
+        self.addCleanup(reap)
+        return state
+
+    @staticmethod
+    def _process_gone(pid, seconds=5.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            try:
+                ps = subprocess.run(
+                    ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+                )
+            except OSError:
+                ps = None
+            if ps is not None and ps.returncode == 0 and ps.stdout.strip().startswith("Z"):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_stopping_a_hub_that_ignores_sigterm_during_startup_escalates_promptly(self):
+        self._fake_systemd(ignore_sigterm=True)
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=1.0, kill_wait_seconds=10.0
+        )
+        pid = runtime.start()
+        self.assertTrue(runtime.is_active())
+        stderr = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stderr(stderr):
+            runtime.stop()
+        elapsed = time.monotonic() - started
+        self.assertFalse(runtime.is_active())
+        self.assertEqual(runtime.main_pid(), 0)
+        self.assertLess(elapsed, 10.0, "must not wait out the unit's 90 s stop timeout")
+        self.assertIn("sending SIGKILL", stderr.getvalue())
+        self.assertTrue(self._process_gone(pid))
+
+    def test_stopping_a_hub_that_honours_sigterm_does_not_escalate(self):
+        self._fake_systemd(ignore_sigterm=False)
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=10.0, kill_wait_seconds=10.0
+        )
+        pid = runtime.start()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            runtime.stop()
+        self.assertFalse(runtime.is_active())
+        self.assertNotIn("SIGKILL", stderr.getvalue())
+        self.assertTrue(self._process_gone(pid))
+
+    def test_stop_reports_a_unit_that_survives_sigkill(self):
+        clock = _FakeClock()
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0,
+            sleep_fn=clock.sleep, monotonic_fn=clock.monotonic,
+        )
+        with patch.object(hub_install, "run", return_value=""), patch.object(
+            hub_install.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, "deactivating\n", ""),
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "still active after stop and SIGKILL"):
+                    runtime.stop()
+        self.assertGreaterEqual(clock.now, 5.0)
+
+    def test_stop_returns_if_the_unit_exits_after_the_grace_wait(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        calls = []
+
+        def fake_run(*args):
+            calls.append(args)
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", return_value="inactive"):
+            runtime.stop()
+        self.assertEqual(
+            calls,
+            [("sudo", "-n", "systemctl", "stop", "--no-block", runtime.service)],
+        )
+
+    def test_stop_tolerates_systemctl_kill_failing_on_an_inactive_unit(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        states = iter(["deactivating", "inactive"])
+
+        def fake_run(*args):
+            if "kill" in args:
+                raise RuntimeError("systemctl kill failed (exit 1): Unit not found")
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", side_effect=lambda: next(states)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                runtime.stop()
+        self.assertIn("sending SIGKILL", stderr.getvalue())
+
+    def test_stop_reraises_systemctl_kill_failure_if_the_unit_is_still_active(self):
+        runtime = hub_install.SystemdHubRuntime(
+            self.hub_cfg, stop_grace_seconds=2.0, kill_wait_seconds=3.0
+        )
+        states = iter(["deactivating", "active"])
+
+        def fake_run(*args):
+            if "kill" in args:
+                raise RuntimeError("systemctl kill failed (exit 1): Access denied")
+            return ""
+
+        with patch.object(hub_install, "run", side_effect=fake_run), patch.object(
+            runtime, "_wait_stopped", return_value=False
+        ), patch.object(runtime, "active_state", side_effect=lambda: next(states)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "Access denied"):
+                    runtime.stop()
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _InProcessHubTransport:
+    """Runs installer commands in-process with the exit semantics of hub_install.main."""
+
+    def __init__(self, make_installation):
+        self._make = make_installation
+
+    def hub_install(self, hub_cfg, command, release, pending_release=None,
+                    watch_seconds=None, tx_id=None, pending_tx_id=None):
+        installation = self._make(release, pending_release, tx_id, pending_tx_id)
+        try:
+            getattr(installation, command)()
+        except install.RestoredAfterFailure as error:
+            raise controller.DeployRestoredError(str(error)) from error
+        except RuntimeError as error:
+            raise subprocess.CalledProcessError(1, command) from error

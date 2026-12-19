@@ -414,14 +414,34 @@ def check_developer_tools(fleet, args, transport):
 
 def rollout_hub(hub_cfg, release, transport, hub_state_path, worker_state_path=None,
                 watch_seconds=None):
-    if hub_state_path.exists():
-        raise RuntimeError(
-            f"Interrupted hub rollout recorded in {hub_state_path}; run rollback-hub first"
-        )
     if worker_state_path is not None and worker_state_path.exists():
         raise RuntimeError(
             f"Interrupted worker rollout recorded in {worker_state_path}; roll back that host first"
         )
+    if hub_state_path.exists():
+        # An earlier rollout whose automatic rollback could not be confirmed leaves
+        # its fence behind even when the rollback restored a healthy hub. Clear it
+        # when the running hub is provably the recorded pre-deploy installation, so
+        # this approved rollout needs no separate rollback-hub restart.
+        pending = json.loads(hub_state_path.read_text())
+        print(
+            f"--- Settling the interrupted hub rollout recorded in {hub_state_path} "
+            "(no restart)",
+            flush=True,
+        )
+        try:
+            transport.hub_install(
+                hub_cfg,
+                "settle_pending",
+                release,
+                pending_release=Path(pending["release"]) if pending.get("release") else None,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                f"Interrupted hub rollout recorded in {hub_state_path} cannot be settled "
+                "without restarting the hub; run rollback-hub first"
+            ) from error
+        hub_state_path.unlink()
     transport.hub_install(hub_cfg, "preflight", release)
     tx_id = uuid.uuid4().hex
     save(hub_state_path, {"host": hub_cfg["host"], "release": str(release), "tx_id": tx_id})
@@ -594,8 +614,6 @@ def main(argv=None):
                 raise ValueError("--artifacts is required")
             if state_path.exists():
                 raise RuntimeError("Recover pending worker host before deploying hub")
-            if hub_state_path.exists():
-                raise RuntimeError("Recover pending hub rollout before staging another release")
             hub_cfg = _load_hub_cfg()
             with tempfile.TemporaryDirectory(dir=state_dir) as temp:
                 archive, root, manifest, _ = _verify_linux_artifact(
