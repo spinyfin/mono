@@ -18,9 +18,12 @@
 //! [`crate::proposal_channel_error`]'s staging pattern); `on_stop_inner`
 //! consumes the staged state to file an attention item AND to refuse the
 //! worker's `no-changes-needed` ("validation passed, nothing to do") claim.
-//! A command left running under an active declared wait (`boss propose wait`)
-//! is not staged at all: ending the turn and reading the result on the next
-//! prompt is how a worker is meant to wait. See
+//! Under the default `native_command_waiting` policy, pending commands are
+//! still staged even while a declared wait (`boss propose wait`) is active:
+//! a declared wait provides liveness protection only, not evidence of
+//! command completion. The legacy declared-wait exemption (skipping staging
+//! while a wait is active) applies only when `native_command_waiting` is
+//! disabled and `end_turn_while_waiting` is enabled. See
 //! `WorkerCompletionHandler::stage_unobserved_command`.
 //!
 //! The gate is read-and-clear for every driver (Codex and Antigravity alike). An

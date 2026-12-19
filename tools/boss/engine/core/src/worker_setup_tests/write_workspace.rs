@@ -470,13 +470,13 @@ fn assert_written_terminal_rules(
         render_claude_md(input, &preamble, driver.descriptor().config_dir),
         driver.descriptor().name,
     );
+    let expected = boss_execution_runner::turn_end_wording::apply(&expected, &crate::driver::LaunchOptions::default());
     assert_eq!(text, expected);
     assert_eq!(
         text.contains("## Worker completion protocol"),
         input.worker_terminal_protocol == WorkerTerminalProtocol::Normal
     );
     if driver.descriptor().name == "codex" {
-        assert!(text.contains("write_stdin"));
-        assert!(text.contains("exit_code"));
+        assert!(text.contains("without the real `exit_code`"));
     }
 }

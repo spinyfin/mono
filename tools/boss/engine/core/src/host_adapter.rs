@@ -731,13 +731,15 @@ pub(crate) fn map_remote_bazel_probe_output(result: Result<SshOutput>, host_id: 
 
 /// Options for composing a worker prompt on the remote spawn path. Kept as one
 /// function so the merge-review policy wiring is covered by a test.
+/// Waiting kill switches ride explicit opts fields: remote spawns leave
+/// [`WorkerSpawnOpts::feature_flags`] unset so they do not enrol in experiments.
 fn remote_spawn_opts(
-    terminal_policy: boss_feature_flags::worker_terminal_protocol::WorkerTerminalPolicy,
+    flags: &boss_feature_flags::FeatureFlagsStore,
     max_embed_diff_lines: u64,
     bazel_workspace: Option<bool>,
     repo_guidance: Option<Arc<dyn boss_execution_runner::repo_guidance::RepoGuidanceSource>>,
-    omit_review_repo_guidance: bool,
 ) -> WorkerSpawnOpts {
+    let terminal_policy = flags.worker_terminal_policy();
     WorkerSpawnOpts::builder()
         .worker_terminal_protocol(if terminal_policy.normal_instructions {
             crate::worker_setup::WorkerTerminalProtocol::Normal
@@ -750,7 +752,9 @@ fn remote_spawn_opts(
         .max_embed_diff_lines(max_embed_diff_lines)
         .maybe_bazel_workspace(bazel_workspace)
         .maybe_repo_guidance(repo_guidance)
-        .omit_review_repo_guidance(omit_review_repo_guidance)
+        .omit_review_repo_guidance(flags.is_enabled(boss_feature_flags::REVIEW_PROMPT_OMIT_REPO_GUIDANCE_FLAG))
+        .restore_in_turn_polling(!flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG))
+        .disable_native_command_waiting(!flags.is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG))
         .build()
 }
 
@@ -1160,12 +1164,10 @@ impl HostAdapter for SshHostAdapter {
         // Keep prompt and generated-rules feature gates on the same values.
         let bazel_workspace = self.probe_remote_bazel_workspace(&workspace).await;
         let spawn_opts = remote_spawn_opts(
-            self.feature_flags.worker_terminal_policy(),
+            &self.feature_flags,
             self.cfg.work.max_review_embed_diff_lines,
             bazel_workspace,
             self.repo_guidance.clone(),
-            self.feature_flags
-                .is_enabled(boss_feature_flags::REVIEW_PROMPT_OMIT_REPO_GUIDANCE_FLAG),
         );
         let ComposedWorkerSpawn {
             ci_build: _, // Remote workspaces retain local build/test instructions.
@@ -1265,6 +1267,9 @@ impl HostAdapter for SshHostAdapter {
                 !self
                     .feature_flags
                     .is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG),
+                !self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::NATIVE_COMMAND_WAITING_FLAG),
             )
             .await?;
             let command = stage_remote_initial_input(
@@ -1942,6 +1947,7 @@ pub(crate) async fn stage_remote_agent_rules(
     input: &WorkerSetupInput,
     driver: &dyn crate::driver::AgentDriver,
     restore_in_turn_polling: bool,
+    disable_native_command_waiting: bool,
 ) -> Result<()> {
     let path = driver.agent_rules_destination(&input.workspace_path, &input.run_id);
     let parent = path.parent().context("remote agent rules have no parent directory")?;
@@ -1951,6 +1957,7 @@ pub(crate) async fn stage_remote_agent_rules(
     let descriptor = driver.descriptor();
     let launch_options = crate::driver::LaunchOptions {
         restore_in_turn_polling,
+        disable_native_command_waiting,
         ..crate::driver::LaunchOptions::default()
     };
     let rules = crate::worker_setup::with_compact_instructions_for_driver(
@@ -1962,11 +1969,7 @@ pub(crate) async fn stage_remote_agent_rules(
         ),
         descriptor.name,
     );
-    let rules = if restore_in_turn_polling {
-        boss_execution_runner::turn_end_wording::restore_in_turn_polling(&rules)
-    } else {
-        rules
-    };
+    let rules = boss_execution_runner::turn_end_wording::apply(&rules, &launch_options);
     ship_file(
         transport,
         &input.run_id,
@@ -2032,6 +2035,7 @@ fn render_remote_driver_env(
 #[cfg(test)]
 mod tests {
     mod pause;
+    mod waiting_spawn_opts;
     use super::*;
     use crate::driver::AgentDriver;
     use crate::ssh_spawn::SshExec;
@@ -2047,7 +2051,7 @@ mod tests {
         flags.set("run_done_proposals_seam", false).unwrap();
         for normal in [true, false, true] {
             flags.set("worker_terminal_protocol", normal).unwrap();
-            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, None, None, true);
+            let opts = remote_spawn_opts(&flags, 0, None, None);
             assert_eq!(opts.run_done_proposals_seam_enabled, normal);
             assert_eq!(
                 opts.worker_terminal_protocol,
@@ -2063,11 +2067,10 @@ mod tests {
     #[test]
     fn remote_spawn_opts_carry_the_merge_review_policy() {
         let opts = remote_spawn_opts(
-            boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
+            &boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()),
             0,
             None,
             None,
-            true,
         );
         let owner = "linkedin-multiproduct";
         let expected = crate::merge_poller::review_signal_checks_for_owner(owner);
@@ -2082,11 +2085,10 @@ mod tests {
     fn remote_spawn_opts_carry_no_experiment_arms() {
         assert!(
             remote_spawn_opts(
-                boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()).worker_terminal_policy(),
+                &boss_feature_flags::FeatureFlagsStore::new(PathBuf::new()),
                 0,
                 None,
                 None,
-                true,
             )
             .experiment_arms
             .is_empty()
@@ -2665,7 +2667,7 @@ mod tests {
             flags
                 .set(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG, enabled)
                 .unwrap();
-            let opts = remote_spawn_opts(flags.worker_terminal_policy(), 0, Some(true), None, true);
+            let opts = remote_spawn_opts(&flags, 0, Some(true), None);
             assert!(opts.feature_flags.is_none());
             let launch = adapter
                 .prepare_launch(
@@ -2685,6 +2687,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(launch.launch_options.disable_claude_noninteractive, !enabled);
+            assert!(!launch.launch_options.disable_native_command_waiting);
             let settings: serde_json::Value = serde_json::from_str(&launch.settings_json).unwrap();
             assert_eq!(
                 settings["enabledPlugins"]["cc-plugin-plan@builtin"].as_bool(),

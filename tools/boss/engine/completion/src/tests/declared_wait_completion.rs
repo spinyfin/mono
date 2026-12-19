@@ -365,7 +365,7 @@ async fn stop_records_command_and_proposal_errors_during_wait() {
 }
 
 #[tokio::test]
-async fn a_command_left_running_under_a_declared_wait_is_not_unobserved() {
+async fn a_declared_wait_does_not_hide_a_pending_command() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
     let harness = staged_harness(db.clone(), &execution_id);
@@ -379,17 +379,18 @@ async fn a_command_left_running_under_a_declared_wait_is_not_unobserved() {
         harness
             .handler
             .stage_unobserved_command(&execution_id, "bazel test //tools/boss/..."),
-        None
+        Some(crate::codex_unobserved_command::RecordOutcome::Staged)
     );
     harness.handler.on_stop(&execution_id).await;
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
     assert!(
         db.list_attention_items(&execution_id)
             .unwrap()
             .iter()
-            .all(|item| item.kind != crate::codex_unobserved_command::UNOBSERVED_COMMAND_ATTENTION_KIND)
+            .any(|item| item.kind == crate::codex_unobserved_command::UNOBSERVED_COMMAND_ATTENTION_KIND)
     );
     assert!(
-        !harness
+        harness
             .handler
             .staged_unobserved_commands
             .consume_unresolved(&execution_id)
@@ -433,6 +434,13 @@ async fn an_unobserved_command_is_staged_unless_a_wait_excuses_it() {
             "{command}"
         );
     }
+
+    // The new kill switch restores the legacy declared-wait exception.
+    harness
+        .handler
+        .feature_flags
+        .set(crate::feature_flags::NATIVE_COMMAND_WAITING_FLAG, false)
+        .unwrap();
 
     // Kill switch off: a declared wait excuses nothing.
     let flag = crate::feature_flags::END_TURN_WHILE_WAITING_FLAG;

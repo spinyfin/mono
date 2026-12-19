@@ -30,9 +30,8 @@ pub enum EffortEscalationFinalizeOutcome {
 
 impl WorkerCompletionHandler {
     /// Stage a tool call that had no completion at its turn boundary, or
-    /// return `None` when ending the turn that way is the intended flow: the
-    /// worker declared a wait that is still active and is waiting on the
-    /// command behind it (`end_turn_while_waiting`).
+    /// return `None` only for the legacy end-turn waiting policy. Native
+    /// waiting never treats a declaration as evidence of command completion.
     ///
     /// Still staged regardless of a wait: a tool the harness refused, a
     /// `boss propose` submission (its result must be observed), and anything
@@ -45,6 +44,9 @@ impl WorkerCompletionHandler {
         let excused = self
             .feature_flags
             .is_enabled(feature_flags::END_TURN_WHILE_WAITING_FLAG)
+            && !self
+                .feature_flags
+                .is_enabled(feature_flags::NATIVE_COMMAND_WAITING_FLAG)
             && !command.starts_with(driver::agy::REFUSED_TOOL_PREFIX)
             && !crate::proposal_channel_error::is_boss_propose_submit_command(&serde_json::json!({"command": command}))
             && !self.worker_signalled_no_op(execution_id)

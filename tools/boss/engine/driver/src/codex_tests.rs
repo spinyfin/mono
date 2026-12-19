@@ -220,17 +220,10 @@ fn codex_descriptor_matches_design() {
 }
 
 #[test]
-fn agent_rules_wait_on_a_long_command_by_ending_the_turn() {
+fn agent_rules_leave_command_waiting_to_codex() {
     let preamble = CodexDriver::default().agent_rules_preamble(true);
     for required in [
-        "expected to exceed roughly ten seconds",
-        "do not poll it",
-        "and end your turn",
-        "exec_command` yields after at most 30 seconds;",
-        "`write_stdin(session_id, chars: \"\")` on the same session",
-        "text(JSON.stringify(r))",
-        "const r = await tools.exec_command",
-        "Do not wrap `bazel build`",
+        "Do not wrap\n`bazel build`",
         "Every `boss propose ...` command, including `boss propose pr-created ...`",
         "`propose wait`, and terminal `propose done`, MUST run to completion.",
         "Inspect the exit code AND printed result.",
@@ -241,28 +234,19 @@ fn agent_rules_wait_on_a_long_command_by_ending_the_turn() {
             "Codex worker rules must preserve the long-command contract {required:?}: {preamble}"
         );
     }
-    for polling in [
+    // The native policy says nothing about how to wait on a command.
+    for waiting in [
         "while (!(\"exit_code\" in r))",
         "until the result carries",
         "poll them to their real",
+        "write_stdin",
+        "end your turn",
+        "next prompted",
+        "propose wait --reason",
+        "exec_command",
     ] {
-        assert!(
-            !preamble.contains(polling),
-            "in-turn polling text {polling:?}: {preamble}"
-        );
+        assert!(!preamble.contains(waiting), "waiting guidance {waiting:?}: {preamble}");
     }
-    assert!(
-        preamble.contains("a result containing\n`session_id` means the command is still running"),
-        "a yielded session must never be presented as a completed gate: {preamble}"
-    );
-    assert!(
-        preamble.contains("`text(r.output)` discards that handle"),
-        "the worker must retain its session handle for polling: {preamble}"
-    );
-    assert!(
-        !preamble.contains("same JavaScript cell"),
-        "polling is correlated by shell session, so the rules must not demand a single cell: {preamble}"
-    );
     assert!(
         preamble.contains("only that invocation's output and logs") && preamble.contains("global process-name matches"),
         "the worker must not attribute unrelated global processes to its command: {preamble}"
@@ -274,16 +258,9 @@ fn agent_rules_wait_on_a_long_command_by_ending_the_turn() {
 }
 
 #[test]
-fn agent_rules_point_a_long_command_at_propose_wait_without_banning_backgrounding() {
+fn agent_rules_do_not_ban_backgrounding() {
     let preamble = CodexDriver::default().agent_rules_preamble(true);
-    let flat = preamble.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        flat.contains(
-            "`\"$BOSS_BIN\" propose wait --reason \"<what you are waiting on>\" --duration <expected>`, and end your turn."
-        ),
-        "a long command must be waited on behind `propose wait`: {preamble}"
-    );
-    let lower = flat.to_lowercase();
+    let lower = preamble.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     for banned in [
         "do not background",
         "never background",
@@ -472,8 +449,13 @@ fn treated_launch_options_append_only_the_background_terminal_timeout() {
 #[test]
 fn the_kill_switch_launch_option_restores_the_in_turn_poll_loop() {
     let driver = CodexDriver::default();
-    let restored =
-        driver.agent_rules_preamble_with_options(true, &LaunchOptions::builder().restore_in_turn_polling(true).build());
+    let restored = driver.agent_rules_preamble_with_options(
+        true,
+        &LaunchOptions::builder()
+            .restore_in_turn_polling(true)
+            .disable_native_command_waiting(true)
+            .build(),
+    );
     for polling in [
         "while (!(\"exit_code\" in r))",
         "until the result carries\n`exit_code`.",
@@ -488,6 +470,14 @@ fn the_kill_switch_launch_option_restores_the_in_turn_poll_loop() {
 }
 
 #[test]
+fn disabling_native_waiting_restores_the_legacy_end_turn_policy() {
+    let options = LaunchOptions::builder().disable_native_command_waiting(true).build();
+    let restored = CodexDriver::default().agent_rules_preamble_with_options(true, &options);
+    assert!(restored.contains("and end your turn. When you are next prompted"));
+    assert!(restored.contains("text(JSON.stringify(r))"));
+}
+
+#[test]
 fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
     let driver = CodexDriver::default();
     for pinned in [true, false] {
@@ -497,22 +487,15 @@ fn default_launch_options_leave_the_codex_rules_preamble_unchanged() {
         );
     }
     let preamble = driver.agent_rules_preamble(true);
-    assert!(preamble.contains("yield_time_ms: 300000"));
     assert!(!preamble.contains("{poll_yield_ms}"));
 }
 
 #[test]
-fn treated_launch_options_change_only_the_poll_yield_in_the_codex_rules() {
+fn native_rules_do_not_prescribe_a_poll_interval() {
     let driver = CodexDriver::default();
-    let control = driver.agent_rules_preamble(true);
-    let treated = driver.agent_rules_preamble_with_options(true, &treated_launch_options());
-    assert!(treated.contains("yield_time_ms: 900000"));
-    assert!(!treated.contains("yield_time_ms: 300000"));
-    assert!(!treated.contains("{poll_yield_ms}"));
     assert_eq!(
-        treated.replace("yield_time_ms: 900000", "yield_time_ms: 300000"),
-        control,
-        "the poll yield is the only difference from the control rules"
+        driver.agent_rules_preamble(true),
+        driver.agent_rules_preamble_with_options(true, &treated_launch_options())
     );
 }
 

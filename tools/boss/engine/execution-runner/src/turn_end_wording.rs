@@ -1,18 +1,31 @@
-//! Worker prompt wording for "declare a wait and end your turn while a long
-//! command or CI runs", paired with the in-turn waiting wording it replaced.
-//!
-//! Prompts and rules files are composed with the current wording. When the
-//! `end_turn_while_waiting` kill switch is off,
-//! [`restore_in_turn_polling`] swaps the earlier wording back into the finished
-//! text. Composing code and the restore use the same constants, so a reworded
-//! sentence cannot silently stop being restored.
-//!
-//! The codex rules preamble is owned by the driver, which selects its own
-//! wording from `LaunchOptions::restore_in_turn_polling`.
+//! Worker waiting guidance and the final render that selects a waiting policy.
+//! `native_command_waiting` (default on) removes the end-turn waiting guidance
+//! so the installed runtime waits for commands in its own way; when off, the
+//! older `end_turn_while_waiting` switch selects between its two policies.
 
 use boss_engine_worker_bin::WORKER_BOSS_INVOCATION;
 
 use crate::prompt_fragments::{HARD_CAP_RULE_MARKER, background_wait_declaration};
+
+mod native;
+
+/// Apply the runtime waiting policy after all prompt/rules fragments are assembled.
+/// The native policy takes precedence over both legacy end-turn flag settings.
+pub fn apply(text: &str, options: &boss_engine_driver::LaunchOptions) -> String {
+    if !options.disable_native_command_waiting {
+        native::render(text)
+    } else if options.restore_in_turn_polling {
+        restore_in_turn_polling(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Opens the prompt section that teaches the wait verb.
+pub(crate) const WAIT_PROTOCOL_HEADING: &str = "\n## If you are waiting on a long-running job\n\n";
+
+/// Closes the prompt section that teaches the wait verb.
+pub(crate) const WAIT_PROTOCOL_END: &str = "Total wait-extension per execution is also capped.\n";
 
 /// Triage runs are finalised at their first stop, so they must not wait by
 /// ending the turn.

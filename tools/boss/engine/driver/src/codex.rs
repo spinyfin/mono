@@ -460,18 +460,9 @@ fn write_bedrock_token_file(codex_home: &Path, token: &str) -> anyhow::Result<Pa
 /// cannot observe, so a worker that reaches for them gets a hard block. Saying
 /// so up front turns a wasted turn into a known constraint.
 ///
-/// The long-command rule is also Codex-specific. `exec_command`'s initial yield
-/// is capped at 30 seconds by codex-cli 0.145.0 and has no config/env/CLI
-/// override (`--strict-config` rejects the corresponding candidate keys), and
-/// every in-turn poll re-reads the whole conversation. So the rule has the
-/// worker declare a wait and end its turn, then read the real `exit_code` once
-/// from the same unified-exec session, which survives the end of the turn.
-///
-/// The command is still open at that turn boundary, so it drains as abandoned
-/// (`RolloutCallTracker::drain_open_calls`) and surfaces as an
-/// `UNOBSERVED_COMMAND_MARKER`. The completion handler excuses it while a
-/// declared wait is active (`stage_unobserved_command`); without one, it files
-/// an attention item and refuses a `no-changes-needed` declaration.
+/// The long-command rule leaves waiting to the installed runtime and only
+/// requires the real exit status; the `native_command_waiting` kill switch
+/// restores the legacy wording.
 ///
 /// How a worker waits on a long command is in [`crate::codex_waiting_rules`],
 /// which fills the `{waiting_rules}` and `{slow_command_rule}` placeholders.
@@ -2579,14 +2570,14 @@ impl AgentDriver for CodexDriver {
     }
 
     fn agent_rules_preamble_with_options(&self, checkleft_pinned: bool, options: &LaunchOptions) -> String {
-        let (waiting_rules, slow_command_rule) = crate::codex_waiting_rules::select(options.restore_in_turn_polling);
+        let (waiting_rules, slow_command_rule) = crate::codex_waiting_rules::select(options);
         let poll_yield_ms = options
             .codex_background_terminal_timeout_ms
             .unwrap_or(CODEX_DEFAULT_POLL_YIELD_MS);
         CODEX_AGENT_RULES_PREAMBLE_TEMPLATE
             .replace(
                 "{checkleft}",
-                crate::checkleft_preamble_sentence_for_options(checkleft_pinned, options.skip_prepush_checkleft_gate),
+                &crate::checkleft_preamble::checkleft_preamble_for_launch(checkleft_pinned, options),
             )
             .replace("{waiting_rules}", waiting_rules)
             .replace("{slow_command_rule}", slow_command_rule)

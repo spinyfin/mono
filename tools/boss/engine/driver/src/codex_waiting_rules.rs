@@ -1,17 +1,26 @@
 //! The part of the Codex rules preamble that says how to wait on a long
-//! command, in its current form and in the in-turn polling form the
-//! `end_turn_while_waiting` kill switch restores.
+//! command: nothing beyond the gate-result rules under the native policy, or
+//! one of the two legacy policies the kill switches restore.
 //!
-//! `{poll_yield_ms}` in either form is filled in by the preamble renderer.
+//! `{poll_yield_ms}` in a legacy form is filled in by the preamble renderer.
 
 /// `(waiting rules, rule for slow commands)` for the preamble.
-pub(crate) fn select(restore_in_turn_polling: bool) -> (&'static str, &'static str) {
-    if restore_in_turn_polling {
+pub(crate) fn select(options: &crate::LaunchOptions) -> (&'static str, &'static str) {
+    if !options.disable_native_command_waiting {
+        (NATIVE_RULES, END_TURN_SLOW_COMMANDS)
+    } else if options.restore_in_turn_polling {
         (IN_TURN_POLLING_RULES, IN_TURN_POLLING_SLOW_COMMANDS)
     } else {
         (END_TURN_RULES, END_TURN_SLOW_COMMANDS)
     }
 }
+
+/// The native policy says nothing about how to wait: the installed runtime
+/// waits in its own way, and the engine nudges an idle worker to declare a
+/// wait. Only the gate-result and no-`timeout` rules remain.
+const NATIVE_RULES: &str = "Do not claim a gate result without the real `exit_code`. Do not wrap\n\
+`bazel build`, `bazel test`, `bazel run`, or `checkleft run` in a shell\n\
+`timeout`. A build that is still compiling is making progress.";
 
 const END_TURN_RULES: &str = "For any ordinary command expected to exceed roughly ten seconds (a build,\n\
 a test run), do not poll it. Start it, run\n\

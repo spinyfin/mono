@@ -276,7 +276,7 @@ async fn registered_drivers_submit_primary_revision_no_change_and_blocked_over_a
             assert!(rules.contains("propose done --outcome delivered"));
             assert!(!rules.contains("$BOSS_PR_URL_OUTPUT"));
             if slug == "codex" {
-                assert!(rules.contains("write_stdin") && rules.contains("exit_code"));
+                assert!(rules.contains("without the real `exit_code`"));
             }
             let socket = fx._dir.path().join("engine.sock");
             let _server = listen(state.clone(), &socket);
