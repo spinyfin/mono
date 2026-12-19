@@ -171,6 +171,10 @@ class HubCompressionTests(unittest.TestCase):
             self.assertIn("size_partitioning_preserves_compressed_frames_on_both_routes", store_tests)
             self.assertIn("size_partitioning_requires_wire_capability_on_both_routes", store_tests)
             self.assertIn("//nativelink-store:integration_tests/size_partitioning_store_test_test", text)
+            self.assertIn("//nativelink-service:integration_tests/hub_cpu_default_test_test", text)
+            cpu_tests = (checkout / "nativelink-service/tests/hub_cpu_default_test.rs").read_text()
+            self.assertIn("default_cpu_count_and_four_cpu_displacement_on_both_pools", cpu_tests)
+            self.assertIn("capacity_returns_after_success_failure_timeout_and_worker_loss", cpu_tests)
             unrelated = checkout / "unrelated-file"
             unrelated.write_text("unexpected")
             result = prepare()
@@ -202,6 +206,7 @@ class HubCompressionTests(unittest.TestCase):
                 env=env, text=True,
             ).splitlines()
             self.assertIn("nativelink-service/src/bytestream_server.rs", rust_files)
+            self.assertIn("nativelink-service/tests/hub_cpu_default_test.rs", rust_files)
             self.assertIn("nativelink-store/tests/zstd_store_test.rs", rust_files)
             result = subprocess.run(
                 [str(RUSTFMT), "--config-path", str(checkout / ".rustfmt.toml"),
