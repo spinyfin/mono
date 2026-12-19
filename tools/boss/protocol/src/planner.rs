@@ -1214,6 +1214,12 @@ mod tests {
         assert!(rendered.contains("Dependencies: Add storage"));
         assert!(rendered.contains("Dependencies involving existing tasks:"));
         assert!(rendered.contains("task_existing depends on Wire the CLI"));
+        // Keep labels outside the preceding list's lazy continuation so the
+        // generated section can be inserted without a formatter rewriting it.
+        assert!(rendered.contains("Major deliverables:\n\n1. Create the table"));
+        assert!(rendered.contains("Create the table\n\nLikely changed files:\n\n- "));
+        assert!(rendered.contains("(~2 files)\n\nEstimated size:"));
+        assert!(rendered.contains("Dependencies involving existing tasks:\n\n- "));
     }
     #[test]
     fn llm_edges_and_hints_remain_lenient() {
