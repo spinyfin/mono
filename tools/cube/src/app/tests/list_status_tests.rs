@@ -725,3 +725,55 @@ fn cli_status_reports_held_maintenance_gate_without_starting_jj() {
     assert!(!stderr.contains("phase=jj_process started"), "{stderr}");
     eprintln!("held-gate CLI status returned failure in {:?}", started.elapsed());
 }
+
+#[test]
+fn retention_summary_and_list_ignore_probe_backoff_when_the_switch_is_off() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use crate::app::display::{format_workspace_list, retention_summary};
+    use crate::metadata::{WorkspaceRecord, WorkspaceState};
+
+    let now = 1_000i64;
+    let record = WorkspaceRecord {
+        repo: "mono".to_string(),
+        workspace_id: "mono-agent-001".to_string(),
+        workspace_path: PathBuf::from("/ws/mono-agent-001"),
+        state: WorkspaceState::Free,
+        lease_id: None,
+        holder: None,
+        task: None,
+        leased_at_epoch_s: None,
+        lease_expires_at_epoch_s: None,
+        head_commit: None,
+        last_release_reason: None,
+        health_status: None,
+        unhealthy_since_epoch_s: None,
+        last_holder: None,
+        last_task: None,
+        last_activity_at_epoch_s: None,
+        lease_generation: 0,
+        probe_failures: 2,
+        probe_backoff_until_epoch_s: Some(now + 600),
+    };
+    let records = [record];
+    let marks = HashMap::new();
+
+    let on = retention_summary(&records, &marks, now, 86_400, true);
+    assert_eq!(on.probe_backed_off, 1);
+    assert_eq!(on.effective_free, 0);
+    let listed_on = format_workspace_list(&records, &marks, now, true);
+    assert!(
+        listed_on.contains("probe failed"),
+        "list should show backoff while the switch is on: {listed_on}"
+    );
+
+    let off = retention_summary(&records, &marks, now, 86_400, false);
+    assert_eq!(off.probe_backed_off, 0);
+    assert_eq!(off.effective_free, 1);
+    let listed_off = format_workspace_list(&records, &marks, now, false);
+    assert!(
+        !listed_off.contains("probe failed") && !listed_off.contains("backoff"),
+        "list must not report stored backoff while the switch is off: {listed_off}"
+    );
+}

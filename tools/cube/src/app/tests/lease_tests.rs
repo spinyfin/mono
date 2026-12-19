@@ -1,7 +1,7 @@
 use super::support::{
-    ExpectedCommand, FakeRunner, head_status_command, head_status_output, init_repo_with_branch, jj_status_clean,
-    jj_status_conflicted, jj_status_dirty, lease_runner_for, mono_source_path, seed_mono_repo, unpushed_probe_command,
-    with_database_path,
+    ENV_MUTEX, ExpectedCommand, FakeRunner, head_status_command, head_status_output, init_repo_with_branch,
+    jj_status_clean, jj_status_conflicted, jj_status_dirty, lease_runner_for, mono_source_path, seed_mono_repo,
+    unpushed_probe_command, with_database_path,
 };
 use clap::Parser;
 use tempfile::TempDir;
@@ -2515,4 +2515,65 @@ fn workspace_lease_skips_a_cleanup_marked_workspace_and_takes_the_next() {
 
     assert_eq!(result.payload["workspace"]["workspace_id"], "mono-agent-005");
     runner.assert_exhausted();
+}
+
+/// Backed-off cached-unhealthy rows must be filtered before the rotating
+/// window is sliced, otherwise a window that lands entirely in backoff
+/// probes nothing and pins the cursor for the whole backoff.
+#[test]
+fn stale_revalidation_window_skips_backed_off_entries_instead_of_pinning_the_cursor() {
+    use crate::app::util::pin_clock;
+    use crate::app::workspace::stale_health_cursor_key;
+
+    let _env_lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let workspace_root = tempdir.path().join("workspaces");
+    std::fs::create_dir_all(&workspace_root).expect("workspace root");
+    seed_mono_repo(&workspace_root, &database_path);
+    let dirty_ids = seed_cached_dirty_pool(&workspace_root, &database_path, 9);
+
+    let now = 1_760_600_000;
+    let _clock = pin_clock(now);
+    {
+        let store = Store::open_at(&database_path).unwrap();
+        for id in &dirty_ids[0..3] {
+            store
+                .set_workspace_probe_backoff("mono", id, 2, Some(now + 3_600))
+                .unwrap();
+        }
+    }
+
+    let dirty_probe = |id: &String| {
+        ExpectedCommand::ok(
+            workspace_root.join(id),
+            "jj",
+            &["status", "--no-pager"],
+            jj_status_dirty(),
+        )
+    };
+    let mut commands: Vec<ExpectedCommand> = dirty_ids[3..6].iter().map(dirty_probe).collect();
+    commands.extend(auto_create_commands(&workspace_root, "mono-agent-010", "fresh010"));
+    let runner = FakeRunner::new(commands);
+
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "backoff-window"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("lease");
+    runner.assert_exhausted();
+
+    let scan = &result.payload["health_scan"];
+    assert_eq!(scan["cached_unhealthy"], 9);
+    assert_eq!(scan["revalidation_window"], 3);
+    assert_eq!(scan["window_revalidated"], 3);
+    assert_eq!(scan["probed"], 3);
+    assert_eq!(
+        Store::open_at(&database_path)
+            .unwrap()
+            .get_pool_metadata_i(&stale_health_cursor_key("mono"))
+            .unwrap(),
+        Some(3),
+        "cursor must advance across the non-backed-off window, not stay pinned at 0",
+    );
 }

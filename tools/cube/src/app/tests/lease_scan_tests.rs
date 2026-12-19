@@ -661,3 +661,112 @@ fn config_file_off_switches_restore_legacy_behaviour() {
     runner.assert_exhausted();
     assert_eq!(res.payload["workspace"]["workspace_id"], "mono-agent-001");
 }
+
+#[test]
+fn stale_recovery_deadline_exceeded_does_not_record_probe_backoff() {
+    let _env_lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tempdir, database_path) = with_database_path();
+    let workspace_root = _tempdir.path().join("workspaces");
+    seed_mono_repo(&workspace_root, &database_path);
+    seed_free_workspaces(&workspace_root, &database_path, &["mono-agent-001"]);
+
+    let ws1 = workspace_root.join("mono-agent-001");
+    let mut cmds = vec![
+        ExpectedCommand::stale(ws1.clone(), "jj", &["status", "--no-pager"]),
+        ExpectedCommand {
+            cwd: ws1,
+            program: "jj".to_string(),
+            args: vec!["workspace".to_string(), "update-stale".to_string()],
+            result: Err(CubeError::DeadlineExceeded {
+                program: "jj".to_string(),
+                args: vec!["workspace".to_string(), "update-stale".to_string()],
+            }),
+            creates_dir: None,
+            duration: std::time::Duration::ZERO,
+        },
+    ];
+    cmds.extend(auto_create_commands(&workspace_root, "mono-agent-002", "fresh002"));
+    let runner = FakeRunner::new(cmds);
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "stale-deadline"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("lease");
+    runner.assert_exhausted();
+    assert_eq!(result.payload["workspace"]["workspace_id"], "mono-agent-002");
+
+    let row = Store::open_at(&database_path)
+        .expect("store")
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some("mono"),
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row.probe_failures, 0, "DeadlineExceeded must not record probe backoff");
+    assert!(row.probe_backoff_until_epoch_s.is_none());
+}
+
+#[test]
+fn stale_recovery_followup_deadline_exceeded_does_not_record_probe_backoff() {
+    let _env_lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tempdir, database_path) = with_database_path();
+    let workspace_root = _tempdir.path().join("workspaces");
+    seed_mono_repo(&workspace_root, &database_path);
+    seed_free_workspaces(&workspace_root, &database_path, &["mono-agent-001"]);
+
+    let ws1 = workspace_root.join("mono-agent-001");
+    let mut cmds = vec![
+        ExpectedCommand::stale(ws1.clone(), "jj", &["status", "--no-pager"]),
+        ExpectedCommand::ok(ws1.clone(), "jj", &["workspace", "update-stale"], ""),
+        ExpectedCommand {
+            cwd: ws1,
+            program: "jj".to_string(),
+            args: vec!["status".to_string(), "--no-pager".to_string()],
+            result: Err(CubeError::DeadlineExceeded {
+                program: "jj".to_string(),
+                args: vec!["status".to_string(), "--no-pager".to_string()],
+            }),
+            creates_dir: None,
+            duration: std::time::Duration::ZERO,
+        },
+    ];
+    cmds.extend(auto_create_commands(&workspace_root, "mono-agent-002", "fresh002"));
+    let runner = FakeRunner::new(cmds);
+    let result = run_with_dependencies(
+        Cli::parse_from([
+            "cube",
+            "workspace",
+            "lease",
+            "mono",
+            "--task",
+            "stale-followup-deadline",
+        ]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect("lease");
+    runner.assert_exhausted();
+    assert_eq!(result.payload["workspace"]["workspace_id"], "mono-agent-002");
+
+    let row = Store::open_at(&database_path)
+        .expect("store")
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some("mono"),
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(
+        row.probe_failures, 0,
+        "DeadlineExceeded after update-stale must not record probe backoff"
+    );
+    assert!(row.probe_backoff_until_epoch_s.is_none());
+}

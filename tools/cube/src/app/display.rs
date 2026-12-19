@@ -94,6 +94,7 @@ pub(super) fn retention_summary(
     cleanup_marks: &CleanupMarks,
     now_epoch_s: i64,
     ttl_secs: i64,
+    probe_backoff_enabled: bool,
 ) -> RetentionSummary {
     let mut summary = RetentionSummary {
         ttl_secs,
@@ -108,9 +109,10 @@ pub(super) fn retention_summary(
             _ => {
                 if cleanup_marks.contains_key(&(record.repo.clone(), record.workspace_id.clone())) {
                     summary.cleanup_withheld += 1;
-                } else if record
-                    .probe_backoff_until_epoch_s
-                    .is_some_and(|until| now_epoch_s < until)
+                } else if probe_backoff_enabled
+                    && record
+                        .probe_backoff_until_epoch_s
+                        .is_some_and(|until| now_epoch_s < until)
                 {
                     summary.probe_backed_off += 1;
                 } else {
@@ -234,6 +236,7 @@ pub(super) fn format_workspace_list(
     records: &[WorkspaceRecord],
     cleanup_marks: &CleanupMarks,
     now_epoch_s: i64,
+    probe_backoff_enabled: bool,
 ) -> String {
     if records.is_empty() {
         return "No workspaces match.".to_string();
@@ -285,7 +288,8 @@ pub(super) fn format_workspace_list(
             ));
         }
 
-        if record.state == WorkspaceState::Free
+        if probe_backoff_enabled
+            && record.state == WorkspaceState::Free
             && let Some(until) = record.probe_backoff_until_epoch_s
             && now_epoch_s < until
         {

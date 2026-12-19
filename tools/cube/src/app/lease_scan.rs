@@ -1,24 +1,30 @@
 //! Candidate ordering and exponential probe-failure backoff for the
 //! lease-time health scan.
 //!
-//! Two pathologies used to make leases spend their whole scan budget probing
-//! the same stuck free workspaces before provisioning a fresh one:
+//! Lease health scans record consecutive `jj status` timeouts and errors on
+//! free workspaces and skip those workspaces until an exponential backoff
+//! expires (5m, 10m, …, capped at 6h). Background reconcile and an explicit
+//! `--prefer` still reach them. Two runtime switches restore the previous
+//! behaviour: `lease-probe-backoff` and `lease-mru-ordering` (config or
+//! `CUBE_POOL_LEASE_*` env).
 //!
-//! 1. **No backoff on probe timeout/error.** A `jj status` error or timeout
-//!    was logged and skipped without recording anything in SQLite, so the
-//!    same stuck workspace stayed eligible on the very next lease.
-//! 2. **Fixed `workspace_id` scan order.** Free workspaces were always walked
-//!    in ascending `workspace_id` order, so an old workspace with a low id
-//!    and a stale working copy sat ahead of workspaces released seconds ago
-//!    whose working copies are already current.
+//! Eligible free workspaces are scanned most-recently-released first so a
+//! current working copy is tried before an older one whose `jj status` has
+//! to catch up. Workspaces that share `last_activity_at_epoch_s` are rotated
+//! with a persisted per-repo cursor so repeated leases do not always start
+//! at the lowest `workspace_id`.
 //!
-//! This module owns both policies:
-//! - exponential backoff durations for consecutive lease-time probe failures,
-//!   and the predicate that checks whether a workspace is currently backed off;
-//! - MRU ordering (`last_activity_at_epoch_s` descending) with a persisted
-//!   per-repo rotation cursor breaking ties, matching the dirty-revalidation
-//!   and lease-reclaim cursors.
+//! This module owns:
+//! - exponential backoff durations and the predicate that checks whether a
+//!   workspace is currently backed off;
+//! - whether a probe error is the scan's remaining wall-clock budget running
+//!   out rather than this workspace failing on its own;
+//! - MRU ordering with the persisted per-repo rotation cursor, matching the
+//!   dirty-revalidation and lease-reclaim cursors.
 
+use std::time::{Duration, Instant};
+
+use crate::app::errors::CubeError;
 use crate::metadata::WorkspaceRecord;
 
 /// Initial backoff after a single lease-time health probe timeout or error:
@@ -57,6 +63,24 @@ pub(super) fn is_probe_backed_off(record: &WorkspaceRecord, now_epoch_s: i64) ->
     record
         .probe_backoff_until_epoch_s
         .is_some_and(|until| now_epoch_s < until)
+}
+
+/// Per-candidate probe deadline for a lease health scan: the earlier of the
+/// remaining scan budget and `now + probe_budget`.
+///
+/// The second return value is `true` when the scan deadline is the binding
+/// bound. A `CommandTimedOut` under that clamp is the scan running out of
+/// time, not this workspace exceeding its own probe budget.
+pub(super) fn lease_probe_deadline(now: Instant, scan_deadline: Instant, probe_budget: Duration) -> (Instant, bool) {
+    let unclamped = now.checked_add(probe_budget).unwrap_or(scan_deadline);
+    (scan_deadline.min(unclamped), unclamped > scan_deadline)
+}
+
+/// Whether a health-probe error is the scan's remaining wall-clock budget
+/// running out, rather than this workspace failing on its own.
+pub(super) fn probe_error_is_scan_budget_exhaustion(err: &CubeError, scan_deadline_clamped: bool) -> bool {
+    matches!(err, CubeError::DeadlineExceeded { .. })
+        || (scan_deadline_clamped && matches!(err, CubeError::CommandTimedOut { .. }))
 }
 
 /// Order eligible free workspaces for lease health scanning:
@@ -103,7 +127,9 @@ pub(super) fn advance_free_cursor(cursor: i64, probed: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
+    use crate::app::errors::CubeError;
     use crate::metadata::{WorkspaceRecord, WorkspaceState};
 
     use super::*;
@@ -229,5 +255,45 @@ mod tests {
                 "mono-agent-005",
             ]
         );
+    }
+
+    #[test]
+    fn lease_probe_deadline_reports_when_the_scan_bound_clamps() {
+        let now = Instant::now();
+        let probe = Duration::from_secs(3);
+
+        let (deadline, clamped) = lease_probe_deadline(now, now + Duration::from_secs(5), probe);
+        assert!(!clamped);
+        assert_eq!(deadline, now + probe);
+
+        let scan = now + Duration::from_secs(2);
+        let (deadline, clamped) = lease_probe_deadline(now, scan, probe);
+        assert!(clamped);
+        assert_eq!(deadline, scan);
+    }
+
+    #[test]
+    fn probe_error_is_scan_budget_exhaustion_covers_deadline_and_clamped_timeout() {
+        let deadline = CubeError::DeadlineExceeded {
+            program: "jj".to_string(),
+            args: vec!["status".to_string()],
+        };
+        let timed_out = CubeError::CommandTimedOut {
+            program: "jj".to_string(),
+            args: vec!["status".to_string()],
+            timeout_secs: 2,
+        };
+        let failed = CubeError::CommandFailed {
+            program: "jj".to_string(),
+            args: vec!["status".to_string()],
+            status: Some(1),
+            stderr: "boom".to_string(),
+        };
+
+        assert!(probe_error_is_scan_budget_exhaustion(&deadline, false));
+        assert!(probe_error_is_scan_budget_exhaustion(&deadline, true));
+        assert!(!probe_error_is_scan_budget_exhaustion(&timed_out, false));
+        assert!(probe_error_is_scan_budget_exhaustion(&timed_out, true));
+        assert!(!probe_error_is_scan_budget_exhaustion(&failed, true));
     }
 }

@@ -38,7 +38,8 @@ use crate::app::lease_reclaim::{
     report_provisioning,
 };
 use crate::app::lease_scan::{
-    advance_free_cursor, free_health_cursor_key, is_probe_backed_off, order_effective_free, probe_backoff_secs,
+    advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline, order_effective_free,
+    probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
 };
 use crate::app::process_guard::{
     ProcessSnapshot, SweepPhase, audit_sweep, ensure_no_live_processes_or, inspect_workspace_processes, is_occupied,
@@ -236,6 +237,34 @@ pub(super) fn advanced_stale_cursor(len: usize, cursor: i64, probed: usize) -> i
     }
     let start = cursor.rem_euclid(len as i64) as usize;
     ((start + probed) % len) as i64
+}
+
+/// Record a lease-time probe failure when the switch is on. Logs and
+/// swallows a registry write error so a stuck DB row cannot fail the lease.
+fn record_lease_probe_failure(store: &Store, repo: &str, workspace_id: &str, now_epoch_s: i64) -> Option<(u32, i64)> {
+    match store.record_workspace_probe_backoff(repo, workspace_id, now_epoch_s, probe_backoff_secs) {
+        Ok(info) => info,
+        Err(db_err) => {
+            eprintln!("warning: cube could not record probe backoff for `{workspace_id}`: {db_err}");
+            None
+        }
+    }
+}
+
+fn maybe_record_lease_probe_failure(
+    store: &Store,
+    repo: &str,
+    workspace_id: &str,
+    now_epoch_s: i64,
+    enabled: bool,
+    err: &CubeError,
+    scan_deadline_clamped: bool,
+) -> Option<(u32, i64)> {
+    if !enabled || probe_error_is_scan_budget_exhaustion(err, scan_deadline_clamped) {
+        None
+    } else {
+        record_lease_probe_failure(store, repo, workspace_id, now_epoch_s)
+    }
 }
 
 pub(super) fn run_workspace(
@@ -718,9 +747,18 @@ pub(super) fn run_workspace_with_process_table(
             // workspace cached dirty indefinitely.
             let cursor_key = stale_health_cursor_key(&repo);
             let cursor = store.get_pool_metadata_i(&cursor_key).unwrap_or(None).unwrap_or(0);
+            // Filter backed-off entries *before* slicing the window so a run
+            // of backed-off rows at the cursor cannot pin rotation on the
+            // same three ids for the whole backoff. The full cached-unhealthy
+            // list is kept for `--prefer`, health_scan totals, and
+            // ProvisioningContext.
+            let revalidate_pool: Vec<&WorkspaceRecord> = cached_unhealthy
+                .iter()
+                .filter(|w| !probe_backoff_enabled || !is_probe_backed_off(w, leased_at_epoch_s))
+                .collect();
             let revalidate_idx =
-                stale_revalidation_window(cached_unhealthy.len(), cursor, STALE_HEALTH_REVALIDATE_PER_LEASE);
-            let revalidate: Vec<&WorkspaceRecord> = revalidate_idx.iter().map(|i| &cached_unhealthy[*i]).collect();
+                stale_revalidation_window(revalidate_pool.len(), cursor, STALE_HEALTH_REVALIDATE_PER_LEASE);
+            let revalidate: Vec<&WorkspaceRecord> = revalidate_idx.iter().map(|i| revalidate_pool[*i]).collect();
             // Which ids belong to the window, so the post-scan cursor advance
             // counts only those — a `--prefer` that happens to name a
             // cached-unhealthy workspace outside the window is an explicit
@@ -747,12 +785,7 @@ pub(super) fn run_workspace_with_process_table(
                     queue.push(w);
                 }
                 queue.extend(ordered_eligible_free.iter().copied());
-                queue.extend(
-                    revalidate
-                        .iter()
-                        .copied()
-                        .filter(|w| !probe_backoff_enabled || !is_probe_backed_off(w, leased_at_epoch_s)),
-                );
+                queue.extend(revalidate.iter().copied());
 
                 let mut v: Vec<&WorkspaceRecord> = Vec::new();
                 for w in queue {
@@ -827,8 +860,12 @@ pub(super) fn run_workspace_with_process_table(
                 // rather than hard-failing the lease. Record backoff so the
                 // next lease does not spend its budget on the same stuck
                 // workspace until the backoff expires or background reconcile
-                // clears it.
-                let probe_deadline = scan_deadline.min(Instant::now() + LEASE_HEALTH_PROBE_BUDGET);
+                // clears it. A timeout caused by the remaining scan budget
+                // (DeadlineExceeded, or CommandTimedOut after the scan
+                // deadline clamped this probe) is budget exhaustion, not a
+                // probe failure.
+                let (probe_deadline, scan_deadline_clamped) =
+                    lease_probe_deadline(Instant::now(), scan_deadline, LEASE_HEALTH_PROBE_BUDGET);
                 let outcome = match check_workspace_health_within(
                     runner,
                     database_path,
@@ -838,23 +875,16 @@ pub(super) fn run_workspace_with_process_table(
                     Ok(o) => o,
                     Err(e) => {
                         let err_str = e.to_string();
-                        let backoff_info = if probe_backoff_enabled && !matches!(e, CubeError::DeadlineExceeded { .. })
-                        {
-                            match store.record_workspace_probe_failure(
-                                &repo,
-                                ws_id,
-                                leased_at_epoch_s,
-                                probe_backoff_secs,
-                            ) {
-                                Ok(info) => info,
-                                Err(db_err) => {
-                                    eprintln!("warning: cube could not record probe backoff for `{ws_id}`: {db_err}");
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
+                        let budget_exhausted = probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                        let backoff_info = maybe_record_lease_probe_failure(
+                            &store,
+                            &repo,
+                            ws_id,
+                            leased_at_epoch_s,
+                            probe_backoff_enabled,
+                            &e,
+                            scan_deadline_clamped,
+                        );
                         health_checks.push(json!({
                             "workspace_id": ws_id,
                             "health": "error",
@@ -875,8 +905,12 @@ pub(super) fn run_workspace_with_process_table(
                         );
                         // A probe that never spawned (the scan ran out of
                         // budget) says nothing about this workspace.
-                        if !matches!(e, CubeError::DeadlineExceeded { .. }) {
+                        if !budget_exhausted {
                             let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
+                        }
+                        if budget_exhausted {
+                            scan_truncated = Some("time_budget");
+                            break;
                         }
                         continue;
                     }
@@ -1008,15 +1042,7 @@ pub(super) fn run_workspace_with_process_table(
                                                 None
                                             }
                                             WorkspaceHealthOutcome::StaleWorkingCopy(_) if probe_backoff_enabled => {
-                                                store
-                                                    .record_workspace_probe_failure(
-                                                        &repo,
-                                                        ws_id,
-                                                        leased_at_epoch_s,
-                                                        probe_backoff_secs,
-                                                    )
-                                                    .ok()
-                                                    .flatten()
+                                                record_lease_probe_failure(&store, &repo, ws_id, leased_at_epoch_s)
                                             }
                                             _ => None,
                                         };
@@ -1040,19 +1066,17 @@ pub(super) fn run_workspace_with_process_table(
                                     }
                                     Err(e) => {
                                         let err_str = e.to_string();
-                                        let backoff_info = if probe_backoff_enabled {
-                                            store
-                                                .record_workspace_probe_failure(
-                                                    &repo,
-                                                    ws_id,
-                                                    leased_at_epoch_s,
-                                                    probe_backoff_secs,
-                                                )
-                                                .ok()
-                                                .flatten()
-                                        } else {
-                                            None
-                                        };
+                                        let budget_exhausted =
+                                            probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                                        let backoff_info = maybe_record_lease_probe_failure(
+                                            &store,
+                                            &repo,
+                                            ws_id,
+                                            leased_at_epoch_s,
+                                            probe_backoff_enabled,
+                                            &e,
+                                            scan_deadline_clamped,
+                                        );
                                         health_checks.push(json!({
                                             "workspace_id": ws_id,
                                             "health": "stale",
@@ -1072,24 +1096,25 @@ pub(super) fn run_workspace_with_process_table(
                                             probe_failures = backoff_info.map(|(n, _)| n),
                                             probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                         );
+                                        if budget_exhausted {
+                                            scan_truncated = Some("time_budget");
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
-                                let backoff_info = if probe_backoff_enabled {
-                                    store
-                                        .record_workspace_probe_failure(
-                                            &repo,
-                                            ws_id,
-                                            leased_at_epoch_s,
-                                            probe_backoff_secs,
-                                        )
-                                        .ok()
-                                        .flatten()
-                                } else {
-                                    None
-                                };
+                                let budget_exhausted = probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
+                                let backoff_info = maybe_record_lease_probe_failure(
+                                    &store,
+                                    &repo,
+                                    ws_id,
+                                    leased_at_epoch_s,
+                                    probe_backoff_enabled,
+                                    &e,
+                                    scan_deadline_clamped,
+                                );
                                 health_checks.push(json!({
                                     "workspace_id": ws_id,
                                     "health": "stale",
@@ -1109,6 +1134,10 @@ pub(super) fn run_workspace_with_process_table(
                                     probe_failures = backoff_info.map(|(n, _)| n),
                                     probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                 );
+                                if budget_exhausted {
+                                    scan_truncated = Some("time_budget");
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1160,7 +1189,7 @@ pub(super) fn run_workspace_with_process_table(
             // was, so the next lease re-offers the same entries instead of the
             // set being skipped past unprobed.
             if window_revalidations > 0 {
-                let next_cursor = advanced_stale_cursor(cached_unhealthy.len(), cursor, window_revalidations);
+                let next_cursor = advanced_stale_cursor(revalidate_pool.len(), cursor, window_revalidations);
                 if let Err(e) = store.set_pool_metadata_i(&cursor_key, next_cursor) {
                     eprintln!("warning: cube could not persist the health revalidation cursor for `{repo}`: {e}");
                 }
@@ -2182,9 +2211,11 @@ pub(super) fn run_workspace_with_process_table(
             } else {
                 records.clone()
             };
-            let ttl_secs = config::load_config().unwrap_or_default().unhealthy_gc.max_age_secs();
+            let cfg = config::load_config().unwrap_or_default();
+            let ttl_secs = cfg.unhealthy_gc.max_age_secs();
+            let probe_backoff_enabled = cfg.pool.lease_probe_backoff();
             let cleanup_marks = cleanup_marks_by_workspace(&store, repo.as_deref())?;
-            let retention = retention_summary(&retention_source, &cleanup_marks, now, ttl_secs);
+            let retention = retention_summary(&retention_source, &cleanup_marks, now, ttl_secs, probe_backoff_enabled);
 
             let in_scope_records: Vec<_> = store
                 .list_repos()?
@@ -2201,7 +2232,7 @@ pub(super) fn run_workspace_with_process_table(
                 .collect();
             let store_gc = crate::app::store_gc::store_gc_attention(&store, &in_scope);
 
-            let mut message = format_workspace_list(&records, &cleanup_marks, now);
+            let mut message = format_workspace_list(&records, &cleanup_marks, now, probe_backoff_enabled);
             if let Some(block) = format_retention_summary(&retention) {
                 message.push_str(&block);
             }

@@ -605,7 +605,7 @@ impl Store {
     ///
     /// Returns `Ok(Some((probe_failures, backoff_until_epoch_s)))` if the row
     /// was free and updated, or `Ok(None)` if no matching free row exists.
-    pub fn record_workspace_probe_failure(
+    pub fn record_workspace_probe_backoff(
         &self,
         repo: &str,
         workspace_id: &str,
