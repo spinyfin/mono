@@ -12,6 +12,7 @@ use std::process::Command;
 use anyhow::{Context, bail};
 
 use crate::EnvDirective;
+use crate::LocalBinaryLookup;
 use crate::scoped_home::{HostToolPaths, worker_tool_path_directive};
 
 /// Installation source for the Boss-owned `agy` executable. Tests and deployments select a
@@ -202,16 +203,7 @@ fn resolve_agy_binary_with(
         .custom_flags(libc::O_NOFOLLOW)
         .open(homes_root.join("install.lock"))?;
     lock.lock().context("locking agy installation")?;
-    let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
-        .map(Ok)
-        .unwrap_or_else(find_host_agy)?;
-    if !host.is_file() {
-        return Err(AgyNotInstalled(format!(
-            "agy CLI is not installed ({}); install Antigravity CLI or set {AGY_BIN_ENV}",
-            host.display()
-        ))
-        .into());
-    }
+    let host = host_agy_from_lookup()?;
     if owned.is_file() {
         assert_protected_binary(&owned)?;
     }
@@ -244,9 +236,7 @@ fn resolve_agy_binary_with(
 
 /// Qualify the installed CLI without installing or refreshing the staged copy.
 pub(super) fn check_cli_admission() -> anyhow::Result<()> {
-    let host = crate::scoped_home::nonempty_env(AGY_BIN_ENV)
-        .map(Ok)
-        .unwrap_or_else(find_host_agy)?;
+    let host = host_agy_from_lookup()?;
     verify_agy_binary(&host)?;
     let scratch = tempfile::tempdir()?;
     let home = scratch.path().join("home");
@@ -266,22 +256,35 @@ pub(super) fn check_cli_admission() -> anyhow::Result<()> {
     super::credentials::admission_result(super::home::probe_agy_models(&environment))
 }
 
-fn find_host_agy() -> anyhow::Result<PathBuf> {
-    let output = Command::new("which")
-        .arg("agy")
-        .output()
-        .context("resolving host agy via which")?;
-    if !output.status.success() {
-        return Err(AgyNotInstalled(format!(
+pub(super) fn agy_local_binary_lookup() -> LocalBinaryLookup {
+    LocalBinaryLookup::OverrideThenPath {
+        binary: "agy",
+        env: AGY_BIN_ENV,
+    }
+}
+
+fn host_agy_from_lookup() -> anyhow::Result<PathBuf> {
+    match agy_local_binary_lookup().host_path(which_agy) {
+        Some(path) if path.is_file() => Ok(path),
+        Some(path) => Err(AgyNotInstalled(format!(
+            "agy CLI is not installed ({}); install Antigravity CLI or set {AGY_BIN_ENV}",
+            path.display()
+        ))
+        .into()),
+        None => Err(AgyNotInstalled(format!(
             "`which agy` failed; install Antigravity CLI or set {AGY_BIN_ENV}"
         ))
-        .into());
+        .into()),
+    }
+}
+
+fn which_agy(binary: &str) -> Option<PathBuf> {
+    let output = Command::new("which").arg(binary).output().ok()?;
+    if !output.status.success() {
+        return None;
     }
     let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if path.is_empty() {
-        return Err(AgyNotInstalled(format!("`which agy` returned empty; set {AGY_BIN_ENV}")).into());
-    }
-    Ok(PathBuf::from(path))
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 fn install_boss_owned_agy(

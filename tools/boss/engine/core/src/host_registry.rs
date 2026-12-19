@@ -65,6 +65,34 @@ pub fn refresh_local_host_auto_capabilities(db: &WorkDb) -> Result<LocalCapabili
     Ok(refresh)
 }
 
+/// Re-probe one local driver slug and rewrite its `driver=` auto capability.
+///
+/// Used when `bedrock_opencode_acp` flips at runtime so stored availability
+/// follows the live harness instead of the startup snapshot.
+pub fn refresh_local_driver_slug(db: &WorkDb, slug: &str) -> Result<bool> {
+    let available = crate::host_capability_probe::local_driver_slug_available(slug);
+    apply_local_driver_slug_capability(db, slug, available)?;
+    Ok(available)
+}
+
+fn apply_local_driver_slug_capability(db: &WorkDb, slug: &str, available: bool) -> Result<()> {
+    let tag = crate::host_capability_probe::driver_capability(slug);
+    let probed = crate::host_capability_probe::DRIVERS_PROBED_CAPABILITY;
+    let mut caps: Vec<String> = db
+        .list_host_capabilities("local")?
+        .into_iter()
+        .filter(|cap| cap.source == "auto" && cap.capability != tag)
+        .map(|cap| cap.capability)
+        .collect();
+    if available {
+        caps.push(tag);
+    }
+    if !caps.iter().any(|cap| cap == probed) {
+        caps.push(probed.to_owned());
+    }
+    db.replace_auto_host_capabilities("local", &caps)
+}
+
 // ── Local capability discovery ────────────────────────────────────────────────
 
 /// Probe the local host and return its capability tags. Every returned tag
@@ -194,5 +222,33 @@ mod tests {
         let mut probed: Vec<&str> = refresh.capabilities.iter().map(String::as_str).collect();
         probed.sort_unstable();
         assert_eq!(stored, probed);
+    }
+
+    #[test]
+    fn refresh_local_driver_slug_rewrites_only_that_driver() {
+        let db = open_db();
+        db.replace_auto_host_capabilities(
+            "local",
+            &[
+                "os=Darwin".to_owned(),
+                "driver=claude".to_owned(),
+                "driver=bedrock".to_owned(),
+                "drivers-probed=true".to_owned(),
+            ],
+        )
+        .unwrap();
+        apply_local_driver_slug_capability(&db, "bedrock", false).unwrap();
+        let caps = db.list_host_capabilities("local").unwrap();
+        assert!(caps.iter().any(|c| c.capability == "os=Darwin" && c.source == "auto"));
+        assert!(caps.iter().any(|c| c.capability == "driver=claude"));
+        assert!(!caps.iter().any(|c| c.capability == "driver=bedrock"));
+        assert!(caps.iter().any(|c| c.capability == "drivers-probed=true"));
+        apply_local_driver_slug_capability(&db, "bedrock", true).unwrap();
+        assert!(
+            db.list_host_capabilities("local")
+                .unwrap()
+                .iter()
+                .any(|c| c.capability == "driver=bedrock")
+        );
     }
 }

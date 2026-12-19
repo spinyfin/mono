@@ -333,6 +333,29 @@ pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequ
     }
 }
 
+async fn refresh_local_bedrock_capability(
+    server_state: &Arc<ServerState>,
+    sink: &Arc<SessionSink>,
+    request_id: &str,
+) -> bool {
+    let db = server_state.work_db.clone();
+    match tokio::task::spawn_blocking(move || {
+        boss_engine_runtime::host_registry::refresh_local_driver_slug(&db, boss_protocol::DRIVER_SLUG_BEDROCK)
+    })
+    .await
+    {
+        Ok(Ok(_)) => true,
+        Ok(Err(err)) => {
+            send_work_error(sink, request_id, &err);
+            false
+        }
+        Err(err) => {
+            send_work_error(sink, request_id, anyhow::anyhow!(err));
+            false
+        }
+    }
+}
+
 pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         server_state,
@@ -355,6 +378,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                     .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
                 {
                     send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                if !refresh_local_bedrock_capability(&server_state, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();
@@ -629,6 +655,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
+                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
@@ -743,6 +770,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                     .record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)
                 {
                     send_work_error(&sink, &request_id, &err);
+                    return;
+                }
+                if !refresh_local_bedrock_capability(&server_state, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();
@@ -990,6 +1020,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
+                || name == boss_feature_flags::TRAFFIC_SPLIT_HOST_CAPABILITY_FLAG
                 || name == boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG
             {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {

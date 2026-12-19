@@ -37,6 +37,17 @@ allocation is refused because every eligible driver is at 0%.
   work-item kind.** For a kind some driver cannot run, its share is
   redistributed proportionally among the remaining eligible drivers, so an
   ineligible driver never receives work it cannot do.
+- **The split also skips a driver that no enabled host can run.** After a
+  host has been probed for drivers, a funded driver missing from every
+  enabled host is excluded and its share is redistributed among the
+  remaining funded drivers. Driver Traffic and
+  `bossctl dispatch traffic-split` show
+  `bedrock excluded: no enabled host can run it` (and the same shape for
+  any other driver). Explicit pins, pool routing, and a sole
+  capability-eligible driver still fail at placement. The
+  `traffic_split_host_capability` kill switch restores the previous pick.
+  Before any enabled host has been probed the split fails open so startup
+  does not starve work.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
 - **Raising a share drains Claude first, then Codex, then Grok, then

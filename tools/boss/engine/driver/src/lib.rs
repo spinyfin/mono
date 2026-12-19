@@ -42,6 +42,8 @@ pub mod github_repo_admin_guard;
 pub mod hook_settings;
 pub mod initial_prompt;
 mod investigation_routing;
+mod local_binary;
+pub use local_binary::{LocalBinaryLookup, is_executable_file};
 pub mod path_guard;
 mod runtime_location;
 pub mod scoped_home;
@@ -1900,6 +1902,12 @@ pub trait AgentDriver: Send + Sync {
     /// Launch-independent CLI admission. Implementations must not update the CLI.
     fn check_cli_admission(&self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// How a local launch locates this driver's CLI. The host-capability probe
+    /// uses the same lookup so availability cannot drift from launch.
+    fn local_binary_lookup(&self) -> LocalBinaryLookup {
+        LocalBinaryLookup::Path(self.descriptor().binary)
     }
 
     fn descriptor(&self) -> &DriverDescriptor;
