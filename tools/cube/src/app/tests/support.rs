@@ -395,6 +395,10 @@ pub(super) struct FakeRunner {
     /// tolerate every subprocess failing (the pool-GC throttle tests), where
     /// enumerating the pass's commands would test nothing.
     fail_unexpected: bool,
+    /// When set, [`CommandRunner::cube_executable`] fails the way a runner
+    /// that did not opt in does, so tests can cover the stamp-without-spawn
+    /// path.
+    fail_cube_executable: bool,
 }
 
 impl FakeRunner {
@@ -441,6 +445,7 @@ impl FakeRunner {
             observed_timeouts: RefCell::new(Vec::new()),
             detached_spawns: RefCell::new(Vec::new()),
             fail_unexpected: false,
+            fail_cube_executable: false,
         }
     }
 
@@ -461,6 +466,14 @@ impl FakeRunner {
             fail_unexpected: true,
             ..Self::new(Vec::new())
         }
+    }
+
+    /// Fail [`CommandRunner::cube_executable`] the way a runner that did not
+    /// opt in does. Detached spawns are still recorded if the code under test
+    /// asks; the store-gc spawn path returns before that.
+    pub(super) fn without_cube_executable(mut self) -> Self {
+        self.fail_cube_executable = true;
+        self
     }
 
     /// The detached spawns requested so far, in call order.
@@ -542,6 +555,11 @@ impl CommandRunner for FakeRunner {
     }
 
     fn cube_executable(&self) -> Result<PathBuf> {
+        if self.fail_cube_executable {
+            return Err(CubeError::NotImplemented(
+                "this command runner cannot locate a cube executable".to_owned(),
+            ));
+        }
         Ok(PathBuf::from(FAKE_CUBE_EXECUTABLE))
     }
 

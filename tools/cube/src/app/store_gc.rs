@@ -1329,6 +1329,15 @@ pub(super) fn spawn_detached_store_gc(
     now_epoch_s: i64,
     start_delay_secs: u64,
 ) -> Option<CommandInvocation> {
+    // Stamp first: a spawn that cannot start is retried next interval, while a
+    // slow child must not be joined by a second one from the next lease.
+    // Locating the cube binary must not leave the stamp stale, or every
+    // subsequent lease would re-run the full pool pass for a repo this
+    // function never advances.
+    if let Err(err) = store.set_pool_metadata_i(&store_gc_last_at_key(repo), now_epoch_s) {
+        eprintln!("cube: auto gc: cannot stamp store upkeep for {repo}: {err}");
+        return None;
+    }
     let exe = match runner.cube_executable() {
         Ok(exe) => exe,
         Err(err) => {
@@ -1336,12 +1345,6 @@ pub(super) fn spawn_detached_store_gc(
             return None;
         }
     };
-    // Stamp first: a spawn that fails is retried next interval, while a
-    // slow child must not be joined by a second one from the next lease.
-    if let Err(err) = store.set_pool_metadata_i(&store_gc_last_at_key(repo), now_epoch_s) {
-        eprintln!("cube: auto gc: cannot stamp store upkeep for {repo}: {err}");
-        return None;
-    }
     // The child resolves its data dir the way this process did: an explicit
     // database path means a non-default data dir, handed down by env.
     let data_dir = database_path.and_then(Path::parent).map(Path::to_path_buf);

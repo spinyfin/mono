@@ -203,6 +203,11 @@ the hour.
 Each pass writes a `repo.store_gc` audit row. `collection` is `immediate` when
 the store was maintained, `deferred` when collection fell back to jj's two-week
 default, and `skipped` or `concurrent` when the store was busy. Setting
+`CUBE_STORE_GC=0` (or `false`, `off`, `no`) turns off automatic store upkeep:
+the pool pass does not start detached `cube repo gc` children, a busy store
+does not schedule an hourly retry or make the next lease run a full pool-GC
+pass early, and `cube repo gc` itself stamps the daily interval even when the
+store was busy. Manual `cube repo gc` still runs. Setting
 `CUBE_STORE_GC_PER_STORE_QUIET=0` (or `false`, `off`, `no`) restores the
 host-wide `ps` busy probe instead of per-store process inspection.
 
