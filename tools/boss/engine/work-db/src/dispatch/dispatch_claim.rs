@@ -20,6 +20,19 @@ pub(crate) fn claim_execution_in_tx(
     execution_id: &str,
 ) -> Result<DispatchClaimOutcome> {
     let before = query_execution(conn, execution_id)?;
+    // An item declared for a repository other than its product's never starts;
+    // the execution stays queued until the declaration and the product agree.
+    if let Some(execution) = before.as_ref()
+        && let Some(mismatch) = crate::bg_cross_product_target::repo_mismatch(conn, &execution.work_item_id)?
+    {
+        tracing::warn!(
+            execution_id,
+            work_item_id = %execution.work_item_id,
+            %mismatch,
+            "dispatch refused: declared repository differs from the product's",
+        );
+        return Ok(DispatchClaimOutcome::Rejected);
+    }
     if demote_gated_execution(conn, pending, execution_id)? {
         return Ok(DispatchClaimOutcome::Rejected);
     }

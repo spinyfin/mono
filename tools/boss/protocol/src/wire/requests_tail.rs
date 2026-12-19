@@ -178,6 +178,22 @@ macro_rules! remaining_requests {
                 moved_task_id: Option<String>,
             },
 
+            /// Background coordinator only: replace an item filed in the wrong product with one in the product that owns
+            /// the named repository (or the named product), in one transaction. The replacement carries the brief,
+            /// effort, reasoning and autostart setting; dependency edges move to it (new edge first, then the old one is
+            /// removed); open worker questions on the old item close and it is archived with a reason naming the
+            /// replacement. Refused when the old item has a live run or a pull request. Replies with
+            /// [`FrontendEvent::WorkItemCreated`] for the replacement.
+            RepairMisfiledItem {
+                event_id: String,
+                item_id: String,
+                #[serde(default)]
+                product_id: Option<String>,
+                #[serde(default)]
+                target_repo: Option<String>,
+                reason: String,
+            },
+
             /// App-only: report whether the coordinator chat composer currently has an
             /// unsent draft (`true`) or is empty (`false`). The engine holds this in
             /// memory for the lifetime of the registered app session and clears it to

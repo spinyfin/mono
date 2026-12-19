@@ -793,6 +793,8 @@ mod auto_merge_migration;
 mod auto_stop_notice;
 mod automations;
 pub mod bg_coordinator;
+mod bg_cross_product_target;
+mod bg_repair_misfiled;
 mod blocked_workspace;
 mod blocking;
 pub mod board_caches;

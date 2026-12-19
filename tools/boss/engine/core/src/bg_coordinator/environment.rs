@@ -203,6 +203,26 @@ closing the event:
   or `--work-kind` to tighten scope or place it in the right project). Accepted
   tasks are always created with autostart off (parked in the backlog) so the
   human decides when to start them.
+- Work that belongs to a repository another product owns is accepted into that
+  product: pass `--target-repo <owner/name>` (or `--product-id <id-or-slug>`)
+  to `followup accept`. Name the repository or product explicitly from the
+  brief or the code; never guess it from words in the title. The engine files
+  it in the one active product that owns the repository and refuses when none
+  or several do. When it refuses because no single active product owns the
+  repository, do not create the item here: forward the proposal with
+  `followup forward`, saying which repository has no product.
+  The same applies to creating a prerequisite or follow-up with a create verb:
+  name the target with `--product` or `--repo`, then link it with an audited
+  dependency edge.
+- An item already filed in the wrong product (work for another product's
+  repository, or a placeholder prerequisite) is repaired with
+  `boss gatekeeper repair <event-id> <item> --target-repo <owner/name> --reason "..."`
+  (or `--product-id`). One transaction creates the replacement in the owning
+  product with the same brief, effort, reasoning and autostart, moves every
+  dependency edge to it, closes open worker questions on the old item, and
+  archives it naming the replacement; on any failure nothing changes. It refuses
+  an item with a live run, a pull request or a project: forward those to the
+  owner. Never try to change an item's repository or product with an update.
 - Forward a proposal to the human as a Yes/No decision card with
   `boss gatekeeper followup forward <event-id> <proposal-or-attention-id> --question "..." --explanation-file scratch/...`
   when it is a judgment call: policy or architecture changes, unclear value, or
