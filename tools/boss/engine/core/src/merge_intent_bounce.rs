@@ -4,16 +4,25 @@ use boss_protocol::{MergeHeadBounce, MergeHeadBounceReason, ReviewBatchPhase, Re
 
 const HEAD_BOUNCE_CLASSIFY_MAX_ATTEMPTS: i64 = 4;
 
+pub(super) struct ReconcileInput<'a> {
+    pub task: &'a Task,
+    pub head: &'a str,
+    pub allows_settle: bool,
+}
+
 pub(super) async fn reconcile(
     db: &WorkDb,
     intent: &MergeIntent,
-    task: &Task,
-    head: &str,
+    input: ReconcileInput<'_>,
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     dispatcher: &dyn DeltaReviewDispatcher,
     options: SettleOptions,
-    allows_settle: bool,
 ) -> anyhow::Result<Option<Settled>> {
+    let ReconcileInput {
+        task,
+        head,
+        allows_settle,
+    } = input;
     let Some(approved) = intent.approved_head_sha.as_deref().filter(|approved| *approved != head) else {
         return Ok(None);
     };

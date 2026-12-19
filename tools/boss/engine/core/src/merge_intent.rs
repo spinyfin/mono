@@ -867,8 +867,19 @@ async fn settle_with_delta_options(
     if options.auto_review_bounce
         && !task.has_in_progress_revision
         && let (Some(head), Some(dispatcher)) = (current_head.as_deref(), delta_review)
-        && let Some(result) =
-            bounce::reconcile(db, &intent, &task, head, review, dispatcher, options, allows_settle).await?
+        && let Some(result) = bounce::reconcile(
+            db,
+            &intent,
+            bounce::ReconcileInput {
+                task: &task,
+                head,
+                allows_settle,
+            },
+            review,
+            dispatcher,
+            options,
+        )
+        .await?
     {
         if matches!(result, Settled::Ended(_))
             && let Some(parked) = parked_trunk.as_ref()
