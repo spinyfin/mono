@@ -534,6 +534,10 @@ pub(super) fn run_jj_within(
     }
 }
 
+fn is_jj_program(program: &str) -> bool {
+    Path::new(program).file_name().is_some_and(|name| name == "jj")
+}
+
 /// Returns `true` when the error is `jj`'s "no jj repo" diagnostic AND a
 /// `.git/` directory exists at `cwd`, meaning `jj git init --colocate` can
 /// recover the workspace. Returns `false` for all other errors or when
@@ -542,7 +546,7 @@ pub(super) fn jj_needs_colocate_init(err: &CubeError, cwd: &Path) -> bool {
     let CubeError::CommandFailed { program, stderr, .. } = err else {
         return false;
     };
-    if program != "jj" {
+    if !is_jj_program(program) {
         return false;
     }
     let lower = stderr.to_lowercase();
@@ -559,7 +563,7 @@ fn jj_workspace_broken_empty(err: &CubeError, cwd: &Path) -> bool {
     let CubeError::CommandFailed { program, stderr, .. } = err else {
         return false;
     };
-    if program != "jj" {
+    if !is_jj_program(program) {
         return false;
     }
     let lower = stderr.to_lowercase();
@@ -572,7 +576,7 @@ pub(super) fn jj_update_stale_recovery_kind(err: &CubeError) -> Option<&'static 
     let CubeError::CommandFailed { program, stderr, .. } = err else {
         return None;
     };
-    if program != "jj" {
+    if !is_jj_program(program) {
         return None;
     }
     let lower = stderr.to_lowercase();

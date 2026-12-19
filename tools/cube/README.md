@@ -24,7 +24,7 @@ releasing are serialized; an append-only, retention-bounded audit log
 records each significant lease/release event for forensics. It keeps 12
 weekly files, dropping the oldest early if they exceed 512 MiB together.
 The logs of the detached passes (`periodic-cleanup.log`,
-`release-bookmark-gc.log`) rotate at 5 MiB and keep four older files.
+`periodic-catchup.log`, `release-bookmark-gc.log`) rotate at 5 MiB and keep four older files.
 
 The command surface is organised into a handful of nouns. `repo`
 registers and materializes repo pools: `repo ensure` resolves a bare
@@ -205,6 +205,12 @@ the store was maintained, `deferred` when collection fell back to jj's two-week
 default, and `skipped` or `concurrent` when the store was busy. Setting
 `CUBE_STORE_GC_PER_STORE_QUIET=0` (or `false`, `off`, `no`) restores the
 host-wide `ps` busy probe instead of per-store process inspection.
+
+## Idle workspace op-log catch-up
+
+Idle free workspaces keep their last-seen `jj` operation id in `.jj/working_copy/checkout`. As sibling workspaces append thousands of operations to the shared store (or store upkeep rewrites old operations), an idle workspace's next `jj status` has to walk the operation DAG back to that recorded operation and can exceed the 3-second pre-lease health-probe budget. Cube runs a detached, low-priority background worker (`cube periodic-catchup`, logged to `periodic-catchup.log`) that brings idle free workspaces current in place (`jj status --no-pager`, plus `jj workspace update-stale` when stale or op-diverged, with a 10-minute per-command timeout) without deleting or recreating the checkout or its warm Bazel output base. Workspaces are reserved while catching up, staggered (`catchup-stagger-ms`, default 500 ms), and skipped without spawning `jj` when the shared store's single operation head has not moved. If a pre-lease probe still times out, cube records temporary exponential backoff (`probe-backoff-initial-secs`, default 600 s, capped at 3600 s) so subsequent leases skip it immediately and wakes an urgent background catch-up pass that clears the backoff once current.
+
+Turn both off with `catchup-idle-workspaces = false` under `[pool]` in `cube.toml` or `CUBE_POOL_CATCHUP_IDLE_WORKSPACES=0` (or disable lease-time probe backoff independently with `probe-timeout-backoff = false` / `CUBE_POOL_PROBE_TIMEOUT_BACKOFF=0`).
 
 ## Recovering a damaged store
 

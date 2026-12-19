@@ -2,7 +2,7 @@
 //! stale working copies, and the reuse verdict for its `@`.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 use crate::{audit, reuse_guard};
@@ -10,9 +10,10 @@ use crate::{audit, reuse_guard};
 use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::jj::{
-    budgeted_timeout, jj_needs_colocate_init, jj_update_stale_recovery_kind, network_cmd_timeout,
-    run_jj_network_within, run_jj_within,
+    budgeted_timeout, jj_needs_colocate_init, jj_update_stale_recovery_kind, run_jj_network_within, run_jj_within,
 };
+#[cfg(test)]
+use crate::app::jj::network_cmd_timeout;
 
 /// Outcome of a pre-lease health check on a free workspace.
 #[derive(Debug, Clone)]
@@ -40,11 +41,26 @@ pub(super) enum WorkspaceHealthOutcome {
     StaleWorkingCopy(&'static str),
 }
 
-/// Check the health of a free workspace by running `jj status` under a
-/// caller's wall-clock `deadline`: each `jj status` (and its colocate-init
-/// retry) is bounded by whatever the deadline has left, and a deadline that
-/// has already passed yields [`CubeError::DeadlineExceeded`] without spawning
-/// anything.
+/// Check the health of a free workspace by running `jj status`. Returns
+/// [`WorkspaceHealthOutcome`] so the lease handler can decide whether to
+/// skip, repair, or immediately use the workspace.
+///
+/// Production callers pass an explicit deadline and command bound through
+/// [`check_workspace_health_within`]. This unbounded wrapper is the test
+/// convenience for those paths.
+#[cfg(test)]
+pub(super) fn check_workspace_health(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    workspace_path: &Path,
+) -> Result<WorkspaceHealthOutcome> {
+    check_workspace_health_within(runner, database_path, workspace_path, None, network_cmd_timeout())
+}
+
+/// [`check_workspace_health`] under a caller's wall-clock `deadline`: each
+/// `jj status` (and its colocate-init retry) is bounded by `cmd_timeout`
+/// clipped to whatever the deadline has left, and a deadline that has already
+/// passed yields [`CubeError::DeadlineExceeded`] without spawning anything.
 ///
 /// This function does NOT transparently recover from stale working copies.
 /// When `jj status` exits non-zero with a stale-op signature it returns
@@ -58,6 +74,7 @@ pub(super) fn check_workspace_health_within(
     database_path: Option<&Path>,
     workspace_path: &Path,
     deadline: Option<Instant>,
+    cmd_timeout: Duration,
 ) -> Result<WorkspaceHealthOutcome> {
     // Detect broken-empty workspaces by checking the directory state
     // directly rather than waiting for jj to report an error. A workspace
@@ -78,7 +95,7 @@ pub(super) fn check_workspace_health_within(
     // stale-working-copy error before run_jj would transparently recover it.
     // This makes StaleWorkingCopy a first-class outcome the lease handler can
     // audit and drive, rather than a transparent retry inside run_jj.
-    let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+    let Some(timeout) = budgeted_timeout(deadline, cmd_timeout) else {
         return Err(CubeError::DeadlineExceeded {
             program: status_invocation.program.clone(),
             args: status_invocation.args.clone(),
@@ -97,7 +114,7 @@ pub(super) fn check_workspace_health_within(
             // the original error so the lease loop can skip this workspace.
             if jj_needs_colocate_init(&err, workspace_path) {
                 let init = RealCommandRunner::invocation(workspace_path, "jj", &["git", "init", "--colocate"]);
-                let Some(init_timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                let Some(init_timeout) = budgeted_timeout(deadline, cmd_timeout) else {
                     return Err(err);
                 };
                 if runner.run_with_timeout(&init, init_timeout).is_err() {
@@ -110,7 +127,7 @@ pub(super) fn check_workspace_health_within(
                     program = status_invocation.program,
                     args = status_invocation.args,
                 );
-                let Some(retry_timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                let Some(retry_timeout) = budgeted_timeout(deadline, cmd_timeout) else {
                     return Err(err);
                 };
                 match runner.run_with_timeout(&status_invocation, retry_timeout) {

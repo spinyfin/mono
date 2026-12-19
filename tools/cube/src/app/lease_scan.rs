@@ -83,6 +83,18 @@ pub(super) fn probe_error_is_scan_budget_exhaustion(err: &CubeError, scan_deadli
         || (scan_deadline_clamped && matches!(err, CubeError::CommandTimedOut { .. }))
 }
 
+/// Stop the lease health scan only when the *scan* budget is gone. A per-probe
+/// deadline that expires while the scan still has time is this workspace being
+/// slow: record its backoff and look at later candidates.
+pub(super) fn scan_should_truncate(err: &CubeError, scan_deadline: Instant, scan_deadline_clamped: bool) -> bool {
+    Instant::now() >= scan_deadline
+        || (scan_deadline_clamped
+            && matches!(
+                err,
+                CubeError::DeadlineExceeded { .. } | CubeError::CommandTimedOut { .. }
+            ))
+}
+
 /// Order eligible free workspaces for lease health scanning:
 ///
 /// 1. Most recently active/released first (`last_activity_at_epoch_s`
@@ -295,5 +307,16 @@ mod tests {
         assert!(!probe_error_is_scan_budget_exhaustion(&timed_out, false));
         assert!(probe_error_is_scan_budget_exhaustion(&timed_out, true));
         assert!(!probe_error_is_scan_budget_exhaustion(&failed, true));
+
+        let future = Instant::now() + Duration::from_secs(30);
+        assert!(
+            !scan_should_truncate(&deadline, future, false),
+            "a per-probe deadline must not stop the scan while time remains"
+        );
+        assert!(scan_should_truncate(&deadline, future, true));
+        assert!(!scan_should_truncate(&timed_out, future, false));
+        assert!(scan_should_truncate(&timed_out, future, true));
+        assert!(!scan_should_truncate(&failed, future, true));
+        assert!(scan_should_truncate(&failed, Instant::now(), false));
     }
 }

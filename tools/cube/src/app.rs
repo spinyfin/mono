@@ -20,6 +20,7 @@ mod fs_util;
 mod gc;
 mod gh_pr;
 mod health;
+mod idle_catchup;
 mod jj;
 mod jj_registrations;
 mod lease_reclaim;

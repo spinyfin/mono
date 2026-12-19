@@ -3,6 +3,7 @@ use clap::Parser;
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
 use crate::app::lease_scan::{PROBE_BACKOFF_INITIAL_SECS, free_health_cursor_key};
+use crate::config::DEFAULT_PROBE_BACKOFF_INITIAL_SECS;
 use crate::app::util::pin_clock;
 use crate::cli::Cli;
 use crate::metadata::WorkspaceCandidate;
@@ -276,9 +277,11 @@ fn probe_backoff_escalates_exponentially_and_reports_skip_reason_in_audit_and_li
         );
     }
 
-    // Once the 5m backoff expires, 001 is probed again; a second timeout doubles
-    // the backoff to 10m (600s).
-    let t1 = t0 + PROBE_BACKOFF_INITIAL_SECS;
+    // Once the longer of the two first-backoff schedules expires (lease-probe
+    // 5m vs idle-catch-up timeout 10m), 001 is probed again. A second timeout
+    // keeps the later of the two doubled deadlines.
+    let first_skip_secs = PROBE_BACKOFF_INITIAL_SECS.max(DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
+    let t1 = t0 + first_skip_secs;
     {
         let _clock = pin_clock(t1);
         let mut cmds = vec![timeout_status(&workspace_root.join("mono-agent-001"))];
@@ -304,15 +307,14 @@ fn probe_backoff_escalates_exponentially_and_reports_skip_reason_in_audit_and_li
             .next()
             .unwrap();
         assert_eq!(row.probe_failures, 2);
-        assert_eq!(
-            row.probe_backoff_until_epoch_s,
-            Some(t1 + 2 * PROBE_BACKOFF_INITIAL_SECS)
-        );
+        let second_skip_secs =
+            (2 * PROBE_BACKOFF_INITIAL_SECS).max(2 * DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
+        assert_eq!(row.probe_backoff_until_epoch_s, Some(t1 + second_skip_secs));
     }
 
-    // Once the 10m backoff expires and 001 responds clean, it is reused and
-    // backoff state is cleared.
-    let t2 = t1 + 2 * PROBE_BACKOFF_INITIAL_SECS;
+    // Once that doubled backoff expires and 001 responds clean, it is reused
+    // and backoff state is cleared.
+    let t2 = t1 + (2 * PROBE_BACKOFF_INITIAL_SECS).max(2 * DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64);
     {
         let _clock = pin_clock(t2);
         let runner = lease_runner_for(&workspace_root.join("mono-agent-001"), "recovered001");
