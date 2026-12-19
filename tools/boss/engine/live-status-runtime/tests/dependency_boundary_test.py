@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from compile_query_graph import (
+    closure_contains,
+    compile_closure,
+    emit_query_xml,
+    graph_has_root,
+    label_forms,
+    parse_graph,
+    synthetic_node,
+    verify_walker,
+)
 
 ROOTS = (
     "//tools/boss/engine/live-status-runtime:live-status-runtime",
@@ -21,91 +31,36 @@ FORBIDDEN_LABELS = (
     "//tools/boss/engine/app:app_test",
 )
 
-REQUIRED_SOURCES = (
-    "//tools/boss/engine/live-status-runtime:src/live_status.rs",
-    "//tools/boss/engine/live-status-runtime:src/live_status_loop.rs",
-    "//tools/boss/engine/live-status-runtime:src/worker_refresh_liveness.rs",
-)
-
-COMPILE_LIST_ATTRS = ("deps", "proc_macro_deps", "srcs", "compile_data")
-COMPILE_LABEL_ATTRS = ("crate", "crate_root", "actual")
+# Crate root proves the globbed sources are owned here. live-worker-state
+# proves compile-attribute edges are walked (production vs fixture swap).
+CRATE_ROOT = "//tools/boss/engine/live-status-runtime:src/lib.rs"
+PRODUCTION_DEP = "//tools/boss/engine/live-worker-state"
+TEST_SUPPORT_DEP = "//tools/boss/engine/live-worker-state:live_worker_state_test_support"
 
 
-def canonical_label(label: str) -> str:
-    if label.startswith("@@//"):
-        return label[2:]
-    if label.startswith("@//"):
-        return label[1:]
-    return label
+def known_dep(root: str) -> str:
+    if root == ROOTS[0]:
+        return PRODUCTION_DEP
+    return TEST_SUPPORT_DEP
 
 
-def label_forms(label: str) -> tuple[str, ...]:
-    label = canonical_label(label)
-    forms = [label]
-    if ":" in label:
-        pkg, name = label.rsplit(":", 1)
-        if pkg.rsplit("/", 1)[-1] == name:
-            forms.append(pkg)
-    elif label.startswith("//"):
-        forms.append(f"{label}:{label.rsplit('/', 1)[-1]}")
-    return tuple(dict.fromkeys(forms))
-
-
-def parse_graph(xml_text: str) -> dict[str, tuple[str, ...]]:
-    nodes: dict[str, tuple[str, ...]] = {}
-    for element in ET.fromstring(xml_text):
-        if element.tag not in ("rule", "source-file", "package-group"):
-            continue
-        name = element.get("name")
-        if not name:
-            continue
-        compile_labels: list[str] = []
-        for attr in COMPILE_LIST_ATTRS:
-            for listing in element.findall(f"./list[@name='{attr}']"):
-                compile_labels.extend(
-                    label.get("value", "") for label in listing.findall("label")
-                )
-        for attr in COMPILE_LABEL_ATTRS:
-            compile_labels.extend(
-                label.get("value", "")
-                for label in element.findall(f"./label[@name='{attr}']")
-            )
-        labels = tuple(canonical_label(label) for label in compile_labels if label)
-        for form in label_forms(name):
-            nodes[form] = labels
-    return nodes
-
-
-def compile_closure(nodes: dict[str, tuple[str, ...]], root: str) -> set[str]:
-    seen: set[str] = set()
-    pending = [root]
-    while pending:
-        name = canonical_label(pending.pop())
-        if name in seen:
-            continue
-        seen.add(name)
-        deps = next((nodes[form] for form in label_forms(name) if form in nodes), None)
-        if deps is None:
-            continue
-        pending.extend(label for label in deps if label.startswith(("//", "@")))
-    return seen
-
-
-def boundary_violations(nodes: dict[str, tuple[str, ...]]) -> list[str]:
+def boundary_violations(
+    nodes: dict[str, dict[str, tuple[str, ...]]],
+) -> list[str]:
     errors: list[str] = []
     forbidden_forms = {
         form for label in FORBIDDEN_LABELS for form in label_forms(label)
     }
     for root in ROOTS:
-        if not any(form in nodes for form in label_forms(root)):
+        if not graph_has_root(nodes, root):
             errors.append(f"graph is missing root {root}; query/filter rotted")
             continue
-        closure = compile_closure(nodes, root)
-        missing_required = [
-            label for label in REQUIRED_SOURCES if not (closure & set(label_forms(label)))
-        ]
-        for label in missing_required:
-            errors.append(f"{root} compile closure is missing {label}")
+        closure = compile_closure(nodes, (root,))
+        if not closure_contains(closure, CRATE_ROOT):
+            errors.append(f"{root} compile closure is missing {CRATE_ROOT}")
+        dep = known_dep(root)
+        if not closure_contains(closure, dep):
+            errors.append(f"{root} compile closure is missing {dep}")
         for label in sorted(closure):
             if label in forbidden_forms:
                 errors.append(f"{root} compile closure contains forbidden upward dep {label}")
@@ -113,25 +68,27 @@ def boundary_violations(nodes: dict[str, tuple[str, ...]]) -> list[str]:
 
 
 def verify_guard() -> None:
+    verify_walker()
     valid = {
-        root: REQUIRED_SOURCES for root in ROOTS
+        root: synthetic_node((CRATE_ROOT, known_dep(root))) for root in ROOTS
     }
-    for source in REQUIRED_SOURCES:
-        valid[source] = ()
-    if boundary_violations(valid):
+    valid[CRATE_ROOT] = synthetic_node()
+    valid[PRODUCTION_DEP] = synthetic_node()
+    valid[TEST_SUPPORT_DEP] = synthetic_node()
+    if boundary_violations(parse_graph(emit_query_xml(valid))):
         raise AssertionError("guard rejected valid synthetic graph")
 
     for root in ROOTS:
         for forbidden in FORBIDDEN_LABELS:
             mutated = dict(valid)
-            mutated[root] = REQUIRED_SOURCES + (forbidden,)
-            if not boundary_violations(mutated):
+            mutated[root] = synthetic_node((CRATE_ROOT, known_dep(root), forbidden))
+            if not boundary_violations(parse_graph(emit_query_xml(mutated))):
                 raise AssertionError(f"guard missed forbidden dep {forbidden} from {root}")
 
     missing_required = dict(valid)
-    missing_required[ROOTS[0]] = ()
-    if not boundary_violations(missing_required):
-        raise AssertionError("guard missed absent positive control")
+    missing_required[ROOTS[0]] = synthetic_node()
+    if not boundary_violations(parse_graph(emit_query_xml(missing_required))):
+        raise AssertionError("guard missed absent crate root and known dep")
 
 
 def main() -> int:

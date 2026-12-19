@@ -852,7 +852,7 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Separate live status processing and refresh observations using the existing broadcaster and resolver interfaces. Inject the stale-worker observation it reads from runtime today, keep composition and refresh scheduling unchanged, and prove there is no upward dependency. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+Separate live status processing and refresh observations using the existing broadcaster and resolver interfaces. Inject the stale-worker observation it reads from runtime today, keep composition and refresh scheduling unchanged, and prove there is no upward dependency. Own the sources in `live-status-runtime/src`, re-export compatibility paths downward from core, and land an exercising production caller and the private-test target in the same PR.
 
 Projected effect: remove 3–8 seconds from engine_lib_test and about 1–4 seconds from runtime execution; largest-action reduction is at most 8 seconds and critical-path saving 0–8 seconds. Status edits no longer rebuild sibling production owners. No immunity from WorkDb or protocol through live-state and driver dependencies is claimed without configured-closure proof.
 
@@ -869,6 +869,8 @@ Likely changed files:
 
 - `tools/boss/engine/live-status-runtime/BUILD.bazel`
 - `tools/boss/engine/live-status-runtime/Cargo.toml`
+- `tools/boss/engine/compile-query-graph/BUILD.bazel`
+- `tools/boss/engine/compile-query-graph/compile_query_graph.py`
 - `tools/boss/engine/live-status-runtime/src/lib.rs`
 - `Cargo.toml`
 - `Cargo.lock`
