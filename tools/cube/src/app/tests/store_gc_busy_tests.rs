@@ -19,7 +19,7 @@ use crate::app::store_gc::{
     CONCURRENT_RETRY_SECS, Collection, DEFAULT_KEEP, START_DELAY_ENV, START_DELAY_MAX_SECS, StoreGcOutcome,
     gc_repo_store, start_delay, store_gc_attention, store_gc_due, wait_for_jj_quiescence,
 };
-use crate::app::store_gc_quiet::{PerStoreQuietInTest, STAGGER_SECS};
+use crate::app::store_gc_quiet::{PerStoreQuietInTest, STAGGER_SECS, StoreGcInTest};
 use crate::cli::Cli;
 use crate::store::Store;
 
@@ -242,4 +242,170 @@ fn upkeep_children_started_by_one_pool_pass_start_one_after_another() {
         })
         .collect();
     assert_eq!(delays, [None, Some(STAGGER_SECS.to_string())]);
+}
+
+#[test]
+fn turning_store_gc_off_skips_detached_upkeep_and_the_hourly_trigger() {
+    let (tempdir, database_path) = with_database_path();
+    seed_mono_repo(&tempdir.path().join("workspaces"), &database_path);
+    let now = crate::app::util::current_epoch_s().unwrap();
+    let mut store = Store::open_at(&database_path).unwrap();
+    store
+        .set_pool_metadata_i(
+            &crate::app::store_gc::store_gc_last_at_key("mono"),
+            now - crate::app::store_gc::STORE_GC_INTERVAL_SECS - 1,
+        )
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY, now - CONCURRENT_RETRY_SECS)
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY, 0)
+        .unwrap();
+
+    let _off = StoreGcInTest::set(false);
+    let runner = FakeRunner::failing_every_command();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &runner,
+        &no_processes(),
+        &mut store,
+        Some(&database_path),
+        now,
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        runner.detached_spawns().is_empty(),
+        "automatic upkeep is off: {:?}",
+        runner.detached_spawns()
+    );
+    assert_eq!(
+        store.get_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY).unwrap(),
+        Some(now - CONCURRENT_RETRY_SECS),
+        "a due store must not re-run the full pool pass when upkeep is off"
+    );
+    assert_eq!(
+        store
+            .get_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY)
+            .unwrap(),
+        Some(0)
+    );
+
+    make_pool_gc_due(&database_path);
+    let daily = FakeRunner::failing_every_command();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &daily,
+        &no_processes(),
+        &mut Store::open_at(&database_path).unwrap(),
+        Some(&database_path),
+        now,
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        daily.detached_spawns().is_empty(),
+        "the daily pass still runs, but it starts no store-upkeep children: {:?}",
+        daily.detached_spawns()
+    );
+}
+
+#[test]
+fn a_busy_pass_does_not_schedule_an_hourly_retry_when_store_gc_is_off() {
+    let (tempdir, database_path) = with_database_path();
+    seed_mono_repo(&tempdir.path().join("workspaces"), &database_path);
+    let source = seed_store_files(&source_of(&database_path));
+    let mut op_log = op_log_command(&source, "");
+    op_log.result = Err(CubeError::MaintenanceBusy);
+    let runner = FakeRunner::new(vec![op_log]);
+    let _per_store = PerStoreQuietInTest::set(true);
+    let _off = StoreGcInTest::set(false);
+    run_with_dependencies(
+        Cli::parse_from(["cube", "repo", "gc", "mono"]),
+        Some(&database_path),
+        &runner,
+    )
+    .expect_err("the command still reports that it could not run");
+    runner.assert_exhausted();
+
+    let store = Store::open_at(&database_path).unwrap();
+    let now = crate::app::util::current_epoch_s().unwrap();
+    assert!(
+        !store_gc_due(&store, "mono", now + CONCURRENT_RETRY_SECS),
+        "hourly retry is part of automatic upkeep"
+    );
+    assert!(
+        store_gc_due(&store, "mono", now + crate::app::store_gc::STORE_GC_INTERVAL_SECS),
+        "the daily stamp still advances"
+    );
+}
+
+#[test]
+fn failing_to_locate_cube_stamps_upkeep_so_the_next_lease_does_not_re_run_pool_gc() {
+    let (tempdir, database_path) = with_database_path();
+    seed_mono_repo(&tempdir.path().join("workspaces"), &database_path);
+    let now = crate::app::util::current_epoch_s().unwrap();
+    let mut store = Store::open_at(&database_path).unwrap();
+    store
+        .set_pool_metadata_i(
+            &crate::app::store_gc::store_gc_last_at_key("mono"),
+            now - crate::app::store_gc::STORE_GC_INTERVAL_SECS - 1,
+        )
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY, now - CONCURRENT_RETRY_SECS)
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY, 0)
+        .unwrap();
+
+    let first = FakeRunner::failing_every_command().without_cube_executable();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &first,
+        &no_processes(),
+        &mut store,
+        Some(&database_path),
+        now,
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        first.detached_spawns().is_empty(),
+        "nothing to start without a cube binary: {:?}",
+        first.detached_spawns()
+    );
+    assert!(
+        !store_gc_due(&store, "mono", now),
+        "the stamp advances even when the child cannot start"
+    );
+    assert_eq!(
+        store
+            .get_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY)
+            .unwrap(),
+        Some(now)
+    );
+
+    let later = now + 10;
+    let second = FakeRunner::failing_every_command().without_cube_executable();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &second,
+        &no_processes(),
+        &mut Store::open_at(&database_path).unwrap(),
+        Some(&database_path),
+        later,
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(
+        second.detached_spawns().is_empty(),
+        "a stamped miss must not keep re-running the full pass: {:?}",
+        second.detached_spawns()
+    );
+    assert_eq!(
+        Store::open_at(&database_path)
+            .unwrap()
+            .get_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY)
+            .unwrap(),
+        Some(now),
+        "the first pass ran once; the next lease kept that stamp"
+    );
 }

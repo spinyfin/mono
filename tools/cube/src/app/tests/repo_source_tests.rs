@@ -10,7 +10,7 @@ use clap::Parser;
 use super::support::{FakeRunner, audit_events, no_processes, seed_mono_repo, with_database_path};
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
-use crate::app::store_gc::{store_gc_failures_key, store_gc_outcome_key};
+use crate::app::store_gc::{store_gc_failures_key, store_gc_last_at_key, store_gc_outcome_key};
 use crate::cli::Cli;
 use crate::metadata::{RepoRecord, WorkspaceCandidate, WorkspaceState};
 use crate::store::Store;
@@ -174,6 +174,51 @@ fn the_periodic_pass_starts_no_upkeep_for_a_missing_store() {
         started,
         [["repo", "gc", "mono"]],
         "only the repo with a store is maintained"
+    );
+}
+
+#[test]
+fn a_stale_stamp_on_a_missing_store_does_not_defeat_the_recent_pool_gc_skip() {
+    let (tempdir, database_path) = with_database_path();
+    seed_ghost_repo(tempdir.path(), &database_path);
+    let now = now();
+    let mut store = Store::open_at(&database_path).unwrap();
+    store
+        .set_pool_metadata_i(&store_gc_last_at_key(GHOST), now - 25 * 60 * 60)
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY, now - 60 * 60)
+        .unwrap();
+    store
+        .set_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY, 0)
+        .unwrap();
+
+    let runner = FakeRunner::failing_every_command();
+    crate::app::gc::maybe_trigger_pool_gc_with_spawner(
+        &runner,
+        &no_processes(),
+        &mut store,
+        Some(&database_path),
+        now,
+        &|_| Ok(()),
+    )
+    .unwrap();
+
+    assert!(
+        runner.detached_spawns().is_empty(),
+        "a missing store has nothing to spawn: {:?}",
+        runner.detached_spawns()
+    );
+    assert_eq!(
+        store.get_pool_metadata_i(crate::app::gc::POOL_GC_LAST_AT_KEY).unwrap(),
+        Some(now - 60 * 60),
+        "a stale stamp the spawn loop never advances must not re-run the full pass"
+    );
+    assert_eq!(
+        store
+            .get_pool_metadata_i(crate::app::gc::POOL_GC_STARTED_AT_KEY)
+            .unwrap(),
+        Some(0)
     );
 }
 

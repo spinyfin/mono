@@ -24,6 +24,13 @@ pub(super) fn source_store_missing(record: &RepoRecord) -> bool {
         .is_some_and(|source| directory_absent(&source.join(".jj")))
 }
 
+/// Whether the periodic pool pass can start detached store upkeep for this
+/// repo. The pool-GC trigger uses the same predicate so a repo the spawn
+/// loop never services cannot keep re-running the full pass.
+pub(super) fn eligible_for_store_upkeep(record: &RepoRecord) -> bool {
+    record.source.is_some() && !source_store_missing(record)
+}
+
 fn directory_absent(source: &Path) -> bool {
     // An unreadable parent is not proof of absence.
     matches!(source.try_exists(), Ok(false))

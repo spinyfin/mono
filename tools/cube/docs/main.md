@@ -944,7 +944,9 @@ the collector refreshes the free workspaces itself after a rewrite (see
 
 The periodic pool-GC pass starts this once a day per repo as a detached
 `cube repo gc` child, because the collection deletes one file per abandoned
-operation and view and cannot fit the lease call's twenty-second budget. The
+operation and view and cannot fit the lease call's twenty-second budget.
+`CUBE_STORE_GC=0` (`false`/`off`/`no`) turns that automatic upkeep off,
+including the hourly retry when a store was busy; `cube repo gc` still runs. The
 child comes from the injected command runner (`CommandRunner::cube_executable`
 and `spawn_detached`) and never from `std::env::current_exe()` in the pass
 itself: under `cube_lib_test` that executable is the test binary, and a test
