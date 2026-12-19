@@ -22,10 +22,10 @@ pub fn apply(text: &str, options: &boss_engine_driver::LaunchOptions) -> String 
 }
 
 /// Opens the prompt section that teaches the wait verb.
-pub(crate) const WAIT_PROTOCOL_HEADING: &str = "\n## If you are waiting on a long-running job\n\n";
+pub const WAIT_PROTOCOL_HEADING: &str = "\n## If you are waiting on a long-running job\n\n";
 
 /// Closes the prompt section that teaches the wait verb.
-pub(crate) const WAIT_PROTOCOL_END: &str = "Total wait-extension per execution is also capped.\n";
+pub const WAIT_PROTOCOL_END: &str = "Total wait-extension per execution is also capped.\n";
 
 /// Triage runs are finalised at their first stop, so they must not wait by
 /// ending the turn.
