@@ -11,6 +11,7 @@ bon = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "io-util", "rt", "macros"] }
 tracing = { workspace = true }
 boss-protocol = { path = "../../protocol" }
+boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-metrics = { path = "../metrics" }
 boss-frame-lanes = { path = "../frame-lanes" }
 serde = { workspace = true, features = ["derive"] }

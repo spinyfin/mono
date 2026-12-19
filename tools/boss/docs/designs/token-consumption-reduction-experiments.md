@@ -525,7 +525,7 @@ Likely changed files:
 - `tools/boss/protocol/src/wire/events.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/cli/src/commands.rs`
 - `tools/boss/cli/src/cost_cmds.rs`
@@ -584,7 +584,7 @@ Major deliverables:
 Likely changed files:
 
 - `tools/boss/engine/core/src/cost_pricing.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/engine/usage-report/src/classify.rs`
 - `tools/boss/engine/usage-report/src/tests.rs`
 - `tools/boss/docs/run-token-usage.md`
@@ -639,7 +639,7 @@ Likely changed files:
 - `tools/boss/engine/usage-report/src/tests.rs`
 - `tools/boss/engine/usage-report/fixtures/token-usage-seed.sql`
 - `tools/boss/engine/work-db/src/cost_report_db.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/cli/src/commands.rs`
 - `tools/boss/cli/src/cost_cmds.rs`
 - `tools/boss/app-macos/Sources/TokenUsageModels.swift`
@@ -681,7 +681,7 @@ Likely changed files:
 - `tools/boss/protocol/src/wire/events.rs`
 - `tools/boss/protocol/src/request_contract.rs`
 - `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
-- `tools/boss/engine/app/src/app/cost.rs`
+- `tools/boss/engine/rpc-reporting/src/cost.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/cli/src/commands.rs`
 - `tools/boss/cli/src/cost_cmds.rs`

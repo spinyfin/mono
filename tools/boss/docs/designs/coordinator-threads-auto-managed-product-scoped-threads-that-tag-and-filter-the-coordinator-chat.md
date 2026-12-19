@@ -557,7 +557,7 @@ Major deliverables:
 - `tools/boss/engine/app/src/app/handler_helpers.rs`
 - `tools/boss/engine/app/src/app/broker_publisher.rs`
 - `tools/boss/engine/app/src/app/work_items.rs`
-- `tools/boss/engine/app/src/app/projects.rs`
+- `tools/boss/engine/rpc-work-catalog/src/projects.rs`
 - `tools/boss/engine/app/src/app/executions.rs`
 - `tools/boss/engine/app/src/app/tests/coordinator_threads.rs` (new)
 - `tools/boss/engine/app/src/app/tests.rs`
@@ -725,7 +725,7 @@ Major deliverables:
 - `tools/boss/engine/coordinator-thread-classifier/src/lib.rs`
 - `tools/boss/engine/app/src/app/coordinator_threads.rs`
 - `tools/boss/engine/app/src/app/ongoing_effort_threads.rs` (new)
-- `tools/boss/engine/app/src/app/projects.rs`
+- `tools/boss/engine/rpc-work-catalog/src/projects.rs`
 - `tools/boss/engine/app/src/app/work_items.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests/ongoing_effort_threads.rs` (new)

@@ -98,6 +98,9 @@ pub fn send_push(sink: &(impl ResponseSink + ?Sized), payload: FrontendEvent) {
     sink.enqueue(FrontendEventEnvelope::push(payload));
 }
 
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
 pub fn work_item_id(item: &WorkItem) -> String {
     match item {
         WorkItem::Product(product) => product.id.clone(),

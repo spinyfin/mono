@@ -17,11 +17,8 @@ pub trait ReportingServices: WorkItemResolver {
     fn kiro_allowance(&self) -> boss_protocol::KiroAllowance;
 }
 
-#[path = "../../app/src/app/attention_report.rs"]
 pub mod attention_report;
-#[path = "../../app/src/app/cost.rs"]
 pub mod cost;
-#[path = "../../app/src/app/history.rs"]
 pub mod history;
 
 #[cfg(test)]

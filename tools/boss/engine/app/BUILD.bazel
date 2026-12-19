@@ -23,36 +23,9 @@ RPC_READ_ADMISSION_SRCS = [
     "src/app/read_admission/tests.rs",
 ]
 
-RPC_REPORTING_SRCS = [
-    "src/app/attention_report.rs",
-    "src/app/cost.rs",
-    "src/app/history.rs",
-]
-
-RPC_REPORTING_TEST_SRCS = [
-    "src/app/cost_guide_tests.rs",
-    "src/app/cost_scale_tests.rs",
-]
-
-RPC_WORK_CATALOG_SRCS = [
-    "src/app/dependencies.rs",
-    "src/app/design_docs.rs",
-    "src/app/ideas.rs",
-    "src/app/products.rs",
-    "src/app/projects.rs",
-]
-
-RPC_WORK_CATALOG_TEST_SRCS = [
-    "src/app/design_docs/test_source.rs",
-    "src/app/design_docs/tests.rs",
-]
-
 filegroup(
     name = "srcs",
-    srcs = glob(
-        ["src/**/*.rs"],
-        exclude = RPC_REPORTING_SRCS + RPC_REPORTING_TEST_SRCS + RPC_WORK_CATALOG_SRCS + RPC_WORK_CATALOG_TEST_SRCS,
-    ),
+    srcs = glob(["src/**/*.rs"]),
     visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
@@ -127,7 +100,7 @@ rust_library(
     name = "app",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = RPC_SESSION_QUEUE_SRCS + RPC_READ_ADMISSION_SRCS + RPC_REPORTING_SRCS + RPC_REPORTING_TEST_SRCS + RPC_WORK_CATALOG_SRCS + RPC_WORK_CATALOG_TEST_SRCS,
+        exclude = RPC_SESSION_QUEUE_SRCS + RPC_READ_ADMISSION_SRCS,
     ),
     crate_name = "boss_engine_app",
     crate_root = "src/lib.rs",
@@ -237,28 +210,4 @@ filegroup(
     name = "rpc-read-admission_srcs",
     srcs = RPC_READ_ADMISSION_SRCS,
     visibility = ["//tools/boss/engine/rpc-read-admission:__pkg__"],
-)
-
-filegroup(
-    name = "rpc-reporting_srcs",
-    srcs = RPC_REPORTING_SRCS,
-    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
-)
-
-filegroup(
-    name = "rpc-reporting_test_srcs",
-    srcs = RPC_REPORTING_TEST_SRCS,
-    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
-)
-
-filegroup(
-    name = "rpc-work-catalog_srcs",
-    srcs = RPC_WORK_CATALOG_SRCS,
-    visibility = ["//tools/boss/engine/rpc-work-catalog:__pkg__"],
-)
-
-filegroup(
-    name = "rpc-work-catalog_test_srcs",
-    srcs = RPC_WORK_CATALOG_TEST_SRCS,
-    visibility = ["//tools/boss/engine/rpc-work-catalog:__pkg__"],
 )

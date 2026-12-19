@@ -1,6 +1,8 @@
 load("@mono_crates_rs//boss-rpc-reporting:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
+exports_files(["Cargo.toml"])
+
 _DEPS = [
     "//tools/boss/engine/rpc-handler-context",
     "//tools/boss/engine/work-db",
@@ -27,12 +29,18 @@ _TEST_SUPPORT_DEPS = [d for d in _DEPS if d not in [
     "//tools/boss/engine/work-db:work_db_test_support",
 ]
 
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/tests.rs",
+        "src/cost_guide_tests.rs",
+        "src/cost_scale_tests.rs",
+    ],
+)
+
 rust_library(
     name = "rpc-reporting",
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/app:rpc-reporting_srcs",
-    ],
+    srcs = _SRCS,
     crate_name = "boss_rpc_reporting",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -47,13 +55,7 @@ rust_test(
     name = "rpc-reporting_test",
     size = "small",
     timeout = "moderate",
-    srcs = [
-        "src/lib.rs",
-        "src/tests.rs",
-        "//tools/boss/engine/app:rpc-reporting_srcs",
-        "//tools/boss/engine/app:rpc-reporting_test_srcs",
-        "//tools/boss/engine/rpc-handler-context:src/test_support.rs",
-    ],
+    srcs = glob(["src/**/*.rs"]),
     aliases = _TEST_SUPPORT_ALIASES,
     compile_data = [
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
@@ -76,10 +78,7 @@ rust_test(
 rust_library(
     name = "rpc_reporting_test_support",
     testonly = True,
-    srcs = [
-        "src/lib.rs",
-        "//tools/boss/engine/app:rpc-reporting_srcs",
-    ],
+    srcs = _SRCS,
     aliases = _TEST_SUPPORT_ALIASES,
     crate_features = ["test-support"],
     crate_name = "boss_rpc_reporting_test_support",

@@ -1,11 +1,9 @@
+use crate::app::read_admission::ReadAdmission;
 use crate::app::*;
 use boss_engine_design_docs::DesignDocsService;
-use std::sync::atomic::AtomicUsize;
-#[path = "../test_source.rs"]
-mod test_source;
-use crate::app::read_admission::ReadAdmission;
 use boss_protocol::FrontendRequestEnvelope;
-use test_source::*;
+use boss_rpc_work_catalog::design_docs::test_source::*;
+use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 

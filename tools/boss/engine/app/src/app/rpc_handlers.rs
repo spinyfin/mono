@@ -1,7 +1,7 @@
 //! Runtime adapters for the independently compiled RPC owners.
 
 use super::*;
-use boss_rpc_handler_context::{RequestContext, ResponseSink, WorkInvalidation, WorkItemResolver, WorkPublisher};
+use boss_rpc_handler_context::{RequestContext, WorkInvalidation, WorkItemResolver, WorkPublisher};
 
 impl Dispatch {
     pub(super) fn into_reporting(self) -> boss_rpc_reporting::Dispatch {
@@ -24,16 +24,6 @@ impl Dispatch {
             request_id: self.request_id,
             peer_pid: self.peer_pid,
         }
-    }
-}
-
-impl ResponseSink for SessionSink {
-    fn enqueue(&self, envelope: FrontendEventEnvelope) {
-        SessionSink::enqueue(self, envelope);
-    }
-
-    fn is_closed(&self) -> bool {
-        SessionSink::is_closed(self)
     }
 }
 

@@ -57,7 +57,7 @@ pub enum CreationTrigger {
     /// Direct request from the CLI, app, coordinator or a worker:
     /// `app/src/app/work_items.rs` `handle_create_task`, `handle_create_chore`,
     /// `handle_create_many_tasks`, `handle_create_many_chores`,
-    /// `handle_create_revision`; `app/src/app/projects.rs` `handle_create_project`.
+    /// `handle_create_revision`; `rpc-work-catalog/src/projects.rs` `handle_create_project`.
     DirectRequest { actor: String, created_via: String },
     /// Materialization of an approved, stored design plan:
     /// `core/src/materializer.rs` `insert_proposed_task`, driven by
