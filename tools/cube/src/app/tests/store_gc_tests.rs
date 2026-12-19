@@ -22,6 +22,20 @@ use crate::store::Store;
 
 const HOUR: i64 = 60 * 60;
 
+/// Runs a `cube repo gc` whose commands a test scripts one by one, with
+/// per-store process inspection switched off: these tests pin the command
+/// sequence of the host-wide `ps` fallback (`CUBE_STORE_GC_PER_STORE_QUIET=0`).
+/// Per-store inspection asks the process table instead of `ps` and is covered
+/// against a real jj.
+pub(super) fn run_host_quiet_gc(
+    cli: Cli,
+    database_path: Option<&std::path::Path>,
+    runner: &dyn crate::command_runner::CommandRunner,
+) -> crate::app::errors::Result<crate::app::errors::RunResult> {
+    let _host_quiet = crate::app::store_gc_quiet::PerStoreQuietInTest::set(false);
+    run_with_dependencies(cli, database_path, runner)
+}
+
 pub(super) fn op_log(now: i64) -> String {
     // Newest first, as `jj op log` prints: the head is an hour old, then
     // one operation per day going back five days.
@@ -209,7 +223,7 @@ fn repo_gc_abandons_old_operations_collects_and_drops_stale_pr_refs() {
         "",
     ));
     let runner = FakeRunner::new(expected);
-    let result = run_with_dependencies(
+    let result = run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -251,7 +265,7 @@ fn repo_gc_dry_run_only_reads_and_stamps_nothing() {
     let mut expected = vec![op_log_command(&source, &op_log(now))];
     expected.extend(pr_ref_commands(&source, "refs/heads/pr/1\n", ""));
     let runner = FakeRunner::new(expected);
-    let result = run_with_dependencies(
+    let result = run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono", "--dry-run", "--keep-hours", "48"]),
         Some(&database_path),
         &runner,
@@ -289,7 +303,7 @@ fn repo_gc_with_nothing_old_enough_still_collects() {
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let runner = FakeRunner::new(expected);
-    let result = run_with_dependencies(
+    let result = run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -350,6 +364,7 @@ fn collection_is_deferred_to_the_two_week_threshold_when_jj_goes_busy_after_the_
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect("repo gc");
     runner.assert_exhausted();
@@ -407,7 +422,7 @@ fn repo_gc_runs_on_its_own_lock_and_never_waits_on_the_lease_lock() {
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let runner = FakeRunner::new(expected);
-    run_with_dependencies(
+    run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -434,7 +449,7 @@ fn repo_gc_runs_on_its_own_lock_and_never_waits_on_the_lease_lock() {
         std::thread::sleep(Duration::from_millis(10));
     };
     let runner = FakeRunner::new(vec![]);
-    let err = run_with_dependencies(
+    let err = run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -509,7 +524,7 @@ fn lease_requests_the_store_upkeep_once_a_day_through_the_runner_and_starts_noth
 }
 
 /// Age the pool-GC stamp the fixture wrote so the next lease runs the pass.
-fn make_pool_gc_due(database_path: &std::path::Path) {
+pub(super) fn make_pool_gc_due(database_path: &std::path::Path) {
     let store = Store::open_at(database_path).unwrap();
     let now = crate::app::util::current_epoch_s().unwrap();
     store
@@ -659,7 +674,7 @@ fn lease_and_store_gc_paths_create_no_child_process_of_the_test_binary() {
     ];
     expected.extend(pr_ref_commands(&source, "", ""));
     let gc_runner = FakeRunner::new(expected);
-    run_with_dependencies(Cli::parse_from(args), Some(&database_path), &gc_runner).expect("repo gc");
+    run_host_quiet_gc(Cli::parse_from(args), Some(&database_path), &gc_runner).expect("repo gc");
     gc_runner.assert_exhausted();
     assert!(gc_runner.detached_spawns().is_empty(), "the verb itself spawns nothing");
 
@@ -677,7 +692,7 @@ fn repo_gc_refuses_a_repo_without_a_jj_store() {
     let workspace_root = tempdir.path().join("workspaces");
     seed_mono_repo(&workspace_root, &database_path);
     let runner = FakeRunner::new(vec![]);
-    let err = run_with_dependencies(
+    let err = run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -718,6 +733,7 @@ fn a_busy_store_is_neither_abandoned_nor_collected() {
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect("repo gc");
     runner.assert_exhausted();
@@ -763,6 +779,7 @@ fn a_second_operation_head_after_the_abandon_stops_the_pass_before_collecting() 
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect_err("two heads");
     runner.assert_exhausted();
@@ -834,6 +851,7 @@ fn slow_abandon_is_bounded_and_releases_the_gate_without_collecting() {
         crate::app::store_gc::Collector {
             exclusive_timeout: Duration::from_millis(300),
             jj_version: Some("jj 0.26.0"),
+            processes: None,
         },
         false,
     )
@@ -874,6 +892,7 @@ fn timed_out_abandon_with_two_heads_quarantines_readers() {
         DEFAULT_KEEP,
         super::support::EXCLUSIVE_GATE_WAIT,
         false,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -952,6 +971,7 @@ fn busy_host_becomes_quiet_without_excluding_readers() {
         DEFAULT_KEEP,
         Duration::from_secs(3),
         false,
+        None,
     )
     .unwrap();
     assert_eq!(report.collection, Collection::Immediate);
@@ -985,6 +1005,7 @@ fn a_head_that_appears_after_the_abandon_returns_stops_the_pass_before_collectin
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect_err("racing head");
     runner.assert_exhausted();
@@ -1020,6 +1041,7 @@ fn a_head_that_appears_while_the_post_abandon_wait_fails_stops_the_deferred_coll
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect_err("racing head");
     runner.assert_exhausted();
@@ -1042,7 +1064,7 @@ fn a_failed_pass_and_a_skipped_pass_are_each_recorded_and_surfaced_by_workspace_
         ps_command(&source, ""),
         abandon_command(&source).creating_dir(source.join(".jj/repo/op_heads/heads/raced")),
     ]);
-    run_with_dependencies(
+    run_host_quiet_gc(
         Cli::parse_from(["cube", "repo", "gc", "mono"]),
         Some(&database_path),
         &runner,
@@ -1159,6 +1181,7 @@ fn cube_started_jj_commands_are_held_off_for_the_abandon_but_not_the_collection(
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect("repo gc");
     fake.assert_exhausted();
@@ -1205,6 +1228,7 @@ fn post_abandon_head_check_fails_the_pass_after_releasing_exclusivity() {
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect_err("racing head");
     fake.assert_exhausted();
@@ -1246,6 +1270,7 @@ fn cube_jj_commands_still_running_skip_the_abandon() {
         DEFAULT_KEEP,
         Duration::from_millis(200),
         false,
+        None,
     )
     .expect("repo gc");
     runner.assert_exhausted();

@@ -164,6 +164,36 @@ A free workspace that stays quarantined, dirty, or conflicted for 48 hours, or w
 
 The pass runs in the detached `periodic-cleanup` process (spawned from pool GC when candidates exist, retried every five minutes while they remain) and from `cube workspace gc`. It is not on the lease path. Turn it off with `prune-stuck-workspaces = false` under `[pool]`, or `CUBE_POOL_PRUNE_STUCK=0` (also `false`/`off`). Thresholds are `stuck-prune-unhealthy-hours` / `CUBE_POOL_STUCK_PRUNE_UNHEALTHY_HOURS` (default 48) and `stuck-prune-probe-fail-hours` / `CUBE_POOL_STUCK_PRUNE_PROBE_FAIL_HOURS` (default 6). Every prune is audited as `workspace.stuck_pruned` with the reason and age.
 
+## Shared-store upkeep
+
+Every workspace of a repo shares one jj store, so its operation log grows with
+every command any worker runs. `cube repo gc <repo>` runs jj's own native
+cleanup directly on the store: `jj --ignore-working-copy op abandon ..<cut>`
+(keeping operations from the last three days) followed by `jj util gc`. The
+periodic pool pass starts it in the background once a day per repo, and again
+within the hour when the store was busy or had to defer collection.
+
+Before starting, the pass checks the process table for `jj` processes operating
+on this store's workspaces (treating uninspectable processes and `jj` processes
+with unreadable arguments as busy). Another repo's workers do not block this
+store. If the store stays busy during the check, upkeep skips without modifying
+the store and retries within the hour on a later Cube invocation. Cube's own
+`jj` commands wait briefly on the maintenance gate (or return retryable exit 75) during `op abandon` and proceed normally during `util gc`; stock `jj`
+commands run with no wrappers or shims.
+
+After `op abandon` completes and a single operation head is verified, the pass
+runs `jj util gc --expire now` once it observes an instant with no `jj` process
+on this store (so pre-abandon commands have exited), while keeping Git's
+two-week object grace period and loose refs. If the store stays busy after the
+abandon, it falls back to jj's default two-week `jj util gc` and retries within
+the hour.
+
+Each pass writes a `repo.store_gc` audit row. `collection` is `immediate` when
+the store was maintained, `deferred` when collection fell back to jj's two-week
+default, and `skipped` or `concurrent` when the store was busy. Setting
+`CUBE_STORE_GC_PER_STORE_QUIET=0` (or `false`, `off`, `no`) restores the
+host-wide `ps` busy probe instead of per-store process inspection.
+
 ## Recovering a damaged store
 
 To recover a damaged shared jj store, run `cube repo reclone <repo>` after

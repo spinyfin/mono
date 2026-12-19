@@ -123,13 +123,18 @@ pub enum RepoCommand {
     /// any of them records writes a view listing every bookmark in it, so
     /// an untended op log grows without bound. This runs `jj op abandon`
     /// for operations that ended before the keep window, then `jj util gc`.
-    /// The collection is immediate (`--expire now`) once the host has had an
-    /// instant with no `jj` process — every command that loaded the store
-    /// before the abandon has then finished — and otherwise falls back to
-    /// jj's two-week threshold. It also drops `refs/heads/pr/<n>` git refs
-    /// whose `pr/<n>` bookmark is gone. The periodic pool GC pass starts
-    /// this in the background once a day per repo; one run per repo at a
-    /// time.
+    /// The collection is immediate (`--expire now`, keeping Git's two-week
+    /// object grace period) once the store has had an instant with no `jj`
+    /// process at work on it — every command that loaded the store before the
+    /// abandon has then finished — and otherwise falls back to jj's two-week
+    /// threshold. It also drops `refs/heads/pr/<n>` git refs whose `pr/<n>`
+    /// bookmark is gone. The periodic pool GC pass starts this in the
+    /// background once a day per repo, and again within the hour when the
+    /// store was busy; one run per repo at a time.
+    ///
+    /// Before starting, upkeep checks whether any `jj` process is operating on
+    /// this store and skips (retrying within the hour) when busy.
+    /// `CUBE_STORE_GC_PER_STORE_QUIET=0` restores the host-wide `ps` probe.
     Gc {
         /// Stable repo identifier such as `mono`.
         repo: String,

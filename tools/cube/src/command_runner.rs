@@ -141,15 +141,18 @@ pub trait CommandRunner {
 /// progress under lock contention.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Whole seconds to report for a timeout, rounded up: a 999ms budget that ran
+/// out is "within 1s", never "within 0s", which reads as a command that was
+/// given no time at all.
+fn reported_timeout_secs(timeout: Duration) -> u64 {
+    timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0)
+}
+
 pub struct RealCommandRunner;
 
 /// Environment marker on a `jj` invocation made by the maintenance pass
 /// itself, which already holds the appropriate [`JjGate`] reservation.
 pub const JJ_GATE_HELD_ENV: &str = "CUBE_JJ_GATE_HELD";
-
-/// Bound on the working-copy refresh a reader performs while recovering a
-/// quarantined store; the store is closed to every reader until it ends.
-const REFRESH_RECOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Host-wide gate between cube's own `jj` commands and shared-store
 /// maintenance. Every `jj` command cube starts holds the gate shared for its
@@ -193,59 +196,6 @@ impl JjGate {
                 source.display()
             ))),
             None => Ok(()),
-        }
-    }
-
-    /// Where the pending-refresh record for this gate lives.
-    fn refresh_path(&self) -> PathBuf {
-        self.quarantine.with_extension("refresh")
-    }
-
-    /// Record, durably and before the new head is published, that the store's
-    /// primary working copy must be refreshed onto `rewritten`, which replaces
-    /// the head `original`. While the record exists the quarantine cannot be
-    /// lifted: a rewrite whose refresh did not finish leaves the working copy
-    /// on an operation that no longer exists, and workspace creation fails
-    /// until it is refreshed. Both operations are recorded because the record
-    /// is written before publication: recovery must tell a rewrite that was
-    /// published from one that never was.
-    pub fn require_refresh(&self, original: &str, rewritten: &str) -> Result<(), CubeError> {
-        let parent = self.quarantine.parent().expect("gate has a parent");
-        let mut record = tempfile::NamedTempFile::new_in(parent).map_err(CubeError::Io)?;
-        record
-            .write_all(format!("{original}\n{rewritten}").as_bytes())
-            .map_err(CubeError::Io)?;
-        record.as_file().sync_all().map_err(CubeError::Io)?;
-        record
-            .persist(self.refresh_path())
-            .map_err(|e| CubeError::Io(e.error))?;
-        File::open(parent).and_then(|dir| dir.sync_all()).map_err(CubeError::Io)
-    }
-
-    /// The `(original, rewritten)` operations of a rewrite whose refresh is
-    /// still owed, if any.
-    pub fn pending_refresh(&self) -> Result<Option<(String, String)>, CubeError> {
-        match fs::read_to_string(self.refresh_path()) {
-            Ok(record) => match record.split_once('\n') {
-                Some((original, rewritten)) if !original.is_empty() && !rewritten.is_empty() => {
-                    Ok(Some((original.to_owned(), rewritten.to_owned())))
-                }
-                _ => Err(CubeError::MaintenanceQuarantined(
-                    "unknown owner (malformed refresh record)".into(),
-                )),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(CubeError::MaintenanceQuarantined(
-                "unknown owner (unreadable refresh record)".into(),
-            )),
-        }
-    }
-
-    /// Drop the refresh record once the refresh was verified.
-    pub fn clear_refresh(&self) -> Result<(), CubeError> {
-        match fs::remove_file(self.refresh_path()) {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(CubeError::Io(err)),
-            _ => Ok(()),
         }
     }
 
@@ -337,19 +287,6 @@ impl JjGate {
                 "store {owner} holds {heads} operation heads; repair the store before running `cube repo gc <repo>`"
             )));
         }
-        // A rewrite published but not yet refreshed (a failed or interrupted
-        // `workspace update-stale`) is finished here, and verified, before
-        // readers are admitted again.
-        // The record is written before publication, so the rewrite may never
-        // have been published; the store's one head says which.
-        if let Some((original, rewritten)) = self.pending_refresh()? {
-            crate::app::store_gc::recover_refresh(runner, source, &original, &rewritten, REFRESH_RECOVERY_TIMEOUT)
-                .map_err(|error| {
-                    eprintln!("cube: store gc: refreshing the working copy of {owner} failed: {error}");
-                    CubeError::MaintenanceQuarantined(owner.clone())
-                })?;
-            self.clear_refresh()?;
-        }
         self.clear_quarantine(source)
     }
 
@@ -424,7 +361,7 @@ impl JjGate {
 
 /// How long a cube-started `jj` command waits for the maintenance gate
 /// (see [`JjGate`]) before failing loudly.
-const JJ_GATE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const JJ_GATE_WAIT: Duration = Duration::from_secs(2);
 
 /// Hold the maintenance gate shared for the run of a `jj` command. Anything
 /// else, and the maintenance pass's own `jj` commands, run ungated. A gate
@@ -523,7 +460,7 @@ impl CommandRunner for RealCommandRunner {
             .ok_or_else(|| CubeError::CommandTimedOut {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
-                timeout_secs: timeout.as_secs(),
+                timeout_secs: reported_timeout_secs(timeout),
             })?;
         if !output.status.success() {
             return Err(CubeError::CommandFailed {
@@ -576,7 +513,7 @@ impl CommandRunner for RealCommandRunner {
             .ok_or_else(|| CubeError::CommandTimedOut {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
-                timeout_secs: timeout.as_secs(),
+                timeout_secs: reported_timeout_secs(timeout),
             })?;
         Ok(CommandOutput {
             status: output.status.code(),
@@ -599,7 +536,7 @@ impl CommandRunner for RealCommandRunner {
             .ok_or_else(|| CubeError::CommandTimedOut {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
-                timeout_secs: timeout.as_secs(),
+                timeout_secs: reported_timeout_secs(timeout),
             })?;
         let combined = [
             String::from_utf8_lossy(&output.stdout).trim(),
@@ -631,12 +568,14 @@ impl CommandRunner for RealCommandRunner {
         timeout: Duration,
         gate_wait: Duration,
     ) -> Result<String, CubeError> {
-        let started = Instant::now();
         let _phase = (gate_wait.is_zero())
             .then(|| crate::app::workspace_status::StatusPhase::start("maintenance_gate", &invocation.cwd));
         let _gate = jj_gate(invocation, gate_wait.min(timeout))?;
         drop(_phase);
-        let timeout = timeout.saturating_sub(started.elapsed());
+        // The gate wait has its own bound (`gate_wait`) and is not charged to the
+        // command: a caller that allows one second for `ps` must get a `ps` that
+        // runs for up to one second, not a timeout reported before it started.
+        // Only a caller that passed no budget at all is refused here.
         if timeout.is_zero() {
             return Err(CubeError::CommandTimedOut {
                 program: invocation.program.clone(),
@@ -807,7 +746,7 @@ impl RealCommandRunner {
             None => Err(CubeError::CommandTimedOut {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
-                timeout_secs: timeout.as_secs(),
+                timeout_secs: reported_timeout_secs(timeout),
             }),
             Some(output) => {
                 if let Some(failure) = unmatched_name_failure(invocation, &output)? {
@@ -1016,6 +955,48 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "run_with_timeout returned in {elapsed:?}, expected to bail out near the 200ms deadline"
         );
+    }
+
+    #[test]
+    fn a_sub_second_timeout_is_not_reported_as_zero_seconds() {
+        let err = RealCommandRunner
+            .run_with_timeout(
+                &RealCommandRunner::invocation(&std::env::temp_dir(), "sleep", &["30"]),
+                Duration::from_millis(200),
+            )
+            .expect_err("slow command should time out");
+        assert!(
+            matches!(err, CubeError::CommandTimedOut { timeout_secs: 1, .. }),
+            "a 200ms budget must read as within 1s, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn time_spent_waiting_for_the_gate_is_not_taken_from_the_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("data");
+        let jj = temp.path().join("jj");
+        fs::write(
+            &jj,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'jj 0.26.0'; exit 0; fi\nsleep 1\necho ran\n",
+        )
+        .expect("write fake jj");
+        fs::set_permissions(&jj, fs::Permissions::from_mode(0o755)).expect("chmod fake jj");
+        let maintenance = JjGate::exclusive(&JjGate::path(&data_dir), Duration::ZERO).expect("exclusive gate");
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2800));
+            drop(maintenance);
+        });
+        let mut invocation = RealCommandRunner::invocation(temp.path(), &jj.to_string_lossy(), &[]);
+        invocation
+            .env
+            .push(("CUBE_DATA_DIR".to_string(), data_dir.to_string_lossy().into_owned()));
+        // The gate opens 2.8s into a 3s budget. The command then needs 1s: it
+        // only completes when the wait was not subtracted from its budget.
+        let out = RealCommandRunner.run_with_gate_wait(&invocation, Duration::from_secs(3), Duration::from_secs(10));
+        holder.join().expect("gate holder");
+        assert_eq!(out.expect("command runs with its full budget").trim(), "ran");
     }
 
     #[test]

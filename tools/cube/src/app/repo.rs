@@ -183,6 +183,13 @@ pub(super) fn run_repo_with_process_table(
             let keep = keep_hours
                 .map(|hours| std::time::Duration::from_secs(hours * 60 * 60))
                 .unwrap_or(crate::app::store_gc::DEFAULT_KEEP);
+            // A detached child started beside others for other repos waits
+            // its turn before it touches anything.
+            let delay =
+                crate::app::store_gc::start_delay(std::env::var(crate::app::store_gc::START_DELAY_ENV).ok().as_deref());
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             // One upkeep run per repo at a time, on its own lock: the
             // per-repo lease lock is deliberately not taken, because a
             // collection runs for minutes and every `cube workspace lease`
@@ -193,6 +200,7 @@ pub(super) fn run_repo_with_process_table(
                     "shared-store upkeep for `{repo}` is already running; one run per repo at a time"
                 ))
             })?;
+            let processes = crate::app::store_gc_quiet::per_store_quiet_enabled().then_some(process_table);
             let result = crate::app::store_gc::gc_repo_store(
                 runner,
                 database_path,
@@ -200,33 +208,47 @@ pub(super) fn run_repo_with_process_table(
                 keep,
                 crate::app::store_gc::QUIESCENCE_WAIT,
                 dry_run,
+                processes,
             );
             if !dry_run {
                 // The detached daily child's stderr goes nowhere, so the
                 // outcome is persisted for `cube workspace list` to surface.
-                use crate::app::store_gc::{Collection, StoreGcOutcome, record_store_gc_outcome};
+                use crate::app::store_gc::{
+                    CONCURRENT_RETRY_SECS, Collection, STORE_GC_INTERVAL_SECS, StoreGcOutcome, record_store_gc_outcome,
+                };
                 let outcome = match &result {
                     Ok(report) if report.collection == Collection::Skipped => StoreGcOutcome::Skipped,
                     Ok(report) if report.collection == Collection::Concurrent => StoreGcOutcome::Concurrent,
                     Ok(_) => StoreGcOutcome::Maintained,
+                    // Another repo's pass held the gate for longer than this
+                    // one waits. The store was busy; nothing failed.
+                    Err(CubeError::MaintenanceBusy) => StoreGcOutcome::Skipped,
                     Err(_) => StoreGcOutcome::Failed,
                 };
                 if let Err(err) = record_store_gc_outcome(&store, &repo, outcome) {
                     eprintln!("cube: store gc: cannot record the outcome for {repo}: {err}");
                 }
+                // A store that was too busy (or whose collection had to fall
+                // back to jj's two-week default) is retried within the hour,
+                // not in a day. A failed pass keeps the stamp its spawn wrote.
+                let retry_soon = match &result {
+                    Ok(report) => match report.collection {
+                        Collection::Concurrent | Collection::Skipped | Collection::Deferred => Some(true),
+                        Collection::None | Collection::Immediate => Some(false),
+                    },
+                    Err(_) => (outcome == StoreGcOutcome::Skipped).then_some(true),
+                };
+                if let Some(retry_soon) = retry_soon {
+                    let now = crate::app::util::current_epoch_s()?;
+                    let stamp = if retry_soon {
+                        now - STORE_GC_INTERVAL_SECS + CONCURRENT_RETRY_SECS
+                    } else {
+                        now
+                    };
+                    store.set_pool_metadata_i(&crate::app::store_gc::store_gc_last_at_key(&repo), stamp)?;
+                }
             }
             let report = result?;
-            if !dry_run {
-                use crate::app::store_gc::{CONCURRENT_RETRY_SECS, Collection, STORE_GC_INTERVAL_SECS};
-                let now = crate::app::util::current_epoch_s()?;
-                // A busy store is retried within the hour, not in a day.
-                let stamp = if report.collection == Collection::Concurrent {
-                    now - STORE_GC_INTERVAL_SECS + CONCURRENT_RETRY_SECS
-                } else {
-                    now
-                };
-                store.set_pool_metadata_i(&crate::app::store_gc::store_gc_last_at_key(&repo), stamp)?;
-            }
             RunResult::new(report.summary(), json!({ "store_gc": report }))
         }
         RepoCommand::Remove {

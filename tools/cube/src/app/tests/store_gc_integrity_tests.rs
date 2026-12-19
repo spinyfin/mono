@@ -1,10 +1,9 @@
 //! Verification failures must be visible to callers and detached upkeep.
 use super::store_gc_tests::{
     abandon_command, fresh_index_command, gc_index_command, index_command, mono_record, op_log, op_log_command,
-    ps_command, seed_store_files, source_of,
+    ps_command, run_host_quiet_gc, seed_store_files, source_of,
 };
 use super::support::{FakeRunner, audit_events, seed_mono_repo, with_database_path};
-use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
 use crate::app::store_gc::{store_gc_failures_key, store_gc_last_at_key};
 use crate::cli::Cli;
@@ -52,7 +51,7 @@ fn store_gc_integrity_failure_never_reports_success() {
         expected.push(failure);
         let fake = FakeRunner::new(expected);
         let error =
-            run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).unwrap_err();
+            run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).unwrap_err();
         fake.assert_exhausted();
         assert_ne!(error.exit_code(), std::process::ExitCode::SUCCESS);
         assert!(
@@ -110,7 +109,7 @@ fn store_gc_warmup_timeout_and_late_head_are_both_audited_without_collecting() {
         fresh_index_command(&source),
         ps_command(&source, "").creating_dir(source.join(".jj/repo/op_heads/heads/raced")),
     ]);
-    let error = run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
+    let error = run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
         .expect_err("a late second head must still refuse collection");
     fake.assert_exhausted();
     assert_ne!(error.exit_code(), std::process::ExitCode::SUCCESS);
@@ -170,6 +169,7 @@ fn store_gc_warmup_can_outlast_the_exclusive_rewrite_deadline() {
         crate::app::store_gc::Collector {
             exclusive_timeout: Duration::from_millis(300),
             jj_version: Some("jj 0.26.0"),
+            processes: None,
         },
         false,
     )
@@ -220,6 +220,7 @@ fn a_head_published_during_the_pre_collection_rebuild_stops_both_collection_path
             crate::app::store_gc::DEFAULT_KEEP,
             Duration::from_millis(200),
             false,
+            None,
         )
         .expect_err("a head published during the rebuild must refuse collection");
         // No `util gc` was scripted, so none was run.
@@ -330,6 +331,7 @@ fn collection_checks_linear_progress_and_refuses_a_merge_with_abandoned_history(
             crate::app::store_gc::DEFAULT_KEEP,
             std::time::Duration::from_millis(200),
             false,
+            None,
         );
         fake.assert_exhausted();
         if stale_merge {
@@ -364,6 +366,7 @@ fn a_collector_newer_than_the_oldest_client_is_refused_and_its_version_audited()
             crate::app::store_gc::DEFAULT_KEEP,
             Duration::from_millis(200),
             false,
+            None,
         )
     };
     let fake = FakeRunner::new(vec![version("jj 0.34.0\n")]);

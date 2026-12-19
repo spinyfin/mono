@@ -1,25 +1,14 @@
 //! Phase-accurate head and ancestry-walk failures in the audited GC pass.
 use super::store_gc_tests::{
-    gc_index_command, mono_record, op_log, op_log_command, pr_ref_commands, ps_command, seed_store_files, source_of,
+    gc_index_command, mono_record, op_log, op_log_command, pr_ref_commands, ps_command, run_host_quiet_gc,
+    seed_store_files, source_of,
 };
 use super::support::{ExpectedCommand, FakeRunner, audit_events, seed_mono_repo, with_database_path};
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::CubeError;
 use crate::app::store_gc::Collection;
 use crate::cli::Cli;
-use crate::command_runner::JjGate;
 use clap::Parser;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-fn marker_path(database: &Path) -> PathBuf {
-    JjGate::quarantine_path(&JjGate::path(database.parent().unwrap()))
-}
-
-fn write_marker(database: &Path, owner: &Path) {
-    std::fs::create_dir_all(marker_path(database).parent().unwrap()).unwrap();
-    std::fs::write(marker_path(database), owner.display().to_string()).unwrap();
-}
 
 fn operation_command(source: &std::path::Path, head: &str, output: &str) -> ExpectedCommand {
     ExpectedCommand::ok(
@@ -111,8 +100,7 @@ fn gc_with_concurrent_head(abandonable: bool) -> (tempfile::TempDir, std::path::
     };
     expected.extend(pr_ref_commands(&source, "", ""));
     let fake = FakeRunner::new(expected);
-    let result =
-        run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).map(|_| ());
+    let result = run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake).map(|_| ());
     fake.assert_exhausted();
     (tempdir, database, result)
 }
@@ -199,6 +187,7 @@ fn collect_then_publish_a_head(descends: bool) -> (tempfile::TempDir, Result<Col
         crate::app::store_gc::DEFAULT_KEEP,
         std::time::Duration::from_millis(200),
         false,
+        None,
     )
     .map(|report| report.collection);
     fake.assert_exhausted();
@@ -248,7 +237,7 @@ fn an_abandon_raced_by_a_second_head_still_asks_for_repair() {
         ps_command(&source, ""),
         super::store_gc_tests::abandon_command(&source).creating_dir(heads.join("interrupted")),
     ]);
-    let error = run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
+    let error = run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), &fake)
         .expect_err("raced abandon");
     fake.assert_exhausted();
     let text = error.to_string();
@@ -262,9 +251,8 @@ fn the_oldest_client_declaration_is_stored_per_repo() {
     seed_mono_repo(&tempdir.path().join("workspaces"), &database);
     let source = seed_store_files(&source_of(&database));
     let version = |text: &str| ExpectedCommand::ok(source.clone(), "jj", &["--version"], text);
-    let run_gc = |fake: &FakeRunner| {
-        run_with_dependencies(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), fake)
-    };
+    let run_gc =
+        |fake: &FakeRunner| run_host_quiet_gc(Cli::parse_from(["cube", "repo", "gc", "mono"]), Some(&database), fake);
 
     // Without a declaration a newer jj is refused, and the message says where to declare.
     let fake = FakeRunner::new(vec![version("jj 0.34.0\n")]);
@@ -336,75 +324,4 @@ fn the_oldest_client_declaration_is_stored_per_repo() {
             .iter()
             .any(|row| row["outcome"] == "failed" && row["collector_jj_version"] == "jj 0.34.0")
     );
-}
-
-#[test]
-fn every_collector_newer_than_the_oldest_client_stages_its_rewrite() {
-    use crate::app::store_gc_integrity::uses_staged_rewrite;
-    // Small 0.26 stores keep the in-place path; large stores must not exclude
-    // leases for the rewrite. Newer jj also needs the working-copy refresh.
-    assert!(!uses_staged_rewrite((0, 26), 9_999));
-    assert!(uses_staged_rewrite((0, 26), 10_000));
-    for minor in [27, 32, 36, 40, 45, 46] {
-        assert!(uses_staged_rewrite((0, minor), 0), "0.{minor}");
-    }
-}
-
-#[test]
-fn a_refresh_is_refused_while_a_second_head_exists() {
-    let dir = tempfile::tempdir().unwrap();
-    let heads = dir.path().join(".jj/repo/op_heads/heads");
-    std::fs::create_dir_all(&heads).unwrap();
-    std::fs::write(heads.join("rewritten"), b"").unwrap();
-    std::fs::write(heads.join("sibling"), b"").unwrap();
-    // No jj command is expected: update-stale would merge the heads.
-    let runner = FakeRunner::new(vec![]);
-    let error =
-        crate::app::store_gc::recover_refresh(&runner, dir.path(), "original", "rewritten", Duration::from_secs(1))
-            .unwrap_err();
-    assert!(error.to_string().contains("2 operation heads"), "{error}");
-    runner.assert_exhausted();
-}
-
-#[test]
-fn a_pending_refresh_is_redone_and_verified_before_readers_are_admitted() {
-    let (tempdir, database) = with_database_path();
-    seed_mono_repo(&tempdir.path().join("workspaces"), &database);
-    let source = seed_store_files(&source_of(&database));
-    write_marker(&database, &source);
-    let refresh = marker_path(&database).with_extension("refresh");
-    // The seeded store's one head is the published rewrite.
-    std::fs::write(&refresh, "original\nhead").unwrap();
-    let update_stale = || ExpectedCommand::ok(source.clone(), "jj", &["workspace", "update-stale"], "");
-    let mut failing = update_stale();
-    failing.result = Err(CubeError::InvalidArgument("working copy refresh failed".into()));
-
-    let fake = FakeRunner::new(vec![ps_command(&source, ""), failing]);
-    let error = JjGate::shared_for_database_with_runner(Some(&database), &fake)
-        .err()
-        .expect("recovery fails closed");
-    assert!(matches!(error, CubeError::MaintenanceQuarantined(_)), "{error}");
-    fake.assert_exhausted();
-    assert!(marker_path(&database).exists() && refresh.exists());
-
-    let fake = FakeRunner::new(vec![ps_command(&source, ""), update_stale()]);
-    JjGate::shared_for_database_with_runner(Some(&database), &fake).unwrap();
-    fake.assert_exhausted();
-    assert!(!marker_path(&database).exists() && !refresh.exists());
-}
-
-#[test]
-fn a_refresh_record_for_a_rewrite_that_never_became_the_head_is_dropped() {
-    let (tempdir, database) = with_database_path();
-    seed_mono_repo(&tempdir.path().join("workspaces"), &database);
-    let source = seed_store_files(&source_of(&database));
-    write_marker(&database, &source);
-    let refresh = marker_path(&database).with_extension("refresh");
-    // The seeded store's one head is the original: publication never happened.
-    std::fs::write(&refresh, "head\nnever-published").unwrap();
-    // No jj command is expected: there is nothing to refresh.
-    let fake = FakeRunner::new(vec![ps_command(&source, "")]);
-    JjGate::shared_for_database_with_runner(Some(&database), &fake).unwrap();
-    fake.assert_exhausted();
-    assert!(!marker_path(&database).exists() && !refresh.exists());
 }

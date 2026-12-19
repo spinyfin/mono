@@ -1,5 +1,6 @@
-//! Scratch directories of staged store rewrites. A rewrite removes its own on
-//! exit; one that was killed leaves it behind for the pool GC to collect.
+//! Leftover scratch directories (`cube-rewrite-*`) from earlier staged store
+//! rewrites. New upkeep runs jj natively without creating scratch directories;
+//! this sweep clears any aged directories left behind by prior Cube versions.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};

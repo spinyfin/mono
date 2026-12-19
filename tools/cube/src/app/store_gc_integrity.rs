@@ -15,7 +15,7 @@
 //! checks therefore walk the DAG: concurrent merges are safe only when every
 //! branch reaches the checked head, without reaching abandoned history.
 //!
-//! Collection also never rebuilds the live `.jj/repo/index`. That is
+//! `util gc` also never rebuilds the live `.jj/repo/index`. That is
 //! deliberate and costs nothing: neither jj 0.26 nor 0.32's `util gc` prunes the
 //! default index store (tested against repos with abandoned operations:
 //! all index file paths and contents, including operation links and segments,
@@ -51,15 +51,6 @@ pub(super) fn require_supported_collector(version: (u64, u64)) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Large logs must be rewritten without excluding leases, even on jj 0.26:
-/// a 16,800-operation rewrite exceeded 180s under parallel load. Stage from
-/// 10,000 operations to leave room before that measured size. Small 0.26
-/// stores retain the existing in-place path. Every newer client stages at
-/// any size because it also needs the primary working-copy refresh.
-pub(super) fn uses_staged_rewrite(version: (u64, u64), operations: u64) -> bool {
-    version > OLDEST_SHARED_CLIENT_JJ || (version == OLDEST_SHARED_CLIENT_JJ && operations >= 10_000)
 }
 
 #[cfg(test)]
@@ -410,18 +401,6 @@ pub(super) fn require_safe_progress_gate_held(
     head: &str,
 ) -> Result<()> {
     require_ancestry(runner, source, ancestor, head, true)
-}
-
-/// Whether `head` descends from `ancestor`, under the same bounds and
-/// fail-closed rules as [`require_safe_progress_gate_held`]. A walk that
-/// cannot reach `ancestor` is `Ok(false)`; only a failed `jj` read is an error.
-pub(super) fn descends_from_gate_held(
-    runner: &dyn CommandRunner,
-    source: &Path,
-    ancestor: &str,
-    head: &str,
-) -> Result<bool> {
-    Ok(walk_ancestry(runner, source, ancestor, head, true)?.is_none())
 }
 
 fn require_ancestry(
