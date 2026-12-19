@@ -510,6 +510,29 @@ fn hanging_cleanup_command_is_terminated_before_quarantine() {
 }
 
 #[test]
+fn native_host_hanging_cleanup_command_is_terminated_before_quarantine() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The deadline is absolute and generous: the command records its pid
+    // immediately, and the test waits on that marker before the deadline.
+    let (j, mut r, cube) = hanging_cleanup_job(tmp.path(), 8_000);
+    let mut host = capture_runner::NativeHost {
+        commands: Commands {
+            helper: fs::canonicalize(env!("RUNNER_BIN")).unwrap(),
+        },
+        cube,
+        bazel: "/bin/false".into(),
+        jj: "/bin/false".into(),
+        lsregister: "/bin/false".into(),
+        bundle_tools: Default::default(),
+        window: None,
+    };
+    let error = cleanup::cleanup(&mut host, &j, &mut r).unwrap_err();
+    assert!(error.to_string().contains("deadline"), "{error:#}");
+    assert_eq!(j.load().unwrap().phase, Phase::Quarantined);
+    assert_hung_processes_gone(&j.root);
+}
+
+#[test]
 fn expired_cleanup_of_a_killed_supervisor_reaps_its_hanging_command() {
     use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
@@ -632,11 +655,10 @@ fn independent_watchdog_kills_wedged_supervisor_and_reconciles_after_restart() {
             .unwrap(),
         )
         .unwrap();
-        // Keep this shell as the supervisor: exec would replace the image
-        // after the ready file exists, and a snapshot taken in that window
-        // would not match the process the watchdog later inspects.
+        // `exec` keeps the supervisor a single process: the identity (pid and
+        // start time) survives execve, and nothing is orphaned when it is killed.
         let mut supervisor = Command::new("/bin/sh")
-            .args(["-c", "echo ready > supervisor.ready; sleep 300"])
+            .args(["-c", "echo ready > supervisor.ready; exec sleep 300"])
             .current_dir(&j.root)
             .spawn()
             .unwrap();
@@ -887,6 +909,51 @@ fn state_timeout_is_reported_by_a_supervisor_its_watchdog_leaves_alive() {
     assert!(record.failure.unwrap().contains("exceeded absolute deadline"));
     assert!(!journal.root.join("quarantine.json").exists());
     assert_hung_processes_gone(&journal.root);
+}
+
+/// The real `run-once` binary, NativeHost deadline wiring and its own watchdog
+/// act on the same state deadline. The deadline is generous so process startup
+/// cannot consume it before the app records its pid.
+#[test]
+fn run_once_reports_state_timeout_through_native_host() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let service = root.join("job");
+    let workspace = service.join("cube/workspaces/one");
+    fs::create_dir_all(&workspace).unwrap();
+    let tools = fake_tools(&root, HANG);
+    let plan = root.join("plan.json");
+    fs::write(
+        &plan,
+        r#"{"version":1,"build":{"targets":["//app:app"],"artifacts":{"app":{"target":"//app:app","kind":"executable","path":"capture"}}},
+          "states":[{"name":"default","app":{"executable":{"kind":"path","root":"artifacts","path":"app/capture"},"cwd":"."},"capture":{"mode":"app_produced"},"output_png":"default.png","timeout_ms":10000}]}"#,
+    )
+    .unwrap();
+    let output = Command::new(fs::canonicalize(env!("RUNNER_BIN")).unwrap())
+        .args(["run-once", "--job", "test-job", "--repo", "mono"])
+        .args(["--revision", &"a".repeat(40)])
+        .arg("--service-root")
+        .arg(&service)
+        .arg("--plan")
+        .arg(&plan)
+        .arg("--cube")
+        .arg(&tools.cube)
+        .arg("--bazel")
+        .arg(&tools.bazel)
+        .arg("--jj")
+        .arg(&tools.jj)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}: {stderr}", output.status);
+    assert!(stderr.contains("exceeded absolute deadline"), "{stderr}");
+    let journal = Journal::existing(service.join("jobs/test-job")).unwrap();
+    let record = journal.load().unwrap();
+    assert_eq!(record.phase, Phase::Complete);
+    assert!(record.failure.unwrap().contains("exceeded absolute deadline"));
+    assert!(!journal.root.join("quarantine.json").exists());
+    assert_hung_processes_gone(&workspace);
 }
 
 fn dead_supervisor() -> Identity {

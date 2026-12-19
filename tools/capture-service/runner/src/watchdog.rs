@@ -47,8 +47,9 @@ pub fn tick(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64) ->
     tick_at(host, journal, heartbeat_grace_ms, now_ms())
 }
 
-/// Evaluate admission using one observation time, including the record reloaded
-/// under the lock. Cleanup retains its own real, absolute deadline.
+/// Evaluate admission using `now` for the overdue checks (the initial one and the
+/// re-check before taking the lock). The cleanup deadline check on the record
+/// reloaded under the lock still reads the real clock.
 pub fn tick_at(host: &mut impl Host, journal: &Journal, heartbeat_grace_ms: u64, now: u64) -> Result<bool> {
     if journal.root.join("quarantine.json").try_exists()? {
         return Ok(true);

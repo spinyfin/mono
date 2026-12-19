@@ -289,31 +289,7 @@ pub fn scan_processes(table: &dyn WorkspaceProcessTable, processes: &[LiveProces
     }
     owned.sort_by_key(|o| o.process.pid);
     spared.sort_by_key(|s| s.process.pid);
-    let classified: HashSet<i32> = owned
-        .iter()
-        .map(|o| o.process.pid)
-        .chain(spared.iter().map(|s| s.process.pid))
-        .collect();
-    // A missing cwd is inconclusive only when this process might occupy the
-    // scope. A live helper from another job whose cwd cannot be read this
-    // instant is not occupancy of *this* workspace.
-    let unknown_cwd = processes
-        .iter()
-        .filter(|process| process.cwd.is_none())
-        .filter(|process| process.pid > 1 && !protected.contains(&process.pid))
-        .filter(|process| {
-            process.start_micros == 0
-                || classified.contains(&process.pid)
-                || process.argv.iter().any(|arg| {
-                    let arg = Path::new(arg);
-                    paths.iter().any(|path| arg.starts_with(path))
-                })
-                || ancestry(process.pid, &by_pid)
-                    .iter()
-                    .any(|pid| classified.contains(pid))
-        })
-        .map(|process| process.pid)
-        .collect();
+    let unknown_cwd = processes.iter().filter(|p| p.cwd.is_none()).map(|p| p.pid).collect();
     Ok(Scan {
         owned,
         spared,
