@@ -1313,6 +1313,9 @@ impl WorkDb {
                 .maybe_repo_remote_url(automation.repo_remote_url.clone())
                 .force_duplicate(true)
                 .build(),
+            boss_protocol::CreationTrigger::AutomationRun {
+                automation_id: automation_id.to_string(),
+            },
         )?;
         tx.execute(
             "UPDATE tasks SET source_automation_id = ?2 WHERE id = ?1",

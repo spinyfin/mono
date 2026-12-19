@@ -221,6 +221,7 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
         return Ok(existing);
     }
     let plan = plan_review_findings_followup(conn, &input.chain_root_id, &input.description)?;
+    let trigger = review_findings_trigger(conn, &input.created_via, &input.chain_root_id)?;
     crate::insert_helpers::insert_chore_with_project_in_tx(
         conn,
         CreateChoreInput::builder()
@@ -237,7 +238,72 @@ pub(crate) fn insert_review_findings_followup(conn: &Connection, input: ReviewFi
             .depends_on(input.depends_on)
             .build(),
         plan.project_id.as_deref(),
+        trigger,
     )
+}
+
+/// The review run that filed a worker proposal, and that run's review batch.
+pub(crate) fn proposal_review_source(conn: &Connection, proposal_id: &str) -> Result<Option<(String, Option<String>)>> {
+    use rusqlite::OptionalExtension as _;
+
+    Ok(conn
+        .query_row(
+            "SELECT p.execution_id, b.id FROM worker_proposals p
+             LEFT JOIN pr_review_batch_members m ON m.execution_id = p.execution_id
+             LEFT JOIN pr_review_batches b ON b.id = m.batch_id
+             WHERE p.id = ?1",
+            [proposal_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The creation trigger for work minted from review findings: the reviewed PR
+/// plus the batch, proposal and review run that `created_via` identifies.
+pub(crate) fn review_findings_trigger(
+    conn: &Connection,
+    created_via: &str,
+    chain_root_id: &str,
+) -> Result<boss_protocol::CreationTrigger> {
+    use boss_protocol::CreationTrigger;
+
+    let pr = query_task(conn, chain_root_id)?
+        .and_then(|root| root.pr_url)
+        .map(|url| crate::creation_triggers::trigger_pull_request(&url))
+        .unwrap_or_default();
+    let scope_gate_proposal = created_via
+        .strip_prefix(crate::review_scope_gate::CREATED_VIA_FOLLOWUP_PREFIX)
+        .or_else(|| created_via.strip_prefix(crate::review_scope_gate::CREATED_VIA_ACCEPTED_PREFIX));
+    let source = scope_gate_proposal
+        .or_else(|| created_via.strip_prefix(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX))
+        .or_else(|| created_via.strip_prefix(CREATED_VIA_PR_REVIEW_PREFIX))
+        .filter(|id| !id.is_empty());
+    // The id after the prefix is a worker proposal, or on legacy rows the
+    // review execution itself.
+    let proposal = match source {
+        Some(id) => proposal_review_source(conn, id)?,
+        None => None,
+    };
+    let (proposal_id, review_run_id, review_batch_id) = match proposal {
+        Some((execution_id, batch_id)) => (source.map(str::to_owned), Some(execution_id), batch_id),
+        None => (None, source.map(str::to_owned), None),
+    };
+    if scope_gate_proposal.is_some() {
+        return Ok(CreationTrigger::ReviewScopeGate {
+            pr,
+            review_batch_id,
+            proposal_id: scope_gate_proposal.map(str::to_owned),
+        });
+    }
+    let post_merge = created_via.starts_with(CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX)
+        || post_merge_review_proposal_id(conn, created_via)?.is_some();
+    Ok(CreationTrigger::ReviewFindings {
+        pr,
+        review_batch_id,
+        proposal_id,
+        review_run_id,
+        post_merge,
+    })
 }
 
 /// Resolve post-merge provenance for direct, legacy, and scope-gate follow-ups.

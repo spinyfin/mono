@@ -711,6 +711,10 @@ pub fn resolve_revision_on_parent_close(
             .maybe_priority(Some(super::critical_priority::inherited_priority(&rev.priority)))
             .maybe_repo_remote_url(rev.repo_remote_url.clone())
             .build(),
+        boss_protocol::CreationTrigger::PreservedRevision {
+            revision_id: rev.id.clone(),
+            chain_root_id: chain_root_id.to_owned(),
+        },
     )?;
 
     let archived_reason = format!("parent PR merged: superseded by chore {}", new_chore.id);

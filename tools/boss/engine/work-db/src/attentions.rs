@@ -991,8 +991,8 @@ fn insert_seeded_design_task_in_tx(
     project_id: &str,
     name: &str,
     description: &str,
-    actor: &str,
-    provenance: Option<&str>,
+    attribution: crate::task_status_audit::WriteAttribution<'_>,
+    attention_group_id: &str,
 ) -> Result<Task> {
     let id = next_id("task");
     let now = now_string();
@@ -1011,8 +1011,11 @@ fn insert_seeded_design_task_in_tx(
             .created_at(&now)
             .created_via(CREATED_VIA_ATTENTION)
             .short_id(short_id)
+            .trigger(boss_protocol::CreationTrigger::AnsweredQuestionGroup {
+                attention_group_id: attention_group_id.to_owned(),
+            })
             .build(),
-        crate::task_status_audit::WriteAttribution { actor, provenance },
+        attribution,
         "insert_seeded_design_task_in_tx",
     )?;
     let mut task = query_task(conn, &id)?.with_context(|| format!("missing seeded design task after insert: {id}"))?;
@@ -1078,6 +1081,9 @@ fn action_question_group(
             && task.status == TaskStatus::Blocked
     });
     let name = question_artifact_name(group);
+    let trigger = boss_protocol::CreationTrigger::AnsweredQuestionGroup {
+        attention_group_id: group.id.clone(),
+    };
 
     let mut successor = worker_questions::QuestionSuccessor::NoPr;
     if let Some(parent_task_id) = group.source_task_id.as_deref().filter(|s| !s.is_empty()) {
@@ -1094,7 +1100,13 @@ fn action_question_group(
             // reasoning mode should be inherited.
             .build();
         match assert_parent_revisable_and_insert_as_actor_with_provenance(
-            pending, conn, input, pr_checker, actor, provenance,
+            pending,
+            conn,
+            input,
+            pr_checker,
+            actor,
+            provenance,
+            trigger.clone(),
         ) {
             Ok(revision) => {
                 if let Some(source) = recovery_source {
@@ -1143,7 +1155,15 @@ fn action_question_group(
         .unwrap_or(group.association_project_id.as_deref())
     {
         (
-            insert_seeded_design_task_in_tx(conn, &group.product_id, project_id, &name, &brief, actor, provenance)?,
+            insert_seeded_design_task_in_tx(
+                conn,
+                &group.product_id,
+                project_id,
+                &name,
+                &brief,
+                crate::task_status_audit::WriteAttribution { actor, provenance },
+                &group.id,
+            )?,
             "design_task",
         )
     } else {
@@ -1160,6 +1180,7 @@ fn action_question_group(
                     .build(),
                 actor,
                 provenance,
+                trigger,
             )?,
             "chore",
         )
@@ -1456,6 +1477,11 @@ pub(crate) fn create_followup_task_for_member_in_tx(
         FollowupAcceptMode::Human | FollowupAcceptMode::BackgroundCoordinatorForwardCard
     );
 
+    let trigger = boss_protocol::CreationTrigger::WorkerFollowupProposal {
+        proposal_id: proposal_key.to_owned(),
+        origin_work_item_id: Some(origin.id.clone()),
+    };
+
     // Preserve inherited project placement when no kind was specified.
     let as_chore = work_kind == Some("chore") || project_id.is_none();
 
@@ -1475,6 +1501,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
+            trigger,
         )?
     } else if as_chore {
         insert_chore_in_tx_as_actor_with_provenance(
@@ -1493,6 +1520,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
+            trigger,
         )?
     } else {
         let project_id = project_id
@@ -1513,6 +1541,7 @@ pub(crate) fn create_followup_task_for_member_in_tx(
                 .build(),
             actor,
             provenance,
+            trigger,
         )?;
         if origin_task_short_id.is_some() || origin_pr_number.is_some() {
             conn.execute(
@@ -2634,8 +2663,11 @@ fn seeded_design_creation_response_matches_later_provenance() {
         &project.id,
         "Answered design",
         "Answers",
-        LAST_STATUS_ACTOR_HUMAN,
-        None,
+        crate::task_status_audit::WriteAttribution {
+            actor: LAST_STATUS_ACTOR_HUMAN,
+            provenance: None,
+        },
+        "attention_group_fixture",
     )
     .unwrap();
     drop(conn);

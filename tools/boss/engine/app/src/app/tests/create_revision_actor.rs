@@ -23,6 +23,7 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
         )
         .unwrap();
 
+    *state.app_session.lock().await = Some(AppSessionHandle::new("session-test".into(), make_session_sink()));
     let sink = make_session_sink();
     let ctx = Dispatch::builder()
         .server_state(state.clone())
@@ -63,7 +64,7 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
         .unwrap();
     assert_eq!(
         basis,
-        "insert_revision_in_tx rpc:create_revision peer=socket_client pid=unknown session=session-test request=req-1"
+        "insert_revision_in_tx rpc:create_revision peer=mac_app pid=unknown session=session-test request=req-1"
     );
     assert_eq!(actor, boss_protocol::LAST_STATUS_ACTOR_HUMAN);
     let flags: Vec<(String, Option<String>)> = conn
@@ -84,6 +85,8 @@ async fn create_revision_handler_records_the_callers_actor_on_the_insert_row() {
             ("deferred".into(), Some("0".into())),
         ]
     );
+    drop(conn);
+    assert_direct_trigger(db, &revision_id, "human", boss_protocol::CREATED_VIA_MAC_APP);
 }
 
 #[tokio::test]
@@ -174,4 +177,120 @@ async fn create_revision_handler_inherits_critical_for_worker_and_refuses_explic
         )
         .unwrap();
     assert_eq!(refused_count, 0, "worker explicit critical must be refused");
+}
+
+fn assert_direct_trigger(db: &boss_work_db::WorkDb, id: &str, actor: &str, transport: &str) {
+    let item = db.get_work_item(id).unwrap();
+    let task = match item {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected task, got {other:?}"),
+    };
+    assert_eq!(
+        task.provenance.unwrap().trigger,
+        Some(boss_protocol::CreationTrigger::DirectRequest {
+            actor: actor.into(),
+            created_via: transport.into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn investigation_trigger_resolves_omitted_transport() {
+    let (state, _dir) = test_server_state();
+    let product = create_test_product(&state.work_db);
+    *state.app_session.lock().await = Some(AppSessionHandle::new("origin-session".into(), make_session_sink()));
+    work_items::handle_create_investigation(
+        origin_dispatch(&state, None),
+        FrontendRequest::CreateInvestigation {
+            input: boss_protocol::CreateInvestigationInput::builder()
+                .product_id(&product.id)
+                .name("Inspect")
+                .build(),
+        },
+    )
+    .await;
+    let id: String = state
+        .work_db
+        .connect()
+        .unwrap()
+        .query_row("SELECT id FROM tasks WHERE name = 'Inspect'", [], |r| r.get(0))
+        .unwrap();
+    assert_direct_trigger(&state.work_db, &id, "human", boss_protocol::CREATED_VIA_MAC_APP);
+}
+
+fn origin_dispatch(state: &Arc<ServerState>, peer_pid: Option<libc::pid_t>) -> Dispatch {
+    Dispatch::builder()
+        .server_state(state.clone())
+        .work_db(state.work_db.clone())
+        .sink(make_session_sink())
+        .session_id("origin-session")
+        .request_id("origin-request")
+        .maybe_peer_pid(peer_pid)
+        .recv_instant(std::time::Instant::now())
+        .decode_ms(0.0)
+        .build()
+}
+
+#[tokio::test]
+async fn batch_triggers_preserve_human_and_worker_callers() {
+    for worker in [false, true] {
+        let (state, _dir) = test_server_state();
+        let product = create_test_product(&state.work_db);
+        let project = state
+            .work_db
+            .create_project(
+                boss_protocol::CreateProjectInput::builder()
+                    .product_id(&product.id)
+                    .name("Batch")
+                    .build(),
+            )
+            .unwrap();
+        let pid = worker.then(|| std::process::id() as libc::pid_t);
+        if let Some(pid) = pid {
+            state.worker_registry.register(pid, "exec_batch_worker");
+        }
+        work_items::handle_create_many_tasks(
+            origin_dispatch(&state, pid),
+            FrontendRequest::CreateManyTasks {
+                input: boss_protocol::CreateManyTasksInput {
+                    items: vec![
+                        boss_protocol::CreateTaskInput::builder()
+                            .product_id(&product.id)
+                            .project_id(&project.id)
+                            .name("Batch task")
+                            .build(),
+                    ],
+                },
+            },
+        )
+        .await;
+        work_items::handle_create_many_chores(
+            origin_dispatch(&state, pid),
+            FrontendRequest::CreateManyChores {
+                input: boss_protocol::CreateManyChoresInput {
+                    items: vec![
+                        boss_protocol::CreateChoreInput::builder()
+                            .product_id(&product.id)
+                            .name("Batch chore")
+                            .build(),
+                    ],
+                },
+            },
+        )
+        .await;
+        for name in ["Batch task", "Batch chore"] {
+            let id: String = state
+                .work_db
+                .connect()
+                .unwrap()
+                .query_row("SELECT id FROM tasks WHERE name = ?1", [name], |r| r.get(0))
+                .unwrap();
+            assert_direct_trigger(
+                &state.work_db,
+                &id,
+                if worker { "worker" } else { "human" },
+                boss_protocol::CREATED_VIA_UNKNOWN,
+            );
+        }
+    }
 }

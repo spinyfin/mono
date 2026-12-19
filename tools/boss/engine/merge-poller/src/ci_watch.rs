@@ -1059,12 +1059,13 @@ pub(crate) async fn maybe_spawn_ci_revision(
     // on drop if the future is cancelled mid-gather (poller hard timeouts,
     // shutdown). That keeps the inserted attempt row from stranding as
     // `pending` with no revision; the evidence is simply whatever was stored.
-    let mut revision_guard = CreateRevisionOnDrop {
-        work_db,
-        pr_checker,
-        create_on_drop: failing_test_lines,
-        attempt_id: attempt.id.clone(),
-        input: Some(
+    let mut revision_guard = CreateRevisionOnDrop::builder()
+        .work_db(work_db)
+        .pr_checker(pr_checker)
+        .create_on_drop(failing_test_lines)
+        .attempt_id(attempt.id.clone())
+        .trigger(ci_failure_trigger(candidate, failures, attempt))
+        .input(
             CreateRevisionInput::builder()
                 .parent_task_id(candidate.work_item_id.clone())
                 .description(description)
@@ -1074,8 +1075,8 @@ pub(crate) async fn maybe_spawn_ci_revision(
                 .ci_fix_target_head_sha(attempt.head_sha_at_trigger.clone())
                 .ci_fix_target_attempt_id(attempt.id.clone())
                 .build(),
-        ),
-    };
+        )
+        .build();
     // Gather CI evidence before the revision exists, so no scheduler tick can
     // launch the worker while `failure_detail` or `log_excerpt` is still empty.
     let root = work_db.review_cycle_root_id(&candidate.work_item_id);
@@ -1201,11 +1202,14 @@ use revision_guard::CreateRevisionOnDrop;
 mod grant;
 #[path = "ci_watch_log_excerpt.rs"]
 mod log_excerpt;
+#[path = "ci_watch_trigger.rs"]
+mod trigger;
 #[cfg(test)]
 pub(crate) use grant::failing_checks_hooks;
 pub use grant::{GrantedCiFixAttempt, grant_ci_fix_attempt};
 pub(crate) use grant::{decode_failed_checks, encode_failed_checks};
 use log_excerpt::{fetch_and_store_log_excerpt, first_job_name};
+use trigger::ci_failure_trigger;
 
 pub(crate) use crate::{
     ExhaustedBudgetStep, coordinator_focus_description, evaluate_exhausted_budget_with_coordinator,

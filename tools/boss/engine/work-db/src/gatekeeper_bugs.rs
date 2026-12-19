@@ -399,6 +399,9 @@ impl WorkDb {
                                 .effort_reasons(&report.effort_reasons)
                                 .created_via(boss_protocol::CREATED_VIA_BG_COORDINATOR_BOSS_BUG).build(),
                             ACTOR, Some(&event.id), Some(&creation_provenance),
+                            boss_protocol::CreationTrigger::GatekeeperAction {
+                                gatekeeper_event_id: event.id.clone(),
+                            },
                         )?;
                         tx.execute(
                             "INSERT INTO metadata (key, value) VALUES (?1, ?2)

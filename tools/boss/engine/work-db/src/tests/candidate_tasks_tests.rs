@@ -647,6 +647,7 @@ fn candidate_closes_atomically_when_matching_task_is_created() {
                 .name("Repair widget parser")
                 .build(),
             None,
+            crate::insert_helpers::RowTrigger::fixture(),
         )
         .unwrap();
         let reason: String = tx
