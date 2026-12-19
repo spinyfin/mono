@@ -72,7 +72,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::command_runner::{CommandInvocation, CommandRunner};
@@ -218,6 +218,11 @@ pub(super) struct CleanupReport {
     pub(super) pressure: Vec<VolumePressure>,
     #[builder(default)]
     pub(super) orphan_bazel_bases: OrphanBazelReclaimReport,
+    /// When the pass saw disk pressure but did not invoke orphan Bazel
+    /// output-base reclamation (e.g. a single-workspace filter or retry budget
+    /// exhaustion), records why so the audit event is unambiguous.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) orphan_reclaim_skipped_reason: Option<&'static str>,
     /// Dry run only: what a real pass would work through, in order. A real pass
     /// stops as soon as free space clears the high-water mark, which a dry run
     /// cannot know in advance.
@@ -335,7 +340,7 @@ impl CleanupReport {
             self.cleaned.len(),
             human_bytes(self.bytes_freed()),
             self.busy.len(),
-            self.failed.len(),
+            self.failed.len() + self.orphan_bazel_bases.failed.len(),
         )
     }
 }
@@ -532,6 +537,8 @@ pub(super) fn run_cleanup_pass(
         }
     };
     let pool = config::load_config().unwrap_or_default().pool;
+    report.orphan_bazel_bases.enabled = pool.reclaim_orphan_bazel_bases();
+    let mut pressured_volume_paths: Vec<PathBuf> = Vec::new();
     // Pressure exists even when no workspace is eligible or declares cleanup.
     for repo in store.list_repos().unwrap_or_default() {
         if opts.repo.is_some_and(|name| name != repo.repo) {
@@ -540,6 +547,7 @@ pub(super) fn run_cleanup_pass(
         if let Ok(space) = DiskSpace::probe(&repo.workspace_root) {
             let low = pool.free_space_floor_bytes(space.total_bytes);
             if space.is_below(low) {
+                pressured_volume_paths.push(repo.workspace_root.clone());
                 report.pressure.push(VolumePressure {
                     workspace: repo.workspace_root.display().to_string(),
                     available_bytes: space.available_bytes,
@@ -575,6 +583,13 @@ pub(super) fn run_cleanup_pass(
                     reason: "budget_exhausted",
                 });
             }
+            if !report.pressure.is_empty() {
+                report.orphan_reclaim_skipped_reason = Some(if opts.workspace.is_some() {
+                    "workspace_filter"
+                } else {
+                    "budget_exhausted"
+                });
+            }
             audit_pass_under_pressure(database_path, opts, &report);
             return report;
         }
@@ -583,23 +598,27 @@ pub(super) fn run_cleanup_pass(
     }
 
     // Reclaim orphaned Bazel output bases (whose workspace directory no longer
-    // exists) ahead of sacrificing any live healthy workspace's warm output
-    // base. If orphan reclamation brings the volume back to or above the
-    // low-water mark, the LRU loop below sees no low-water breach and spares
-    // every live healthy workspace.
-    if !report.pressure.is_empty() && opts.workspace.is_none() {
-        report.orphan_bazel_bases = reclaim_orphaned_bazel_output_bases(
-            process_table,
-            store,
-            &OrphanReclaimOptions {
-                database_path,
-                volume_path: None,
-                dry_run: opts.dry_run,
-                deadline: opts.deadline,
-            },
-        );
-        if report.orphan_bazel_bases.deadline_reached {
-            report.deadline_reached = true;
+    // exists) on pressured volumes ahead of sacrificing any live healthy
+    // workspace's warm output base. If orphan reclamation brings the volume
+    // back to or above the low-water mark, the LRU loop below sees no
+    // low-water breach and spares every live healthy workspace.
+    if !report.pressure.is_empty() {
+        if opts.workspace.is_some() {
+            report.orphan_reclaim_skipped_reason = Some("workspace_filter");
+        } else {
+            report.orphan_bazel_bases = reclaim_orphaned_bazel_output_bases(
+                process_table,
+                store,
+                &OrphanReclaimOptions {
+                    database_path,
+                    volume_paths: &pressured_volume_paths,
+                    dry_run: opts.dry_run,
+                    deadline: opts.deadline,
+                },
+            );
+            if report.orphan_bazel_bases.deadline_reached {
+                report.deadline_reached = true;
+            }
         }
     }
 
@@ -679,6 +698,7 @@ fn audit_pass_under_pressure(database_path: Option<&Path>, opts: &CleanupOptions
         trigger = opts.trigger,
         pressure = &report.pressure,
         orphan_reclaim_enabled = report.orphan_bazel_bases.enabled,
+        orphan_reclaim_skipped_reason = report.orphan_reclaim_skipped_reason,
         bazel_roots_scanned = &report.orphan_bazel_bases.roots_scanned,
         orphan_candidates_examined = report.orphan_bazel_bases.candidates_examined,
         orphan_output_bases_removed = report.orphan_bazel_bases.removed.len(),

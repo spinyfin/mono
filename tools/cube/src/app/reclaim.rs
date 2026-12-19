@@ -1241,7 +1241,7 @@ pub(super) fn relieve_disk_pressure(
         store,
         &OrphanReclaimOptions {
             database_path,
-            volume_path: Some(workspace_root),
+            volume_paths: &[workspace_root.to_path_buf()],
             dry_run: false,
             deadline,
         },
