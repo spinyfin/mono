@@ -16,10 +16,12 @@ fn fleet() -> FleetSnapshot {
                         enabled: true,
                         holds: vec![],
                         concurrency: None,
+                        ..DriverState::default()
                     },
                 )
             })
             .collect(),
+        ..FleetSnapshot::default()
     }
 }
 
@@ -135,7 +137,7 @@ fn ordinary_work_matches_the_same_driver_resolver_including_refusals() {
                             assert_eq!(actual.effort.as_deref(), expected.effort_value, "{request:?}/{driver}");
                             assert_eq!(actual.model_source.as_deref(), Some(expected.model_source.as_str()));
                             assert_eq!(actual.effort_source.as_deref(), Some(expected.effort_source.as_str()));
-                            assert_eq!(actual.weight, 1);
+                            assert_eq!(actual.weight, BOUNDED_ADMISSION_WEIGHT_MILLI);
                         }
                         Err(SpawnResolutionError::IneligibleDesignInvestigationDriver { .. }) => {
                             assert_eq!(

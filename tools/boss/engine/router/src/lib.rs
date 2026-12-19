@@ -1,22 +1,27 @@
 //! Pure routing policy. All external state is supplied as values; no storage,
 //! clock, environment, provider probes, or launch operations are consulted.
-//! This first policy admits every qualified, enabled candidate, with equal
-//! weights inside each preference group, and holds one that has an active hold
-//! or has reached its concurrency cap. It has no engine callers.
+//! Capacity admission and weighted selection respect active provider holds and
+//! per-driver concurrency caps. It has no engine callers.
 
+mod burn;
 mod candidates;
+mod capacity;
 mod decision;
+mod ledger;
 mod overlays;
 mod policy;
 mod request;
 mod resolution;
 mod work;
 
+pub use burn::*;
 pub use decision::*;
 pub use overlays::*;
 pub use policy::*;
 pub use request::*;
 pub use work::*;
+
+pub use capacity::{active_seconds_until, conservative_date_reset_epoch};
 
 use sha2::{Digest, Sha256};
 
@@ -25,8 +30,13 @@ use sha2::{Digest, Sha256};
 /// byte-identical JSON decisions; registry hash-map ordering is never used.
 pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> RouteDecision {
     let normalized = normalize_product_default_pins(request);
-    let mut overlays: Vec<_> = normalized.overlays.iter().map(DeclaredOverlay::record).collect();
-    let mut candidates = candidates::enumerate(&normalized, fleet, policy, &mut overlays);
+    let request = &normalized;
+    let mut snapshot = fleet.clone();
+    snapshot.admission = capacity::observe_all(&snapshot, &policy.capacity);
+    let mut overlays: Vec<_> = request.overlays.iter().map(DeclaredOverlay::record).collect();
+    let mut candidates = candidates::enumerate(request, &snapshot, policy, &mut overlays);
+    capacity::apply_band_admission(request, policy, &mut candidates);
+    refuse_metered_within_finish_hold(request, policy, &snapshot, &mut candidates);
     let group = candidates
         .iter()
         .filter(|c| c.verdict == Verdict::Admissible)
@@ -34,21 +44,34 @@ pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> 
         .min();
     let mut pick = None;
     let (basis, outcome) = if let Some(group) = group {
-        let eligible: Vec<_> = candidates
+        let mut eligible: Vec<_> = candidates
             .iter()
             .enumerate()
             .filter(|(_, c)| c.verdict == Verdict::Admissible && c.group == Some(group))
             .map(|(index, _)| index)
             .collect();
+        let mut spendable_first = false;
+        if policy.capacity.pacing && request.work.band() == Band::Finish {
+            let best = eligible.iter().map(|&index| candidates[index].band).min();
+            if let Some(best) = best {
+                eligible.retain(|&index| candidates[index].band == best);
+                spendable_first = matches!(best, CapacityBand::Paced | CapacityBand::Reserved);
+            }
+        }
+        capacity::apply_weight_fallback(&mut candidates, &eligible, spendable_first);
         // Distinct from experiment:{key}:{family}, stable across Rust versions.
         let digest = Sha256::digest(format!("router:pick:v1:{}", normalized.work_item_id));
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&digest[..8]);
         let point = u64::from_be_bytes(bytes) >> 11;
         let pick_record = Pick { point, group };
-        let index = eligible[(pick_record.unit_point() * eligible.len() as f64) as usize];
+        let weights: Vec<u32> = eligible.iter().map(|&index| candidates[index].weight).collect();
+        let index = eligible[capacity::pick_weighted(&weights, pick_record.unit_point())];
         let chosen = &mut candidates[index];
         chosen.verdict = Verdict::Chosen;
+        if chosen.bounded_admission {
+            snapshot.admission = capacity::consume_bounded(&chosen.driver, request.work.band(), &snapshot, policy);
+        }
         let choice = Choice {
             driver: chosen.driver.clone(),
             model: chosen
@@ -82,13 +105,18 @@ pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> 
     } else {
         let next_eligible_at = candidates
             .iter()
-            .filter(|c| c.rejection == Some(Rejection::Held))
+            .filter(|c| {
+                matches!(
+                    c.rejection,
+                    Some(Rejection::Held | Rejection::BudgetStop | Rejection::Metered | Rejection::Paced)
+                )
+            })
             .filter_map(|c| c.next_eligible_at)
             .min();
         (
             Basis::Wait,
             RouteOutcome::Wait {
-                reason: "no admissible candidate; see candidate verdicts".into(),
+                reason: wait_reason(&candidates),
                 next_eligible_at,
             },
         )
@@ -111,6 +139,7 @@ pub fn route(request: &RouteRequest, fleet: &FleetSnapshot, policy: &Policy) -> 
         pick,
         basis,
         legacy_driver: normalized.legacy_driver,
+        admission: snapshot.admission,
         outcome,
     }
 }
@@ -144,4 +173,73 @@ fn normalize_product_default_pins(request: &RouteRequest) -> RouteRequest {
     normalized.product_default_model = product_default;
     normalized.pins = pins;
     normalized
+}
+
+fn wait_reason(candidates: &[Candidate]) -> String {
+    if candidates
+        .iter()
+        .any(|c| c.rejection == Some(Rejection::AdmissionConsumed))
+    {
+        "quota reading unavailable; bounded admission used".into()
+    } else if candidates.iter().any(|c| c.rejection == Some(Rejection::StaleCap)) {
+        "stale quota reading; capped at one concurrent worker".into()
+    } else if candidates.iter().any(|c| c.rejection == Some(Rejection::BudgetStop)) {
+        "included budget depleted".into()
+    } else {
+        "no admissible candidate; see candidate verdicts".into()
+    }
+}
+
+fn refuse_metered_within_finish_hold(
+    request: &RouteRequest,
+    policy: &Policy,
+    fleet: &FleetSnapshot,
+    candidates: &mut [Candidate],
+) {
+    if request.work.critical || request.work.band() != Band::Finish {
+        return;
+    }
+    let deadline = fleet.now_epoch_s.saturating_add(policy.capacity.finish_hold_secs);
+    let soonest = candidates
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.rejection,
+                None | Some(
+                    Rejection::Held
+                        | Rejection::BudgetStop
+                        | Rejection::Paced
+                        | Rejection::Reserved
+                        | Rejection::Metered
+                )
+            ) && matches!(
+                c.band,
+                CapacityBand::Held | CapacityBand::Metered | CapacityBand::Reserved | CapacityBand::Paced
+            )
+        })
+        .filter_map(|c| c.next_eligible_at)
+        .filter(|epoch| *epoch > fleet.now_epoch_s && *epoch <= deadline)
+        .min();
+    let Some(soonest) = soonest else {
+        return;
+    };
+    let has_included = candidates.iter().any(|c| {
+        c.verdict == Verdict::Admissible
+            && matches!(
+                c.band,
+                CapacityBand::Open | CapacityBand::Paced | CapacityBand::Reserved
+            )
+    });
+    if has_included {
+        return;
+    }
+    for candidate in candidates.iter_mut() {
+        if candidate.verdict == Verdict::Admissible
+            && candidate.band == CapacityBand::Metered
+            && !request.pins_driver(&candidate.driver)
+        {
+            candidate.next_eligible_at = Some(soonest);
+            candidate.reject(Rejection::Metered, "waiting for an included budget to reset");
+        }
+    }
 }

@@ -37,6 +37,9 @@ rust_library(
         ),
     )
     for name in [
+        "burn",
+        "capacity",
+        "ledger",
         "parity",
         "routing",
     ]
