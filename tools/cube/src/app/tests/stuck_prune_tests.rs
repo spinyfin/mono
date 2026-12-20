@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use super::reclaim_tests::ConfigGuard;
 use super::support::{
-    ExpectedCommand, FakeRunner, audit_events, head_status_command, head_status_output, jj_status_clean,
+    ENV_MUTEX, ExpectedCommand, FakeRunner, audit_events, head_status_command, head_status_output, jj_status_clean,
     jj_status_dirty, no_processes, release_guard_reusable_command, unpushed_probe_command, with_database_path,
 };
 use workspace_procs_testing::{StaticProcessTable, fake_process};
@@ -24,13 +24,15 @@ const NOW: i64 = 1_800_000_000;
 const UNHEALTHY_AGE: i64 = 49 * 3_600;
 const PROBE_FAIL_AGE: i64 = 7 * 3_600;
 
-fn prune_on() -> ConfigGuard {
-    ConfigGuard::new(
+fn prune_on() -> (ConfigGuard, std::sync::MutexGuard<'static, ()>) {
+    let environment = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let config = ConfigGuard::new(
         "[pool]\n\
          prune-stuck-workspaces = true\n\
          stuck-prune-unhealthy-hours = 48\n\
          stuck-prune-probe-fail-hours = 6\n",
-    )
+    );
+    (config, environment)
 }
 
 fn seed_pool(tempdir: &TempDir, database_path: &Path, ids: &[&str], source: Option<PathBuf>) -> (Store, PathBuf) {
@@ -483,7 +485,7 @@ fn uninspectable_dirty_reclaim_quarantine_is_not_removed() {
 #[test]
 fn environment_kill_switch_overrides_the_config_file() {
     let _config = prune_on();
-    // SAFETY: test-only; ConfigGuard holds the mutex that serialises every
+    // SAFETY: test-only; the prune fixture holds the mutex that serialises every
     // test touching the process environment.
     unsafe { std::env::set_var("CUBE_POOL_PRUNE_STUCK", "0") };
     let (tempdir, database_path) = with_database_path();
