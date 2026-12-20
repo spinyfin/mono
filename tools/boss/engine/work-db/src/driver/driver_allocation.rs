@@ -124,6 +124,17 @@ pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bo
     metadata_flag_enabled(conn, "bedrock_traffic_allocation")
 }
 
+/// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
+/// explicit `"true"` metadata mirror enrolls families.
+pub const BEDROCK_OPENCODE_TRIAL_5PCT_FLAG: &str = "bedrock_opencode_trial_5pct";
+/// Treatment share compiled into [`BEDROCK_OPENCODE_TRIAL_5PCT_FLAG`]. Changing
+/// the share is a new trial key; keep this in lockstep with the flags crate.
+pub const BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS: u8 = 5;
+
+pub(crate) fn bedrock_opencode_trial_5pct_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_on(conn, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+}
+
 /// Live kill switch for unpinned automation triage. Absent or anything other
 /// than `"false"` is on (the registry default), matching Bedrock's mirror.
 pub(crate) fn unpin_automation_triage_enabled(conn: &Connection) -> Result<bool> {
@@ -151,6 +162,14 @@ fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
         .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
         .optional()?;
     Ok(value.as_deref() != Some("false"))
+}
+
+/// Default-off flags: only an explicit `"true"` mirror is on. Absent is off.
+fn metadata_flag_on(conn: &Connection, key: &str) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
+        .optional()?;
+    Ok(value.as_deref() == Some("true"))
 }
 
 /// `execution_driver_decisions.reason`: the row (or its product) pinned a
@@ -182,6 +201,11 @@ pub const REASON_ALLOCATION_WAIT: &str = "allocation_wait";
 /// The split picked a concurrency-capped driver (Kiro or Bedrock) while its
 /// cap was full, so the row was placed among the remaining eligible drivers.
 pub const REASON_ALLOCATION_OVERFLOW: &str = "allocation_overflow";
+/// `execution_driver_decisions.reason`: a running route trial sent this
+/// eligible treatment family to its candidate driver, independently of the
+/// traffic-split share. Overflow of a capped trial candidate still records
+/// [`REASON_ALLOCATION_OVERFLOW`].
+pub const REASON_TRIAL: &str = "trial";
 
 /// Why allocation refused to choose a driver: no eligible driver holds a
 /// share, the persisted split is unreadable, or the work item's kind is not
@@ -230,7 +254,7 @@ pub const REASON_LEGACY_PERCENTAGE: &str = "percentage";
 /// [`REASON_DEFAULT`] and [`REASON_ALLOCATION_FAILED`] — an ineligible row, which falls through to the normal
 /// row → product → engine default resolution. [`REASON_POOL`] names the
 /// fixed driver the execution will actually run on. `split_at_decision` is
-/// set for [`REASON_ALLOCATION`] and [`REASON_ALLOCATION_FAILED`] so a later
+/// set for [`REASON_ALLOCATION`], [`REASON_TRIAL`], and [`REASON_ALLOCATION_FAILED`] so a later
 /// analysis can tell which split a given row was placed against, including
 /// when every funded driver was at 0%.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +326,15 @@ impl DriverDecision {
             model: None,
             driver: Some(driver.to_owned()),
             reason: REASON_ALLOCATION,
+            split_at_decision: Some(split),
+        }
+    }
+
+    fn trial(driver: &'static str, split: DriverTrafficSplit) -> Self {
+        Self {
+            model: None,
+            driver: Some(driver.to_owned()),
+            reason: REASON_TRIAL,
             split_at_decision: Some(split),
         }
     }
@@ -677,6 +710,7 @@ pub(crate) fn driver_decision_from_columns(
         REASON_EXPLICIT => REASON_EXPLICIT,
         REASON_ALLOCATION => REASON_ALLOCATION,
         REASON_ALLOCATION_OVERFLOW => REASON_ALLOCATION_OVERFLOW,
+        REASON_TRIAL => REASON_TRIAL,
         REASON_CAPABILITY => REASON_CAPABILITY,
         REASON_POOL => REASON_POOL,
         REASON_LEGACY_PERCENTAGE => REASON_LEGACY_PERCENTAGE,
@@ -1014,6 +1048,76 @@ pub(crate) fn decide_execution_driver_for_probe(
     )
 }
 
+/// Coarse trial class for a launch. `implementation` and `revision` match the
+/// strings declared on [`BEDROCK_OPENCODE_TRIAL_5PCT_FLAG`]; other classes are
+/// ineligible and leave the row on the traffic split.
+fn trial_launch_class(task_kind: &TaskKind, execution_kind: &ExecutionKind) -> Option<&'static str> {
+    match (task_kind, execution_kind) {
+        (TaskKind::Revision, _) | (_, ExecutionKind::RevisionImplementation) => Some("revision"),
+        (
+            TaskKind::Task | TaskKind::Chore | TaskKind::Followup | TaskKind::ProjectTask,
+            ExecutionKind::TaskImplementation | ExecutionKind::ChoreImplementation,
+        ) => Some("implementation"),
+        _ => None,
+    }
+}
+
+fn task_reasoning(conn: &Connection, task_id: &str) -> Result<Option<String>> {
+    match conn.query_row("SELECT reasoning FROM tasks WHERE id=?1", [task_id], |row| {
+        row.get::<_, Option<String>>(0)
+    }) {
+        Ok(value) => Ok(value.filter(|s| !s.is_empty())),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// When the 5% Bedrock trial is on, send an eligible treatment family to
+/// Bedrock even at a 0% traffic share. Pins, pool routing, and control-arm
+/// families fall through to the ordinary split. Bedrock must still clear the
+/// capability/`launch_implemented()` gate for the launch.
+fn try_route_trial(
+    conn: &Connection,
+    work_item_id: &str,
+    kind: &ExecutionKind,
+    task_kind: &TaskKind,
+    eligible: &[&'static str],
+    probe: Option<&str>,
+) -> Result<Option<ProbeDriverRouting>> {
+    if !bedrock_opencode_trial_5pct_enabled(conn)? {
+        return Ok(None);
+    }
+    let Some(class) = trial_launch_class(task_kind, kind) else {
+        return Ok(None);
+    };
+    if !matches!(class, "implementation" | "revision") {
+        return Ok(None);
+    }
+    if !eligible.contains(&DRIVER_SLUG_BEDROCK) {
+        return Ok(None);
+    }
+    let family = crate::experiment_family_root(conn, kind, work_item_id)?;
+    let reasoning = task_reasoning(conn, &family)?;
+    // Unclassified roots dispatch as Standard; the trial names that same default.
+    if reasoning.as_deref().unwrap_or("standard") != "standard" {
+        return Ok(None);
+    }
+    let bucket = experiment_bucket(&family, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
+    if bucket >= BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS {
+        return Ok(None);
+    }
+    let exhausted = crate::driver_exhaustion::available_drivers(conn, &[DRIVER_SLUG_BEDROCK], probe)?.exhausted;
+    let split = load_driver_traffic_split_conn(conn)?;
+    Ok(Some(enforce_concurrency_limit(
+        conn,
+        work_item_id,
+        Some(task_kind),
+        eligible,
+        probe,
+        ProbeDriverRouting::new(DriverDecision::trial(DRIVER_SLUG_BEDROCK, split), exhausted),
+    )?))
+}
+
 /// Place unpinned work on the traffic split among drivers eligible for
 /// `(task_kind, execution_kind)`. Shared by ordinary task-bound rows and
 /// automation triage (which has no `tasks` row).
@@ -1032,6 +1136,9 @@ fn allocate_from_task_kind(
     // no zero-share fallback exists.
     let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    if let Some(trial) = try_route_trial(conn, work_item_id, &kind, &task_kind, &eligible, probe)? {
+        return Ok(trial);
+    }
     // Capability gate + launch availability alone, without the model/tier
     // filters. Used to tell a capability-stranded kind (every driver that
     // can do the work is at 0%) from a model/tier restriction that excludes
@@ -1181,7 +1288,7 @@ fn enforce_concurrency_limit(
     if !crate::kiro_concurrency::at_limit_for_driver(conn, capped_driver, probe, now)? {
         return Ok(routing);
     }
-    if routing.decision.reason == REASON_ALLOCATION {
+    if routing.decision.reason == REASON_ALLOCATION || routing.decision.reason == REASON_TRIAL {
         let mut remaining = Vec::with_capacity(overflow_eligible.len());
         for &candidate in overflow_eligible {
             if candidate == capped_driver {
@@ -1381,6 +1488,10 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                 }
             }
             snapshot["exclusions"] = serde_json::to_value(exclusions)?;
+            if decision.reason == REASON_TRIAL {
+                snapshot["trial_key"] = serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
+                snapshot["trial_arm"] = serde_json::json!("treatment");
+            }
             if decision.reason == REASON_ALLOCATION_OVERFLOW {
                 match overflow_from {
                     Some(DRIVER_SLUG_BEDROCK) => {

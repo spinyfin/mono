@@ -1396,6 +1396,59 @@ rust_library(
     deps = [":runtime"],
 )
 
+# Isolated-engine 5% Bedrock OpenCode route-trial acceptance. Routing,
+# overflow, rollback, credential holds, and USD pricing run on every host.
+# Packaged `boss-agent-host` + opencode 1.19.6 against the mock ConverseStream
+# peer is macOS-only (the signed runtime); Linux still runs the routing tests.
+# Do not tag this `manual`: CI must exercise the default-off trial wiring.
+rust_test(
+    name = "bedrock_opencode_acp_e2e_test",
+    size = "large",
+    timeout = "long",
+    srcs = [
+        "tests/bedrock_opencode_acp_e2e.rs",
+        "tests/common/mod.rs",
+    ],
+    crate_root = "tests/bedrock_opencode_acp_e2e.rs",
+    data = [
+        "//tools/boss/agent-host:boss-agent-host",
+    ] + select({
+        "@platforms//os:osx": [
+            "//tools/boss/opencode-acp:mock_bedrock_converse",
+            "//tools/boss/opencode-acp:runtime",
+        ],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    env = {
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+    } | select({
+        "@platforms//os:osx": {
+            "BOSS_MOCK_BEDROCK_CONVERSE": "$(rootpath //tools/boss/opencode-acp:mock_bedrock_converse)",
+            "BOSS_OPENCODE_BIN": "$(rootpath //tools/boss/opencode-acp:runtime)",
+        },
+        "//conditions:default": {
+            "BOSS_MOCK_BEDROCK_CONVERSE": "",
+            "BOSS_OPENCODE_BIN": "",
+        },
+    }),
+    deps = [
+        ":engine_lib",
+        ":test_cube_isolation",
+        "//tools/boss/client",
+        "//tools/boss/engine/acp-worker",
+        "//tools/boss/engine/driver",
+        "//tools/boss/engine/feature-flags",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//libc",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 rust_test(
     name = "test_cube_isolation_test",
     size = "small",

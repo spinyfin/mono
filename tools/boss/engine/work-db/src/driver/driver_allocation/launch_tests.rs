@@ -558,3 +558,121 @@ fn bedrock_kill_switch_rechecks_queued_work_but_keeps_explicit_pins_and_saved_sh
         Some("bedrock")
     );
 }
+
+fn enable_bedrock_trial(db: &WorkDb) {
+    db.set_metadata(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, "true").unwrap();
+}
+
+fn enroll_trial_chore(db: &WorkDb, product_id: &str, prefix: &str, treatment: bool) -> boss_protocol::Task {
+    for i in 0..400 {
+        let chore = create_test_chore_manual(db, product_id, format!("{prefix} {i}"));
+        let bucket = experiment_bucket(&chore.id, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
+        let is_treatment = bucket < BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS;
+        if is_treatment == treatment {
+            return chore;
+        }
+    }
+    panic!(
+        "could not enroll a {} family in 400 draws",
+        if treatment { "treatment" } else { "control" }
+    );
+}
+
+#[test]
+fn bedrock_opencode_trial_is_off_until_the_metadata_mirror_is_true() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial off", true);
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_ne!(decision.reason, REASON_TRIAL);
+    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
+
+    db.set_metadata(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, "false").unwrap();
+    let still_off =
+        decide_execution_driver(&db.connect().unwrap(), &chore.id, ExecutionKind::ChoreImplementation).unwrap();
+    assert_ne!(still_off.reason, REASON_TRIAL);
+}
+
+#[test]
+fn bedrock_opencode_trial_sends_treatment_to_bedrock_at_zero_share() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial on", true);
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_TRIAL);
+    assert_eq!(decision.driver.as_deref(), Some("bedrock"));
+    let snapshot = decision_snapshot(&db, &execution.id);
+    assert_eq!(
+        snapshot["trial_key"],
+        serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+    );
+    assert_eq!(snapshot["trial_arm"], serde_json::json!("treatment"));
+}
+
+#[test]
+fn bedrock_opencode_trial_control_arm_stays_on_the_traffic_split() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial control", false);
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_ne!(decision.reason, REASON_TRIAL);
+    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
+}
+
+#[test]
+fn bedrock_opencode_trial_skips_investigation_reasoning() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial investigation", true);
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET reasoning='investigation' WHERE id=?1", [&chore.id])
+        .unwrap();
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_ne!(decision.reason, REASON_TRIAL);
+    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
+}
+
+#[test]
+fn bedrock_opencode_trial_ignores_the_bedrock_traffic_allocation_kill_switch() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    db.set_metadata("bedrock_traffic_allocation", "false").unwrap();
+    let product = create_test_product(&db);
+    let chore = enroll_trial_chore(&db, &product.id, "trial kill switch", true);
+    let execution = create_ready_chore_execution(&db, &chore.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_TRIAL);
+    assert_eq!(decision.driver.as_deref(), Some("bedrock"));
+}
+
+#[test]
+fn bedrock_opencode_trial_overflows_the_one_worker_cap() {
+    let (_dir, db) = open_db();
+    enable_bedrock_trial(&db);
+    let product = create_test_product(&db);
+    let first = enroll_trial_chore(&db, &product.id, "trial live", true);
+    let live = create_ready_chore_execution(&db, &first.id);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status='running', driver='bedrock' WHERE id=?1",
+            [&live.id],
+        )
+        .unwrap();
+    let second = enroll_trial_chore(&db, &product.id, "trial overflow", true);
+    let execution = create_ready_chore_execution(&db, &second.id);
+    let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+    assert_eq!(decision.reason, REASON_ALLOCATION_OVERFLOW);
+    assert_ne!(decision.driver.as_deref(), Some("bedrock"));
+    let snapshot = decision_snapshot(&db, &execution.id);
+    assert_eq!(snapshot["bedrock_overflow"], serde_json::json!(true));
+    assert_eq!(snapshot["overflow_from"], serde_json::json!("bedrock"));
+}

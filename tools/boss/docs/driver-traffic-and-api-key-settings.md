@@ -343,37 +343,41 @@ Either way the entry is keyed by `APIKeyStore.service` — check that
 service identifier first when debugging where a key actually went (e.g.
 inspecting Keychain Access, or finding the Application Support file).
 
-## Amazon Bedrock (Codex harness)
+## Amazon Bedrock (OpenCode ACP)
 
-`bedrock` runs the Codex CLI against Amazon Bedrock's OpenAI-compatible
-runtime (`global.amazon.ergo-1.0` in `us-east-2`). It is a provider
-variant of the Codex driver, not a forked launcher: pin work with
-`--driver bedrock`, or fund its share in Settings → Engine → Driver traffic split.
-The Bedrock share defaults to **0%**, including when reading older saved splits.
-Appending its bucket after Kiro preserves every existing percentage and bucket assignment.
-No database migration or automatic share change is needed.
+`bedrock` launches packaged opencode 1.19.6 over `boss-agent-host` against
+Amazon Bedrock ConverseStream (`global.amazon.ergo-1.0` in `us-east-2`).
+Pin work with `--driver bedrock`, or fund its share in Settings → Engine →
+Driver traffic split. The Bedrock share defaults to **0%**, including when
+reading older saved splits. Appending its bucket after Kiro preserves every
+existing percentage and bucket assignment. No database migration or automatic
+share change is needed.
 
 To allocate Bedrock work, the repo owner saves a bearer token in Settings and
-explicitly raises its share. CLI users can supply `--bedrock <pct>` or
-`--set bedrock=<pct>,claude=<remainder>`; omitted drivers become zero, so read
-and preserve the other desired shares when setting a full split.
-No Bedrock quota probe is available: Settings displays **Not tracked**, and
-absence of a probe never marks Bedrock exhausted. Budget limits are enforced
-on the AWS side; observed provider refusals still use normal routing holds.
+either raises its share or enables the 5% route trial below. CLI users can
+supply `--bedrock <pct>` or `--set bedrock=<pct>,claude=<remainder>`; omitted
+drivers become zero, so read and preserve the other desired shares when setting
+a full split. No Bedrock quota probe is available: Settings displays **Not
+tracked**, and absence of a probe never marks Bedrock exhausted. Budget limits
+are enforced on the AWS side; observed provider refusals still use normal
+routing holds. Concurrency is a hard **1-worker** cap: a second unpinned
+Bedrock launch records `allocation_overflow` and is placed among the remaining
+eligible drivers rather than waiting.
 
 The runtime kill switch `bedrock_traffic_allocation` defaults **on**.
 `bossctl flags set bedrock_traffic_allocation false` excludes Bedrock from
 new and queued percentage allocations and renormalises the remaining funded
 eligible shares, without rewriting the saved split or blocking explicit pins.
-If no eligible funded share remains, allocation fails visibly.
-Unsetting the flag or setting it to true restores its saved allocation.
+It does **not** stop trial-allocated treatment (see below). If no eligible
+funded share remains, allocation fails visibly. Unsetting the flag or setting
+it to true restores its saved allocation.
 
 On every Bedrock launch, the engine reads the bearer token fresh from
 the app's `APIKeyStore` file backend
 (`~/Library/Application Support/Boss/bedrock-bearer-token`, overridable
 via `BOSS_BEDROCK_TOKEN_FILE` for isolated engines and tests), trims
 surrounding whitespace and newlines, and writes the value to a `0600`
-file inside the per-run `CODEX_HOME` (outside the workspace). Because
+file inside the per-run OpenCode home (outside the workspace). Because
 the file is read on each launch rather than cached at startup, saving,
 rotating, or clearing the token in Settings takes effect on the next
 launch without restarting the engine. (If a future Keychain-backed store
@@ -381,16 +385,69 @@ is enabled for signed builds, the engine will need a shared Keychain
 access group with the app to read it directly.)
 
 The pane exports `AWS_BEARER_TOKEN_BEDROCK` by catting that per-run
-file. A missing or whitespace-only token fails closed
-(`DriverCredentialsUnavailable`); the engine never launches Bedrock
-without it. A dedicated credential-recovery probe checks the same
-secret-store file so a recorded Bedrock credential hold clears
-automatically once a valid token is stored. Agent tool shells exclude
-`AWS_BEARER_TOKEN_BEDROCK` via Codex `[shell_environment_policy]`.
+file after unsetting any inherited `AWS_*` values. A missing or
+whitespace-only token fails closed (`DriverCredentialsUnavailable`); the
+engine never launches Bedrock without it. A dedicated credential-recovery
+probe checks the same secret-store file so a recorded Bedrock credential
+hold clears automatically once a valid token is stored. Agent tool shells
+never inherit the bearer token: the plugin scrubs it from Bash/`task`
+subagent environments, and PreToolUse guards run for both root and
+`task` calls.
 
-There is no Bedrock quota probe; AWS throttling is classified through
-the shared Codex provider-limit parser. Settings storage for the token
-is described in the next section.
+There is no Bedrock quota probe. HTTP `429` retries are absorbed in
+`boss-bedrock-plugin.mjs`; persistent storms surface as
+`DriverThrottlingStorm`. Settings storage for the token is described in
+the next section.
+
+### 5% OpenCode route trial (`bedrock_opencode_trial_5pct`)
+
+The trial ships **inert**. `DriverTrafficSplit.bedrock` stays at 0% and
+`bedrock_opencode_trial_5pct` defaults **off**, so zero automatic production
+work hits Bedrock until the repo owner opts in.
+
+**Enable.** `bossctl flags set bedrock_opencode_trial_5pct true`. About 5% of
+eligible Standard-reasoning `implementation` and `revision` families
+(`treatment_buckets: 5`, family-root bucket on the trial key, independent of
+the traffic-split hash) record reason `trial` and driver `bedrock`. Control
+families stay on the ordinary split (Bedrock 0% by default). Pins and pool
+routing skip the trial. Treatment ignores the 0% Bedrock share and the
+`bedrock_traffic_allocation` kill switch. The 1-worker cap still applies:
+a second concurrent treatment launch overflows with `allocation_overflow`
+rather than queueing. Allocation snapshots on treatment rows include
+`trial_key` and `trial_arm=treatment`.
+
+**Disable.** `bossctl flags set bedrock_opencode_trial_5pct false` stops new
+trial enrollment immediately. Running workers keep their recorded driver.
+
+**Live OpenCode fallback.** `bedrock_opencode_acp` defaults **on**.
+`bossctl flags set bedrock_opencode_acp false` restores
+`CodexDriver(CodexProvider::Bedrock)` for **new** launches with no engine
+restart. In-flight runs stay on the harness recorded in their runtime
+state (`opencode` or `codex`) for teardown, progress, controls, and
+transcripts.
+
+### Graduation gates before retiring `CodexProvider::Bedrock`
+
+Evaluate at **≥ 20 completed Bedrock families** / the 40-family
+`TrialGuardrails::DEFAULT` readout **before** raising
+`DriverTrafficSplit.bedrock` above 0% or deleting `CodexProvider::Bedrock`:
+
+1. **Throttling resilience:** 0% of launched Bedrock runs abort due to HTTP
+   `429` throttling.
+2. **Outcome quality:** merged-PR rate within 5 percentage points of control
+   (≥ 85%), first-attempt CI pass rate ≥ 80%, and revisions per merged PR
+   within standing experiment guardrails.
+3. **Accounting completeness:** 100% of completed Bedrock runs record all
+   four token classes (input, output, cache write, cache read) and a USD
+   estimate in Token Usage (0 unmeasured completed runs), with aggregate
+   prompt-cache read share ≥ 90% on multi-turn runs.
+4. **Boundary and secret integrity:** 0 credential leaks and 0 bypassed
+   `PreToolUse` guard checks across root and `task` subagent transcripts.
+
+After those gates pass: turn the trial off, fund a steady-state Bedrock
+share (bounded by the 1-worker cap), and retire `CodexProvider::Bedrock` in
+the dedicated follow-on change. Until then, keep `bedrock_opencode_acp` as
+the instant new-launch rollback.
 
 ## Bedrock bearer-token store (engine-readable contract)
 

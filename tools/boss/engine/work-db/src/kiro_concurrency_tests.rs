@@ -1,6 +1,11 @@
 use super::*;
-use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
-use crate::{REASON_ALLOCATION, REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT, REASON_EXPLICIT, WorkDb};
+use crate::test_support::{
+    create_ready_chore_execution, create_test_chore, create_test_chore_manual, create_test_product, open_db,
+};
+use crate::{
+    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS, REASON_ALLOCATION,
+    REASON_ALLOCATION_OVERFLOW, REASON_ALLOCATION_WAIT, REASON_EXPLICIT, REASON_TRIAL, WorkDb, experiment_bucket,
+};
 use boss_engine_driver::kiro::credit_rate_limit::MESSAGE;
 use boss_engine_driver::{AgentDriver, kiro::KiroDriver, opencode::OpencodeBedrockDriver};
 use boss_engine_storage_values::dispatch_wait::{
@@ -595,6 +600,34 @@ fn bedrock_defaults_to_a_one_worker_hard_cap_and_overflows_unpinned_work() {
     // The active Bedrock execution excludes itself when revalidated before launch.
     let self_decision = db.refresh_execution_driver_decision(&live[0]).unwrap().unwrap();
     assert!(self_decision.driver.is_some());
+}
+
+#[test]
+fn trial_treatment_overflows_the_one_worker_bedrock_cap() {
+    let (_dir, db) = open_db();
+    seed_live_bedrock(&db, &create_test_product(&db).id, 1);
+    db.set_metadata(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, "true").unwrap();
+    let product = create_test_product(&db);
+    let mut overflowed = None;
+    for i in 0..400 {
+        let chore = create_test_chore_manual(&db, &product.id, format!("trial overflow {i}"));
+        if experiment_bucket(&chore.id, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG) >= BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS {
+            continue;
+        }
+        let execution = create_ready_chore_execution(&db, &chore.id);
+        let decision = db.get_execution_driver_decision(&execution.id).unwrap().unwrap();
+        assert_ne!(decision.driver.as_deref(), Some(DRIVER_SLUG_BEDROCK));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            assert_eq!(decision.driver.as_deref(), Some(DRIVER_SLUG_CLAUDE));
+            overflowed = Some(execution.id);
+            break;
+        }
+        assert_ne!(
+            decision.reason, REASON_TRIAL,
+            "a treatment family at cap must overflow rather than wait"
+        );
+    }
+    overflowed.expect("a treatment family must overflow the 1-worker Bedrock cap");
 }
 
 #[test]

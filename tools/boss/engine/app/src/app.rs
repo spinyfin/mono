@@ -1607,6 +1607,12 @@ impl ServerState {
                 .to_string(),
         )?;
         work_db.set_metadata(
+            boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+                .to_string(),
+        )?;
+        work_db.set_metadata(
             boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG,
             &feature_flags
                 .is_enabled(boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG)
