@@ -7,7 +7,8 @@ use crate::test_support::{create_ready_chore_execution, create_test_chore, creat
 use crate::work_provenance_tests::setup_gatekeeper_event;
 use boss_protocol::{
     AddDependencyInput, CreateChoreInput, FollowupMemberOverride, FollowupShapeAssessment, FrontendEvent,
-    FrontendRequest, GatekeeperFollowupAction, Product, Task, WorkItem, WorkItemPatch,
+    FrontendRequest, GatekeeperFollowupAction, GatekeeperResolution, Product, RequestExecutionInput, Task, TaskKind,
+    WorkItem, WorkItemPatch,
 };
 
 const MONO_REPO: &str = "https://github.com/spinyfin/mono";
@@ -356,6 +357,39 @@ fn turning_the_flag_off_restores_the_refusal() {
         0
     );
 
+    {
+        let w = world();
+        w.db.set_bg_cross_product_creation_enabled(false).unwrap();
+        let (binding_repo, proposal_repo) = followup_event(&w, "Flag off repository-only follow-up");
+        let err =
+            w.db.triage_followup_proposal(
+                &binding_repo,
+                &proposal_repo,
+                accept(FollowupMemberOverride {
+                    target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error_text(err),
+            "Follow-up acceptance must stay in the event's product."
+        );
+        assert_eq!(task_count(&w.db, "Flag off repository-only follow-up"), 0);
+        let proposals =
+            w.db.list_worker_proposals(None, Some(&w.origin.id), None, None, None)
+                .unwrap();
+        assert!(
+            proposals
+                .iter()
+                .find(|p| p.payload_json.contains("Flag off repository-only follow-up"))
+                .unwrap()
+                .decided_by
+                .is_none(),
+            "the repository-only proposal stays undecided"
+        );
+    }
+
     // The same acceptance stays in the event's product while the flag is off.
     let result =
         w.db.triage_followup_proposal(&binding, &proposal, accept(FollowupMemberOverride::default()))
@@ -407,6 +441,25 @@ fn prerequisite_for_another_products_repository_is_created_there_and_gates_the_a
             .any(|e| e.dependent_id == w.origin.id && e.prerequisite_id == prerequisite.id),
         "the asking item waits on the new item"
     );
+
+    apply(
+        &w,
+        &binding,
+        FrontendRequest::UpdateWorkItem {
+            id: prerequisite.id.clone(),
+            patch: Box::new(WorkItemPatch::builder().autostart(true).build()),
+        },
+    )
+    .unwrap();
+    assert!(read(&w.db, &prerequisite.id).autostart);
+    apply(
+        &w,
+        &binding,
+        FrontendRequest::RequestExecution {
+            input: RequestExecutionInput::builder().work_item_id(&prerequisite.id).build(),
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -507,9 +560,13 @@ fn item_declared_for_another_repository_is_never_dispatched() {
 
     let outcome = w.db.claim_execution_for_dispatch(&execution.id).unwrap();
     assert_eq!(outcome, crate::DispatchClaimOutcome::Rejected);
+    let held = read(&w.db, &misplaced.id);
+    assert_eq!(held.status, TaskStatus::Blocked);
+    assert_eq!(held.blocked_reason.as_deref(), Some(BLOCKED_REASON_REPO_MISMATCH));
+    assert_eq!(query_status(&w, "work_executions", &execution.id), "cancelled");
     let err =
         w.db.request_execution(
-            boss_protocol::RequestExecutionInput::builder()
+            RequestExecutionInput::builder()
                 .work_item_id(&misplaced.id)
                 .explicit_start(true)
                 .build(),
@@ -769,4 +826,243 @@ fn repair_needs_a_named_target_and_the_flag() {
     let err = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
     assert!(error_text(err).contains("is disabled"));
     assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
+
+    w.db.set_bg_cross_product_creation_enabled(true).unwrap();
+    let text = error_text(apply(&w, &binding, repair_request(&misfiled.id, Some(&w.mono.id), None)).unwrap_err());
+    assert!(text.contains("already in the product it names"), "{text}");
+    let text = error_text(
+        apply(
+            &w,
+            &binding,
+            repair_request(&misfiled.id, None, Some("git@github.com:spinyfin/mono.git")),
+        )
+        .unwrap_err(),
+    );
+    assert!(text.contains("already in the product it names"), "{text}");
+    assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
+}
+
+#[test]
+fn flag_off_does_not_hold_an_item_declared_for_another_repository() {
+    let w = world();
+    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
+    let misplaced = create_test_chore(&w.db, w.mono.id.clone(), "Declared for nativelink while flag is off");
+    let execution = create_ready_chore_execution(&w.db, &misplaced.id);
+    declare_target_repo_in_tx(&w.db.connect().unwrap(), &misplaced.id, NATIVELINK_SLUG, "test", None).unwrap();
+    assert_eq!(repo_mismatch(&w.db.connect().unwrap(), &misplaced.id).unwrap(), None);
+    assert_eq!(
+        w.db.claim_execution_for_dispatch(&execution.id).unwrap(),
+        crate::DispatchClaimOutcome::Won
+    );
+
+    let other = create_test_chore(&w.db, w.mono.id.clone(), "Request while flag is off");
+    declare_target_repo_in_tx(&w.db.connect().unwrap(), &other.id, NATIVELINK_SLUG, "test", None).unwrap();
+    w.db.request_execution(
+        RequestExecutionInput::builder()
+            .work_item_id(&other.id)
+            .explicit_start(true)
+            .build(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn accepted_cross_product_followup_keeps_the_unfinished_source_edge() {
+    let w = world();
+    let (binding, proposal) = followup_event(&w, "Wait on the unfinished origin");
+    let result =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let created = read(&w.db, &result.created_task_id.unwrap());
+    assert_eq!(created.product_id, w.nativelink.id);
+    assert!(edge_exists(&w, &created.id, &w.origin.id));
+    assert!(
+        w.db.gating_prereqs_for(&created.id).unwrap().contains(&w.origin.id),
+        "the follow-up waits on the unfinished origin"
+    );
+
+    sql(&w, "UPDATE tasks SET autostart = 1 WHERE id = ?1", [&created.id]);
+    w.db.reconcile_product_executions(&w.nativelink.id).unwrap();
+    let exec = w.db.latest_execution_for_work_item(&created.id).unwrap().unwrap();
+    assert_eq!(exec.status, ExecutionStatus::WaitingDependency);
+
+    sql(&w, "UPDATE tasks SET status = 'done' WHERE id = ?1", [&w.origin.id]);
+    w.db.reconcile_product_executions(&w.nativelink.id).unwrap();
+    assert!(
+        w.db.gating_prereqs_for(&created.id).unwrap().is_empty(),
+        "the follow-up is free once the origin is satisfied"
+    );
+}
+
+#[test]
+fn repair_carries_deferred_human_driven_and_kind() {
+    let w = world();
+
+    let origin_deferred = create_test_chore(&w.db, w.mono.id.clone(), "Asker for deferred repair");
+    let deferred = create_test_chore(&w.db, w.mono.id.clone(), "Deferred autostart repair");
+    sql(
+        &w,
+        "UPDATE tasks SET deferred = 1, autostart = 1 WHERE id = ?1",
+        [&deferred.id],
+    );
+    sql(
+        &w,
+        "INSERT OR IGNORE INTO work_item_dependencies (dependent_id, prerequisite_id, created_at, relation)
+         VALUES (?1, ?2, ?3, 'blocks')",
+        params![origin_deferred.id, deferred.id, now_string()],
+    );
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &origin_deferred);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&deferred.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert!(replacement.deferred);
+    assert!(replacement.autostart);
+    assert_eq!(replacement.kind, TaskKind::Chore);
+    w.db.reconcile_product_executions(&w.nativelink.id).unwrap();
+    assert!(
+        w.db.latest_execution_for_work_item(&replacement.id).unwrap().is_none(),
+        "a deferred replacement must not auto-dispatch"
+    );
+
+    let origin_human = create_test_chore(&w.db, w.mono.id.clone(), "Asker for human-driven repair");
+    let human = create_test_chore(&w.db, w.mono.id.clone(), "Human-driven repair");
+    sql(
+        &w,
+        "UPDATE tasks SET human_driven = 1, autostart = 1 WHERE id = ?1",
+        [&human.id],
+    );
+    sql(
+        &w,
+        "INSERT OR IGNORE INTO work_item_dependencies (dependent_id, prerequisite_id, created_at, relation)
+         VALUES (?1, ?2, ?3, 'blocks')",
+        params![origin_human.id, human.id, now_string()],
+    );
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &origin_human);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&human.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert!(replacement.human_driven);
+    assert!(!replacement.autostart);
+    let err =
+        w.db.request_execution(
+            RequestExecutionInput::builder()
+                .work_item_id(&replacement.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("human-driven"), "{err}");
+
+    let origin_followup = create_test_chore(&w.db, w.mono.id.clone(), "Asker for kind repair");
+    let followup = create_test_chore(&w.db, w.mono.id.clone(), "Non-chore repair");
+    sql(&w, "UPDATE tasks SET kind = 'followup' WHERE id = ?1", [&followup.id]);
+    sql(
+        &w,
+        "INSERT OR IGNORE INTO work_item_dependencies (dependent_id, prerequisite_id, created_at, relation)
+         VALUES (?1, ?2, ?3, 'blocks')",
+        params![origin_followup.id, followup.id, now_string()],
+    );
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &origin_followup);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&followup.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert_eq!(replacement.kind, TaskKind::Followup);
+}
+
+#[test]
+fn repair_of_the_events_own_item_withdraws_its_question_and_resolves() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let question = next_id("oq");
+    let question_json = serde_json::to_string(&boss_protocol::OperatorQuestion {
+        text: "Port the patch?".into(),
+        explanation: "Context:\nWorker asked.\nYes:\nPort.\nNo:\nSkip.\nRecommendation:\nYes.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+    })
+    .unwrap();
+    sql(
+        &w,
+        "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
+         VALUES (?1, ?2, NULL, NULL, ?3, 'pending_gatekeeper', ?4, ?5, 0)",
+        params![question, w.origin.id, question_json, now_string(), binding.event_id],
+    );
+    sql(
+        &w,
+        "UPDATE gatekeeper_events SET operator_question_id = ?2 WHERE id = ?1",
+        params![binding.event_id, question],
+    );
+
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&w.origin.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert_eq!(replacement.product_id, w.nativelink.id);
+    assert_eq!(query_status(&w, "operator_questions", &question), "withdrawn");
+    assert_eq!(read(&w.db, &w.origin.id).status, TaskStatus::Archived);
+
+    w.db.resolve_gatekeeper_event(
+        &binding,
+        "Repaired the origin into the product that owns the repository.",
+        GatekeeperResolution::Answer { answer: None },
+    )
+    .unwrap();
+    let event = w.db.gatekeeper_event_detail(&binding.event_id).unwrap().event;
+    assert_eq!(event.state, boss_protocol::GatekeeperEventState::Resolved);
+}
+
+#[test]
+fn repair_skips_archived_neighbours_instead_of_rolling_back() {
+    let w = world();
+    let (misfiled, blocker) = misfiled_with_edges(&w);
+    sql(
+        &w,
+        "UPDATE tasks SET status = 'archived', archived_reason = 'already shipped' WHERE id = ?1",
+        [&blocker.id],
+    );
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert!(edge_exists(&w, &w.origin.id, &replacement.id));
+    assert!(!edge_exists(&w, &replacement.id, &blocker.id));
+    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
+    let repair = detail
+        .actions
+        .iter()
+        .find(|a| a.action_kind == boss_protocol::GatekeeperActionKind::RepairMisfiledItem)
+        .unwrap();
+    let detail_json: serde_json::Value = serde_json::from_str(&repair.detail_json).unwrap();
+    assert_eq!(detail_json["repair"]["edges_not_carried"][0]["reason"], "archived");
+}
+
+#[test]
+fn repair_of_an_autostart_item_is_allowed_under_a_followup_event() {
+    let w = world();
+    let (misfiled, _) = misfiled_with_edges(&w);
+    let (binding, _proposal) = followup_event(&w, "Unrelated follow-up");
+    assert!(read(&w.db, &misfiled.id).autostart);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert!(replacement.autostart);
+    assert_eq!(replacement.product_id, w.nativelink.id);
+}
+
+#[test]
+fn repair_can_replace_the_item_this_event_created() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let created = created_task(
+        apply(
+            &w,
+            &binding,
+            create_chore_request(&w.mono.id, None, "Placeholder filed in the asking product"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(created.product_id, w.mono.id);
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&created.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert_eq!(replacement.product_id, w.nativelink.id);
+    assert_eq!(read(&w.db, &created.id).status, TaskStatus::Archived);
 }

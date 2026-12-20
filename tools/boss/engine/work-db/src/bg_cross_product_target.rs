@@ -20,6 +20,11 @@ pub(crate) const MIGRATION_ID: &str = "20261219_1400_work_item_target_repo";
 /// `metadata` key mirroring the engine's `bg_cross_product_creation` flag.
 const ENABLED_METADATA_KEY: &str = "bg_cross_product_creation";
 
+/// `tasks.blocked_reason` when an item's declared repository is not the
+/// one its product works in. Dispatch holds the item instead of leaving a
+/// ready row that is rejected on every pass.
+pub(crate) const BLOCKED_REASON_REPO_MISMATCH: &str = "repo_mismatch";
+
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_item_target_repo (
@@ -228,13 +233,17 @@ pub(crate) fn route_followup_acceptance(
         .clone()
         .unwrap_or_else(|| event_product_id.to_owned());
     if !creation_allowed(conn)? {
-        if named_product != event_product_id {
+        let names_other_product = named_product != event_product_id;
+        let names_repo = overrides
+            .target_repo_remote_url
+            .as_deref()
+            .is_some_and(|repo| !repo.trim().is_empty());
+        if names_other_product || names_repo {
             return Err(refuse(
                 Refusal::Scope,
                 "Follow-up acceptance must stay in the event's product.",
             ));
         }
-        overrides.target_repo_remote_url = None;
         return Ok(None);
     }
     let target = resolve_creation_target(
@@ -253,9 +262,11 @@ pub(crate) fn route_followup_acceptance(
     Ok(target)
 }
 
-/// Record the declared repository of an accepted follow-up and describe the
-/// routing in the audited action detail.
-pub(crate) fn record_followup_target(
+/// Record the declared repository of a routed creation and describe the
+/// routing in the audited action detail. Shared by follow-up acceptance and
+/// the create-chore / create-task verbs so the `routed_target` shape cannot
+/// drift.
+pub(crate) fn record_routed_target(
     conn: &Connection,
     event_id: &str,
     originating_item_id: &str,
@@ -333,10 +344,75 @@ impl std::fmt::Display for RepoMismatch {
 
 impl std::error::Error for RepoMismatch {}
 
+/// True when this event created `item_id` in another product through the
+/// routed creation path, with the flag on. Used to let the coordinator
+/// link, update, and start that item.
+pub(crate) fn created_in_this_event(
+    tx: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    item_id: &str,
+) -> Result<bool> {
+    if !creation_allowed(tx)? {
+        return Ok(false);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+          WHERE gatekeeper_event_id = ?1 AND target_id = ?2
+            AND action_kind IN ('create_followup', 'create_prerequisite')
+            AND json_extract(detail_json, '$.routed_target.cross_product') = 1)",
+        params![event.id, item_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Hold an item whose declared repository no longer matches its product:
+/// block it with a visible reason and cancel pre-run executions so dispatch
+/// does not reject the same ready row on every pass.
+pub(crate) fn hold_for_repo_mismatch(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+    mismatch: &RepoMismatch,
+) -> Result<()> {
+    let now = now_string();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = ?2, blocked_detail = ?3,
+             autostart = 0, updated_at = ?4
+         WHERE id = ?1 AND deleted_at IS NULL",
+        params![work_item_id, BLOCKED_REASON_REPO_MISMATCH, mismatch.to_string(), now],
+    )?;
+    stage_task_board_change(pending, conn, work_item_id)?;
+    let execution_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM work_executions
+             WHERE work_item_id = ?1 AND status IN ('queued', 'ready', 'waiting_dependency')",
+        )?;
+        let rows = stmt.query_map([work_item_id], |row| row.get(0))?;
+        collect_rows(rows)?
+    };
+    for execution_id in execution_ids {
+        crate::executions_runs::cancel_execution_in_tx(
+            conn,
+            pending,
+            &execution_id,
+            CancelExecutionOpts {
+                reason: Some(mismatch.to_string()),
+                queued_only: true,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// The mismatch between an item's declared repository and the repository its
 /// product (or its own override, for a product without a repository) names.
-/// `None` when nothing was declared or the two agree.
+/// `None` when the flag is off (stored declarations stay so re-enabling
+/// works), nothing was declared, or the two agree.
 pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Option<RepoMismatch>> {
+    if !creation_allowed(conn)? {
+        return Ok(None);
+    }
     let row: Option<(String, Option<String>, Option<String>, String)> = conn
         .query_row(
             "SELECT d.repo_remote_url, t.repo_remote_url, p.repo_remote_url, p.slug

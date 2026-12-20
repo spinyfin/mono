@@ -76,7 +76,7 @@ def permitted(payload, root):
                       "bind-pr"},
             "project": {"show", "list", "deps", "plan-runs"},
             "product": {"show", "list"},
-            "gatekeeper": {"show", "resolve", "digest", "notes", "followup", "bug", "pr-content"},
+            "gatekeeper": {"show", "resolve", "digest", "notes", "followup", "bug", "pr-content", "repair"},
             "coordinator": {"conversation"},
             "guidance": {"show"}, "handoff": {"show"},
             "pr": {"status", "body"}, "report": {"stuck", "findings"},

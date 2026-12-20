@@ -85,7 +85,8 @@ pub(crate) fn scoped_task(conn: &Connection, event: &GatekeeperEvent, id: &str) 
         params![event.id, id],
         |row| row.get(0),
     )?;
-    if task.product_id != event.product_id || (task.id != event.work_item_id && !created) {
+    let routed = crate::bg_cross_product_target::created_in_this_event(conn, event, id)?;
+    if (task.product_id != event.product_id && !routed) || (task.id != event.work_item_id && !created) {
         return Err(refuse(
             GatekeeperRefusal::Scope,
             "The target is outside the active event's work.",
@@ -351,7 +352,9 @@ impl WorkDb {
                     "A follow-up triage action may create at most one work item.",
                 ));
             }
-            if created.iter().any(|(_, autostart)| *autostart) {
+            // A repair keeps the old item's autostart; it is not a newly
+            // filed follow-up and must not trip this triage hold.
+            if kind != GatekeeperActionKind::RepairMisfiledItem && created.iter().any(|(_, autostart)| *autostart) {
                 return Err(refuse(
                     GatekeeperRefusal::Scope,
                     "Follow-up tasks created by automatic triage must have autostart off.",
@@ -365,10 +368,27 @@ impl WorkDb {
                 ));
             }
         } else if !is_bug_filing && prior_count + created.len() as i64 > 1 {
-            return Err(refuse(
-                GatekeeperRefusal::CreationLimit,
-                "An event may create at most one work item, including items created by answers.",
-            ));
+            let replacing_own_creation =
+                if kind == GatekeeperActionKind::RepairMisfiledItem && prior_count == 1 && created.len() == 1 {
+                    match detail.pointer("/repair/old_item").and_then(|value| value.as_str()) {
+                        Some(old) => tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+                          WHERE gatekeeper_event_id = ?1 AND target_id = ?2
+                            AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision'))",
+                            params![event.id, old],
+                            |row| row.get(0),
+                        )?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+            if !replacing_own_creation {
+                return Err(refuse(
+                    GatekeeperRefusal::CreationLimit,
+                    "An event may create at most one work item, including items created by answers.",
+                ));
+            }
         }
         for (id, autostart) in created {
             // A repair replaces an item that was already queued for dispatch,

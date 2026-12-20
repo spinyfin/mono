@@ -134,6 +134,12 @@ impl WorkDb {
                 "Name the product or repository that owns the work; the item is already in the product it names.",
             ));
         };
+        if !target.cross_product {
+            return Err(refuse(
+                Refusal::Scope,
+                "Name the product or repository that owns the work; the item is already in the product it names.",
+            ));
+        }
         let new_product_id = target.product.id.clone();
 
         let now = now_string();
@@ -153,6 +159,9 @@ impl WorkDb {
             .name(&old.name)
             .description(old.description.clone())
             .autostart(old.autostart)
+            .deferred(old.deferred)
+            .human_driven(old.human_driven)
+            .kind_override(old.kind.clone())
             .maybe_effort_level(old.effort_level)
             .maybe_effort_matched_rule(old.effort_matched_rule.clone())
             .maybe_effort_reasons(old.effort_reasons.clone())
@@ -173,10 +182,27 @@ impl WorkDb {
         }
 
         // Every new edge first; the old ones go only after all are in place.
+        // Neighbours that are archived or deleted cannot be re-linked, so those
+        // edges drop with the old item rather than rolling the repair back.
         let edges = crate::work_dependencies::list_edges_touching(tx, &old.id)?;
         let mut release = Vec::new();
         let mut moved = Vec::new();
+        let mut not_carried = Vec::new();
         for edge in &edges {
+            let other = if edge.dependent_id == old.id {
+                edge.prerequisite_id.as_str()
+            } else {
+                edge.dependent_id.as_str()
+            };
+            if let Some(reason) = neighbor_not_carried(tx, other)? {
+                not_carried.push(serde_json::json!({
+                    "dependent": edge.dependent_id,
+                    "prerequisite": edge.prerequisite_id,
+                    "relation": edge.relation,
+                    "reason": reason,
+                }));
+                continue;
+            }
             let (dependent, prerequisite) = if edge.dependent_id == old.id {
                 (replacement.id.clone(), edge.prerequisite_id.clone())
             } else {
@@ -231,22 +257,37 @@ impl WorkDb {
             )?;
             release.push(execution_id.clone());
         }
-        // The event's own pending question stays for the event's resolution.
-        let own_question = event.operator_question_id.clone().unwrap_or_default();
-        let closed: Vec<String> = {
+        // Worker questions on the old item close with it. When the event's
+        // own item is the one being replaced, withdraw its bound question
+        // with `gatekeeper_replaced` so the event stays evaluating and the
+        // later answer-less resolve can finish.
+        let event_question = event.operator_question_id.clone().unwrap_or_default();
+        let mut closed = Vec::new();
+        if old.id == event.work_item_id && !event_question.is_empty() {
+            let n = tx.execute(
+                "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'gatekeeper_replaced'
+                 WHERE id = ?1 AND status IN ('open', 'pending_gatekeeper')",
+                [&event_question],
+            )?;
+            if n > 0 {
+                closed.push(event_question.clone());
+            }
+        }
+        let others: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM operator_questions
                  WHERE work_item_id = ?1 AND status IN ('open', 'pending_gatekeeper') AND id != ?2",
             )?;
-            let rows = stmt.query_map(params![old.id, own_question], |row| row.get(0))?;
+            let rows = stmt.query_map(params![old.id, event_question], |row| row.get(0))?;
             collect_rows(rows)?
         };
-        for id in &closed {
+        for id in &others {
             tx.execute(
                 "UPDATE operator_questions SET status = 'withdrawn', withdrawn_reason = 'item_closed' WHERE id = ?1",
                 [id],
             )?;
         }
+        closed.extend(others);
 
         let archived_reason = format!(
             "Filed in the wrong product; replaced by {} in product `{}` ({}): {reason}",
@@ -279,7 +320,11 @@ impl WorkDb {
                 "product_id": target.product.id,
                 "product_slug": target.product.slug,
                 "repository": declared,
+                "deferred": old.deferred,
+                "human_driven": old.human_driven,
+                "kind": old.kind.as_str(),
                 "edges_moved": moved,
+                "edges_not_carried": not_carried,
                 "questions_closed": closed,
                 "executions_cancelled": queued,
             },
@@ -300,4 +345,25 @@ impl WorkDb {
             detail,
         })
     }
+}
+
+/// Why an edge neighbour cannot be re-linked onto the replacement.
+fn neighbor_not_carried(tx: &Connection, id: &str) -> Result<Option<&'static str>> {
+    match query_task(tx, id)? {
+        None => Ok(Some("deleted")),
+        Some(task) if task.deleted_at.is_some() => Ok(Some("deleted")),
+        Some(task) if matches!(task.status, TaskStatus::Archived) => Ok(Some("archived")),
+        Some(_) => Ok(None),
+    }
+}
+
+/// True when this event already repaired its own asking item.
+pub(crate) fn repaired_event_item(conn: &Connection, event: &GatekeeperEvent) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+          WHERE gatekeeper_event_id = ?1 AND action_kind = 'repair_misfiled_item'
+            AND json_extract(detail_json, '$.repair.old_item') = ?2)",
+        params![event.id, event.work_item_id],
+        |row| row.get(0),
+    )?)
 }
