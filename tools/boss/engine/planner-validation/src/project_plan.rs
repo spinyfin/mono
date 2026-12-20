@@ -192,9 +192,10 @@ pub fn validate_project_plan_with_options(
         }
 
         // Reuse the planner's exact per-entry footprint checks: numbered
-        // major deliverables, explicit file list, and the 3 / 25 / 1,500
-        // limits with generated-deletion handling.
-        if let Err(reasons) = validate_task_footprint(&entry.render_footprint_markdown()) {
+        // major deliverables, explicit file list, and size limits, including
+        // generated deletions and mechanical-refactor bypasses in the description.
+        let footprint_body = format!("{}\n\n{}", entry.description, entry.render_footprint_markdown());
+        if let Err(reasons) = validate_task_footprint(&footprint_body) {
             for reason in reasons {
                 errors.push(ProposalFieldError::new(
                     format!("entries[{index}]"),
@@ -541,6 +542,23 @@ mod tests {
         };
         let errors = validate_project_plan(&plan, &context(&[]));
         assert!(message(&errors, "entries").contains("planner maximum is 30"));
+    }
+
+    #[test]
+    fn mechanical_refactor_plan_uses_bypass_from_description() {
+        let mut moved = entry("Extract handlers");
+        moved.estimated_changed_files = 60;
+        moved.description = "Move handlers without behaviour changes.\n- `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into their own crate`".to_owned();
+        let mut plan = ProjectPlan {
+            entries: vec![moved],
+            edges: vec![],
+            merge_order_hints: vec![],
+            confidence: Default::default(),
+            notes: "One mechanical extraction.".to_owned(),
+        };
+        assert!(validate_project_plan(&plan, &context(&[])).is_empty());
+        plan.entries[0].description = "No recorded bypass.".to_owned();
+        assert!(message(&validate_project_plan(&plan, &context(&[])), "entries[0]").contains("exceeds limit"));
     }
 
     #[test]

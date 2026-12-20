@@ -3,7 +3,8 @@
 /// Maximum major deliverables a single implementation entry may declare.
 pub const MAX_MAJOR_DELIVERABLES: usize = 3;
 /// Maximum estimated files a single implementation entry may declare. This is
-/// below the repository's enforced PR file limit to leave margin.
+/// below the repository's enforced PR file limit to leave margin. Mechanical
+/// refactors may exceed it with an explicit recorded bypass.
 pub const MAX_ESTIMATED_FILES: usize = boss_protocol::PR_FILE_TARGET as usize;
 /// Maximum changed lines an entry may estimate, excluding declared
 /// [`GeneratedDeletions`].
@@ -33,7 +34,8 @@ pub struct GeneratedDeletions {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct TaskFootprint {
     pub deliverables: Vec<String>,
     pub likely_changed_files: Vec<String>,
@@ -41,6 +43,8 @@ pub struct TaskFootprint {
     /// Changed lines excluding any [`GeneratedDeletions`].
     pub changed_lines: usize,
     pub generated_deletions: Option<GeneratedDeletions>,
+    /// Recorded mechanical-refactor plan, preserved for the implementation worker.
+    pub mechanical_refactor_bypass: Option<String>,
 }
 
 impl TaskFootprint {
@@ -56,6 +60,9 @@ impl TaskFootprint {
                 generated.lines,
                 generated.paths.join(", ")
             ));
+        }
+        if let Some(bypass) = &self.mechanical_refactor_bypass {
+            brief.push_str(&format!("\n{bypass}"));
         }
         brief
     }
@@ -75,6 +82,7 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
     let mut files = Vec::new();
     let mut estimate = None;
     let mut generated = None;
+    let mut mechanical_refactor_bypass = None;
     let mut seen = std::collections::HashSet::new();
     let mut active = "";
     let mut in_fence = false;
@@ -87,6 +95,35 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
             continue;
         }
         if in_fence || line.is_empty() {
+            continue;
+        }
+        let mut directive = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .unwrap_or(line)
+            .trim();
+        // Remove paired Markdown wrappers, preserving stars/backticks in the reason.
+        while let Some(inner) = directive
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            .or_else(|| directive.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+        {
+            directive = inner.trim();
+        }
+        if let Some(value) = directive.strip_prefix("BYPASS_CHANGE_FILE_COUNT") {
+            active = "";
+            if !seen.insert("file-count bypass") {
+                errors.push("duplicate file-count bypass field".to_owned());
+            }
+            if value.strip_prefix("=Mechanical refactor:").is_some_and(|moved| {
+                !moved
+                    .trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '`')
+                    .is_empty()
+            }) {
+                mechanical_refactor_bypass = Some(directive.to_owned());
+            } else {
+                errors.push("expected BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved> with a non-empty description of what moved".to_owned());
+            }
             continue;
         }
         let plain = line.trim_start_matches("- ");
@@ -196,7 +233,7 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
         errors.push("missing Estimated size: ~N files / ~M changed lines".to_owned());
     }
     if let Some((file_count, changed_lines)) = estimate {
-        if file_count > MAX_ESTIMATED_FILES {
+        if file_count > MAX_ESTIMATED_FILES && mechanical_refactor_bypass.is_none() {
             errors.push(format!(
             "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files"
         ));
@@ -220,6 +257,7 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
         files: file_count,
         changed_lines,
         generated_deletions,
+        mechanical_refactor_bypass,
     })
 }
 

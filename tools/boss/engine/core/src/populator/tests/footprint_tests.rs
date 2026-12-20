@@ -148,6 +148,20 @@ fn parses_entries_and_reports_all_invalid_entries() {
 }
 
 #[test]
+fn mechanical_refactor_plan_reaches_created_task_description() {
+    let bypass = "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate";
+    let fields = FIELDS.replace("~1 files", "~60 files");
+    let footprints = crate::planner::validate_breakdown_footprints(&format!(
+        "## Proposed implementation task breakdown\n### Handler\n{fields}\n{bypass}"
+    ))
+    .unwrap();
+    let mut output = plan_output(vec![ptask("handler", "Handler")], vec![], Confidence::High, true);
+    crate::planner::attach_task_footprints(&mut output, &footprints).unwrap();
+    assert!(output.tasks[0].description.contains(bypass));
+    assert!(output.tasks[0].description.contains("~60 files"));
+}
+
+#[test]
 fn output_cannot_invent_rename_or_split_entries() {
     let footprints = crate::planner::validate_breakdown_footprints(&format!(
         "## Proposed implementation task breakdown\n### Handler\n{FIELDS}"

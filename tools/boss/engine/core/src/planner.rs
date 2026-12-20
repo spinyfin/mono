@@ -77,7 +77,7 @@
 //! per-subsystem DAGs is deliberately retired — that path undid design-time
 //! breakdown honesty (one entry → ten invented rows). The populator validates
 //! author-declared footprints before planning and returns malformed or over-limit
-//! entries to the design author through the existing attention path.
+//! entries without a supported exception to the design author through the existing attention path.
 //!
 //! ## Bounded model / effort / timeout
 //!
@@ -168,8 +168,9 @@ pub const PLANNER_BACKOFF: Duration = Duration::from_millis(500);
 /// model to invent tasks by splitting multi-clause / multi-layer design
 /// entries the author had already sized; that undid design-time breakdown
 /// honesty and is deliberately gone. The design doc's entry count is
-/// authoritative. The populator rejects missing or oversized footprints before
-/// planning; corrections belong in the design, never in invented task rows.
+/// authoritative. The populator rejects missing or oversized footprints without
+/// a supported exception before planning; corrections belong in the design,
+/// never in invented task rows.
 pub const PLANNER_VALIDATION_ATTEMPTS: u32 = 2;
 
 /// Name of the forced tool whose `input_schema` is [`planner_output_schema`].
@@ -807,16 +808,12 @@ Never split an entry. Missing footprint fields or estimates over 3 major \
 deliverables, ",
     boss_protocol::pr_file_target!(),
     " files, or 1,500 changed lines must be corrected by the design \
-author before planning. A purely mechanical file-count overage the target \
-repo documents (moving files, a crate extraction, a coordinated rename, \
-with no behaviour change) does not pass automatic materialization: \
-footprint validation still rejects every entry over the file target, and \
-the populator tells the author to split. Record \
-`BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the entry \
-and have the coordinator file that single row with `boss task create` / \
-`boss chore create`. When the target repo does not document that exception, \
-other file-count overages and this one must be corrected by the design \
-author. Preserve \
+author before planning, except for a purely mechanical file-count overage \
+(moving files, a crate extraction, a coordinated rename, with no behaviour \
+change) recorded in the entry as \
+`BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` with a non-empty \
+description of what moved. That exception permits only the file-count overage; \
+all other footprint checks still apply. Preserve \
 each entry's exact title in `name`; the \
 engine attaches its declared file list and size estimate to the task brief.\n\
 \n\
@@ -1118,9 +1115,9 @@ mod tests {
             )),
             "planner prompt must name the file target derived from boss_protocol::PR_FILE_TARGET"
         );
-        assert!(SYSTEM_PROMPT.contains("does not pass automatic materialization"));
-        assert!(SYSTEM_PROMPT.contains("the target repo documents"));
-        assert!(SYSTEM_PROMPT.contains("boss task create"));
+        assert!(SYSTEM_PROMPT.contains("with a non-empty description of what moved"));
+        assert!(SYSTEM_PROMPT.contains("That exception permits only the file-count overage"));
+        assert!(SYSTEM_PROMPT.contains("all other footprint checks still apply"));
         assert!(SYSTEM_PROMPT.contains("Dependencies: none"));
         assert!(SYSTEM_PROMPT.contains("only what the doc states"));
         assert!(SYSTEM_PROMPT.contains("do not re-expand entries"));

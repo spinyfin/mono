@@ -11,6 +11,88 @@ Estimated size: ~3 files / ~400 changed lines
 Effort: medium
 Dependencies: none";
 
+const MECHANICAL_BYPASS: &str = "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate";
+
+#[test]
+fn mechanical_refactor_bypass_accepts_markdown_and_survives_brief() {
+    for line in [
+        MECHANICAL_BYPASS.to_owned(),
+        format!("- **{MECHANICAL_BYPASS}**"),
+        format!("* `{MECHANICAL_BYPASS}`"),
+        format!("- **`{MECHANICAL_BYPASS}`**"),
+    ] {
+        let doc = ENTRY.replace("~3 files", "~60 files");
+        let footprint = parse_task_footprint(&format!("{doc}\n{line}")).unwrap();
+        assert!(footprint.brief().contains(MECHANICAL_BYPASS));
+        // The carried plan is itself accepted by the shared parser.
+        assert!(
+            parse_task_footprint(&format!(
+                "Major deliverables:\n1. Move handlers.\n{}",
+                footprint.brief()
+            ))
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn only_explicit_nonempty_mechanical_bypasses_allow_large_entries() {
+    let doc = ENTRY.replace("~3 files", "~60 files");
+    for line in [
+        "".to_owned(),
+        "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor:   ".to_owned(),
+        "BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: 60 files".to_owned(),
+        "BYPASS_CHANGE_FILE_COUNT=approved move".to_owned(),
+        "BYPASS_CHANGE_FILE_COUNT: Mechanical refactor: move handlers".to_owned(),
+        format!("```text\n{MECHANICAL_BYPASS}\n```"),
+        format!("~~~\n{MECHANICAL_BYPASS}\n~~~"),
+    ] {
+        let error = parse_task_footprint(&format!("{doc}\n{line}")).unwrap_err();
+        assert!(error.contains("exceeds limit"), "{error}");
+        if line.starts_with("BYPASS_CHANGE_FILE_COUNT") {
+            assert!(
+                error.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mechanical_bypass_preserves_markdown_in_moved_paths() {
+    let bypass = "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move `src/handlers.rs` and src/handlers/*";
+    let doc = format!("{}\n{bypass}", ENTRY.replace("~3 files", "~60 files"));
+    assert!(parse_task_footprint(&doc).unwrap().brief().contains(bypass));
+}
+
+#[test]
+fn mechanical_bypass_preserves_all_other_footprint_checks() {
+    let doc = format!("{}\n{MECHANICAL_BYPASS}", ENTRY.replace("~3 files", "~60 files"));
+    for (body, expected) in [
+        (doc.replace("~400 changed", "~1501 changed"), "1500 changed lines"),
+        (
+            doc.replace("2. Cover", "3. More work\n4. Another unit\n2. Cover"),
+            "major deliverables exceeds",
+        ),
+        (doc.replace("(~2 files)", "(~61 files)"), "file list covers"),
+        (
+            doc.replace("Estimated size:", "Unknown size:"),
+            "missing Estimated size",
+        ),
+        (
+            doc.replace(
+                "Likely changed files:\n- `src/handler.rs`\n- `tests/handler_*.rs` (~2 files)",
+                "",
+            ),
+            "missing Likely changed files",
+        ),
+        (format!("{doc}\n{MECHANICAL_BYPASS}"), "duplicate file-count bypass"),
+    ] {
+        let error = parse_task_footprint(&body).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
 #[test]
 fn parses_author_footprint_and_renders_brief() {
     let footprint = parse_task_footprint(ENTRY).unwrap();
