@@ -60,6 +60,8 @@ pub(super) use crate::types::DispatchAdmission;
 pub(super) use crate::types::DispatchPauseScope;
 pub(super) use crate::types::DriverEffectiveRouting;
 pub(super) use crate::types::DriverQuotaSnapshot;
+pub(super) use crate::types::DriverTrafficLevel;
+pub(super) use crate::types::DriverTrafficLevelsStatus;
 pub(super) use crate::types::DriverTrafficSplit;
 pub(super) use crate::types::EditorialAction;
 pub(super) use crate::types::EngineAttemptListEntry;

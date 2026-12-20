@@ -361,6 +361,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::OpenReviewTerminal { .. } => on_heap(|| review::handle_open_review_terminal(ctx, r)),
         r @ FrontendRequest::ParkWorkItem { .. } => on_heap(|| work_items::handle_park_work_item(ctx, r)),
         r @ FrontendRequest::PlanProject { .. } => on_heap(|| planner_ops::handle_plan_project(ctx, r)),
+        r @ FrontendRequest::PreviewDriverTrafficLevel { .. } => {
+            on_heap(|| engine_meta::handle_preview_driver_traffic_level(ctx, r))
+        }
         r @ FrontendRequest::ProbeRun { .. } => on_heap(|| executions::handle_probe_run(ctx, r)),
         r @ FrontendRequest::ProbeStatus { .. } => on_heap(|| executions::handle_probe_status(ctx, r)),
         r @ FrontendRequest::QueryExecutions { .. } => on_heap(|| executions::handle_query_executions(ctx, r)),
@@ -437,6 +440,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::SetDispatchPaused { .. } => on_heap(|| engine_meta::handle_set_dispatch_paused(ctx, r)),
         r @ FrontendRequest::SetDriverPacingOverride { .. } => {
             on_heap(|| engine_meta::handle_set_driver_pacing_override(ctx, r))
+        }
+        r @ FrontendRequest::SetDriverTrafficLevel { .. } => {
+            on_heap(|| engine_meta::handle_set_driver_traffic_level(ctx, r))
         }
         r @ FrontendRequest::SetDriverTrafficSplit { .. } => {
             on_heap(|| engine_meta::handle_set_driver_traffic_split(ctx, r))

@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use boss_protocol::{
     BedrockConcurrencyLimit, DRIVER_LABEL_AGY_3P, DRIVER_QUOTA_ORDER, DRIVER_SLUG_AGY, DRIVER_SLUG_AGY_3P,
     DRIVER_SLUG_BEDROCK, DRIVER_SLUG_CLAUDE, DRIVER_SLUG_CODEX, DRIVER_SLUG_GROK, DRIVER_SLUG_KIRO,
-    DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficSplit, FrontendEvent,
-    FrontendRequest,
+    DriverEffectiveRouting, DriverPacingOverride, DriverPacingStatus, DriverTrafficLevel, DriverTrafficLevelsStatus,
+    DriverTrafficSplit, FrontendEvent, FrontendRequest,
 };
 
 #[derive(Debug, Default, PartialEq, Eq, bon::Builder)]
@@ -19,6 +19,9 @@ pub(crate) struct TrafficSplitArgs {
     pub(crate) agy_3p: Option<u8>,
     pub(crate) kiro: Option<u8>,
     pub(crate) bedrock: Option<u8>,
+    /// One-driver level, e.g. `grok=a_lot`. Exact percentage flags keep working
+    /// and return to a custom split.
+    pub(crate) level: Option<String>,
 }
 
 impl TrafficSplitArgs {
@@ -109,6 +112,7 @@ fn parse_set_spec(spec: &str) -> Result<DriverTrafficSplit> {
 struct TrafficSplitView {
     split: DriverTrafficSplit,
     routing: DriverEffectiveRouting,
+    levels: DriverTrafficLevelsStatus,
 }
 
 async fn read(socket_path: &Option<String>) -> Result<TrafficSplitView> {
@@ -117,7 +121,7 @@ async fn read(socket_path: &Option<String>) -> Result<TrafficSplitView> {
 
 fn view_from_event(event: FrontendEvent) -> Result<TrafficSplitView> {
     match event {
-        FrontendEvent::DriverTrafficSplitResult { split, routing } => {
+        FrontendEvent::DriverTrafficSplitResult { split, routing, levels } => {
             split
                 .validate()
                 .context("engine returned an invalid driver traffic split")?;
@@ -126,7 +130,7 @@ fn view_from_event(event: FrontendEvent) -> Result<TrafficSplitView> {
                     .validate()
                     .context("engine returned an invalid effective driver traffic split")?;
             }
-            Ok(TrafficSplitView { split, routing })
+            Ok(TrafficSplitView { split, routing, levels })
         }
         FrontendEvent::WorkerTierDenied { denial } => {
             bail!("driver traffic split request refused: {}", denial.message)
@@ -196,6 +200,15 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
         if !view.routing.pacing.is_empty() {
             result["pacing"] = serde_json::to_value(&view.routing.pacing)?;
         }
+        if let Some(levels) = view.levels.levels {
+            result["levels"] = serde_json::to_value(levels)?;
+        }
+        if view.levels.custom {
+            result["custom"] = serde_json::Value::Bool(true);
+        }
+        if let Some(last_on) = &view.levels.last_on {
+            result["last_on"] = serde_json::Value::String(last_on.clone());
+        }
         if audited {
             result["audited"] = serde_json::Value::Bool(true);
         }
@@ -205,8 +218,19 @@ fn render_with_audit(view: &TrafficSplitView, json: bool, audited: bool) -> Resu
             "Configured driver traffic split (0% is off for allocated work; work-kind/model restrictions and quota exhaustion may narrow further):"
                 .to_owned(),
         ];
+        if view.levels.custom {
+            lines
+                .push("Custom percentages (closest levels shown; the next level click switches to levels).".to_owned());
+        }
         for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-            lines.push(format!("{driver}: {}%", view.split.share_for(driver).unwrap()));
+            let share = view.split.share_for(driver).unwrap();
+            let level = view
+                .levels
+                .levels
+                .and_then(|levels| levels.get(driver))
+                .map(|level| format!(" {level}"))
+                .unwrap_or_default();
+            lines.push(format!("{driver}:{level} {share}%"));
             if driver == DRIVER_SLUG_AGY_3P {
                 lines.last_mut().unwrap().push_str(&format!(" — {DRIVER_LABEL_AGY_3P}"));
             }
@@ -431,7 +455,31 @@ pub(crate) async fn run_pacing(socket_path: &Option<String>, json: bool, args: P
     Ok(())
 }
 
+fn parse_level_spec(spec: &str) -> Result<(String, DriverTrafficLevel)> {
+    let Some((raw_driver, raw_level)) = spec.split_once('=') else {
+        bail!("--level requires driver=level (e.g. grok=a_lot)");
+    };
+    let driver = raw_driver.trim();
+    if DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER
+        .iter()
+        .all(|known| *known != driver)
+    {
+        bail!("unknown driver '{driver}'; expected one of grok, claude, codex, agy, agy-3p, kiro, bedrock");
+    }
+    let level: DriverTrafficLevel = raw_level.trim().parse()?;
+    Ok((driver.to_owned(), level))
+}
+
 pub(crate) async fn run(socket_path: &Option<String>, json: bool, args: TrafficSplitArgs) -> Result<()> {
+    if let Some(spec) = args.level.clone() {
+        if args.into_target_split()?.is_some() {
+            bail!("--level cannot be combined with exact percentage flags");
+        }
+        let (driver, level) = parse_level_spec(&spec)?;
+        let view = request(socket_path, FrontendRequest::SetDriverTrafficLevel { driver, level }).await?;
+        println!("{}", render_with_audit(&view, json, true)?);
+        return Ok(());
+    }
     let (view, audited) = match args.into_target_split()? {
         Some(target) => (
             request(socket_path, FrontendRequest::SetDriverTrafficSplit { split: target }).await?,
@@ -453,6 +501,7 @@ mod tests {
         TrafficSplitView {
             split,
             routing: DriverEffectiveRouting::default(),
+            levels: DriverTrafficLevelsStatus::default(),
         }
     }
 
@@ -493,6 +542,7 @@ mod tests {
                     agy_3p,
                     kiro,
                     bedrock,
+                    level: _,
                 },
         } = cli.command
         else {
@@ -618,6 +668,7 @@ mod tests {
                 bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
+            levels: DriverTrafficLevelsStatus::default(),
         };
         let text = render(&view, false).unwrap();
         assert!(text.contains("agy: 50%"));
@@ -643,6 +694,7 @@ mod tests {
                 bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
+            levels: DriverTrafficLevelsStatus::default(),
         };
         let text = render(&view, false).unwrap();
         assert!(text.contains("claude: 25%"));
@@ -680,6 +732,7 @@ mod tests {
                 bedrock_concurrency: None,
                 pacing: Vec::new(),
             },
+            levels: DriverTrafficLevelsStatus::default(),
         };
         let text = render(&view, false).unwrap();
         assert!(text.contains("kiro: 20%"), "{text}");
@@ -752,6 +805,7 @@ mod tests {
                     agy_3p: None,
                     kiro: None,
                     bedrock: None,
+                    level: None,
                 }
             }
         ));
@@ -787,6 +841,7 @@ mod tests {
                     agy_3p,
                     kiro,
                     bedrock,
+                    level: _,
                 },
         } = cli.command
         else {
@@ -829,6 +884,7 @@ mod tests {
                     agy_3p,
                     kiro,
                     bedrock,
+                    level: _,
                 },
         } = cli.command
         else {
@@ -862,6 +918,7 @@ mod tests {
                     agy_3p,
                     kiro,
                     bedrock,
+                    level: _,
                 },
         } = cli.command
         else {
@@ -933,6 +990,67 @@ mod tests {
         assert!(err.to_string().contains("got 150"), "{err}");
     }
 
+    #[test]
+    fn parser_accepts_one_driver_level_and_rejects_mixing_with_percentages() {
+        let cli =
+            crate::Cli::try_parse_from(["bossctl", "dispatch", "traffic-split", "--level", "grok=a_lot"]).unwrap();
+        let crate::Command::Dispatch {
+            action: crate::DispatchAction::TrafficSplit { level, grok, .. },
+        } = cli.command
+        else {
+            panic!("unexpected command");
+        };
+        assert_eq!(level.as_deref(), Some("grok=a_lot"));
+        assert!(grok.is_none());
+        let (driver, parsed) = parse_level_spec("grok=a-little").unwrap();
+        assert_eq!(driver, "grok");
+        assert_eq!(parsed, DriverTrafficLevel::ALittle);
+        assert!(parse_level_spec("gemini=normal").is_err());
+        assert!(
+            crate::Cli::try_parse_from([
+                "bossctl",
+                "dispatch",
+                "traffic-split",
+                "--level",
+                "grok=a_lot",
+                "--grok",
+                "10",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn render_shows_levels_beside_percentages_and_marks_custom() {
+        let levels = boss_protocol::DriverTrafficLevels {
+            grok: DriverTrafficLevel::ALot,
+            agy: DriverTrafficLevel::Normal,
+            agy_3p: DriverTrafficLevel::Normal,
+            codex: DriverTrafficLevel::ALittle,
+            bedrock: DriverTrafficLevel::ALittle,
+            claude: DriverTrafficLevel::Off,
+            kiro: DriverTrafficLevel::Off,
+        };
+        let view = TrafficSplitView {
+            split: levels.to_split().unwrap(),
+            routing: DriverEffectiveRouting::default(),
+            levels: DriverTrafficLevelsStatus {
+                custom: true,
+                last_on: None,
+                levels: Some(levels),
+                preview: false,
+            },
+        };
+        let text = render(&view, false).unwrap();
+        assert!(text.contains("Custom percentages"), "{text}");
+        assert!(text.contains("grok: A lot 60%"), "{text}");
+        assert!(text.contains("agy: Normal 15%"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&render(&view, true).unwrap()).unwrap();
+        assert_eq!(json["grok"], 60);
+        assert_eq!(json["custom"], true);
+        assert_eq!(json["levels"]["grok"], "a_lot");
+    }
+
     #[tokio::test]
     async fn sets_split_over_socket_and_rejects_invalid_total_before_connecting() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,6 +1070,7 @@ mod tests {
                 FrontendEvent::DriverTrafficSplitResult {
                     split,
                     routing: DriverEffectiveRouting::default(),
+                    levels: DriverTrafficLevelsStatus::default(),
                 },
             );
             let mut bytes = serde_json::to_vec(&event).unwrap();
@@ -991,6 +1110,7 @@ mod tests {
             FrontendEvent::DriverTrafficSplitResult {
                 split: DriverTrafficSplit::new(0, 30, 70, 0),
                 routing: DriverEffectiveRouting::default(),
+                levels: DriverTrafficLevelsStatus::default(),
             },
             FrontendEvent::WorkError {
                 message: "persisted split is invalid".to_owned(),
@@ -1054,6 +1174,7 @@ mod tests {
                 bedrock_concurrency: None,
                 pacing: vec![status.clone()],
             },
+            levels: DriverTrafficLevelsStatus::default(),
         };
         let text = render_pacing(&view, None, false, true).unwrap();
         assert!(text.contains("claude: Paced · 1 of 2 workers · Auto"));
@@ -1116,6 +1237,7 @@ mod tests {
                                 .build(),
                         ],
                     },
+                    levels: DriverTrafficLevelsStatus::default(),
                 },
             );
             let mut bytes = serde_json::to_vec(&event).unwrap();

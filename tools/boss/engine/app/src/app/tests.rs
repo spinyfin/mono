@@ -480,6 +480,7 @@ mod create_revision_actor;
 mod dispatch_focus;
 mod dispatch_pause;
 mod driver_start_signal;
+mod driver_traffic_levels;
 mod driver_traffic_split;
 mod engine_health_report;
 mod engine_pool_config;

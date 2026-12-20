@@ -932,6 +932,7 @@ R::OpenLiveWorkspaceTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtim
 R::OpenReviewTerminal { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::ParkWorkItem { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
 R::PlanProject { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::PreviewDriverTrafficLevel { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::ProbeRun { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::ProbeStatus { .. } => live_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::QueryExecutions { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
@@ -990,6 +991,8 @@ R::SetDispatchPaused { .. } => ordered_replayable(WorkerAccess::Runtime, Progres
 R::SetDriverPacingOverride { .. } => {
     ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny)
 }
+R::SetDriverTrafficLevel { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
+    .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetDriverTrafficSplit { .. } => ordered_replayable(WorkerAccess::Runtime, ProgressionAccess::Deny)
     .with_coordinator(CoordinatorAccess::InteractiveConditional),
 R::SetExperimentState { .. } => ordered_replayable_human_only(WorkerAccess::Runtime, ProgressionAccess::Deny),
@@ -1065,6 +1068,10 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
                 bedrock: 0,
             },
         },
+        FrontendRequest::SetDriverTrafficLevel {
+            driver: "grok".into(),
+            level: crate::DriverTrafficLevel::ALot,
+        },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
     ] {
         let contract = request_contract(&request);
@@ -1084,6 +1091,14 @@ fn conditional_coordinator_policy_covers_flag_and_allocation_mutations() {
         request_contract(&FrontendRequest::GetDriverTrafficSplit).coordinator,
         CoordinatorAccess::Allow
     );
+    assert_eq!(
+        request_contract(&FrontendRequest::PreviewDriverTrafficLevel {
+            driver: "grok".into(),
+            level: crate::DriverTrafficLevel::ALot,
+        })
+        .coordinator,
+        CoordinatorAccess::Allow
+    );
 }
 #[test]
 fn coordinator_access_classifies_flag_and_allocation_rpcs() {
@@ -1101,6 +1116,10 @@ fn coordinator_access_classifies_flag_and_allocation_rpcs() {
         },
         FrontendRequest::SetDriverTrafficSplit {
             split: crate::DriverTrafficSplit::default(),
+        },
+        FrontendRequest::SetDriverTrafficLevel {
+            driver: "grok".into(),
+            level: crate::DriverTrafficLevel::ALot,
         },
         FrontendRequest::SetCodexSolPercentage { percentage: 50 },
     ] {

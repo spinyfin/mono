@@ -185,6 +185,9 @@ final class WorkProvenanceTests: XCTestCase {
         // assert the popover path that still carries those fields.
         model.selectedWorkCardID = first.id
         model.choresByProductID = ["product": [first]]
+        // Unselected cards strip description/updatedAt (#5029); this assertion
+        // is the selected popover path that still carries the full task.
+        model.selectedWorkCardID = first.id
         model.presentationUpdates.flush()
         let row = WorkCardRenderState(model: model, id: first.id, column: .backlog, style: .classic)
         let initialSnapshot = try XCTUnwrap(row.value?.snapshot)

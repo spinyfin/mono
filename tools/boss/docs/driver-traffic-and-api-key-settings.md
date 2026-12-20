@@ -15,7 +15,40 @@ available for a registered driver at 0%. A kind whose capability gate permits
 only one driver also uses that driver at 0%, provided it can launch and meets
 the model requirements. Kiro is registered with zero default allocation and can run only on the local Mac, including when pinned.
 
-`bossctl dispatch traffic-split` shows and sets the percentages (with `--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver `--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro`/`--bedrock` flags, plus `--json`). Connected sessions receive the updated split. Allocation snapshots in
+Settings → Engine → Driver Traffic picks one level per driver with one click:
+**Off, A little, Normal, A lot**. Beside each row is a read-only percentage
+and bar. Weights are Off 0, A little 1, Normal 3, A lot 12. A driver's
+percentage is its weight divided by the total, rounded to whole numbers that
+always sum to 100 (largest remainder, leftover by remainder then the engine's
+bucket order). A driver that is not Off never rounds to 0%. Changing one
+driver's level never changes another driver's level; only the percentages
+move. Hovering a level, or moving keyboard focus to it, previews the
+resulting percentages for every driver without applying them. Clicking
+applies the whole new split once. The last driver that is on cannot be set
+to Off; Settings says why.
+
+The `driver_traffic_levels` flag (default on) is the kill switch for that
+control. Off restores the previous plus/minus steppers without changing the
+saved split. The engine stores the levels and turns them into percentages;
+the app sends one driver's new level and renders what the engine returns,
+including the preview. Allocation still uses the percentage split and its
+existing rules for holds, exclusions, and overflow.
+
+Splits that do not come from a stored set of levels stay exact. Today's
+saved split (Grok 65, Antigravity 15, Antigravity (Claude) 15, Codex 5) is
+one of those: Settings shows the closest level for each driver, marks the
+split custom, and keeps using those percentages until the first level click.
+That click switches to levels; the hover preview shows the full resulting
+split before it. Setting exact percentages from `bossctl` returns to a
+custom split. An upgrade never rewrites the saved percentages.
+
+`bossctl dispatch traffic-split` shows levels next to percentages when the
+engine has them, and can set one driver with `--level grok=a_lot` (also
+`a-little`, `a little`, `little`, `lot`). Exact percentage options keep
+working (`--set grok=10,claude=60,codex=30,agy=0,agy-3p=0` or per-driver
+`--grok`/`--claude`/`--codex`/`--agy`/`--agy-3p`/`--kiro`/`--bedrock`, plus
+`--json`) and return the split to custom. Connected sessions receive the
+updated split. Allocation snapshots in
 `execution_driver_decisions.split_at_decision` include an `exclusions` array
 such as `agy excluded: 0% share` when a driver holds no share, including when
 allocation is refused because every eligible driver is at 0%.
@@ -50,16 +83,19 @@ allocation is refused because every eligible driver is at 0%.
   does not starve work.
 - **Allocation is deterministic per work item** — the same row under the
   same split always lands on the same driver.
-- **Raising a share drains Claude first, then Codex, then Grok, then
-  Antigravity, then Antigravity (Claude), then Kiro, then Bedrock, each only as far as zero; lowering a share hands the whole
-  surplus to Claude (or to Codex when Claude itself is lowered).** The seven
-  shares therefore always sum to 100% at every intermediate step, so the
-  split is never in a state the engine would reject mid-edit.
-- **Up to six drivers may sit at 0%.** A driver at zero receives no split-selected work,
-  and every such state is reachable by repeated single-share edits.
+- **With the levels control, raising or lowering one driver does not
+  take from a hidden donor list.** The other drivers keep their levels;
+  only the derived percentages move so the seven still sum to 100%.
+- **The previous steppers (flag off) raise a share by draining Claude first,
+  then Codex, then Grok, then Antigravity, then Antigravity (Claude), then
+  Kiro, then Bedrock, each only as far as zero; lowering a share hands the
+  whole surplus to Claude (or to Codex when Claude itself is lowered).**
+  Those seven shares always sum to 100% at every intermediate step.
+- **Up to six drivers may sit at 0%.** A driver at zero receives no split-selected work.
   Fresh installations start both Antigravity shares at 0%. If every eligible driver is
   at 0%, allocation fails visibly rather than selecting a driver at zero,
-  except for explicit pins and a sole capability-eligible driver.
+  except for explicit pins and a sole capability-eligible driver. The last
+  driver that is on cannot be set to Off from the levels control.
 
 `conflict_resolution` and `ci_remediation` require command-outcome observation
 and currently permit only Claude. Their `capability` routing decision works
@@ -127,7 +163,7 @@ unchanged. Allocation renormalises those same seven shares over the
 drivers that remain available, using the same cumulative-flooring rule
 already used when a work-kind cannot run on every driver. That
 renormalised split is the **effective** routing shown beside the
-configured steppers, and as a nested `effective` object on
+configured percentages, and as a nested `effective` object on
 `bossctl dispatch traffic-split --json`. Older clients that only read
 `split` keep working.
 
@@ -172,17 +208,20 @@ exhaustion does not spill over automatically; allocation snapshots record
   id). PR reviews, conflict resolution, and CI remediation remain on their
   existing drivers regardless of share. Automation triage is allocated from
   the traffic split like other unpinned work.
-- **Enabling (funding a share).** Raise the **Antigravity (Claude)**
-  stepper in **Settings → Engine → Driver Traffic** (the Settings stepper
-  drains `claude`, then `codex`, then `grok`, then `agy` down to zero so all
-  seven shares sum to 100%). From the CLI, read the current split first with
+- **Enabling (funding a share).** Set **Antigravity (Claude)** to A little,
+  Normal, or A lot in **Settings → Engine → Driver Traffic**. The other
+  drivers keep their levels; only the percentages move. From the CLI,
+  `bossctl dispatch traffic-split --level agy-3p=normal` does the same for
+  one driver. Exact percentages still work: read the current split first with
   `bossctl dispatch traffic-split`, then apply a full seven-driver split that
   sums to 100 with
   `bossctl dispatch traffic-split --set claude=...,codex=...,grok=...,agy=...,agy-3p=...,kiro=...,bedrock=...`
-  (omitted drivers default to `0` and totals other than `100` are rejected).
-  Once both `claude` and `agy-3p` hold positive shares, effective routing
-  automatically redistributes `claude`'s share across the remaining available
-  funded drivers (including `agy-3p`) when `claude` is held for quota.
+  (omitted drivers default to `0` and totals other than `100` are rejected;
+  exact `--set` returns the split to custom).
+  Once both `claude` and `agy-3p` hold positive shares, Settings shows a
+  caption that both are on, and effective routing automatically redistributes
+  `claude`'s share across the remaining available funded drivers (including
+  `agy-3p`) when `claude` is held for quota.
 - **Observing.**
   - Effective split and 0% exclusions: `bossctl dispatch traffic-split --json`
     and **Settings → Engine → Driver Traffic**.
@@ -200,11 +239,12 @@ exhaustion does not spill over automatically; allocation snapshots record
     [Token experiments](token-experiments.md).
   - End-to-end acceptance runs and open caveats:
     [`agy-3p` acceptance ledger](designs/antigravity-claude-gpt-acceptance-ledger.md).
-- **Rolling back.** Set the share back to `0%` in **Settings → Engine → Driver
-  Traffic** (the Settings stepper returns the surplus to `claude`). From the
-  CLI, read the current split first with `bossctl dispatch traffic-split`, then
-  set `agy-3p=0` in a full `--set` split that sums to 100 — for example,
-  returning a `10%` share to `claude` from `claude=50,codex=30,grok=10,agy=0,agy-3p=10`:
+- **Rolling back.** Set **Antigravity (Claude)** to Off in **Settings → Engine → Driver
+  Traffic** (the other drivers keep their levels). From the CLI,
+  `bossctl dispatch traffic-split --level agy-3p=off`, or read the current
+  split first with `bossctl dispatch traffic-split`, then set `agy-3p=0` in a
+  full `--set` split that sums to 100 — for example, returning a `10%` share
+  to `claude` from `claude=50,codex=30,grok=10,agy=0,agy-3p=10`:
   `bossctl dispatch traffic-split --set claude=60,codex=30,grok=10,agy=0,agy-3p=0`.
   Rollback takes effect immediately for subsequent and queued allocations
   without an engine restart, leaves already-running workers undisturbed, and

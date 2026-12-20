@@ -834,18 +834,23 @@ pub enum FrontendEvent {
     /// figure or a typed failure, never a blank that reads as headroom.
     #[worker(passthrough)]
     DriverQuotaUsageResult { snapshot: DriverQuotaSnapshot },
-    /// Response to [`FrontendRequest::SetDriverTrafficSplit`] and
-    /// [`FrontendRequest::GetDriverTrafficSplit`], and published on
+    /// Response to [`FrontendRequest::SetDriverTrafficSplit`],
+    /// [`FrontendRequest::GetDriverTrafficSplit`],
+    /// [`FrontendRequest::SetDriverTrafficLevel`], and
+    /// [`FrontendRequest::PreviewDriverTrafficLevel`], and published on
     /// `TOPIC_DRIVER_TRAFFIC_SPLIT` to subscribed sessions whenever the
     /// configured split or quota availability changes (a set that changes
     /// nothing publishes nothing). `split` is the stored configured split; its six shares sum to
     /// exactly 100 and a 0% share is off. Flattened [`DriverEffectiveRouting`]
-    /// fields are additive: older payloads omit them.
+    /// and [`DriverTrafficLevelsStatus`] fields are additive: older payloads omit them.
+    /// A preview reply sets `preview` and must not be treated as confirmed.
     #[worker(passthrough)]
     DriverTrafficSplitResult {
         split: DriverTrafficSplit,
         #[serde(flatten, default)]
         routing: DriverEffectiveRouting,
+        #[serde(flatten, default)]
+        levels: DriverTrafficLevelsStatus,
     },
     /// Response to [`FrontendRequest::ListEditorialActions`]: the audit
     /// rows for the product, ordered freshest-first.
