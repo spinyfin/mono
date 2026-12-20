@@ -2535,7 +2535,8 @@ pub(super) fn run_workspace_with_process_table(
                     "removed": report.removed,
                     "skipped": report.skips_for_audit(),
                     "skip_counts": skip_counts,
-                    "failed": report.failed,
+                    "failed": report.failures_for_audit(),
+                    "unknown_cwd_ignored": report.unknown_cwd_for_audit(),
                     "skipped_now_live": skipped_live,
                 }),
             )

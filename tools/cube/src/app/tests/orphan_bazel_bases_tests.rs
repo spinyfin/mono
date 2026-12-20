@@ -1152,3 +1152,148 @@ fn unreadable_owner_parent_is_workspace_stat_failed_not_an_orphan() {
         report.skip_counts()
     );
 }
+
+#[test]
+fn unreadable_process_identity_is_retried_and_fails_closed() {
+    struct RetryTable {
+        listed: LiveProcess,
+        resolved: Option<LiveProcess>,
+    }
+    impl WorkspaceProcessTable for RetryTable {
+        fn list(&self) -> io::Result<Vec<LiveProcess>> {
+            Ok(vec![self.listed.clone()])
+        }
+        fn snapshot(&self, _: i32) -> io::Result<LiveProcess> {
+            self.resolved
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unreadable"))
+        }
+        fn signal(&self, _: i32, _: Signal) -> io::Result<()> {
+            unreachable!()
+        }
+        fn own_pid(&self) -> i32 {
+            900
+        }
+    }
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &[], None);
+    let vanished = workspace_root.join("vanished");
+    for (command, resolved) in [
+        ("uninspectable: permission denied", None),
+        ("java", None),
+        (
+            "uninspectable: permission denied",
+            Some(fake_process(77, 1, "mystery_daemon", None)),
+        ),
+    ] {
+        let base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+        let mut listed = fake_process(77, 1, command, None);
+        if command != "java" {
+            listed.argv.clear();
+        }
+        let should_remove = resolved.is_some();
+        let report = reclaim_orphaned_bazel_output_bases(
+            &RetryTable { listed, resolved },
+            &store,
+            &OrphanReclaimOptions {
+                database_path: Some(&database_path),
+                ..Default::default()
+            },
+        );
+        assert_eq!(!base.exists(), should_remove);
+        if !should_remove {
+            assert!(report.skipped.iter().any(|s| s.reason == "process_verification_failed"));
+        }
+    }
+}
+
+#[test]
+fn non_server_appearing_under_stripe_lock_aborts_removal() {
+    struct AppearingOccupant {
+        lists: AtomicUsize,
+        cwd: PathBuf,
+    }
+    impl WorkspaceProcessTable for AppearingOccupant {
+        fn list(&self) -> io::Result<Vec<LiveProcess>> {
+            if self.lists.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(vec![]);
+            }
+            let mut proc = fake_process(55, 1, "test-binary", None);
+            proc.cwd = Some(self.cwd.clone());
+            Ok(vec![proc])
+        }
+        fn snapshot(&self, _: i32) -> io::Result<LiveProcess> {
+            unreachable!()
+        }
+        fn signal(&self, _: i32, _: Signal) -> io::Result<()> {
+            unreachable!()
+        }
+        fn own_pid(&self) -> i32 {
+            900
+        }
+    }
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &[], None);
+    let vanished = workspace_root.join("vanished");
+    let base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+    let table = AppearingOccupant {
+        lists: AtomicUsize::new(0),
+        cwd: base.join("external"),
+    };
+    let report = reclaim_orphaned_bazel_output_bases(
+        &table,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            ..Default::default()
+        },
+    );
+    assert!(base.is_dir());
+    assert!(report.skipped.iter().any(|s| s.reason == "active_process"));
+}
+
+#[test]
+fn failure_and_unknown_cwd_serialization_is_bounded_with_exact_totals() {
+    use crate::app::orphan_bazel_bases::SKIP_DETAIL_CAP;
+    let total = SKIP_DETAIL_CAP + 9;
+    let report = OrphanBazelReclaimReport::builder()
+        .failed(
+            (0..total)
+                .map(|i| FailedOrphanBase {
+                    path: PathBuf::from(format!("/base/{i}")),
+                    workspace_path: None,
+                    error: "permission denied".into(),
+                })
+                .collect(),
+        )
+        .unknown_cwd_ignored((0..total).map(|i| format!("pid {i}")).collect())
+        .build();
+    let lease = crate::app::reclaim::DiskPressureRelief::builder()
+        .before(AMPLE_TEST_VOLUME)
+        .after(AMPLE_TEST_VOLUME)
+        .floor_bytes(0)
+        .report(Default::default())
+        .orphan_bazel_bases(report.clone())
+        .recovered(true)
+        .build();
+    let lease_json = serde_json::to_value(lease.lease_summary()).unwrap();
+    assert_eq!(lease_json["output_base_failures"]["omitted"], 9);
+    assert_eq!(lease_json["unknown_cwd_ignored"]["omitted"], 9);
+    for payload in [
+        serde_json::to_value(report.failures_for_audit()).unwrap(),
+        serde_json::to_value(report.unknown_cwd_for_audit()).unwrap(),
+    ] {
+        assert_eq!(payload["total"], total);
+        assert_eq!(payload["omitted"], 9);
+        assert_eq!(payload["details"].as_array().unwrap().len(), SKIP_DETAIL_CAP);
+        assert!(!payload.to_string().contains(&format!("/base/{}", total - 1)));
+    }
+}

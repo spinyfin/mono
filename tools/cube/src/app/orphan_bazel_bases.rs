@@ -60,8 +60,9 @@ pub(super) const SKIP_DETAIL_CAP: usize = 32;
 /// deadline.
 const PROCESS_VIEW_CAPTURE_BUDGET: Duration = Duration::from_millis(500);
 /// Skip starting another output-base removal when remaining lease budget is
-/// below this floor. A 10–16 GiB `remove_output_base` takes about 5–25 s,
-/// which would overshoot the 10 s `DISK_PRESSURE_RECLAIM_BUDGET` by itself.
+/// below this floor. This only avoids starting at the end of the budget;
+/// removal is synchronous and a single removal can still exceed the deadline.
+/// The floor is a scheduling heuristic, not a measured removal-time bound.
 const ORPHAN_REMOVAL_BUDGET_FLOOR: Duration = Duration::from_secs(2);
 
 #[derive(Default, bon::Builder)]
@@ -145,6 +146,14 @@ pub(super) struct OrphanBazelReclaimReport {
 }
 
 impl OrphanBazelReclaimReport {
+    pub(super) fn failures_for_audit(&self) -> BoundedDetails<FailedOrphanBase> {
+        BoundedDetails::new(&self.failed)
+    }
+
+    pub(super) fn unknown_cwd_for_audit(&self) -> BoundedDetails<String> {
+        BoundedDetails::new(&self.unknown_cwd_ignored)
+    }
+
     pub(super) fn skip_counts(&self) -> BTreeMap<&'static str, usize> {
         let mut counts = BTreeMap::new();
         for skipped in &self.skipped {
@@ -179,8 +188,26 @@ pub(super) fn is_high_volume_output_base_skip(reason: &str) -> bool {
 pub(super) fn is_high_volume_workspace_skip(reason: &str) -> bool {
     matches!(
         reason,
-        "leased" | "within_idle_window" | "above_low_water" | "recovered_after_orphan_reclaim"
+        "leased" | "high_water_reached" | "within_idle_window" | "above_low_water" | "recovered_after_orphan_reclaim"
     )
+}
+
+/// Bounded details with exact totals, shared by audit and command JSON.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct BoundedDetails<T> {
+    pub(super) total: usize,
+    pub(super) omitted: usize,
+    pub(super) details: Vec<T>,
+}
+
+impl<T: Clone> BoundedDetails<T> {
+    pub(super) fn new(items: &[T]) -> Self {
+        Self {
+            total: items.len(),
+            omitted: items.len().saturating_sub(SKIP_DETAIL_CAP),
+            details: items.iter().take(SKIP_DETAIL_CAP).cloned().collect(),
+        }
+    }
 }
 
 pub(super) fn cap_skip_details<T>(
@@ -532,11 +559,31 @@ impl<'a> ProcessView<'a> {
                 let protected_pids = own_ancestry(table.own_pid(), &by_pid);
                 let mut unknown_cwd = Vec::new();
                 let mut processes = Vec::with_capacity(raw_processes.len());
-                for proc in &raw_processes {
+                for listed in &raw_processes {
+                    if listed.pid <= 1 || protected_pids.contains(&listed.pid) {
+                        continue;
+                    }
+                    let refreshed;
+                    let proc = if process_identity_unreadable(listed)
+                        || (listed.cwd.is_none() && process_could_be_bazel(listed))
+                    {
+                        match table.snapshot(listed.pid) {
+                            Ok(proc) => {
+                                refreshed = proc;
+                                &refreshed
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {
+                                continue;
+                            }
+                            Err(_) => listed,
+                        }
+                    } else {
+                        listed
+                    };
                     if proc.pid <= 1 || protected_pids.contains(&proc.pid) {
                         continue;
                     }
-                    if proc.cwd.is_none() {
+                    if proc.cwd.is_none() || process_identity_unreadable(proc) {
                         unknown_cwd.push(UnknownCwdProcess {
                             pid: proc.pid,
                             command: proc.command.clone(),
@@ -584,11 +631,14 @@ impl<'a> ProcessView<'a> {
         let extra = entries.len().saturating_sub(listed.len());
         if extra > 0 {
             Some(format!(
-                "unknown working directory for pids: {} (+{extra} more)",
+                "unverified process identity or working directory for pids: {} (+{extra} more)",
                 listed.join(", ")
             ))
         } else {
-            Some(format!("unknown working directory for pids: {}", listed.join(", ")))
+            Some(format!(
+                "unverified process identity or working directory for pids: {}",
+                listed.join(", ")
+            ))
         }
     }
 
@@ -598,21 +648,6 @@ impl<'a> ProcessView<'a> {
             .filter(|p| !p.could_be_bazel)
             .map(|p| format!("{} ({})", p.pid, p.command))
             .collect()
-    }
-
-    fn check_pid_files(
-        &self,
-        entry: &CandidateEntry,
-        owner_norm: &Path,
-    ) -> std::result::Result<(), (&'static str, Option<String>)> {
-        let mut base_paths = Vec::new();
-        if let Some(base) = &entry.base_dir {
-            base_paths.push(normalize_existing_ancestors(base));
-        }
-        if let Some(removing) = &entry.removing_dir {
-            base_paths.push(normalize_existing_ancestors(removing));
-        }
-        check_server_pid_files(self.table, entry, &base_paths, owner_norm)
     }
 
     fn check_candidate(
@@ -698,8 +733,14 @@ fn check_server_pid_files(
     Ok(())
 }
 
+fn process_identity_unreadable(proc: &LiveProcess) -> bool {
+    proc.command.starts_with("uninspectable:")
+        || proc.argv.is_empty()
+        || (Path::new(&proc.command).file_name().is_some_and(|n| n == "java") && proc.argv.len() <= 1)
+}
+
 fn process_could_be_bazel(proc: &LiveProcess) -> bool {
-    if bazel_procs::is_bazel_server(proc) {
+    if process_identity_unreadable(proc) || bazel_procs::is_bazel_server(proc) {
         return true;
     }
     let mut names = std::iter::once(proc.command.as_str()).chain(proc.argv.iter().map(String::as_str));
@@ -980,10 +1021,28 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 });
                 continue;
             }
-            // Recheck only this candidate's Bazel server pid file under the
-            // stripe lock. Re-listing every process of the uid is the dominant
-            // cost of `ProcessView::capture` and is not repeated per removal.
-            if let Err((reason, detail)) = view.check_pid_files(&entry, &owner_norm) {
+            // Refresh all occupancy under the stripe lock, including non-server
+            // processes that entered an output tree after the lazy capture.
+            if remaining_budget(opts.deadline).is_some_and(|left| left < PROCESS_VIEW_CAPTURE_BUDGET) {
+                report.deadline_reached = true;
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason: "budget_exhausted",
+                    detail: None,
+                });
+                continue;
+            }
+            let fresh_view = ProcessView::capture(process_table);
+            let occupancy = fresh_view.check_candidate(&entry, &owner_norm);
+            let verification = if remaining_budget(opts.deadline).is_some_and(|left| left < ORPHAN_REMOVAL_BUDGET_FLOOR)
+            {
+                report.deadline_reached = true;
+                Err(("budget_exhausted", None))
+            } else {
+                occupancy
+            };
+            if let Err((reason, detail)) = verification {
                 drop(lock_guard);
                 report.skipped.push(SkippedOutputBase {
                     path: display_path,
@@ -1211,11 +1270,15 @@ fn owner_workspace_presence(owner_path: &Path, owner_norm: &Path) -> OwnerPresen
 }
 
 fn classify_path_presence(path: &Path) -> OwnerPresence {
+    classify_path_presence_with_mounts(path, &ancestor_implies_missing_mount)
+}
+
+fn classify_path_presence_with_mounts(path: &Path, missing_mount: &dyn Fn(&Path, &Path) -> bool) -> OwnerPresence {
     match fs::symlink_metadata(path) {
         Ok(_) => OwnerPresence::Present,
         Err(err) if err.kind() != io::ErrorKind::NotFound => OwnerPresence::StatFailed,
         Err(_) => match nearest_existing_readable_ancestor(path) {
-            Ok(ancestor) if ancestor_implies_missing_mount(path, &ancestor) => OwnerPresence::StatFailed,
+            Ok(ancestor) if missing_mount(path, &ancestor) => OwnerPresence::StatFailed,
             Ok(_) => OwnerPresence::Absent,
             Err(_) => OwnerPresence::StatFailed,
         },
@@ -1234,9 +1297,6 @@ fn nearest_existing_readable_ancestor(path: &Path) -> io::Result<PathBuf> {
         match fs::symlink_metadata(parent) {
             Ok(_) => match fs::read_dir(parent) {
                 Ok(_) => return Ok(parent.to_path_buf()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    cur = parent;
-                }
                 Err(err) => return Err(err),
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1251,15 +1311,16 @@ fn nearest_existing_readable_ancestor(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn ancestor_implies_missing_mount(missing: &Path, ancestor: &Path) -> bool {
-    if is_unix_mount_point(ancestor) {
-        return true;
-    }
-    if !is_mount_parent(ancestor) {
-        return false;
-    }
-    // `/Volumes` exists but `/Volumes/Ext/ws` does not: the volume is gone,
-    // which is indistinguishable from a deleted checkout on that volume.
-    missing.starts_with(ancestor)
+    ancestor_implies_missing_mount_with(missing, ancestor, &is_mount_parent, &is_unix_mount_point)
+}
+
+fn ancestor_implies_missing_mount_with(
+    missing: &Path,
+    ancestor: &Path,
+    mount_parent: &dyn Fn(&Path) -> bool,
+    mount_point: &dyn Fn(&Path) -> bool,
+) -> bool {
+    mount_point(ancestor) || (ancestor.ancestors().any(mount_parent) && missing.starts_with(ancestor))
 }
 
 fn is_unix_mount_point(path: &Path) -> bool {
@@ -1394,5 +1455,30 @@ pub(super) mod testing {
     pub(in crate::app) fn with_output_roots(roots: &[PathBuf]) -> OutputRootsGuard {
         let prev = ROOTS.with(|r| r.borrow_mut().replace(roots.to_vec()));
         OutputRootsGuard(prev)
+    }
+}
+
+#[cfg(test)]
+mod owner_presence_tests {
+    use super::*;
+
+    #[test]
+    fn retained_mount_directory_is_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let mounts = temp.path().join("mnt");
+        let disk = mounts.join("disk");
+        fs::create_dir_all(&disk).unwrap();
+        let presence = classify_path_presence_with_mounts(&disk.join("repo"), &|missing, ancestor| {
+            ancestor_implies_missing_mount_with(missing, ancestor, &|p| p == mounts, &|_| false)
+        });
+        assert!(presence == OwnerPresence::StatFailed);
+    }
+
+    #[test]
+    fn dangling_symlink_parent_is_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("ext-link");
+        std::os::unix::fs::symlink(temp.path().join("unmounted"), &link).unwrap();
+        assert!(classify_path_presence(&link.join("ws")) == OwnerPresence::StatFailed);
     }
 }

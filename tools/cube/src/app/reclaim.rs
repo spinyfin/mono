@@ -1243,6 +1243,9 @@ pub(super) struct DiskPressureLeaseSummary {
     pub(super) orphan_candidates_examined: usize,
     pub(super) orphan_output_bases_removed: usize,
     pub(super) output_base_skip_counts: BTreeMap<&'static str, usize>,
+    pub(super) output_base_failures:
+        crate::app::orphan_bazel_bases::BoundedDetails<crate::app::orphan_bazel_bases::FailedOrphanBase>,
+    pub(super) unknown_cwd_ignored: crate::app::orphan_bazel_bases::BoundedDetails<String>,
     pub(super) compacted: Vec<CompactedWorkspace>,
     pub(super) removed_output_bases: Vec<crate::app::orphan_bazel_bases::RemovedOrphanBase>,
 }
@@ -1262,6 +1265,8 @@ impl DiskPressureRelief {
             orphan_candidates_examined: self.orphan_bazel_bases.candidates_examined,
             orphan_output_bases_removed: self.orphan_bazel_bases.removed.len(),
             output_base_skip_counts: self.orphan_bazel_bases.skip_counts(),
+            output_base_failures: self.orphan_bazel_bases.failures_for_audit(),
+            unknown_cwd_ignored: self.orphan_bazel_bases.unknown_cwd_for_audit(),
             compacted: self.report.compacted.clone(),
             removed_output_bases: self.orphan_bazel_bases.removed.clone(),
         }
@@ -1387,8 +1392,8 @@ pub(super) fn relieve_disk_pressure(
         removed_output_bases = &orphan_bazel_bases.removed,
         output_base_skips = &output_base_skips,
         output_base_skip_counts = orphan_bazel_bases.skip_counts(),
-        output_base_failures = &orphan_bazel_bases.failed,
-        unknown_cwd_ignored = &orphan_bazel_bases.unknown_cwd_ignored,
+        output_base_failures = orphan_bazel_bases.failures_for_audit(),
+        unknown_cwd_ignored = orphan_bazel_bases.unknown_cwd_for_audit(),
         recovered = recovered,
     );
     if !recovered {
