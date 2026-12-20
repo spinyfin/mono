@@ -645,6 +645,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
+                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG
                 && let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string())
             {
@@ -1006,6 +1012,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             );
             if name == boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG
                 && let Err(err) = server_state.work_db.set_cross_product_dependencies_enabled(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG
+                && let Err(err) = server_state.work_db.set_bg_cross_product_creation_enabled(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

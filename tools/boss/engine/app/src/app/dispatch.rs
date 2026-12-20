@@ -390,6 +390,7 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::RemoveHost { .. } => on_heap(|| hosts::handle_remove_host(ctx, r)),
         r @ FrontendRequest::RemoveHostTag { .. } => on_heap(|| hosts::handle_remove_host_tag(ctx, r)),
         r @ FrontendRequest::ReorderProjectTasks { .. } => on_heap(|| projects::handle_reorder_project_tasks(ctx, r)),
+        r @ FrontendRequest::RepairMisfiledItem { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::ReportCoordinatorDraftState { .. } => {
             on_heap(|| coordinator_auto_upgrade::handle_report_coordinator_draft_state(ctx, r))
         }

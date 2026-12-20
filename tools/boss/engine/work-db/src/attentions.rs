@@ -1413,11 +1413,9 @@ pub(crate) fn create_followup_task_for_member_in_tx(
     let mut depends_on = Vec::new();
     let mut autostart = matches!(mode, FollowupAcceptMode::Human);
     if let Some(source) = unfinished_source {
-        if product_id == source.product_id {
-            if source.can_block_same_product {
-                depends_on.push(source.prerequisite_task_id.clone());
-            }
-        } else {
+        if source.can_block_same_product {
+            depends_on.push(source.prerequisite_task_id.clone());
+        } else if product_id != source.product_id {
             autostart = false;
             let note = format_cross_product_wait_note(&source.task_name, source.pr_url.as_deref());
             description = Some(append_description_note(description, &note));
@@ -1712,9 +1710,9 @@ fn resolve_unfinished_source(
     }))
 }
 
-/// Note appended to a cross-product follow-up's description when its source PR
-/// is unmerged. This path does not create cross-product `blocks` edges, so the
-/// follow-up is created with `autostart = false` and this explicit hold note.
+/// Note appended to a cross-product follow-up's description when its unfinished
+/// source cannot be a `blocks` prerequisite (typically archived). When the
+/// source can gate the follow-up, a cross-product edge is created instead.
 fn format_cross_product_wait_note(source_task_name: &str, pr_url: Option<&str>) -> String {
     let pr_url = pr_url.unwrap_or("its pull request");
     format!(
@@ -1749,11 +1747,13 @@ fn append_description_note(existing: Option<String>, note: &str) -> String {
 /// standalone product-level chore. Otherwise, the followup becomes a task in
 /// the effective project, or a chore when there is no project.
 ///
-/// When the source work item has an unmerged PR, same-product follow-ups gain
-/// an atomic `blocks` edge onto the PR-owning task (unless that task is already
+/// When the source work item has an unmerged PR, follow-ups gain an atomic
+/// `blocks` edge onto the PR-owning task (unless that task is already
 /// `archived`, which cannot serve as a `blocks` prerequisite) so they wait for
-/// it to reach a satisfied status (`done` / `archived`). Cross-product
-/// follow-ups (for which this path creates no dependency edge) are created with
+/// it to reach a satisfied status (`done` / `archived`). That includes
+/// cross-product follow-ups: the edge is created whenever the source can gate
+/// them. Only when the source cannot be a `blocks` prerequisite (typically
+/// archived, with the PR still unmerged) is the follow-up created with
 /// `autostart = false` and a description note stating that work must wait for
 /// the source PR to merge.
 fn action_followup_group(

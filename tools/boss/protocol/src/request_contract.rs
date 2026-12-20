@@ -747,6 +747,7 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         R::RemoveHost { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::RemoveHostTag { .. } => ordered_unreplayable(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::ReorderProjectTasks { .. } => ordered_unreplayable(WorkerAccess::Taxonomy, ProgressionAccess::Deny),
+        R::RepairMisfiledItem { .. } => ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny),
         R::ReportCoordinatorDraftState { .. } => {
             ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
         }

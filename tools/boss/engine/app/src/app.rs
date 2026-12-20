@@ -1633,6 +1633,9 @@ impl ServerState {
         work_db.set_cross_product_dependencies_enabled(
             feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
         )?;
+        work_db.set_bg_cross_product_creation_enabled(
+            feature_flags.is_enabled(boss_feature_flags::BG_CROSS_PRODUCT_CREATION_FLAG),
+        )?;
         match work_db.backfill_released_revision_comments() {
             Ok(resolved) if resolved > 0 => {
                 tracing::info!(resolved, "startup: resolved comments on already-released revisions");

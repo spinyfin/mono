@@ -36,6 +36,66 @@ fn refuse_forbidden_create_fields(label: &str, checks: &[(&str, bool)]) -> Resul
     Ok(())
 }
 
+/// Where a background creation lands. A request that names another product, or
+/// a repository, is routed to the one active product that owns it, and the
+/// input is rewritten to that product; anything else stays in the asking
+/// product. With `bg_cross_product_creation` off, only the asking product is
+/// accepted.
+fn route_creation(
+    tx: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    product_id: &mut String,
+    repo_remote_url: &mut Option<String>,
+) -> Result<Option<crate::bg_cross_product_target::ResolvedTarget>> {
+    let target = crate::bg_cross_product_target::resolve_creation_target(
+        tx,
+        &event.product_id,
+        product_id,
+        repo_remote_url.as_deref(),
+    )?;
+    match target {
+        Some(target) => {
+            // The destination product owns the repository, so the row inherits
+            // it rather than carrying an override.
+            *product_id = target.product.id.clone();
+            *repo_remote_url = None;
+            Ok(Some(target))
+        }
+        None => {
+            if *product_id != event.product_id {
+                return Err(refuse(Refusal::Scope, "Creation must stay in the asking product."));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Provenance for a creation routed by [`route_creation`]: the link back to the
+/// asking item and why the item is in the product it is in.
+fn routed_provenance(
+    event: &boss_protocol::GatekeeperEvent,
+    target: Option<&crate::bg_cross_product_target::ResolvedTarget>,
+) -> crate::work_provenance::CreationProvenance {
+    let cross = target.filter(|t| t.cross_product);
+    crate::work_provenance::CreationProvenance::builder()
+        .source_kind("gatekeeper_followup")
+        .gatekeeper_event_id(&event.id)
+        .handled_work_item_id(&event.work_item_id)
+        .maybe_source_work_item_id(cross.map(|_| event.work_item_id.clone()))
+        .maybe_reason(cross.map(|t| {
+            format!(
+                "Created in product `{}` because it owns the target repository{}; asked from {}",
+                t.product.slug,
+                t.named_repo
+                    .as_deref()
+                    .map(|repo| format!(" `{repo}`"))
+                    .unwrap_or_default(),
+                event.work_item_id
+            )
+        }))
+        .build()
+}
+
 fn task_id(conn: &Connection, selector: &str) -> Result<String> {
     crate::revision_helpers::resolve_task_id_from_selector(conn, selector)
 }
@@ -106,9 +166,7 @@ impl WorkDb {
                 }
                 FrontendRequest::CreateChore { mut input } => {
                     creation_allowed(tx, event)?;
-                    if input.product_id != event.product_id {
-                        return Err(refuse(Refusal::Scope, "Creation must stay in the asking product."));
-                    }
+                    let routed = route_creation(tx, event, &mut input.product_id, &mut input.repo_remote_url)?;
                     refuse_forbidden_create_fields(
                         "Background creation",
                         &[
@@ -128,11 +186,7 @@ impl WorkDb {
                     // and then updating autostart.
                     input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
-                    let creation_provenance = crate::work_provenance::CreationProvenance::builder()
-                        .source_kind("gatekeeper_followup")
-                        .gatekeeper_event_id(&event.id)
-                        .handled_work_item_id(&event.work_item_id)
-                        .build();
+                    let creation_provenance = routed_provenance(event, routed.as_ref());
                     let task = insert_chore_in_tx_with_creation_provenance(
                         tx,
                         input,
@@ -141,6 +195,16 @@ impl WorkDb {
                         Some(&creation_provenance),
                     )?;
                     let id = task.id.clone();
+                    if let Some(target) = routed.as_ref() {
+                        crate::bg_cross_product_target::record_routed_target(
+                            tx,
+                            &event.id,
+                            &event.work_item_id,
+                            target,
+                            &id,
+                            &mut detail,
+                        )?;
+                    }
                     (
                         FrontendEvent::WorkItemCreated {
                             item: task_to_item(task),
@@ -151,9 +215,7 @@ impl WorkDb {
                 }
                 FrontendRequest::CreateTask { mut input } => {
                     creation_allowed(tx, event)?;
-                    if input.product_id != event.product_id {
-                        return Err(refuse(Refusal::Scope, "Creation must stay in the asking product."));
-                    }
+                    let routed = route_creation(tx, event, &mut input.product_id, &mut input.repo_remote_url)?;
                     refuse_forbidden_create_fields(
                         "Background creation",
                         &[
@@ -170,11 +232,7 @@ impl WorkDb {
                     )?;
                     input.autostart = false;
                     input.created_via = Some(ACTOR.to_owned());
-                    let creation_provenance = crate::work_provenance::CreationProvenance::builder()
-                        .source_kind("gatekeeper_followup")
-                        .gatekeeper_event_id(&event.id)
-                        .handled_work_item_id(&event.work_item_id)
-                        .build();
+                    let creation_provenance = routed_provenance(event, routed.as_ref());
                     let task = insert_task_in_tx_with_creation_provenance(
                         tx,
                         input,
@@ -183,6 +241,16 @@ impl WorkDb {
                         Some(&creation_provenance),
                     )?;
                     let id = task.id.clone();
+                    if let Some(target) = routed.as_ref() {
+                        crate::bg_cross_product_target::record_routed_target(
+                            tx,
+                            &event.id,
+                            &event.work_item_id,
+                            target,
+                            &id,
+                            &mut detail,
+                        )?;
+                    }
                     (
                         FrontendEvent::WorkItemCreated {
                             item: task_to_item(task),
@@ -247,6 +315,42 @@ impl WorkDb {
                         id,
                     )
                 }
+                FrontendRequest::RepairMisfiledItem {
+                    item_id,
+                    product_id,
+                    target_repo,
+                    reason,
+                    ..
+                } => {
+                    let old =
+                        crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(tx, event, &item_id, false)?;
+                    let replacing_own_creation: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM gatekeeper_actions
+                          WHERE gatekeeper_event_id = ?1 AND target_id = ?2
+                            AND action_kind IN ('create_followup', 'create_prerequisite', 'create_revision'))",
+                        params![event.id, old.id],
+                        |row| row.get(0),
+                    )?;
+                    if !replacing_own_creation {
+                        creation_allowed(tx, event)?;
+                    }
+                    let repaired = self.repair_misfiled_in_tx(
+                        tx,
+                        pending,
+                        event,
+                        crate::bg_repair_misfiled::RepairRequest {
+                            item_id: &item_id,
+                            product_id: product_id.as_deref(),
+                            target_repo: target_repo.as_deref(),
+                            reason: &reason,
+                        },
+                    )?;
+                    release_execution_ids.extend(repaired.release_execution_ids);
+                    for (key, value) in repaired.detail.as_object().into_iter().flatten() {
+                        detail[key] = value.clone();
+                    }
+                    (repaired.response, Kind::RepairMisfiledItem, repaired.replacement_id)
+                }
                 FrontendRequest::AddDependency { input } => {
                     let dependent = crate::gatekeeper_dependency_edges::resolve_edge_task_in_event(
                         tx,
@@ -261,7 +365,9 @@ impl WorkDb {
                         false,
                     )?;
                     scoped_task(tx, event, &dependent.id)?;
-                    if prerequisite.product_id != event.product_id {
+                    if prerequisite.product_id != event.product_id
+                        && !crate::bg_cross_product_target::created_in_this_event(tx, event, &prerequisite.id)?
+                    {
                         return Err(refuse(
                             Refusal::Scope,
                             "Dependency changes must stay in the asking product.",

@@ -20,6 +20,7 @@ pub(super) fn is_event_mutation(request: &FrontendRequest) -> bool {
         FrontendRequest::ResolveGatekeeperEvent { .. }
             | FrontendRequest::GatekeeperBossBug { .. }
             | FrontendRequest::TriageFollowupProposal { .. }
+            | FrontendRequest::RepairMisfiledItem { .. }
             | FrontendRequest::WriteGatekeeperNotes { .. }
             | FrontendRequest::UpdateWorkItem { .. }
             | FrontendRequest::CreateChore { .. }
@@ -172,7 +173,8 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
         FrontendRequest::ResolveGatekeeperEvent { event_id, .. }
         | FrontendRequest::GatekeeperBossBug { event_id, .. }
         | FrontendRequest::GetGatekeeperPrFile { event_id, .. }
-        | FrontendRequest::TriageFollowupProposal { event_id, .. } => Some(event_id),
+        | FrontendRequest::TriageFollowupProposal { event_id, .. }
+        | FrontendRequest::RepairMisfiledItem { event_id, .. } => Some(event_id),
         FrontendRequest::WriteGatekeeperNotes { input } => Some(&input.event_id),
         _ => None,
     };

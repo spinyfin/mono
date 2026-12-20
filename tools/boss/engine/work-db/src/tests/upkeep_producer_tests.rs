@@ -1263,7 +1263,10 @@ mod followup_triage_tests {
             .unwrap();
             assert_eq!(task.origin_task_short_id, None);
             assert!(!task.autostart);
-            assert!(task.description.contains("Wait for source PR"));
+            assert!(
+                !task.description.contains("Wait for source PR"),
+                "an unfinished source is a blocks edge, not a wait note"
+            );
         }
     }
 

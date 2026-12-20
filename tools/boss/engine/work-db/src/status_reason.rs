@@ -323,6 +323,9 @@ fn known_blocked_reason(reason: &str) -> Option<(&'static str, &'static str)> {
         "parent_pr_closed" => Some(("attention", "parent pull request closed")),
         "question_dismissed" => Some(("attention", "question dismissed; waiting for explicit start")),
         "dispatch_failed" => Some(("attention", "dispatch failed")),
+        crate::bg_cross_product_target::BLOCKED_REASON_REPO_MISMATCH => {
+            Some(("attention", "declared repository does not match the product"))
+        }
         _ => None,
     }
 }
@@ -1148,6 +1151,7 @@ mod tests {
         "parent_pr_closed",
         "question_dismissed",
         "dispatch_failed",
+        crate::bg_cross_product_target::BLOCKED_REASON_REPO_MISMATCH,
     ];
 
     #[test]
