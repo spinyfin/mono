@@ -937,12 +937,9 @@ fn routed_followup_records_who_and_why_on_the_originating_item() {
         .unwrap();
     let created_id = result.created_task_id.unwrap();
     let origin = read(&w.db, &w.origin.id);
-    let description = origin.description.as_str();
-    assert!(
-        description.contains("Cross-product follow-up")
-            && description.contains(&created_id)
-            && description.contains(&w.nativelink.slug),
-        "{description}"
+    assert_eq!(
+        origin.description, w.origin.description,
+        "routing preserves the origin brief"
     );
     let snapshot = w.db.work_item_history_snapshot(&w.origin.id).unwrap();
     let decision = snapshot
@@ -1220,4 +1217,42 @@ fn repair_can_replace_the_item_this_event_created() {
         created_task(apply(&w, &binding, repair_request(&created.id, None, Some(NATIVELINK_SLUG))).unwrap());
     assert_eq!(replacement.product_id, w.nativelink.id);
     assert_eq!(read(&w.db, &created.id).status, TaskStatus::Archived);
+}
+
+#[test]
+fn coordinator_update_declares_repository_and_start_commits_the_hold() {
+    let w = world();
+    let execution = create_ready_chore_execution(&w.db, &w.origin.id);
+    let (_, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &read(&w.db, &w.origin.id));
+    apply(
+        &w,
+        &binding,
+        FrontendRequest::UpdateWorkItem {
+            id: w.origin.id.clone(),
+            patch: Box::new(WorkItemPatch::builder().target_repo_remote_url(NATIVELINK_SLUG).build()),
+        },
+    )
+    .unwrap();
+    let err = apply(
+        &w,
+        &binding,
+        FrontendRequest::RequestExecution {
+            input: RequestExecutionInput::builder().work_item_id(&w.origin.id).build(),
+        },
+    )
+    .unwrap_err();
+    assert!(err.downcast_ref::<RepoMismatch>().is_some(), "{err:#}");
+    let held = read(&w.db, &w.origin.id);
+    assert_eq!(held.status, TaskStatus::Blocked);
+    assert_eq!(held.blocked_reason.as_deref(), Some(BLOCKED_REASON_REPO_MISMATCH));
+    assert!(!held.autostart);
+    assert_eq!(query_status(&w, "work_executions", &execution.id), "cancelled");
+    assert!(
+        w.db.request_execution(RequestExecutionInput::builder().work_item_id(&w.origin.id).build())
+            .is_err()
+    );
+    assert_eq!(
+        read(&w.db, &w.origin.id).blocked_reason.as_deref(),
+        Some(BLOCKED_REASON_REPO_MISMATCH)
+    );
 }

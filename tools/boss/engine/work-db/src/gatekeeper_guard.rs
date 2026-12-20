@@ -266,6 +266,28 @@ impl WorkDb {
                 tx.commit()?;
                 return Err(error);
             }
+            Err(error)
+                if error
+                    .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                    .is_some() =>
+            {
+                // A refused start must retain its hold, without committing any
+                // other effects of the refused coordinator mutation.
+                tx.execute_batch("ROLLBACK TO gatekeeper_apply; RELEASE gatekeeper_apply")?;
+                tx.execute("DELETE FROM gatekeeper_mutation_context", [])?;
+                let mut held = PendingEvents::new();
+                let mismatch = error
+                    .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                    .unwrap();
+                crate::bg_cross_product_target::hold_for_repo_mismatch(
+                    &tx,
+                    &mut held,
+                    &mismatch.work_item_id,
+                    mismatch,
+                )?;
+                self.commit_pending(tx, held)?;
+                return Err(error);
+            }
             Err(error) => return Err(error),
         };
         if event.trigger_kind == boss_protocol::GatekeeperTriggerKind::DeferredScope

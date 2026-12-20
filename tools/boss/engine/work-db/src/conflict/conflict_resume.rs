@@ -484,6 +484,16 @@ pub(crate) fn apply_post_answer_resume_in_tx(
                     effect.minted_execution = true;
                     started_explicitly = true;
                 }
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                        .is_some() =>
+                {
+                    tx.execute_batch("RELEASE conflict_resume_explicit_start")?;
+                    // The hold and cancellation are successful safety effects;
+                    // do not roll them back or mint a reconciler continuation.
+                    continue;
+                }
                 Err(err) => {
                     tx.execute_batch(
                         "ROLLBACK TO conflict_resume_explicit_start; RELEASE conflict_resume_explicit_start",

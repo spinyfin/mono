@@ -17,6 +17,10 @@ enum WorkHistoryComponentScene {
         "empty",
         "error",
         "disabled-empty",
+        "routed-before",
+        "routed-single",
+        "routed-multiple",
+        "routed-details",
     ]
 
     static let scene = ComponentCaptureScene(
@@ -132,7 +136,7 @@ enum WorkHistoryComponentScene {
             )
             WorkNavigatorHistory(
                 context: context,
-                initiallyExpandedEventID: state == "history-details" ? "event-2" : nil
+                initiallyExpandedEventID: state == "history-details" ? "event-2" : state == "history-routed-details" ? "event-1" : nil
             )
         }
         .padding(24)

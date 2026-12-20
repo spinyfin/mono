@@ -2007,6 +2007,7 @@ pub(crate) async fn run_update_leaf(
         // means the engine should clear the override (inherit from
         // the product). Don't `normalize_non_empty` here.
         repo_remote_url: args.repo_remote_url,
+        target_repo_remote_url: args.target_repo,
         effort_level,
         model_override,
         reasoning,
@@ -2056,7 +2057,7 @@ pub(crate) async fn run_update_leaf(
     };
     ensure_patch_present(
         &patch,
-        "provide at least one field to update, such as --status, --priority, --pr-url, --repo, --effort, --effort-matched-rule, --effort-reasons, --reasoning, --model, --driver, --autostart, --deferred, --human-driven, --design-reasoning-effort-xhigh, --blocked-reason, --blocked-detail, --archived-reason, --tags, --add-tag, --remove-tag, --clear-tags, --set-project, or --unset-project",
+        "provide at least one field to update, such as --status, --priority, --pr-url, --repo, --target-repo, --effort, --effort-matched-rule, --effort-reasons, --reasoning, --model, --driver, --autostart, --deferred, --human-driven, --design-reasoning-effort-xhigh, --blocked-reason, --blocked-detail, --archived-reason, --tags, --add-tag, --remove-tag, --clear-tags, --set-project, or --unset-project",
     )?;
     let (item, label) = expect_leaf_work_item(update_work_item(client, &resolved_id, patch).await?)?;
     let item = with_display_status(item);

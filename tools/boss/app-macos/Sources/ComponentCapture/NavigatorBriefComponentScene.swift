@@ -16,9 +16,19 @@ enum NavigatorBriefComponentScene {
         name: "navigator-brief",
         summary: "Navigator brief preview and fallback detail with engine-written instants",
         defaultSize: CGSize(width: 640, height: 480),
-        states: ["preview", "fallback"],
+        states: ["preview", "fallback", "routed-before", "routed-multiple-before", "routed-after"],
         makeView: { context in
-            let root = task(id: "capture-root", description: brief)
+            let source: String
+            if context.state?.hasPrefix("routed-") == true {
+                let original = "Keep keyboard navigation consistent across the detail pane."
+                let count = context.state == "routed-multiple-before" ? 2 : context.state == "routed-before" ? 1 : 0
+                source = original + (0..<count).map { index in
+                    "\n\n**Cross-product follow-up:** Filed chore_followup_\(index) in product `nativelink` because it owns repository `spinyfin/nativelink`."
+                }.joined()
+            } else {
+                source = brief
+            }
+            let root = task(id: "capture-root", description: source)
             let ask = task(id: "capture-ask", description: "Address the review notes from 2026-12-19T08:05:00Z.")
             return AnyView(Group {
                 if context.state == "fallback" {
@@ -28,8 +38,8 @@ enum NavigatorBriefComponentScene {
                             model: ChatViewModel(socketPath: "/tmp/boss-capture-unused.sock"),
                             root: root, ask: ask, isReadOnly: true))
                 } else {
-                    WorkItemBriefEditor(documentID: root.id, title: "Brief", source: brief,
-                        draft: .constant(brief), isEditing: false, remoteChanged: false, readOnly: false,
+                    WorkItemBriefEditor(documentID: root.id, title: "Brief", source: source,
+                        draft: .constant(source), isEditing: false, remoteChanged: false, readOnly: false,
                         onEdit: {}, onCancel: {}, onSave: {}, onReload: {})
                 }
             }

@@ -2844,6 +2844,7 @@ pub(crate) fn ensure_patch_present(patch: &WorkItemPatch, message: &str) -> Resu
         || patch.goal.is_some()
         || patch.priority.is_some()
         || patch.repo_remote_url.is_some()
+        || patch.target_repo_remote_url.is_some()
         || patch.pr_url.is_some()
         || patch.ordinal.is_some()
         || patch.effort_level.is_some()

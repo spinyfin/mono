@@ -74,6 +74,12 @@ pub(crate) struct TaskUpdateArgs {
     #[arg(alias = "repo-remote-url")]
     pub(crate) repo_remote_url: Option<String>,
 
+    /// Declare the repository this item is intended for (URL or owner/repo).
+    /// A mismatch with its product holds dispatch until the item is repaired.
+    /// This does not change the execution repository override (`--repo`).
+    #[arg(long = "target-repo")]
+    pub(crate) target_repo: Option<String>,
+
     /// Set the effort level (`trivial`/`small`/`medium`/`large`/`max`).
     /// Mutually exclusive with `--unset-effort`.
     #[arg(long, value_enum, conflicts_with = "unset_effort")]
