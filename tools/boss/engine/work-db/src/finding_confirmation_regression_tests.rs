@@ -2142,12 +2142,10 @@ fn legacy_and_actioned_attention_tasks_never_get_engine_lifecycle_promises() {
             )
             .unwrap();
         let actioned_id = &actioned.produced_work_item_ids[0];
-        assert!(
-            !query_task(&db.connect().unwrap(), actioned_id)
-                .unwrap()
-                .unwrap()
-                .autostart
-        );
+        let actioned_created = query_task(&db.connect().unwrap(), actioned_id).unwrap().unwrap();
+        assert!(actioned_created.autostart);
+        assert_eq!(actioned_created.status, TaskStatus::Blocked);
+        assert_eq!(actioned_created.blocked_reason.as_deref(), Some("dependency"));
         dispose(&db, &revision, &execution, "C1", FindingDisposition::ScopeDisposition).unwrap();
         drop_scope_followups(&db);
         let question = worker_claimed_scope_question();
@@ -2174,7 +2172,8 @@ fn legacy_and_actioned_attention_tasks_never_get_engine_lifecycle_promises() {
         assert!(!unchanged.autostart);
         assert_ne!(unchanged.status, TaskStatus::Archived);
         let actioned_task = query_task(&db.connect().unwrap(), actioned_id).unwrap().unwrap();
-        assert!(!actioned_task.autostart);
+        assert!(actioned_task.autostart);
+        assert_eq!(actioned_task.blocked_reason.as_deref(), Some("dependency"));
         assert_ne!(actioned_task.status, TaskStatus::Archived);
     }
 }
