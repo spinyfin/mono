@@ -950,6 +950,7 @@ fn no_disk_pressure_relief_when_the_volume_is_above_its_floor() {
     let runner = FakeRunner::new(vec![]);
     let relief = relieve_disk_pressure(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         "mono",
@@ -986,6 +987,7 @@ fn disk_pressure_compacts_before_the_lease_continues() {
     let runner = FakeRunner::new(vec![tracked_probe(&ws, "target", "")]);
     let relief = relieve_disk_pressure(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         "mono",
@@ -1033,6 +1035,7 @@ fn disk_pressure_that_recovers_lets_the_mint_through() {
     let runner = FakeRunner::new(vec![tracked_probe(&ws, "target", "")]);
     let relief = relieve_disk_pressure(
         &runner,
+        &no_processes(),
         &store,
         Some(&database_path),
         "mono",

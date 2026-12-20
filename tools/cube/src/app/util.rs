@@ -64,6 +64,13 @@ pub(super) fn cleanup_lock_path(database_path: Option<&Path>) -> Result<PathBuf>
     }
 }
 
+pub(super) fn orphan_bazel_lock_path(hash: &str, database_path: Option<&Path>) -> Result<PathBuf> {
+    match database_path.and_then(Path::parent) {
+        Some(parent) => Ok(paths::orphan_bazel_lock_path_in(parent, hash)),
+        None => paths::orphan_bazel_lock_path(hash),
+    }
+}
+
 thread_local! {
     /// A test-pinned "now" for this thread. `None` in production, always.
     static PINNED_EPOCH_S: Cell<Option<i64>> = const { Cell::new(None) };

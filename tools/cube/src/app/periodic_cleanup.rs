@@ -57,6 +57,7 @@ pub(super) fn run(database: Option<&Path>) -> Result<RunResult> {
     };
     let report = run_cleanup_pass(
         &RealCommandRunner,
+        &workspace_procs::SystemWorkspaceProcessTable,
         &store,
         database,
         &CleanupOptions {
