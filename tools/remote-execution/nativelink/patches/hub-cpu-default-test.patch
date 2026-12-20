@@ -30,7 +30,7 @@ new file mode 100644
 index 0000000..5956f72
 --- /dev/null
 +++ b/nativelink-service/tests/hub_cpu_default_test.rs
-@@ -0,0 +1,946 @@
+@@ -0,0 +1,960 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -131,9 +131,23 @@ index 0000000..5956f72
 +    let hold = simple_spec
 +        .reservation_hold
 +        .expect("Expected hub.json5 to enable reservation_hold");
-+    assert_eq!(hold.hold_after_s, 30);
-+    assert_eq!(hold.max_hold_s, 300);
-+    assert_eq!(hold.max_held_workers, 2);
++    assert!(
++        hold.hold_after_s > 0 && hold.hold_after_s < simple_spec.unsatisfiable_action_timeout_s,
++        "Expected hold_after_s ({}) to be positive and below unsatisfiable_action_timeout_s ({})",
++        hold.hold_after_s,
++        simple_spec.unsatisfiable_action_timeout_s,
++    );
++    assert!(
++        hold.max_hold_s >= hold.hold_after_s,
++        "Expected max_hold_s ({}) to be at least hold_after_s ({})",
++        hold.max_hold_s,
++        hold.hold_after_s,
++    );
++    assert!(
++        hold.max_held_workers >= 2,
++        "Expected max_held_workers ({}) >= 2 so both pools can hold a worker simultaneously",
++        hold.max_held_workers,
++    );
 +    if disable_reservation_hold {
 +        simple_spec.reservation_hold = None;
 +    }

@@ -73,6 +73,19 @@ expect_setting() {
   fi
 }
 
+# Checks that a numeric setting is set in the config and matches the value
+# documented in README.md's "Timeouts" table, without mirroring a literal copy.
+expect_documented_setting() {
+  local actual
+  actual="$(setting "$1" "$2")"
+  if [[ "$actual" == "0" ]]; then
+    return
+  fi
+  if ! grep -q -E "^\| \`$2\` +\| ${actual} " "$readme"; then
+    fail "README.md's \"Timeouts\" table has no row giving $2 as ${actual}"
+  fi
+}
+
 expect_setting "$hub" worker_timeout_s 30
 expect_setting "$hub" max_action_executing_timeout_s 2700
 expect_setting "$hub" executing_sweep_interval_s 30
@@ -84,8 +97,9 @@ expect_setting "$hub" max_worker_loss_retries 6
 expect_setting "$hub" max_timeout_retries 1
 expect_setting "$hub" no_worker_action_timeout_s 120
 expect_setting "$hub" unsatisfiable_action_timeout_s 300
-expect_setting "$hub" hold_after_s 30
-expect_setting "$hub" max_hold_s 300
+expect_documented_setting "$hub" hold_after_s
+expect_documented_setting "$hub" max_hold_s
+expect_documented_setting "$hub" max_held_workers
 expect_setting "$hub" execute_stream_heartbeat_s 30
 expect_setting "$worker" max_download_timeout_s 600
 expect_setting "$worker" max_action_timeout_s 1200
@@ -223,8 +237,18 @@ grep -q -x '### Slots and CPU counts' "$readme" ||
   fail "README.md must keep its \"Slots and CPU counts\" section: the Linux runbook points at it"
 grep -q 'available_platform_properties' "$health" ||
   fail "hub-health.sh must read available_platform_properties.cpu_count so a 4-CPU action is not counted as one free slot per leftover inflight task"
-if [[ "$(setting "$hub" max_held_workers)" != "2" ]]; then
-  fail "hub.json5 must set max_held_workers to 2 so both the macOS and Linux pools can hold a worker simultaneously"
+hold_after="$(setting "$hub" hold_after_s)"
+max_hold="$(setting "$hub" max_hold_s)"
+max_held="$(setting "$hub" max_held_workers)"
+unsatisfiable_timeout="$(setting "$hub" unsatisfiable_action_timeout_s)"
+if ((hold_after <= 0 || hold_after >= unsatisfiable_timeout)); then
+  fail "hub.json5's hold_after_s (${hold_after}) must be positive and below unsatisfiable_action_timeout_s (${unsatisfiable_timeout})"
+fi
+if ((max_hold < hold_after)); then
+  fail "hub.json5's max_hold_s (${max_hold}) must be at least hold_after_s (${hold_after})"
+fi
+if ((max_held < 2)); then
+  fail "hub.json5's max_held_workers (${max_held}) must be at least 2 so both the macOS and Linux pools can hold a worker simultaneously"
 fi
 grep -q 'reservation_hold' "$readme" ||
   fail "README.md must document reservation_hold and its cost"
