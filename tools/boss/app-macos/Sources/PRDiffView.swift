@@ -119,10 +119,11 @@ struct PRDiffContent: View {
             .frame(minHeight: 70, idealHeight: min(150, listHeight), maxHeight: listHeight)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    if !nativeViewerEnabled {
-                        Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
-                            .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    }
+                    Text(selected.previousPath.map { "\($0) → \(selected.path)" } ?? selected.path)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer(minLength: 8)
                     if nativeViewerEnabled {
                         Picker("Diff layout", selection: $layout) {
@@ -130,7 +131,9 @@ struct PRDiffContent: View {
                             Text("Side by side").tag(PRDiffLayout.sideBySide)
                         }
                         .pickerStyle(.segmented)
-                        .frame(width: 220)
+                        .labelsHidden()
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                         .accessibilityIdentifier("pr-diff-layout")
                     }
                 }

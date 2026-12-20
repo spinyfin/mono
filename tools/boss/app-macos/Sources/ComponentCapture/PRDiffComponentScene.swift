@@ -27,7 +27,10 @@ enum PRDiffComponentScene {
                                               enabled: !context.arguments.contains("--legacy"), capabilityPresent: nil)]
             BossDefaults.store.set(context.arguments.contains("--side-by-side") ? "sideBySide" : "unified",
                                    forKey: PRDiffLayout.preferenceKey)
-            let snapshot = snapshot(state: context.state ?? "files")
+            let snapshot = snapshot(
+                state: context.state ?? "files",
+                longPath: context.arguments.contains("--long-path")
+            )
             let state: PRDiffReader.State
             switch context.state {
             case "error":
@@ -48,9 +51,12 @@ enum PRDiffComponentScene {
     }
     #endif
 
-    static func snapshot(state: String) -> PRDiffSnapshot {
+    static func snapshot(state: String, longPath: Bool = false) -> PRDiffSnapshot {
         let patch = "@@ -1,4 +1,4 @@\n struct Greeting {\n-    let message = \"Hello\"\n+    let message = \"Welcome\"\n     let count = 42\n }"
-        var files = [PRDiffFile(path: "Sources/Greeting.swift", additions: 1, deletions: 1,
+        let path = longPath
+            ? "tools/boss/app-macos/Sources/Very/Deeply/Nested/Directory/Structure/Greeting.swift"
+            : "Sources/Greeting.swift"
+        var files = [PRDiffFile(path: path, additions: 1, deletions: 1,
                                status: "modified", omissionReason: nil, patch: patch, previousPath: nil)]
         if state == "files" {
             files.append(PRDiffFile(path: "Sources/Welcome.swift", additions: 0, deletions: 0,

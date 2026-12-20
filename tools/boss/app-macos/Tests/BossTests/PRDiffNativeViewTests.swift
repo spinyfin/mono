@@ -114,6 +114,51 @@ final class PRDiffNativeViewTests: XCTestCase {
         }
     }
 
+    func testLayoutPickerHidesTitleKeepsAccessibilityAndSwitchesLayout() async throws {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.engine.simulateConnectedForTesting = true
+        model.featureFlags = [flag(true)]
+        let longPath = "tools/boss/app-macos/Sources/Very/Deeply/Nested/Directory/Structure/Greeting.swift"
+        let diff = snapshot([tallFile(longPath)])
+        let reader = model.prDiffs.reader(for: diff.prUrl)
+        let prior = BossDefaults.store.object(forKey: PRDiffLayout.preferenceKey)
+        defer { BossDefaults.store.set(prior, forKey: PRDiffLayout.preferenceKey) }
+        BossDefaults.store.set(PRDiffLayout.unified.rawValue, forKey: PRDiffLayout.preferenceKey)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
+        defer { window.close() }
+        try await waitUntil { reader.requestID != nil }
+        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
+        try await waitUntil { self.nativeView(window.contentView) != nil }
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let control = try XCTUnwrap(segmentedControl(in: window.contentView))
+        XCTAssertLessThanOrEqual(control.frame.height, 36)
+        XCTAssertEqual((0..<control.segmentCount).map { control.label(forSegment: $0) },
+                       ["Unified", "Side by side"])
+        XCTAssertFalse((control.label(forSegment: 0) ?? "").contains("\n"))
+        XCTAssertFalse((control.label(forSegment: 1) ?? "").contains("\n"))
+        let axLabel = AccessibilityTestHelpers.withAccessibilityTree {
+            AccessibilityTestHelpers.findIdentifier("pr-diff-layout", in: window.contentView as Any)
+                .flatMap(AccessibilityTestHelpers.label(of:))
+            ?? control.accessibilityLabel()
+        }
+        XCTAssertEqual(axLabel, "Diff layout")
+        XCTAssertEqual(nativeView(window.contentView)?.mode, .unified)
+
+        control.selectedSegment = 1
+        if let action = control.action, let target = control.target {
+            _ = target.perform(action, with: control)
+        } else {
+            XCTFail("Layout picker has no target/action")
+        }
+        try await waitUntil { self.nativeView(window.contentView)?.mode == .sideBySide }
+        XCTAssertEqual(BossDefaults.store.string(forKey: PRDiffLayout.preferenceKey),
+                       PRDiffLayout.sideBySide.rawValue)
+    }
+
     func testSelectingAFileScrollsTheSharedDocumentAndScrollingUpdatesSelection() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
@@ -159,6 +204,12 @@ final class PRDiffNativeViewTests: XCTestCase {
         guard let view else { return nil }
         if let native = view as? DiffNSView { return native }
         return view.subviews.lazy.compactMap { self.nativeView($0) }.first
+    }
+
+    private func segmentedControl(in view: NSView?) -> NSSegmentedControl? {
+        guard let view else { return nil }
+        if let control = view as? NSSegmentedControl { return control }
+        return view.subviews.lazy.compactMap { self.segmentedControl(in: $0) }.first
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
