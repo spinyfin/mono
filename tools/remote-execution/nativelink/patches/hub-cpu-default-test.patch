@@ -30,7 +30,7 @@ new file mode 100644
 index 0000000..5956f72
 --- /dev/null
 +++ b/nativelink-service/tests/hub_cpu_default_test.rs
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,946 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -931,9 +931,22 @@ index 0000000..5956f72
 +        assert!(fixture.inner.held_workers_for_test().await.is_empty());
 +        drop(cancelled);
 +
++        fixture.workers.kill_revoked_operations().await?;
++        for op in running {
++            drop(rx.try_recv());
++            fixture
++                .workers
++                .update_action(
++                    &worker_id,
++                    &OperationId::from(op),
++                    UpdateOperationType::UpdateWithError(make_err!(
++                        Code::Aborted,
++                        "Command was killed by scheduler"
++                    )),
++                )
++                .await?;
++        }
 +        let _one_cpu = submit_action(&fixture, 21, &[("OSFamily", "linux")]).await?;
-+        let finished = running.remove(0);
-+        complete_with_exit_code(&fixture, &worker_id, &finished, 0).await?;
 +        let resumed = recv_start_action(&mut rx);
 +        assert_eq!(start_property(&resumed, "cpu_count"), Some("1"));
 +        drop(keepalive);
