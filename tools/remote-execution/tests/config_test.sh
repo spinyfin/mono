@@ -84,6 +84,8 @@ expect_setting "$hub" max_worker_loss_retries 6
 expect_setting "$hub" max_timeout_retries 1
 expect_setting "$hub" no_worker_action_timeout_s 120
 expect_setting "$hub" unsatisfiable_action_timeout_s 300
+expect_setting "$hub" hold_after_s 30
+expect_setting "$hub" max_hold_s 300
 expect_setting "$hub" execute_stream_heartbeat_s 30
 expect_setting "$worker" max_download_timeout_s 600
 expect_setting "$worker" max_action_timeout_s 1200
@@ -221,6 +223,11 @@ grep -q -x '### Slots and CPU counts' "$readme" ||
   fail "README.md must keep its \"Slots and CPU counts\" section: the Linux runbook points at it"
 grep -q 'available_platform_properties' "$health" ||
   fail "hub-health.sh must read available_platform_properties.cpu_count so a 4-CPU action is not counted as one free slot per leftover inflight task"
+if [[ "$(setting "$hub" max_held_workers)" != "2" ]]; then
+  fail "hub.json5 must set max_held_workers to 2 so both the macOS and Linux pools can hold a worker simultaneously"
+fi
+grep -q 'reservation_hold' "$readme" ||
+  fail "README.md must document reservation_hold and its cost"
 grep -q 'waiting for CPUs' "$readme" ||
   fail "README.md must say a 4-CPU action waiting beside 1-3 free CPUs is waiting for CPUs, not a stuck scheduler"
 grep -q 'Free slots per worker' "$readme" ||

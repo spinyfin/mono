@@ -267,6 +267,29 @@
             // a whole pool, during which the workers that could run it are
             // simply not back yet.
             unsatisfiable_action_timeout_s: 300,
+
+            // Holds a matching worker for a queued multi-CPU action (such as a
+            // 4-CPU compile) that has waited hold_after_s and cannot fit on any
+            // busy worker after a single completion, stopping 1-CPU backfill
+            // until the worker drains enough CPUs or max_hold_s expires.
+            //
+            // hold_after_s: 30 s is above the 7-day median queue wait on both
+            // pools (3.4 s macOS, 19.8 s Linux), so ordinary bursts dispatch
+            // without holding a worker, while still triggering well before
+            // unsatisfiable_action_timeout_s (300 s).
+            // max_hold_s: 300 s gives ~1.7x-2.6x margin over 7-day busy-window
+            // p99 action durations (177.3 s macOS, 147.7 s Linux; overall p95
+            // ~57-58 s) so a worker running long actions can drain 4 CPUs,
+            // while bounding how long a held worker sits idle if stuck.
+            // max_held_workers: 2 lets both the macOS and Linux pools hold one
+            // worker simultaneously (MAIN_SCHEDULER caps holds across both pools
+            // together, so 1 would starve one OS pool when both have 4-CPU
+            // actions waiting).
+            reservation_hold: {
+              hold_after_s: 30,
+              max_hold_s: 300,
+              max_held_workers: 2,
+            },
           },
         },
       },
