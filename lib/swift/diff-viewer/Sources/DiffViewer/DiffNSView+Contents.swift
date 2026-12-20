@@ -28,6 +28,7 @@ extension DiffNSView {
             }
         }
         store.need(files)
+        contents?.prefer(files.map { model.document.files[$0].id })
     }
 
     private func apply(_ update: SyntaxStore.Update) {

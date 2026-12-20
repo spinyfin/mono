@@ -458,7 +458,7 @@ app launches using the isolation-aware `prDiff.layout` preference. File lists,
 refresh, revision headers, and missing-patch explanations remain shared.
 
 The `pr-diff` component capture scene covers files, single, empty, error,
-loading, omitted, and oversized states. Its arguments accept `--tab`,
+loading, omitted, oversized, and computed states. Its arguments accept `--tab`,
 `--legacy`, and `--side-by-side`. For the full isolated app, the existing
 `pr-diff-tab` and `pr-diff-window` capture states accept
 `--capture-diff-legacy` and `--capture-diff-side-by-side`.

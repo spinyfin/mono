@@ -27,4 +27,17 @@ public protocol DiffContentProvider: Sendable {
     /// the diff must be computed. Throw when the contents cannot be had; limit
     /// concurrent work and retry here, and honour cancellation.
     func contents(for file: DiffFileID, needing sides: DiffSides) async throws -> DiffFileContents
+
+    /// The files currently near the viewport, nearest first. Hosts use this to
+    /// rank and drop work that has scrolled away.
+    func prefer(_ files: [DiffFileID])
+
+    /// The view that asked for contents is gone. Hosts cancel in-flight work
+    /// for this surface.
+    func cancel()
+}
+
+extension DiffContentProvider {
+    public func prefer(_ files: [DiffFileID]) { _ = files }
+    public func cancel() {}
 }
