@@ -6,9 +6,12 @@
 
 use std::path::PathBuf;
 
-use super::support::{ExpectedCommand, FakeRunner, with_database_path};
+use super::support::{ExpectedCommand, FakeRunner, no_processes, with_database_path};
 
-use crate::app::bazel_output_base::{discover_bazel_user_root, hash_workspace_path, sweep_orphaned_output_bases};
+use crate::app::bazel_output_base::{discover_bazel_user_root, hash_workspace_path};
+use crate::app::orphan_bazel_bases::{
+    OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases, testing::with_output_roots,
+};
 use crate::metadata::{RepoRecord, WorkspaceCandidate};
 use crate::store::Store;
 
@@ -31,15 +34,27 @@ fn sweep_skips_non_hash_entries_and_removes_orphans() {
     let store = Store::open_at(&database_path).expect("open store");
 
     let root = tempfile::tempdir().expect("root");
-    let orphan = root.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let vanished = root.path().join("vanished-workspace");
+    let orphan_hash = hash_workspace_path(&vanished);
+    let orphan = root.path().join(&orphan_hash);
     std::fs::create_dir_all(&orphan).expect("orphan dir");
+    std::fs::write(orphan.join("DO_NOT_BUILD_HERE"), vanished.display().to_string()).expect("marker");
     std::fs::create_dir_all(root.path().join("install")).expect("install dir");
     std::fs::write(root.path().join("install").join("marker"), b"do-not-touch").expect("marker");
 
-    let report = sweep_orphaned_output_bases(&store, root.path(), false);
+    let _roots = with_output_roots(&[root.path().to_path_buf()]);
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            force: true,
+            ..Default::default()
+        },
+    );
 
     assert_eq!(report.candidates_examined, 1);
-    assert_eq!(report.removed, vec![orphan.clone()]);
+    assert_eq!(report.removed.len(), 1);
     assert!(!orphan.exists());
     assert!(root.path().join("install").join("marker").exists());
 }
@@ -83,10 +98,26 @@ fn sweep_never_removes_a_hash_matching_a_live_workspace() {
     std::fs::create_dir_all(&retired).unwrap();
     std::fs::write(&owner, live_path.display().to_string()).unwrap();
 
-    let report = sweep_orphaned_output_bases(&store, root.path(), false);
+    let _roots = with_output_roots(&[root.path().to_path_buf()]);
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            force: true,
+            ..Default::default()
+        },
+    );
 
     assert!(report.removed.is_empty());
-    assert_eq!(report.skipped_now_live, 3);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.reason == "workspace_exists" || s.reason == "workspace_leased"),
+        "live workspace bases must be skipped, got {:?}",
+        report.skip_counts()
+    );
     assert!(root.path().join(&live_hash).exists());
     assert!(retired.exists());
     assert!(owner.exists());
@@ -101,14 +132,35 @@ fn sweep_removes_retired_orphans_and_owner_only_records() {
     let retired = root.path().join(format!("{hash}.cube-removing"));
     let owner = root.path().join(format!("{hash}.cube-removing-owner"));
     std::fs::create_dir_all(retired.join("external/repo")).unwrap();
-    std::fs::write(&owner, "removed workspace").unwrap();
-    let owner_only = root.path().join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cube-removing-owner");
-    std::fs::write(&owner_only, "removed workspace").unwrap();
-    let dry = sweep_orphaned_output_bases(&store, root.path(), true);
-    assert_eq!(dry.removed.len(), 3);
+    let vanished = root.path().join("vanished-workspace");
+    std::fs::write(&owner, format!("{}\n", vanished.display())).unwrap();
+    let owner_only_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let owner_only = root.path().join(format!("{owner_only_hash}.cube-removing-owner"));
+    let vanished_b = root.path().join("vanished-b");
+    std::fs::write(&owner_only, format!("{}\n", vanished_b.display())).unwrap();
+    let _roots = with_output_roots(&[root.path().to_path_buf()]);
+    let dry = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database),
+            dry_run: true,
+            force: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(dry.planned.len(), 2);
     assert!(retired.exists());
     assert!(owner.exists());
-    let report = sweep_orphaned_output_bases(&store, root.path(), false);
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database),
+            force: true,
+            ..Default::default()
+        },
+    );
     assert!(report.failed.is_empty());
     assert!(!retired.exists());
     assert!(!owner.exists());

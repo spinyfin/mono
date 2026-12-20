@@ -66,8 +66,11 @@ fn reclaim_bazel_bases_removes_orphans_and_spares_live_workspaces() {
     std::fs::create_dir_all(&bazel_root).expect("bazel root");
     let live_hash = hash_workspace_path(&live_path);
     std::fs::create_dir_all(bazel_root.join(&live_hash)).expect("live-hashed base");
-    let orphan_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    std::fs::create_dir_all(bazel_root.join(orphan_hash)).expect("orphaned base");
+    let vanished = tempdir.path().join("vanished-orphan");
+    let orphan_hash = hash_workspace_path(&vanished);
+    let orphan_base = bazel_root.join(&orphan_hash);
+    std::fs::create_dir_all(&orphan_base).expect("orphaned base");
+    std::fs::write(orphan_base.join("DO_NOT_BUILD_HERE"), vanished.display().to_string()).expect("marker");
     std::fs::create_dir_all(bazel_root.join("install")).expect("bazel's own install cache");
 
     let runner = FakeRunner::new(vec![bazel_root_probe(
@@ -87,7 +90,7 @@ fn reclaim_bazel_bases_removes_orphans_and_spares_live_workspaces() {
         bazel_root.join(&live_hash).exists(),
         "the live workspace's base must survive"
     );
-    assert!(!bazel_root.join(orphan_hash).exists(), "the orphan must be removed");
+    assert!(!orphan_base.exists(), "the orphan must be removed");
     assert!(
         bazel_root.join("install").exists(),
         "bazel's own install cache is never a candidate"
@@ -105,8 +108,11 @@ fn reclaim_bazel_bases_dry_run_leaves_everything_on_disk() {
 
     let bazel_root = tempdir.path().join("bazel-cache/_bazel_testuser");
     std::fs::create_dir_all(&bazel_root).expect("bazel root");
-    let orphan_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    std::fs::create_dir_all(bazel_root.join(orphan_hash)).expect("orphaned base");
+    let vanished = tempdir.path().join("vanished-orphan");
+    let orphan_hash = hash_workspace_path(&vanished);
+    let orphan_base = bazel_root.join(&orphan_hash);
+    std::fs::create_dir_all(&orphan_base).expect("orphaned base");
+    std::fs::write(orphan_base.join("DO_NOT_BUILD_HERE"), vanished.display().to_string()).expect("marker");
 
     let runner = FakeRunner::new(vec![bazel_root_probe(
         &source,
@@ -121,11 +127,8 @@ fn reclaim_bazel_bases_dry_run_leaves_everything_on_disk() {
     .expect("dry-run reclaim-bazel-bases");
     runner.assert_exhausted();
 
-    assert!(
-        bazel_root.join(orphan_hash).exists(),
-        "dry run must not remove anything"
-    );
-    assert_eq!(result.payload["removed"].as_array().unwrap().len(), 1);
+    assert!(orphan_base.exists(), "dry run must not remove anything");
+    assert_eq!(result.payload["planned"].as_array().unwrap().len(), 1);
     assert!(result.message.starts_with("Dry run:"));
 }
 

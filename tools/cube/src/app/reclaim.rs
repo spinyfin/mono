@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 use crate::lock::RepoLock;
 use crate::metadata::{RepoRecord, WorkspaceRecord, WorkspaceState};
-use crate::store::{Store, WorkspaceListFilter};
+use crate::store::{CleanupStatus, Store, WorkspaceListFilter};
 use crate::{audit, config};
 
 use crate::app::bazel_output_base::{BazelUserRootCache, CleanupOutcome, cleanup_output_base_for_workspace};
@@ -84,7 +84,8 @@ use crate::app::gc::POOL_GC_CLEANUP_PROGRESS_KEY;
 use crate::app::health::probe_workspace_reuse;
 use crate::app::jj::{self, budgeted_timeout, cleanup_workspace_logs, workspace_path_exists};
 use crate::app::orphan_bazel_bases::{
-    OrphanBazelReclaimReport, OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases,
+    OrphanBazelReclaimReport, OrphanReclaimOptions, cap_skip_details, is_high_volume_workspace_skip,
+    reclaim_orphaned_bazel_output_bases,
 };
 use crate::app::process_guard::{
     audit_sweep, ensure_reused_leftover_removal, ensure_staged_removal, inspect_workspace_processes,
@@ -157,6 +158,22 @@ impl ReclaimReport {
             *counts.entry(skipped.reason).or_insert(0) += 1;
         }
         counts
+    }
+
+    /// Per-workspace skips kept for audit/JSON: high-volume benign reasons
+    /// (`leased`, `within_idle_window`, `above_low_water`,
+    /// `recovered_after_orphan_reclaim`) are collapsed to counts.
+    pub(super) fn skips_for_audit(&self) -> Vec<SkippedWorkspaceCompaction> {
+        cap_skip_details(
+            self.skipped_workspaces
+                .iter()
+                .filter(|s| !is_high_volume_workspace_skip(s.reason))
+                .cloned(),
+            |reason, omitted| SkippedWorkspaceCompaction {
+                workspace_id: format!("{omitted} more omitted"),
+                reason,
+            },
+        )
     }
 
     fn merge(&mut self, other: ReclaimReport) {
@@ -408,17 +425,28 @@ pub(super) fn compact_free_workspaces(
         // Re-read state immediately before acting. The routine pass runs
         // without the repo lock, so a lease could have claimed this row
         // since the list above.
-        let cleanup_mark_free = store
-            .get_workspace_cleanup_status(&record.repo, &record.workspace_id)
-            .is_ok_and(|status| status.is_none());
-        if !cleanup_mark_free {
-            report.skipped_workspaces.push(SkippedWorkspaceCompaction {
-                workspace_id: record.workspace_id.clone(),
-                reason: "cleanup_marked",
-            });
-            continue;
+        match store.get_workspace_cleanup_status(&record.repo, &record.workspace_id) {
+            Ok(Some(CleanupStatus::Running)) => {
+                report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                    workspace_id: record.workspace_id.clone(),
+                    reason: "cleanup_running",
+                });
+                continue;
+            }
+            Err(error) => {
+                report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                    workspace_id: record.workspace_id.clone(),
+                    reason: "cleanup_status_failed",
+                });
+                eprintln!(
+                    "cube: compaction: {}: could not read cleanup status, skipping: {error}",
+                    record.workspace_id
+                );
+                continue;
+            }
+            Ok(None) | Ok(Some(CleanupStatus::Failed)) => {}
         }
-        if !still_free(store, record) {
+        if !still_free_for_compaction(store, record) {
             report.skipped_workspaces.push(SkippedWorkspaceCompaction {
                 workspace_id: record.workspace_id.clone(),
                 reason: "claimed_concurrently",
@@ -1183,7 +1211,7 @@ fn remove_workspace_from_disk(
 /// A disk-pressure reading taken on the lease path, and what reclamation did
 /// about it. Returned only when the volume was actually below its floor —
 /// this is the record of an intervention, not a routine measurement.
-#[derive(Debug, Clone, serde::Serialize, bon::Builder)]
+#[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct DiskPressureRelief {
     pub(super) before: DiskSpace,
@@ -1196,6 +1224,57 @@ pub(super) struct DiskPressureRelief {
     /// and is still allowed. It only means a *mint* in this same call will be
     /// refused by [`assert_mint_headroom`].
     pub(super) recovered: bool,
+}
+
+/// Compact lease-JSON view of [`DiskPressureRelief`]. Per-candidate skip
+/// arrays are omitted; callers get counts plus the compact/removed work that
+/// actually happened.
+#[derive(Debug, Clone, serde::Serialize, bon::Builder)]
+pub(super) struct DiskPressureLeaseSummary {
+    pub(super) before: DiskSpace,
+    pub(super) after: DiskSpace,
+    pub(super) floor_bytes: u64,
+    pub(super) recovered: bool,
+    pub(super) workspaces_compacted: usize,
+    pub(super) dirs_removed: usize,
+    pub(super) workspaces_removed: usize,
+    pub(super) workspace_skip_counts: BTreeMap<&'static str, usize>,
+    pub(super) orphan_reclaim_enabled: bool,
+    pub(super) orphan_candidates_examined: usize,
+    pub(super) orphan_output_bases_removed: usize,
+    pub(super) output_base_skip_counts: BTreeMap<&'static str, usize>,
+    pub(super) compacted: Vec<CompactedWorkspace>,
+    pub(super) removed_output_bases: Vec<crate::app::orphan_bazel_bases::RemovedOrphanBase>,
+}
+
+impl DiskPressureRelief {
+    pub(super) fn lease_summary(&self) -> DiskPressureLeaseSummary {
+        DiskPressureLeaseSummary {
+            before: self.before,
+            after: self.after,
+            floor_bytes: self.floor_bytes,
+            recovered: self.recovered,
+            workspaces_compacted: self.report.workspaces_compacted,
+            dirs_removed: self.report.dirs_removed,
+            workspaces_removed: self.report.workspaces_removed,
+            workspace_skip_counts: self.report.workspace_skip_counts(),
+            orphan_reclaim_enabled: self.orphan_bazel_bases.enabled,
+            orphan_candidates_examined: self.orphan_bazel_bases.candidates_examined,
+            orphan_output_bases_removed: self.orphan_bazel_bases.removed.len(),
+            output_base_skip_counts: self.orphan_bazel_bases.skip_counts(),
+            compacted: self.report.compacted.clone(),
+            removed_output_bases: self.orphan_bazel_bases.removed.clone(),
+        }
+    }
+}
+
+/// Shared inputs for a disk-pressure pass so [`relieve_disk_pressure`] does
+/// not grow an 8-argument parameter list.
+pub(super) struct DiskPressureContext<'a> {
+    pub(super) runner: &'a dyn CommandRunner,
+    pub(super) process_table: &'a dyn WorkspaceProcessTable,
+    pub(super) store: &'a Store,
+    pub(super) database_path: Option<&'a Path>,
 }
 
 /// If the pool's volume is below its free-space floor, reclaim orphaned Bazel
@@ -1212,12 +1291,8 @@ pub(super) struct DiskPressureRelief {
 /// Returns `None` when the volume is above its floor, or when the probe itself
 /// fails — an unreadable `statvfs` must never be the reason a lease does
 /// something drastic.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn relieve_disk_pressure(
-    runner: &dyn CommandRunner,
-    process_table: &dyn WorkspaceProcessTable,
-    store: &Store,
-    database_path: Option<&Path>,
+    ctx: &DiskPressureContext<'_>,
     repo: &str,
     workspace_root: &Path,
     now_epoch_s: i64,
@@ -1238,26 +1313,29 @@ pub(super) fn relieve_disk_pressure(
         human_bytes(floor_bytes),
     );
     let orphan_bazel_bases = reclaim_orphaned_bazel_output_bases(
-        process_table,
-        store,
+        ctx.process_table,
+        ctx.store,
         &OrphanReclaimOptions {
-            database_path,
+            database_path: ctx.database_path,
             volume_paths: &[workspace_root.to_path_buf()],
             dry_run: false,
             deadline,
+            scan_roots: None,
+            force: false,
         },
     );
     if !orphan_bazel_bases.removed.is_empty() || orphan_bazel_bases.deadline_reached {
         // Ensure periodic cleanup stays eligible to drain remaining orphans or
         // follow up if pressure returns.
-        let _ = store.set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, 1);
+        let _ = ctx.store.set_pool_metadata_i(POOL_GC_CLEANUP_PROGRESS_KEY, 1);
     }
 
     let recovered_by_orphans = !orphan_bazel_bases.removed.is_empty()
         && DiskSpace::probe(workspace_root).is_ok_and(|space| !space.is_below(floor_bytes));
 
     let report = if recovered_by_orphans {
-        let skipped = store
+        let skipped = ctx
+            .store
             .list_workspaces_filtered(&WorkspaceListFilter {
                 repo: Some(repo),
                 ..Default::default()
@@ -1271,13 +1349,23 @@ pub(super) fn relieve_disk_pressure(
             .collect();
         ReclaimReport::builder().skipped_workspaces(skipped).build()
     } else {
-        compact_free_workspaces(runner, store, database_path, Some(repo), now_epoch_s, true, deadline)
+        compact_free_workspaces(
+            ctx.runner,
+            ctx.store,
+            ctx.database_path,
+            Some(repo),
+            now_epoch_s,
+            true,
+            deadline,
+        )
     };
     let after = DiskSpace::probe(workspace_root).unwrap_or(before);
     let recovered = !after.is_below(floor_bytes);
+    let output_base_skips = orphan_bazel_bases.skips_for_audit();
+    let workspace_skips = report.skips_for_audit();
 
     audit!(
-        database_path,
+        ctx.database_path,
         "pool.disk_pressure",
         repo = repo,
         workspace_root = workspace_root.display().to_string(),
@@ -1290,16 +1378,17 @@ pub(super) fn relieve_disk_pressure(
         workspaces_compacted = report.workspaces_compacted,
         dirs_removed = report.dirs_removed,
         compacted_workspaces = &report.compacted,
-        workspace_skips = &report.skipped_workspaces,
+        workspace_skips = &workspace_skips,
         workspace_skip_counts = report.workspace_skip_counts(),
         orphan_reclaim_enabled = orphan_bazel_bases.enabled,
         bazel_roots_scanned = &orphan_bazel_bases.roots_scanned,
         orphan_candidates_examined = orphan_bazel_bases.candidates_examined,
         orphan_output_bases_removed = orphan_bazel_bases.removed.len(),
         removed_output_bases = &orphan_bazel_bases.removed,
-        output_base_skips = &orphan_bazel_bases.skipped,
+        output_base_skips = &output_base_skips,
         output_base_skip_counts = orphan_bazel_bases.skip_counts(),
         output_base_failures = &orphan_bazel_bases.failed,
+        unknown_cwd_ignored = &orphan_bazel_bases.unknown_cwd_ignored,
         recovered = recovered,
     );
     if !recovered {
@@ -1400,20 +1489,26 @@ fn free_workspaces(store: &Store, repo: &str) -> Vec<WorkspaceRecord> {
 /// reclamation is free, acting on a workspace someone just leased is not.
 fn still_free(store: &Store, record: &WorkspaceRecord) -> bool {
     // A workspace a repo-declared cleanup is working on (or has failed on and
-    // is withheld for) is not this pass's to remove or compact either.
+    // is withheld for) is not this pass's to remove.
     let cleanup_mark_free = store
         .get_workspace_cleanup_status(&record.repo, &record.workspace_id)
         .is_ok_and(|status| status.is_none());
-    cleanup_mark_free
-        && store
-            .list_workspaces_filtered(&WorkspaceListFilter {
-                repo: Some(&record.repo),
-                workspace_id: Some(&record.workspace_id),
-                ..Default::default()
-            })
-            .ok()
-            .and_then(|mut v| v.pop())
-            .is_some_and(|r| r.state == WorkspaceState::Free)
+    cleanup_mark_free && still_free_for_compaction(store, record)
+}
+
+/// Re-read one row and confirm it is still `free`. Compaction uses this after
+/// it has already decided a `Failed` cleanup mark does not withhold the
+/// in-tree artifact dirs; a `Running` cleanup was skipped by the caller.
+fn still_free_for_compaction(store: &Store, record: &WorkspaceRecord) -> bool {
+    store
+        .list_workspaces_filtered(&WorkspaceListFilter {
+            repo: Some(&record.repo),
+            workspace_id: Some(&record.workspace_id),
+            ..Default::default()
+        })
+        .ok()
+        .and_then(|mut v| v.pop())
+        .is_some_and(|r| r.state == WorkspaceState::Free)
 }
 
 fn is_idle_enough(record: &WorkspaceRecord, idle_threshold_epoch_s: i64) -> bool {

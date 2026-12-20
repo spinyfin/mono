@@ -12,7 +12,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use process_table::{LiveProcess, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros};
+pub use process_table::{
+    LiveProcess, Signal, SystemWorkspaceProcessTable, WorkspaceProcessTable, boot_micros, current_euid,
+};
 
 /// Bound on an ancestry walk; the launcher chain between a pane shell and a
 /// tool's own subprocesses is a dozen deep at most.

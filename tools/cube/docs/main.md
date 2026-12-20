@@ -755,21 +755,38 @@ on disk — **ahead** of sacrificing warm caches of existing workspaces:
   before running repo-declared `cleanup:` commands on live healthy free
   workspaces, so warm output bases of existing healthy workspaces are never the
   first thing sacrificed.
-- Every output base or workspace that cleanup declines to touch is recorded with
-  a per-candidate skip reason (`workspace_exists`, `workspace_leased`,
-  `cleanup_marked`, `workspace_staging`, `workspace_removing`,
-  `bazel_server_running`, `active_process`, `missing_ownership_marker`,
-  `no_artifact_dirs`, `leased`, etc.). Neither path touches `install/`,
-  `cache/`, or any output base whose owning checkout still exists on disk
-  (including non-Cube checkouts).
+- Every output base or workspace that cleanup declines to touch is counted by
+  reason. High-volume benign reasons (`workspace_exists`, `workspace_leased`,
+  `leased`, `within_idle_window`, `above_low_water`) are counts only; the
+  per-candidate list keeps actionable reasons (`remove_failed`,
+  `process_verification_failed`, `bazel_server_running`, `active_process`,
+  `budget_exhausted`, ownership-marker failures, `workspace_stat_failed`,
+  `cleanup_running`) and is capped. The lease JSON `disk_pressure` field
+  carries those counts, not the full skip arrays.
+- A live Bazel server or occupant still blocks removal. An unrelated process
+  whose cwd cannot be read is recorded and ignored; a Bazel-like unknown-cwd
+  process still fails closed. Process-table capture is deferred until a
+  candidate survives registry and ownership checks, and a measured
+  `ProcessView::capture` on a development host (2026-12-20) took 7 ms for 629
+  processes of the same uid (three runs, 6.4–7.1 ms). Removals are skipped when
+  remaining lease budget is below 2 s.
+- Compaction skips a workspace whose cleanup is `Running` (`cleanup_running`)
+  or whose cleanup status cannot be read (`cleanup_status_failed`). A
+  `Failed` cleanup mark does not withhold in-tree `target`/`.build`
+  compaction.
+- Neither path touches `install/`, `cache/`, or any output base whose owning
+  checkout still exists on disk (including non-Cube checkouts). An owner path
+  that cannot be stated (`EACCES`, `EIO`, a vanished `/Volumes/<disk>` mount)
+  is `workspace_stat_failed`, never treated as deleted.
 - Set `[pool] reclaim-orphan-bazel-bases = false` in `cube.toml` or
   `CUBE_POOL_RECLAIM_ORPHAN_BAZEL_BASES=0` (`false`/`off`) to switch automatic
   orphan reclamation off at runtime. Override scanned roots with
   `[pool] bazel-output-roots` or `CUBE_POOL_BAZEL_OUTPUT_ROOTS`.
 
-Cube also retains `bazel_output_base.rs` for explicit teardown (`workspace remove
---expunge` and pool trimming) and `cube workspace reclaim-bazel-bases` for
-explicit operator sweeps.
+Cube retains `bazel_output_base.rs` for explicit teardown (`workspace remove
+--expunge` and pool trimming). `cube workspace reclaim-bazel-bases` uses the
+same marker-based orphan classifier as the lease and cleanup paths, probing
+one `bazel info output_base` root and passing it as an explicit scan root.
 
 Configure under `[pool]` in `cube.toml`:
 

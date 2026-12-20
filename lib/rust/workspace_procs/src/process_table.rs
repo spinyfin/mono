@@ -135,6 +135,14 @@ impl WorkspaceProcessTable for SystemWorkspaceProcessTable {
     }
 }
 
+/// Effective user id of this process. Shared so callers (cube's orphan
+/// output-base reclaim, the Darwin/Linux process-table filters) compare
+/// against one helper instead of each declaring `geteuid`.
+pub fn current_euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// When this host booted, in microseconds since the Unix epoch, on the same
 /// clock as [`LiveProcess::start_micros`]. Zero when unavailable.
 #[cfg(target_os = "macos")]
@@ -216,8 +224,7 @@ mod sys {
     use super::LiveProcess;
     use std::io;
     pub(super) fn list() -> io::Result<Vec<LiveProcess>> {
-        // SAFETY: geteuid has no preconditions.
-        super::collect_snapshots(crate::darwin::list_pids_for_uid(unsafe { libc::geteuid() })?, snapshot)
+        super::collect_snapshots(crate::darwin::list_pids_for_uid(super::current_euid())?, snapshot)
     }
     pub(super) fn snapshot(pid: i32) -> io::Result<LiveProcess> {
         let info = crate::darwin::proc_bsd_info(pid)?;
@@ -261,8 +268,7 @@ mod sys {
                 }
             };
             // Like Darwin, inspect only processes owned by this user.
-            // SAFETY: geteuid has no preconditions.
-            if metadata.uid() == unsafe { libc::geteuid() } {
+            if metadata.uid() == super::current_euid() {
                 pids.push(pid);
             }
         }

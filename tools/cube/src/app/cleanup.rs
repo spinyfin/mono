@@ -614,6 +614,8 @@ pub(super) fn run_cleanup_pass(
                     volume_paths: &pressured_volume_paths,
                     dry_run: opts.dry_run,
                     deadline: opts.deadline,
+                    scan_roots: None,
+                    force: false,
                 },
             );
             if report.orphan_bazel_bases.deadline_reached {
@@ -703,7 +705,7 @@ fn audit_pass_under_pressure(database_path: Option<&Path>, opts: &CleanupOptions
         orphan_candidates_examined = report.orphan_bazel_bases.candidates_examined,
         orphan_output_bases_removed = report.orphan_bazel_bases.removed.len(),
         removed_output_bases = &report.orphan_bazel_bases.removed,
-        output_base_skips = &report.orphan_bazel_bases.skipped,
+        output_base_skips = report.orphan_bazel_bases.skips_for_audit(),
         output_base_skip_counts = report.orphan_bazel_bases.skip_counts(),
         output_base_failures = &report.orphan_bazel_bases.failed,
         workspaces_cleaned = report.cleaned.len(),

@@ -9,9 +9,10 @@
 //! whenever workspace directories disappear without a matching output-base
 //! removal.
 //!
-//! Unlike the manual `cube workspace reclaim-bazel-bases` verb (which probes a
-//! single root via `bazel info output_base`), automatic reclamation under disk
-//! pressure must:
+//! `cube workspace reclaim-bazel-bases` uses this same classifier: it probes a
+//! single root via `bazel info output_base` and passes that root in
+//! [`OrphanReclaimOptions::scan_roots`] with an empty volume filter. Automatic
+//! reclamation under disk pressure additionally must:
 //! - run without spawning a cold `bazel` server subprocess on the lease path;
 //! - scan every configured or standard per-user Bazel cache root on the
 //!   pressured volume;
@@ -29,10 +30,10 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bazel_support::{is_output_base_dir_name, logical_bazelrc_lines, shell_split};
-use workspace_procs::{LiveProcess, WorkspaceProcessTable, bazel as bazel_procs};
+use workspace_procs::{LiveProcess, WorkspaceProcessTable, bazel as bazel_procs, current_euid};
 
 use crate::config::PoolConfig;
 use crate::lock::RepoLock;
@@ -47,15 +48,42 @@ use crate::app::util::orphan_bazel_lock_path;
 
 const MAX_BAZELRC_IMPORT_DEPTH: usize = 8;
 const ANCESTRY_WALK_DEPTH: usize = 64;
+/// Cap on per-candidate skip arrays written to audit events and command
+/// JSON. High-volume benign reasons are collapsed to counts; anything past
+/// this cap is replaced with a `truncated` marker.
+pub(super) const SKIP_DETAIL_CAP: usize = 32;
+/// Measured `ProcessView::capture` / `SystemWorkspaceProcessTable::list` on a
+/// development host (2026-12-20): 7 ms for 629 processes of the same uid
+/// (cwd + argv per pid on macOS; three runs 6.4–7.1 ms via the same
+/// `proc_listpids` / `proc_pidinfo` / `KERN_PROCARGS2` syscalls). Padded to
+/// 500 ms so a loaded host still has time to snapshot before the lease
+/// deadline.
+const PROCESS_VIEW_CAPTURE_BUDGET: Duration = Duration::from_millis(500);
+/// Skip starting another output-base removal when remaining lease budget is
+/// below this floor. A 10–16 GiB `remove_output_base` takes about 5–25 s,
+/// which would overshoot the 10 s `DISK_PRESSURE_RECLAIM_BUDGET` by itself.
+const ORPHAN_REMOVAL_BUDGET_FLOOR: Duration = Duration::from_secs(2);
 
+#[derive(Default, bon::Builder)]
 pub(super) struct OrphanReclaimOptions<'a> {
     pub(super) database_path: Option<&'a Path>,
     /// When non-empty, only output bases sitting on the same filesystem volume
     /// as at least one path in `volume_paths` are reclaimed; bases on other
     /// volumes are skipped with `different_volume`.
+    #[builder(default = const { &[] })]
     pub(super) volume_paths: &'a [PathBuf],
+    #[builder(default)]
     pub(super) dry_run: bool,
     pub(super) deadline: Option<Instant>,
+    /// When set, scan these directories instead of discovering host cache
+    /// roots. Used by `cube workspace reclaim-bazel-bases` after a `bazel info`
+    /// probe, and by tests.
+    pub(super) scan_roots: Option<&'a [PathBuf]>,
+    /// When true, run even if `[pool] reclaim-orphan-bazel-bases` is off.
+    /// `cube workspace reclaim-bazel-bases` always sets this; lease and cleanup
+    /// honour the kill switch.
+    #[builder(default)]
+    pub(super) force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -110,6 +138,10 @@ pub(super) struct OrphanBazelReclaimReport {
     pub(super) available_delta_bytes: u64,
     #[builder(default)]
     pub(super) deadline_reached: bool,
+    /// Unrelated processes whose cwd could not be read, recorded in the report
+    /// without failing the whole reclaim pass.
+    #[builder(default)]
+    pub(super) unknown_cwd_ignored: Vec<String>,
 }
 
 impl OrphanBazelReclaimReport {
@@ -120,6 +152,54 @@ impl OrphanBazelReclaimReport {
         }
         counts
     }
+
+    /// Per-candidate skips kept for audit/JSON: actionable reasons only, capped,
+    /// with high-volume benign reasons (`workspace_exists`, `workspace_leased`)
+    /// collapsed to [`Self::skip_counts`].
+    pub(super) fn skips_for_audit(&self) -> Vec<SkippedOutputBase> {
+        cap_skip_details(
+            self.skipped
+                .iter()
+                .filter(|s| !is_high_volume_output_base_skip(s.reason))
+                .cloned(),
+            |reason, omitted| SkippedOutputBase {
+                path: PathBuf::new(),
+                workspace_path: None,
+                reason,
+                detail: Some(format!("{omitted} more omitted")),
+            },
+        )
+    }
+}
+
+pub(super) fn is_high_volume_output_base_skip(reason: &str) -> bool {
+    matches!(reason, "workspace_exists" | "workspace_leased")
+}
+
+pub(super) fn is_high_volume_workspace_skip(reason: &str) -> bool {
+    matches!(
+        reason,
+        "leased" | "within_idle_window" | "above_low_water" | "recovered_after_orphan_reclaim"
+    )
+}
+
+pub(super) fn cap_skip_details<T>(
+    items: impl IntoIterator<Item = T>,
+    truncated: impl FnOnce(&'static str, usize) -> T,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut omitted = 0usize;
+    for item in items {
+        if out.len() < SKIP_DETAIL_CAP {
+            out.push(item);
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        out.push(truncated("truncated", omitted));
+    }
+    out
 }
 
 /// Resolve existing ancestor symlinks (for example `/tmp` -> `/private/tmp` on
@@ -431,10 +511,17 @@ struct NormalizedProcess {
     bazel_server: Option<BazelServerPaths>,
 }
 
+#[derive(Clone)]
+struct UnknownCwdProcess {
+    pid: i32,
+    command: String,
+    could_be_bazel: bool,
+}
+
 struct ProcessView<'a> {
     table: &'a dyn WorkspaceProcessTable,
     processes: std::result::Result<Vec<NormalizedProcess>, String>,
-    unknown_cwd: Vec<(i32, String)>,
+    unknown_cwd: Vec<UnknownCwdProcess>,
 }
 
 impl<'a> ProcessView<'a> {
@@ -450,7 +537,11 @@ impl<'a> ProcessView<'a> {
                         continue;
                     }
                     if proc.cwd.is_none() {
-                        unknown_cwd.push((proc.pid, proc.command.clone()));
+                        unknown_cwd.push(UnknownCwdProcess {
+                            pid: proc.pid,
+                            command: proc.command.clone(),
+                            could_be_bazel: process_could_be_bazel(proc),
+                        });
                     }
                     let cwd_norm = proc.cwd.as_deref().map(normalize_existing_ancestors);
                     let bazel_server = bazel_procs::is_bazel_server(proc).then(|| BazelServerPaths {
@@ -480,18 +571,17 @@ impl<'a> ProcessView<'a> {
         }
     }
 
-    fn unknown_cwd_detail(&self) -> Option<String> {
-        if self.unknown_cwd.is_empty() {
+    fn unknown_cwd_detail(entries: &[UnknownCwdProcess]) -> Option<String> {
+        if entries.is_empty() {
             return None;
         }
         const MAX_LISTED: usize = 10;
-        let listed: Vec<String> = self
-            .unknown_cwd
+        let listed: Vec<String> = entries
             .iter()
             .take(MAX_LISTED)
-            .map(|(pid, cmd)| format!("{pid} ({cmd})"))
+            .map(|p| format!("{} ({})", p.pid, p.command))
             .collect();
-        let extra = self.unknown_cwd.len().saturating_sub(listed.len());
+        let extra = entries.len().saturating_sub(listed.len());
         if extra > 0 {
             Some(format!(
                 "unknown working directory for pids: {} (+{extra} more)",
@@ -500,6 +590,29 @@ impl<'a> ProcessView<'a> {
         } else {
             Some(format!("unknown working directory for pids: {}", listed.join(", ")))
         }
+    }
+
+    fn ignored_unknown_cwd_labels(&self) -> Vec<String> {
+        self.unknown_cwd
+            .iter()
+            .filter(|p| !p.could_be_bazel)
+            .map(|p| format!("{} ({})", p.pid, p.command))
+            .collect()
+    }
+
+    fn check_pid_files(
+        &self,
+        entry: &CandidateEntry,
+        owner_norm: &Path,
+    ) -> std::result::Result<(), (&'static str, Option<String>)> {
+        let mut base_paths = Vec::new();
+        if let Some(base) = &entry.base_dir {
+            base_paths.push(normalize_existing_ancestors(base));
+        }
+        if let Some(removing) = &entry.removing_dir {
+            base_paths.push(normalize_existing_ancestors(removing));
+        }
+        check_server_pid_files(self.table, entry, &base_paths, owner_norm)
     }
 
     fn check_candidate(
@@ -511,7 +624,9 @@ impl<'a> ProcessView<'a> {
             Ok(list) => list,
             Err(err) => return Err(("process_verification_failed", Some(err.clone()))),
         };
-        if let Some(detail) = self.unknown_cwd_detail() {
+        let blocking_unknown: Vec<UnknownCwdProcess> =
+            self.unknown_cwd.iter().filter(|p| p.could_be_bazel).cloned().collect();
+        if let Some(detail) = Self::unknown_cwd_detail(&blocking_unknown) {
             return Err(("process_verification_failed", Some(detail)));
         }
 
@@ -523,34 +638,7 @@ impl<'a> ProcessView<'a> {
             base_paths.push(normalize_existing_ancestors(removing));
         }
 
-        // Check `server/server.pid.txt` in either tree first, verifying the
-        // live process is actually a Bazel server (or unreadable, failing
-        // closed) so a recycled PID does not block reclamation indefinitely.
-        for dir in entry.base_dir.iter().chain(entry.removing_dir.iter()) {
-            let pid_file = dir.join("server/server.pid.txt");
-            if let Ok(meta) = fs::symlink_metadata(&pid_file)
-                && meta.file_type().is_file()
-                && let Ok(raw) = fs::read_to_string(&pid_file)
-                && let Ok(pid) = raw.trim().parse::<i32>()
-                && pid > 1
-            {
-                match self.table.snapshot(pid) {
-                    Ok(proc) => {
-                        if pid_file_process_is_live_server(&proc, &base_paths, owner_norm) {
-                            return Err(("bazel_server_running", Some(format!("server pid {pid}"))));
-                        }
-                    }
-                    // ENOENT or ESRCH (3 on macOS and Linux) means the recorded process exited.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {}
-                    Err(err) => {
-                        return Err((
-                            "process_verification_failed",
-                            Some(format!("cannot inspect server pid {pid}: {err}")),
-                        ));
-                    }
-                }
-            }
-        }
+        check_server_pid_files(self.table, entry, &base_paths, owner_norm)?;
 
         for proc in processes {
             let inside_base = proc
@@ -571,6 +659,59 @@ impl<'a> ProcessView<'a> {
 
         Ok(())
     }
+}
+
+fn check_server_pid_files(
+    table: &dyn WorkspaceProcessTable,
+    entry: &CandidateEntry,
+    base_paths: &[PathBuf],
+    owner_norm: &Path,
+) -> std::result::Result<(), (&'static str, Option<String>)> {
+    // Check `server/server.pid.txt` in either tree, verifying the live
+    // process is actually a Bazel server (or unreadable, failing closed) so a
+    // recycled PID does not block reclamation indefinitely.
+    for dir in entry.base_dir.iter().chain(entry.removing_dir.iter()) {
+        let pid_file = dir.join("server/server.pid.txt");
+        if let Ok(meta) = fs::symlink_metadata(&pid_file)
+            && meta.file_type().is_file()
+            && let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+            && pid > 1
+        {
+            match table.snapshot(pid) {
+                Ok(proc) => {
+                    if pid_file_process_is_live_server(&proc, base_paths, owner_norm) {
+                        return Err(("bazel_server_running", Some(format!("server pid {pid}"))));
+                    }
+                }
+                // ENOENT or ESRCH (3 on macOS and Linux) means the recorded process exited.
+                Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {}
+                Err(err) => {
+                    return Err((
+                        "process_verification_failed",
+                        Some(format!("cannot inspect server pid {pid}: {err}")),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn process_could_be_bazel(proc: &LiveProcess) -> bool {
+    if bazel_procs::is_bazel_server(proc) {
+        return true;
+    }
+    let mut names = std::iter::once(proc.command.as_str()).chain(proc.argv.iter().map(String::as_str));
+    names.any(|s| {
+        let file = Path::new(s).file_name().and_then(|n| n.to_str()).unwrap_or(s);
+        let lower = file.to_ascii_lowercase();
+        lower == "bazel"
+            || lower == "bazelisk"
+            || lower.starts_with("bazel(")
+            || lower.starts_with("bazel-")
+            || s.contains("A-server.jar")
+    })
 }
 
 fn pid_file_process_is_live_server(proc: &LiveProcess, base_paths: &[PathBuf], owner_norm: &Path) -> bool {
@@ -609,16 +750,12 @@ fn own_ancestry(own_pid: i32, by_pid: &HashMap<i32, &LiveProcess>) -> HashSet<i3
     chain
 }
 
-#[cfg(unix)]
-fn current_euid() -> u32 {
-    unsafe extern "C" {
-        safe fn geteuid() -> u32;
-    }
-    geteuid()
-}
-
 fn volume_id(path: &Path) -> Option<u64> {
     fs::metadata(path).ok().map(|m| m.dev())
+}
+
+fn remaining_budget(deadline: Option<Instant>) -> Option<Duration> {
+    Some(deadline?.saturating_duration_since(Instant::now()))
 }
 
 /// Reclaim Bazel output bases whose workspace directory no longer exists.
@@ -632,11 +769,14 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
     opts: &OrphanReclaimOptions<'_>,
 ) -> OrphanBazelReclaimReport {
     let pool = config::load_config().unwrap_or_default().pool;
-    if !pool.reclaim_orphan_bazel_bases() {
+    if !opts.force && !pool.reclaim_orphan_bazel_bases() {
         return OrphanBazelReclaimReport::builder().enabled(false).build();
     }
 
-    let roots = discover_scan_roots(&pool, store);
+    let roots = match opts.scan_roots {
+        Some(explicit) => expand_scan_roots(explicit.iter().cloned()),
+        None => discover_scan_roots(&pool, store),
+    };
     let mut report = OrphanBazelReclaimReport::builder()
         .enabled(true)
         .roots_scanned(roots.clone())
@@ -652,7 +792,7 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
         (!devs.is_empty()).then_some(devs)
     };
     let registry = RegistryView::capture(store);
-    let process_view = ProcessView::capture(process_table);
+    let mut process_view: Option<ProcessView<'_>> = None;
     let euid = current_euid();
 
     for root in &roots {
@@ -756,7 +896,24 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 continue;
             }
 
-            if let Err((reason, detail)) = process_view.check_candidate(&entry, &owner_norm) {
+            if remaining_budget(opts.deadline).is_some_and(|left| left < PROCESS_VIEW_CAPTURE_BUDGET)
+                && process_view.is_none()
+            {
+                report.deadline_reached = true;
+                report.skipped.push(SkippedOutputBase {
+                    path: display_path,
+                    workspace_path: Some(owner_path),
+                    reason: "budget_exhausted",
+                    detail: None,
+                });
+                continue;
+            }
+            let view = process_view.get_or_insert_with(|| {
+                let captured = ProcessView::capture(process_table);
+                report.unknown_cwd_ignored = captured.ignored_unknown_cwd_labels();
+                captured
+            });
+            if let Err((reason, detail)) = view.check_candidate(&entry, &owner_norm) {
                 report.skipped.push(SkippedOutputBase {
                     path: display_path,
                     workspace_path: Some(owner_path),
@@ -774,7 +931,7 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 continue;
             }
 
-            if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            if remaining_budget(opts.deadline).is_some_and(|left| left < ORPHAN_REMOVAL_BUDGET_FLOOR) {
                 report.deadline_reached = true;
                 report.skipped.push(SkippedOutputBase {
                     path: display_path,
@@ -823,8 +980,10 @@ pub(super) fn reclaim_orphaned_bazel_output_bases(
                 });
                 continue;
             }
-            let fresh_processes = ProcessView::capture(process_table);
-            if let Err((reason, detail)) = fresh_processes.check_candidate(&entry, &owner_norm) {
+            // Recheck only this candidate's Bazel server pid file under the
+            // stripe lock. Re-listing every process of the uid is the dominant
+            // cost of `ProcessView::capture` and is not repeated per removal.
+            if let Err((reason, detail)) = view.check_pid_files(&entry, &owner_norm) {
                 drop(lock_guard);
                 report.skipped.push(SkippedOutputBase {
                     path: display_path,
@@ -1009,11 +1168,13 @@ fn live_workspace_skip_reason(
             return Some("cleanup_marked");
         }
     }
-    if fs::symlink_metadata(owner_path).is_ok()
-        || fs::symlink_metadata(owner_norm).is_ok()
-        || registry.repo_sources_norm.contains(owner_norm)
-    {
+    if registry.repo_sources_norm.contains(owner_norm) {
         return Some("workspace_exists");
+    }
+    match owner_workspace_presence(owner_path, owner_norm) {
+        OwnerPresence::Present => return Some("workspace_exists"),
+        OwnerPresence::StatFailed => return Some("workspace_stat_failed"),
+        OwnerPresence::Absent => {}
     }
     for candidate_ws in [owner_path, owner_norm] {
         if let (Some(parent), Some(name)) = (candidate_ws.parent(), candidate_ws.file_name().and_then(|n| n.to_str())) {
@@ -1026,6 +1187,99 @@ fn live_workspace_skip_reason(
         }
     }
     None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerPresence {
+    Present,
+    Absent,
+    StatFailed,
+}
+
+/// Existence of a recorded owner workspace. Only `ErrorKind::NotFound` is
+/// treated as absence, and only when the nearest existing ancestor is readable
+/// and is not a vanished mount point (for example `/Volumes/<disk>` after
+/// eject). Any other error, including EACCES/EIO on an unmounted parent, is
+/// `StatFailed` so a warm output base is never reclaimed.
+fn owner_workspace_presence(owner_path: &Path, owner_norm: &Path) -> OwnerPresence {
+    match classify_path_presence(owner_path) {
+        OwnerPresence::Present => OwnerPresence::Present,
+        OwnerPresence::StatFailed => OwnerPresence::StatFailed,
+        OwnerPresence::Absent if owner_norm == owner_path => OwnerPresence::Absent,
+        OwnerPresence::Absent => classify_path_presence(owner_norm),
+    }
+}
+
+fn classify_path_presence(path: &Path) -> OwnerPresence {
+    match fs::symlink_metadata(path) {
+        Ok(_) => OwnerPresence::Present,
+        Err(err) if err.kind() != io::ErrorKind::NotFound => OwnerPresence::StatFailed,
+        Err(_) => match nearest_existing_readable_ancestor(path) {
+            Ok(ancestor) if ancestor_implies_missing_mount(path, &ancestor) => OwnerPresence::StatFailed,
+            Ok(_) => OwnerPresence::Absent,
+            Err(_) => OwnerPresence::StatFailed,
+        },
+    }
+}
+
+fn nearest_existing_readable_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = path;
+    loop {
+        let Some(parent) = cur.parent() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "owner path has no existing ancestor",
+            ));
+        };
+        match fs::symlink_metadata(parent) {
+            Ok(_) => match fs::read_dir(parent) {
+                Ok(_) => return Ok(parent.to_path_buf()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    cur = parent;
+                }
+                Err(err) => return Err(err),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if parent == Path::new("/") || parent.as_os_str().is_empty() {
+                    return Err(err);
+                }
+                cur = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn ancestor_implies_missing_mount(missing: &Path, ancestor: &Path) -> bool {
+    if is_unix_mount_point(ancestor) {
+        return true;
+    }
+    if !is_mount_parent(ancestor) {
+        return false;
+    }
+    // `/Volumes` exists but `/Volumes/Ext/ws` does not: the volume is gone,
+    // which is indistinguishable from a deleted checkout on that volume.
+    missing.starts_with(ancestor)
+}
+
+fn is_unix_mount_point(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::metadata(parent) else {
+        return false;
+    };
+    meta.dev() != parent_meta.dev()
+}
+
+fn is_mount_parent(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/Volumes") | Some("/mnt") | Some("/media") | Some("/net") | Some("/run/media")
+    ) || path.parent().is_some_and(|parent| parent == Path::new("/run/media"))
 }
 
 fn retire_and_remove_orphan(root: &Path, hash: &str, owner_path: &Path) -> Result<bool> {

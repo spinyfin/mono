@@ -20,7 +20,7 @@ use super::support::{
     ENV_MUTEX, ExpectedCommand, FakeRunner, audit_events, no_processes, with_database_path, write_setup_yaml,
 };
 
-use crate::app::bazel_output_base::{hash_workspace_path, sweep_orphaned_output_bases};
+use crate::app::bazel_output_base::hash_workspace_path;
 use crate::app::cleanup::{CleanupOptions, CleanupReport, CleanupTrigger, run_cleanup_pass};
 use crate::app::disk::testing::{self, AMPLE_TEST_VOLUME, volume_with_free, with_reading, with_readings};
 use crate::app::errors::CubeError;
@@ -28,7 +28,7 @@ use crate::app::orphan_bazel_bases::{
     FailedOrphanBase, OrphanBazelReclaimReport, OrphanReclaimOptions, expand_scan_roots,
     host_bazel_cache_bases_for_env, reclaim_orphaned_bazel_output_bases, testing::with_output_roots,
 };
-use crate::app::reclaim::{assert_mint_headroom, relieve_disk_pressure};
+use crate::app::reclaim::{DiskPressureContext, assert_mint_headroom, relieve_disk_pressure};
 use crate::command_runner::{CommandInvocation, CommandRunner};
 use crate::config::PoolConfig;
 use crate::metadata::{RepoRecord, WorkspaceCandidate, WorkspaceHealth};
@@ -191,10 +191,12 @@ fn disk_pressure_reclaims_orphaned_bases_across_macos_and_xdg_roots_and_spares_w
     // No subprocesses at all should be spawned (neither `bazel info` nor `jj file list`).
     let runner = FakeRunner::new(vec![]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &no_processes(),
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &no_processes(),
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,
@@ -232,6 +234,18 @@ fn disk_pressure_reclaims_orphaned_bases_across_macos_and_xdg_roots_and_spares_w
     assert_eq!(event["orphan_output_bases_removed"], 3);
     assert_eq!(event["workspaces_compacted"], 0);
 
+    let skip_counts = event["output_base_skip_counts"]
+        .as_object()
+        .expect("output_base_skip_counts");
+    assert!(
+        skip_counts
+            .get("workspace_exists")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 2,
+        "warm and external bases collapse to workspace_exists counts, got {skip_counts:?}"
+    );
+    assert_eq!(skip_counts.get("workspace_leased").and_then(|v| v.as_u64()), Some(1));
     let base_skips = event["output_base_skips"].as_array().expect("output_base_skips");
     let reason_for = |target: &Path| -> String {
         let canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
@@ -243,16 +257,20 @@ fn disk_pressure_reclaims_orphaned_bases_across_macos_and_xdg_roots_and_spares_w
             .unwrap()
             .to_string()
     };
-    assert_eq!(reason_for(&warm_free_base), "workspace_exists");
-    assert_eq!(reason_for(&leased_base), "workspace_leased");
-    assert_eq!(reason_for(&external_base), "workspace_exists");
     assert_eq!(reason_for(&unmarked_base), "missing_ownership_marker");
-
-    let ws_skips = event["workspace_skips"].as_array().expect("workspace_skips");
-    assert_eq!(ws_skips.len(), 2);
     assert!(
-        ws_skips.iter().all(|s| s["reason"] == "recovered_after_orphan_reclaim"),
-        "expected recovered_after_orphan_reclaim, got {ws_skips:?}"
+        base_skips
+            .iter()
+            .all(|s| s["reason"] != "workspace_exists" && s["reason"] != "workspace_leased"),
+        "benign skip reasons must not appear in the per-candidate list: {base_skips:?}"
+    );
+
+    let ws_counts = event["workspace_skip_counts"]
+        .as_object()
+        .expect("workspace_skip_counts");
+    assert_eq!(
+        ws_counts.get("recovered_after_orphan_reclaim").and_then(|v| v.as_u64()),
+        Some(2)
     );
 }
 
@@ -349,10 +367,12 @@ fn disk_pressure_reports_per_candidate_skip_reasons_when_nothing_can_be_reclaime
         "target/tracked.rs\n",
     )]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &table,
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &table,
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,
@@ -383,6 +403,10 @@ fn disk_pressure_reports_per_candidate_skip_reasons_when_nothing_can_be_reclaime
     assert_eq!(event["orphan_output_bases_removed"], 0);
     assert_eq!(event["workspaces_compacted"], 0);
 
+    let skip_counts = event["workspace_skip_counts"]
+        .as_object()
+        .expect("workspace_skip_counts");
+    assert_eq!(skip_counts.get("leased").and_then(|v| v.as_u64()), Some(1));
     let ws_reason = |id: &str| -> String {
         event["workspace_skips"]
             .as_array()
@@ -394,8 +418,7 @@ fn disk_pressure_reports_per_candidate_skip_reasons_when_nothing_can_be_reclaime
             .unwrap()
             .to_string()
     };
-    assert_eq!(ws_reason("mono-agent-001"), "leased");
-    assert_eq!(ws_reason("mono-agent-002"), "cleanup_marked");
+    assert_eq!(ws_reason("mono-agent-002"), "cleanup_running");
     assert_eq!(ws_reason("mono-agent-003"), "no_artifact_dirs");
     assert_eq!(ws_reason("mono-agent-004"), "symlink_artifact_dir");
     assert_eq!(ws_reason("mono-agent-005"), "tracked_by_jj");
@@ -412,7 +435,10 @@ fn disk_pressure_reports_per_candidate_skip_reasons_when_nothing_can_be_reclaime
             .unwrap()
             .to_string()
     };
-    assert_eq!(base_reason(&base_existing), "workspace_exists");
+    let base_counts = event["output_base_skip_counts"]
+        .as_object()
+        .expect("output_base_skip_counts");
+    assert_eq!(base_counts.get("workspace_exists").and_then(|v| v.as_u64()), Some(1));
     assert_eq!(base_reason(&base_server), "bazel_server_running");
     assert_eq!(base_reason(&base_occupied), "active_process");
     assert_eq!(base_reason(&base_staging), "workspace_staging");
@@ -548,10 +574,12 @@ fn off_switch_disables_orphan_reclamation_via_config_and_env_without_faking_reco
 
     let runner = FakeRunner::new(vec![]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &no_processes(),
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &no_processes(),
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,
@@ -576,8 +604,7 @@ fn off_switch_disables_orphan_reclamation_via_config_and_env_without_faking_reco
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert!(!orphan_report.enabled);
@@ -591,8 +618,7 @@ fn off_switch_disables_orphan_reclamation_via_config_and_env_without_faking_reco
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert!(enabled_report.enabled);
@@ -652,22 +678,29 @@ fn interrupted_retirement_and_host_cache_root_discovery_handle_all_layouts() {
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: &[],
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert_eq!(report.removed.len(), 1);
     assert!(!retiring.exists());
     assert!(!owner_rec.exists());
 
-    // Also verify manual `sweep_orphaned_output_bases` spares a non-Cube
-    // checkout whose `DO_NOT_BUILD_HERE` points to an existing directory.
+    // Also verify the shared classifier spares a non-Cube checkout whose
+    // `DO_NOT_BUILD_HERE` points to an existing directory.
     let external = tempdir.path().join("live-non-cube-repo");
     fs::create_dir_all(&external).unwrap();
     let ext_base = create_populated_output_base(&macos_sub, &hash_workspace_path(&external), Some(&external));
-    let manual = sweep_orphaned_output_bases(&store, &macos_sub, false);
+    let manual = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            force: true,
+            ..Default::default()
+        },
+    );
     assert!(manual.removed.is_empty());
-    assert_eq!(manual.skipped_now_live, 1);
+    assert_eq!(manual.skip_counts().get("workspace_exists").copied().unwrap_or(0), 1);
     assert!(ext_base.is_dir());
 }
 
@@ -725,8 +758,8 @@ fn expired_deadline_short_circuits_many_candidates_as_budget_exhausted() {
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
             deadline: Some(expired),
+            ..Default::default()
         },
     );
     let elapsed = start.elapsed();
@@ -768,15 +801,13 @@ fn stale_server_pid_with_recycled_non_bazel_pid_is_reclaimed_and_unknown_cwd_lis
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert_eq!(report.removed.len(), 1, "recycled non-Bazel PID must not block reclaim");
     assert!(!orphan_base.exists());
 
-    // Case 2: An unreadable-cwd live process fails closed AND includes the
-    // offending PID and command in `process_verification_failed` detail.
+    // Case 2: An unrelated unreadable-cwd process must not disable reclaim.
     let vanished_2 = workspace_root.join("mono-agent-202");
     let orphan_base_2 = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished_2), Some(&vanished_2));
     let unknown_cwd_table = StaticProcessTable::new(vec![fake_process(77, 1, "mystery_daemon", None)], 900);
@@ -786,40 +817,75 @@ fn stale_server_pid_with_recycled_non_bazel_pid_is_reclaimed_and_unknown_cwd_lis
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
-    assert!(report_2.removed.is_empty());
-    assert!(orphan_base_2.is_dir());
-    let skip = report_2.skipped.first().expect("skip entry");
-    assert_eq!(skip.reason, "process_verification_failed");
+    assert_eq!(
+        report_2.removed.len(),
+        1,
+        "one unrelated unknown-cwd pid must not block reclaim"
+    );
+    assert!(!orphan_base_2.exists());
+    assert!(
+        report_2
+            .unknown_cwd_ignored
+            .iter()
+            .any(|s| s.contains("77") && s.contains("mystery_daemon")),
+        "expected ignored unknown-cwd pid in the report, got {:?}",
+        report_2.unknown_cwd_ignored
+    );
+
+    // Case 3: An unknown-cwd process that looks like Bazel still fails closed.
+    let vanished_3 = workspace_root.join("mono-agent-203");
+    let orphan_base_3 = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished_3), Some(&vanished_3));
+    let bazel_unknown = fake_process(88, 1, "bazel", None);
+    let bazel_unknown_table = StaticProcessTable::new(vec![bazel_unknown], 900);
+    let report_3 = reclaim_orphaned_bazel_output_bases(
+        &bazel_unknown_table,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            ..Default::default()
+        },
+    );
+    assert!(report_3.removed.is_empty());
+    assert!(orphan_base_3.is_dir());
+    let skip = report_3
+        .skipped
+        .iter()
+        .find(|s| s.reason == "process_verification_failed");
+    let skip = skip.expect("bazel-like unknown cwd must fail closed");
     let detail = skip.detail.as_deref().unwrap_or("");
     assert!(
-        detail.contains("77") && detail.contains("mystery_daemon"),
-        "expected offending pid and command in detail, got: {detail}"
+        detail.contains("88") && detail.contains("bazel"),
+        "expected bazel pid in detail, got: {detail}"
     );
 }
 
 #[test]
 fn process_appearing_under_stripe_lock_aborts_orphan_removal() {
-    struct AppearingOccupantTable {
-        calls: AtomicUsize,
-        occupant_cwd: PathBuf,
+    struct AppearingServerTable {
+        snapshots: AtomicUsize,
+        output_base: PathBuf,
     }
 
-    impl WorkspaceProcessTable for AppearingOccupantTable {
+    impl WorkspaceProcessTable for AppearingServerTable {
         fn list(&self) -> io::Result<Vec<LiveProcess>> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-                Ok(vec![])
-            } else {
-                Ok(vec![fake_process(55, 1, "late_runner", self.occupant_cwd.to_str())])
-            }
+            Ok(vec![])
         }
 
-        fn snapshot(&self, _pid: i32) -> io::Result<LiveProcess> {
-            Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        fn snapshot(&self, pid: i32) -> io::Result<LiveProcess> {
+            let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+            if pid != 55 || n == 0 {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "not found"));
+            }
+            let mut proc = fake_process(55, 1, "java", Some("/tmp"));
+            proc.argv = vec![
+                "bazel(mono-agent-301)".to_string(),
+                format!("--output_base={}", self.output_base.display()),
+            ];
+            Ok(proc)
         }
 
         fn signal(&self, _pid: i32, _signal: Signal) -> io::Result<()> {
@@ -840,11 +906,12 @@ fn process_appearing_under_stripe_lock_aborts_orphan_removal() {
     let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
     let vanished = workspace_root.join("mono-agent-301");
     let orphan_base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+    fs::write(orphan_base.join("server/server.pid.txt"), "55\n").unwrap();
     let orphan_canon = fs::canonicalize(&orphan_base).unwrap();
 
-    let table = AppearingOccupantTable {
-        calls: AtomicUsize::new(0),
-        occupant_cwd: orphan_canon,
+    let table = AppearingServerTable {
+        snapshots: AtomicUsize::new(0),
+        output_base: orphan_canon,
     };
     let report = reclaim_orphaned_bazel_output_bases(
         &table,
@@ -852,17 +919,19 @@ fn process_appearing_under_stripe_lock_aborts_orphan_removal() {
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert!(
         report.removed.is_empty(),
-        "late occupant under stripe lock must abort removal"
+        "server pid file that becomes live under the stripe lock must abort removal"
     );
     assert!(orphan_base.is_dir());
-    assert_eq!(report.skipped.len(), 1);
-    assert_eq!(report.skipped[0].reason, "active_process");
+    assert!(
+        report.skipped.iter().any(|s| s.reason == "bazel_server_running"),
+        "expected bazel_server_running, got {:?}",
+        report.skip_counts()
+    );
 }
 
 #[test]
@@ -944,7 +1013,7 @@ fn corrupt_owner_record_does_not_mask_intact_marker_in_manual_sweep_and_stray_he
 
     let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
 
-    // C7: A corrupt/empty `.cube-removing-owner` must not mask an intact
+    // A corrupt/empty `.cube-removing-owner` must not mask an intact
     // `DO_NOT_BUILD_HERE` pointing to a live non-Cube checkout (and must fail closed).
     let external = tempdir.path().join("live-external-checkout");
     fs::create_dir_all(&external).unwrap();
@@ -953,11 +1022,26 @@ fn corrupt_owner_record_does_not_mask_intact_marker_in_manual_sweep_and_stray_he
     let corrupt_owner = bazel_root.join(format!("{ext_hash}.cube-removing-owner"));
     fs::write(&corrupt_owner, "").unwrap();
 
-    let manual = sweep_orphaned_output_bases(&store, &bazel_root, false);
+    let manual = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            force: true,
+            ..Default::default()
+        },
+    );
     assert!(manual.removed.is_empty(), "corrupt owner record must fail closed");
+    assert!(
+        manual.skipped.iter().any(|s| s.reason == "invalid_ownership_marker"
+            || s.reason == "conflicting_ownership_markers"
+            || s.reason == "workspace_exists"),
+        "corrupt owner record must fail closed, got {:?}",
+        manual.skip_counts()
+    );
     assert!(ext_base.is_dir(), "intact external output base must survive");
 
-    // C8: A stray regular file with a 32-hex name in the Bazel root must not
+    // A stray regular file with a 32-hex name in the Bazel root must not
     // create a spurious candidate or emit `missing_ownership_marker`.
     let stray_root = tempdir.path().join("bazel-stray/_bazel_tester");
     fs::create_dir_all(&stray_root).unwrap();
@@ -971,8 +1055,7 @@ fn corrupt_owner_record_does_not_mask_intact_marker_in_manual_sweep_and_stray_he
         &OrphanReclaimOptions {
             database_path: Some(&database_path),
             volume_paths: std::slice::from_ref(&workspace_root),
-            dry_run: false,
-            deadline: None,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -982,4 +1065,90 @@ fn corrupt_owner_record_does_not_mask_intact_marker_in_manual_sweep_and_stray_he
     assert!(report.skipped.is_empty());
     assert!(report.removed.is_empty());
     assert!(stray_file.is_file());
+}
+
+#[test]
+fn process_table_is_not_captured_when_every_candidate_is_skipped_before_occupancy() {
+    struct PanicOnList;
+
+    impl WorkspaceProcessTable for PanicOnList {
+        fn list(&self) -> io::Result<Vec<LiveProcess>> {
+            panic!("ProcessView::capture must stay lazy until a candidate needs occupancy checks");
+        }
+
+        fn snapshot(&self, _pid: i32) -> io::Result<LiveProcess> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "not found"))
+        }
+
+        fn signal(&self, _pid: i32, _signal: Signal) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn own_pid(&self) -> i32 {
+            900
+        }
+    }
+
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+    let live = workspace_root.join("mono-agent-001");
+    let _base = create_populated_output_base(&bazel_root, &hash_workspace_path(&live), Some(&live));
+
+    let report = reclaim_orphaned_bazel_output_bases(
+        &PanicOnList,
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            ..Default::default()
+        },
+    );
+    assert!(report.removed.is_empty());
+    assert_eq!(report.skip_counts().get("workspace_exists").copied(), Some(1));
+}
+
+#[test]
+fn unreadable_owner_parent_is_workspace_stat_failed_not_an_orphan() {
+    let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tempdir, database_path) = with_database_path();
+    let bazel_root = tempdir.path().join("bazel/_bazel_tester");
+    fs::create_dir_all(&bazel_root).unwrap();
+    let _roots = with_output_roots(std::slice::from_ref(&bazel_root));
+    let (store, workspace_root) = seed_repo(&tempdir, &database_path, &["mono-agent-001"], None);
+
+    let blocked_parent = tempdir.path().join("blocked-parent");
+    fs::create_dir_all(&blocked_parent).unwrap();
+    let vanished = blocked_parent.join("gone-workspace");
+    let orphan_base = create_populated_output_base(&bazel_root, &hash_workspace_path(&vanished), Some(&vanished));
+    fs::set_permissions(&blocked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+    struct Restore<'a>(&'a Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(&blocked_parent);
+
+    let report = reclaim_orphaned_bazel_output_bases(
+        &no_processes(),
+        &store,
+        &OrphanReclaimOptions {
+            database_path: Some(&database_path),
+            volume_paths: std::slice::from_ref(&workspace_root),
+            ..Default::default()
+        },
+    );
+    assert!(
+        orphan_base.is_dir(),
+        "an unreadable owner parent must not be treated as a vanished workspace"
+    );
+    assert!(
+        report.skipped.iter().any(|s| s.reason == "workspace_stat_failed"),
+        "expected workspace_stat_failed, got {:?}",
+        report.skip_counts()
+    );
 }
