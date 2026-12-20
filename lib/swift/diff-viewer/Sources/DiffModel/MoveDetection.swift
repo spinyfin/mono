@@ -527,14 +527,18 @@ public enum DiffMoveDetection {
         return left.addStart < right.addStart
     }
 
-    /// Sorted candidates walked with a cursor, plus remainder stretches. Ties are
-    /// looked up by `(length, delStart)` / `(length, addStart)` so same-length
-    /// non-ties are not visited.
+    /// Sorted candidates walked with a cursor, plus remainder stretches in a
+    /// longest-first heap. Ties are looked up by `(length, delStart)` /
+    /// `(length, addStart)` so same-length non-ties are not visited.
     private struct Pending {
         let sorted: [Run]
         var taken: [Bool]
         var index = 0
         var extra: [Run] = []
+        var extraTaken: [Bool] = []
+        var extraHeap: [Int] = []
+        var extraByDel: [LengthPos: [Int]] = [:]
+        var extraByAdd: [LengthPos: [Int]] = [:]
         let byDel: [LengthPos: [Int]]
         let byAdd: [LengthPos: [Int]]
 
@@ -557,20 +561,67 @@ public enum DiffMoveDetection {
             while index < sorted.count, taken[index] { index += 1 }
         }
 
-        func bestExtraIndex() -> Int? {
-            guard !extra.isEmpty else { return nil }
-            var best = 0
-            for i in 1..<extra.count {
-                if shouldAcceptBefore(extra[i], extra[best]) { best = i }
+        mutating func skipExtraTaken() {
+            while let idx = extraHeap.first, extraTaken[idx] {
+                extraPopRoot()
             }
-            return best
+        }
+
+        mutating func extraPopRoot() {
+            guard !extraHeap.isEmpty else { return }
+            let last = extraHeap.removeLast()
+            if !extraHeap.isEmpty {
+                extraHeap[0] = last
+                extraSiftDown(0)
+            }
+        }
+
+        mutating func extraSiftUp(_ offset: Int) {
+            var child = offset
+            while child > 0 {
+                let parent = (child - 1) / 2
+                if shouldAcceptBefore(extra[extraHeap[child]], extra[extraHeap[parent]]) {
+                    extraHeap.swapAt(child, parent)
+                    child = parent
+                } else {
+                    return
+                }
+            }
+        }
+
+        mutating func extraSiftDown(_ offset: Int) {
+            var parent = offset
+            while true {
+                let left = parent * 2 + 1
+                let right = left + 1
+                var best = parent
+                if left < extraHeap.count,
+                   shouldAcceptBefore(extra[extraHeap[left]], extra[extraHeap[best]]) {
+                    best = left
+                }
+                if right < extraHeap.count,
+                   shouldAcceptBefore(extra[extraHeap[right]], extra[extraHeap[best]]) {
+                    best = right
+                }
+                guard best != parent else { return }
+                extraHeap.swapAt(parent, best)
+                parent = best
+            }
+        }
+
+        mutating func popExtra() -> Run? {
+            skipExtraTaken()
+            guard let idx = extraHeap.first else { return nil }
+            extraTaken[idx] = true
+            extraPopRoot()
+            return extra[idx]
         }
 
         mutating func pop() -> Run? {
             skipTaken()
+            skipExtraTaken()
             let head = index < sorted.count ? sorted[index] : nil
-            let extraIndex = bestExtraIndex()
-            let extraHead = extraIndex.map { extra[$0] }
+            let extraHead = extraHeap.first.map { extra[$0] }
             switch (head, extraHead) {
             case (nil, nil): return nil
             case (_?, nil):
@@ -579,21 +630,40 @@ public enum DiffMoveDetection {
                 index += 1
                 return run
             case (nil, _):
-                guard let extraIndex else { return nil }
-                return extra.remove(at: extraIndex)
+                return popExtra()
             case (let left?, let right?):
                 if shouldAcceptBefore(left, right) {
                     taken[index] = true
                     index += 1
                     return left
                 }
-                guard let extraIndex else { return right }
-                return extra.remove(at: extraIndex)
+                return popExtra()
             }
         }
 
         mutating func push(_ run: Run) {
+            let idx = extra.count
             extra.append(run)
+            extraTaken.append(false)
+            extraByDel[LengthPos(length: run.length, pos: run.delStart), default: []].append(idx)
+            extraByAdd[LengthPos(length: run.length, pos: run.addStart), default: []].append(idx)
+            extraHeap.append(idx)
+            extraSiftUp(extraHeap.count - 1)
+        }
+
+        mutating func takeExtras(length: Int, pos: Int, byDel: Bool, budget: inout Budget) -> [Run]? {
+            let key = LengthPos(length: length, pos: pos)
+            let list = byDel
+                ? extraByDel.removeValue(forKey: key) ?? []
+                : extraByAdd.removeValue(forKey: key) ?? []
+            var found: [Run] = []
+            for idx in list {
+                if extraTaken[idx] { continue }
+                if !budget.tick() { return nil }
+                extraTaken[idx] = true
+                found.append(extra[idx])
+            }
+            return found
         }
 
         /// Still-pending same-length runs that share a deleted or added stretch
@@ -624,21 +694,18 @@ public enum DiffMoveDetection {
                             delQueue.append(other.delStart)
                         }
                     }
-                    var ei = extra.count - 1
-                    while ei >= 0 {
-                        let other = extra[ei]
-                        if other.length == run.length, other.delStart == delStart {
-                            if !budget.tick() { return nil }
-                            extra.remove(at: ei)
-                            found.append(other)
-                            if seenAdd.insert(other.addStart).inserted {
-                                addQueue.append(other.addStart)
-                            }
-                            if seenDel.insert(other.delStart).inserted {
-                                delQueue.append(other.delStart)
-                            }
+                    guard let extras = takeExtras(length: run.length, pos: delStart, byDel: true,
+                                                  budget: &budget) else {
+                        return nil
+                    }
+                    for other in extras {
+                        found.append(other)
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
                         }
-                        ei -= 1
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
+                        }
                     }
                 }
                 while ai < addQueue.count {
@@ -658,21 +725,18 @@ public enum DiffMoveDetection {
                             addQueue.append(other.addStart)
                         }
                     }
-                    var ei = extra.count - 1
-                    while ei >= 0 {
-                        let other = extra[ei]
-                        if other.length == run.length, other.addStart == addStart {
-                            if !budget.tick() { return nil }
-                            extra.remove(at: ei)
-                            found.append(other)
-                            if seenDel.insert(other.delStart).inserted {
-                                delQueue.append(other.delStart)
-                            }
-                            if seenAdd.insert(other.addStart).inserted {
-                                addQueue.append(other.addStart)
-                            }
+                    guard let extras = takeExtras(length: run.length, pos: addStart, byDel: false,
+                                                  budget: &budget) else {
+                        return nil
+                    }
+                    for other in extras {
+                        found.append(other)
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
                         }
-                        ei -= 1
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
+                        }
                     }
                 }
             }
@@ -702,23 +766,28 @@ public enum DiffMoveDetection {
         for run in ordered {
             var attached = false
             let key = FilePair(origin: dels[run.delStart].file, dest: adds[run.addStart].file)
-            let previous = groupsByFiles[key] ?? []
-            for index in previous.reversed() {
-                if !budget.tick() { return .empty }
-                guard let last = groups[index].last else { continue }
-                let nextDel = dels[run.delStart]
-                let nextAdd = adds[run.addStart]
-                let delEnd = dels[last.delStart + last.length - 1].lineNumber
-                let addEnd = adds[last.addStart + last.length - 1].lineNumber
-                let delGap = nextDel.lineNumber - delEnd - 1
-                let addGap = nextAdd.lineNumber - addEnd - 1
-                if delGap > 8 { break }
-                let matched = groups[index].reduce(0) { $0 + $1.length }
-                let slack = max(4, min(matched, run.length))
-                if delGap >= 0, addGap >= 0, addGap <= 8, delGap + addGap <= slack {
-                    groups[index].append(run)
-                    attached = true
-                    break
+            if var previous = groupsByFiles[key] {
+                for listOffset in previous.indices.reversed() {
+                    if !budget.tick() { return .empty }
+                    let index = previous[listOffset]
+                    guard let last = groups[index].last else { continue }
+                    let nextDel = dels[run.delStart]
+                    let nextAdd = adds[run.addStart]
+                    let delEnd = dels[last.delStart + last.length - 1].lineNumber
+                    let addEnd = adds[last.addStart + last.length - 1].lineNumber
+                    let delGap = nextDel.lineNumber - delEnd - 1
+                    let addGap = nextAdd.lineNumber - addEnd - 1
+                    if delGap > 8 { break }
+                    let matched = groups[index].reduce(0) { $0 + $1.length }
+                    let slack = max(4, min(matched, run.length))
+                    if delGap >= 0, addGap >= 0, addGap <= 8, delGap + addGap <= slack {
+                        groups[index].append(run)
+                        previous.remove(at: listOffset)
+                        previous.append(index)
+                        groupsByFiles[key] = previous
+                        attached = true
+                        break
+                    }
                 }
             }
             if !attached {
