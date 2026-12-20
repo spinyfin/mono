@@ -76,5 +76,5 @@ Every `conflict_resolutions` row written while deferral is on records `deferral_
 
 - Decision (when to hold, when to release): `tools/boss/engine/core/src/conflict_deferral.rs`, called at the front of `conflict_watch::on_conflict_detected_with`.
 - Ledger rows and their invariants: `tools/boss/engine/work-db/src/conflict_deferral.rs`.
-- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`, using the flag declared in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`.
+- Arm assignment: `ConflictDeferralArm` in `tools/boss/engine/feature-flags/src/lib.rs`, using the flag declared in `tools/boss/engine/feature-flags/src/flags/conflict_resolution_deferral.rs`. Callers read `flags.conflict_deferral_arm()`; there is no per-PR adapter.
 - Card wait reason: `conflict_deferred` in `tools/boss/engine/storage-values/src/dispatch_wait.rs`, named in `tools/boss/engine/work-db/src/unscheduled_wait.rs`.
