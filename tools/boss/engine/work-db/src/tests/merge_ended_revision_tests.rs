@@ -561,7 +561,7 @@ fn descendants_query_uses_index_with_statistics_for_one_and_many_ids() {
         ("one id", std::slice::from_ref(&target.id)),
         ("many ids", batch_ids.as_slice()),
     ] {
-        let placeholders = std::iter::repeat("?").take(ids.len()).collect::<Vec<_>>().join(", ");
+        let placeholders = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(", ");
         let sql = crate::merge_blocking::descendants_rev_sql(&placeholders);
 
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
