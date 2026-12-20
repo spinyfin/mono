@@ -60,13 +60,6 @@ else
   bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
 fi
 
-# PRs already ran the suite; merge groups validate combined compilation,
-# including test code, without executing the tests a second time.
-if [[ "${BUILDKITE_GITHUB_EVENT:-}" == "merge_group" ]]; then
-  echo "[mac-app-build] merge group: build passed; skipping test execution"
-  exit 0
-fi
-
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore
 # module's tests (UpdateChecker / UpdateDownloader — the self-update download,
 # verification, quarantine-strip, and staging logic) gate merges too.

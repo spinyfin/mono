@@ -113,9 +113,8 @@ class ClippyGateTest(unittest.TestCase):
                                             env=env, capture_output=True, text=True)
                     queue = event == 'merge_group'
                     rust = name == 'bazel-build-test.sh'
-                    skip_tests = queue
                     failed = (failure == 'build' or (failure == 'manual' and rust)
-                              or (failure == 'test' and not skip_tests))
+                              or failure == 'test')
                     self.assertEqual(result.returncode != 0, failed,
                                      result.stdout + result.stderr)
                     commands = [line.split() for line in calls.read_text().splitlines()]
@@ -123,7 +122,7 @@ class ClippyGateTest(unittest.TestCase):
                     if failure != 'build':
                         if rust:
                             expected.append('build')  # Manual-target Clippy.
-                        if not skip_tests and not (rust and failure == 'manual'):
+                        if not (rust and failure == 'manual'):
                             expected += ['test'] if rust or failure == 'test' else ['test', 'test']
                     self.assertEqual([cmd[0] for cmd in commands], expected)
                     build = commands[0]
@@ -147,8 +146,6 @@ class ClippyGateTest(unittest.TestCase):
                             '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
                             '-//tools/boss/installer:sign_boss_app_plan_test'])
                     self.assertEqual(report.exists(), rust and 'test' in expected)
-                    if skip_tests and not failed:
-                        self.assertIn('skipping test execution', result.stdout)
 
     def test_build_and_test_targets_and_failure_propagation(self):
         workspace = Path(os.environ['TEST_SRCDIR']) / os.environ['TEST_WORKSPACE']
