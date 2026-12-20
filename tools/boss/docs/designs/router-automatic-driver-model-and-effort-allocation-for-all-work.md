@@ -1085,7 +1085,7 @@ Likely changed files:
 - `tools/boss/engine/app/src/app/route.rs` (new)
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/tests/route.rs` (new)
-- `tools/boss/engine/app/src/app/frontend_event_kind.rs`
+- `tools/boss/engine/rpc-session-queue/src/frontend_event_kind.rs`
 - `tools/boss/engine/app/src/app/background_confinement.rs`
 - `tools/boss/engine/work-db/src/route_decisions.rs`
 - `tools/boss/engine/work-db/src/route_view.rs`

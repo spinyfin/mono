@@ -36,7 +36,7 @@ The distinction between a whole PR and one change chain matters. For example, #3
 | Chain                         | Observed bookkeeping                                                                                                                                                                                                      | Estimated removable files per qualifying change                                                                                                                                                                      | Decision and migration cost                                                                                         |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | Request classification        | `client/src/replay.rs`, `engine/app/src/app/read_admission/lane.rs`, and `engine/worker-policy/src/policy.rs` each enumerate requests. The policy file also maintains progression's independent allowlist.                | Three classification files become one request-contract file: **2 net**. Routing and policy expectation tests remain.                                                                                                 | Adopt in two PRs: transport/admission first, authorization second, each roughly 1,200–1,400 changed lines.          |
-| Event metadata                | `engine/app/src/app/frontend_event_kind.rs` repeats variant names; `engine/worker-policy/src/sanitize.rs` enumerates pass-through events alongside real transformations.                                                  | For an already-edited `protocol/src/wire/events.rs`, remove edits to those two tables: **2 net** for a pass-through response. A new transformation still needs policy code and tests.                                | Adopt a small derive crate with its first real consumers, about 16 files / 1,400 changed lines.                     |
+| Event metadata                | `engine/rpc-session-queue/src/frontend_event_kind.rs` repeats variant names; `engine/worker-policy/src/sanitize.rs` enumerates pass-through events alongside real transformations.                                        | For an already-edited `protocol/src/wire/events.rs`, remove edits to those two tables: **2 net** for a pass-through response. A new transformation still needs policy code and tests.                                | Adopt a small derive crate with its first real consumers, about 16 files / 1,400 changed lines.                     |
 | Migration registration        | A new module, `lib.rs`, registry entry, and `schema_init.rs` expected-schema recipe can make four files. Reusing an owning module, as #3589 does, avoids a new module registration.                                       | Removing the test recipe could save **1**; production already has **one** registry. **0 accepted savings** in this design.                                                                                           | Retain. Replacing independent registration coverage merely with the registry under test is not an equivalent check. |
 | Shared task creation defaults | Production `INSERT INTO tasks` statements appear in four files: `insert_helpers.rs`, `revision_helpers.rs`, `attentions.rs`, and `design_postmortem.rs`. Other apparent sites in the inspected search were test fixtures. | A default requiring edits in all four becomes one writer change: **3 net**. Explicitly new domain behavior still changes its callers.                                                                                | Adopt one typed insertion seam with all four production owners, about 9 files / 1,250 changed lines.                |
 | Cargo/Bazel dependencies      | Internal path dependencies are authored in Cargo and Bazel; production, test-support and integration-test Bazel rules can repeat them. Root manifests and locks also change.                                              | Checked-in full-manifest generation: **0 files saved** by generation alone. A generated, untracked dependency projection could save **up to 1 consumer BUILD file per consumer**, only when it needs no other edits. | Defer a comparison; do not promise adoption or root-lockfile savings.                                               |
@@ -49,14 +49,14 @@ The checked PR lists confirm substantial build plumbing, but counts depend on th
 
 The `ListTaskFieldAudit` slice of #3589 supplies a reproducible 15-path example:
 
-| Paths, relative to `tools/boss/`                                                                                                               | Before |  After |
-| ---------------------------------------------------------------------------------------------------------------------------------------------- | -----: | -----: |
-| `protocol/src/types/task.rs`, `protocol/src/wire.rs`, `protocol/src/wire/events.rs`, `protocol/src/wire/frontend_event_wire_tests.rs`          |      4 |      4 |
-| `engine/app/src/app/work_items.rs`, `cli/src/work_cmds.rs`, `engine/app/src/app/tests/task_flag_audit.rs`, `engine/app/src/app/tests.rs`       |      4 |      4 |
-| `engine/app/src/app/dispatch.rs`, `engine/worker-policy/src/tier_matrix_tests.rs`                                                              |      2 |      2 |
-| `client/src/replay.rs`, `engine/app/src/app/read_admission/lane.rs`, `engine/worker-policy/src/policy.rs` → `protocol/src/request_contract.rs` |      3 |      1 |
-| `engine/app/src/app/frontend_event_kind.rs`, `engine/worker-policy/src/sanitize.rs` → annotations in the already-counted event declaration     |      2 |      0 |
-| **Distinct paths**                                                                                                                             | **15** | **11** |
+| Paths, relative to `tools/boss/`                                                                                                                     | Before |  After |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | -----: | -----: |
+| `protocol/src/types/task.rs`, `protocol/src/wire.rs`, `protocol/src/wire/events.rs`, `protocol/src/wire/frontend_event_wire_tests.rs`                |      4 |      4 |
+| `engine/app/src/app/work_items.rs`, `cli/src/work_cmds.rs`, `engine/app/src/app/tests/task_flag_audit.rs`, `engine/app/src/app/tests.rs`             |      4 |      4 |
+| `engine/app/src/app/dispatch.rs`, `engine/worker-policy/src/tier_matrix_tests.rs`                                                                    |      2 |      2 |
+| `client/src/replay.rs`, `engine/app/src/app/read_admission/lane.rs`, `engine/worker-policy/src/policy.rs` → `protocol/src/request_contract.rs`       |      3 |      1 |
+| `engine/rpc-session-queue/src/frontend_event_kind.rs`, `engine/worker-policy/src/sanitize.rs` → annotations in the already-counted event declaration |      2 |      0 |
+| **Distinct paths**                                                                                                                                   | **15** | **11** |
 
 This excludes the other behavior in that PR and includes its test module registration. The four-file reduction is a target for implementation review, not an observed after-result. A request-only change saves two; an event-only change with a simple payload saves two. Additional policy behavior, projections, migration SQL, or UI work must be counted separately.
 
@@ -212,7 +212,7 @@ Likely changed files:
 - `tools/boss/client/src/replay.rs`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app/read_admission/lane.rs`
-- `tools/boss/engine/app/src/app/read_admission/tests.rs`
+- `tools/boss/engine/rpc-read-admission/src/read_admission/tests.rs`
 
 Estimated size: ~8 files / ~1300 changed lines
 
@@ -276,7 +276,7 @@ Likely changed files:
 - `tools/boss/protocol/BUILD.bazel`
 - `tools/boss/protocol/src/wire/events.rs`
 - `tools/boss/protocol/src/wire/frontend_event_wire_tests.rs`
-- `tools/boss/engine/app/src/app/frontend_event_kind.rs`
+- `tools/boss/engine/rpc-session-queue/src/frontend_event_kind.rs`
 - `tools/boss/engine/worker-policy/src/sanitize.rs`
 - `tools/boss/engine/worker-policy/src/tests.rs`
 - `tools/boss/engine/app/src/app/tests/trust_authorization.rs`

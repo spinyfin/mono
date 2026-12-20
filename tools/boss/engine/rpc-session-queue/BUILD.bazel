@@ -3,7 +3,14 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
 
-SRCS = glob(["src/**/*.rs"]) + ["//tools/boss/engine/app:rpc-session-queue_srcs"]
+SRCS = glob(["src/**/*.rs"])
+
+# Scanned by //tools/boss/engine/core:tmux_only_surface_test and no_gh_pr_merge_test.
+filegroup(
+    name = "srcs",
+    srcs = SRCS,
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+)
 
 DEPS = [
     "//tools/boss/protocol",

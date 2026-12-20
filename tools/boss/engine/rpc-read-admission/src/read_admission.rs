@@ -11,7 +11,6 @@ const PENDING_PER_ACTIVE: usize = 4;
 
 pub const QUEUE_FULL: &str = "engine busy, retry: read admission queue full";
 pub const DEADLINE: &str = "engine busy, retry: read admission deadline expired";
-#[path = "read_admission/diagnostics.rs"]
 mod diagnostics;
 pub use diagnostics::Identity;
 use diagnostics::{Diagnostics, TrackedRead, Wait};
@@ -256,7 +255,6 @@ impl WaitingRead {
 }
 
 #[cfg(test)]
-#[path = "read_admission/tests.rs"]
 mod tests;
 
 #[derive(Debug)]

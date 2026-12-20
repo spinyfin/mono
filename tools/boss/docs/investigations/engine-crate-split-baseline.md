@@ -156,7 +156,7 @@ The source-set appendix lists every file explicitly. Paths remain in place initi
 
 Choose admission ownership for `coordinator_tests/review_pause.rs`, because it exercises the same pause/admission boundary as the other admission cases. Keep `spoke_projection.rs` with service RPC despite its current `#[path]` declaration inside proposals; the source transfer must detach that declaration. Keep the six tests embedded directly in `app/tests.rs` with the residual app owner initially, and split its fixture-only definitions into compiled support. These decisions follow behavior ownership rather than directory spelling.
 
-The two session queue files are an **interim** frontend-suite membership: `session_sink_queue.rs` and `session_snapshot_queue.rs` directly inspect queue fields such as `items` and `priority`. When `rpc-session-queue` lands, move those private algorithm tests to that owner, remove their frontend-suite membership, and keep real socket/session behavior in the frontend suite. This transfer is not permission for both targets to compile the same test source.
+The two session queue files now live with `rpc-session-queue` at `rpc-session-queue/src/tests/session_sink_queue.rs` and `rpc-session-queue/src/tests/session_snapshot_queue.rs`. They inspect queue fields such as `items` and `priority`, so they are private algorithm tests of that owner rather than frontend-suite members. Real socket/session behavior stays in the frontend suite. This transfer is not permission for both targets to compile the same test source.
 
 ### Production owners, private seams, and fixtures
 
@@ -1311,6 +1311,23 @@ app/src/app/tests/proposals/question_fixture.rs
 
 These exact closures are before splitting adapter and composition tests out of their current files. They identify the owning implementation and all module children, not a promise that every line can move unchanged. Paths are relative to `tools/boss/engine/`. The queue's additional value contracts are enumerated after its source set.
 
+The `rpc-read-admission` and `rpc-session-queue` closures use current homes after those sources moved into the owner crates (`tools/boss/engine/rpc-read-admission/src/` and `tools/boss/engine/rpc-session-queue/src/`). Lane, view, and app-owned admission tests remain under `app/src/app/read_admission/`. Other closures remain the snapshot-SHA locations under `app/` and `core/`. Snapshot-to-current mapping for the moved files:
+
+| Snapshot path (under `app/src/app/`) | Current home                                            |
+| ------------------------------------ | ------------------------------------------------------- |
+| `read_admission.rs`                  | `rpc-read-admission/src/read_admission.rs`              |
+| `read_admission/diagnostics.rs`      | `rpc-read-admission/src/read_admission/diagnostics.rs`  |
+| `read_admission/tests.rs`            | `rpc-read-admission/src/read_admission/tests.rs`        |
+| `read_freshness.rs`                  | `rpc-session-queue/src/read_freshness.rs`               |
+| `session_queue.rs`                   | `rpc-session-queue/src/session_queue.rs`                |
+| `session_write.rs`                   | `rpc-session-queue/src/session_write.rs`                |
+| `session_end.rs`                     | `rpc-session-queue/src/session_end.rs`                  |
+| `frontend_event_kind.rs`             | `rpc-session-queue/src/frontend_event_kind.rs`          |
+| `frontend_metrics.rs`                | `rpc-session-queue/src/frontend_metrics.rs`             |
+| `session_flow.rs`                    | `rpc-session-queue/src/session_flow.rs`                 |
+| `tests/session_sink_queue.rs`        | `rpc-session-queue/src/tests/session_sink_queue.rs`     |
+| `tests/session_snapshot_queue.rs`    | `rpc-session-queue/src/tests/session_snapshot_queue.rs` |
+
 #### worker-settings
 
 ```text
@@ -1387,24 +1404,33 @@ core/src/worker_refresh_liveness.rs
 #### rpc-read-admission
 
 ```text
-app/src/app/read_admission.rs
+rpc-read-admission/src/lib.rs
+rpc-read-admission/src/read_admission.rs
+rpc-read-admission/src/read_admission/diagnostics.rs
+rpc-read-admission/src/read_admission/tests.rs
 app/src/app/read_admission/burst_tests.rs
 app/src/app/read_admission/contention_tests.rs
-app/src/app/read_admission/diagnostics.rs
 app/src/app/read_admission/lane.rs
-app/src/app/read_admission/tests.rs
 app/src/app/read_admission/view.rs
 ```
 
 #### rpc-session-queue
 
 ```text
-app/src/app/session_queue.rs
-app/src/app/tests/session_sink_queue.rs
-app/src/app/tests/session_snapshot_queue.rs
+rpc-session-queue/src/lib.rs
+rpc-session-queue/src/session_queue.rs
+rpc-session-queue/src/session_write.rs
+rpc-session-queue/src/session_end.rs
+rpc-session-queue/src/read_freshness.rs
+rpc-session-queue/src/frontend_event_kind.rs
+rpc-session-queue/src/frontend_metrics.rs
+rpc-session-queue/src/session_flow.rs
+rpc-session-queue/src/tests.rs
+rpc-session-queue/src/tests/session_sink_queue.rs
+rpc-session-queue/src/tests/session_snapshot_queue.rs
 ```
 
-Additional contract/caller paths to inspect and budget: `app/src/app/{session_write,session_end,read_freshness,frontend_event_kind,frontend_metrics,decision_notifications,frontend_connection}.rs`, plus `read_freshness_tests.rs` and `session_end_tests.rs` for private-value coverage. Extract only the value/pure helper portions; these whole modules are not assigned to the queue crate.
+Additional contract/caller paths that stayed in app: `app/src/app/{decision_notifications,frontend_connection}.rs`, plus app-owned `tests/read_freshness.rs`, `tests/frontend_metrics.rs`, and `session_end_tests.rs`.
 
 #### rpc-reporting
 
@@ -1430,7 +1456,7 @@ app/src/app/projects.rs
 
 ### Source-declared test-module ledger
 
-Every row is a source-derived module containing non-macro test declarations, including inline modules and literal includes. Source locations identify the first test declaration; module names identify the logical test namespace. Paths are relative to the area's `src/`. `app-private` and `runtime-private` mean retained with the owning implementation for now, not proof that every assertion needs private access.
+Every row is a source-derived module containing non-macro test declarations, including inline modules and literal includes. Source locations identify the first test declaration; module names identify the logical test namespace. Paths are relative to the area's `src/`. `app-private` and `runtime-private` mean retained with the owning implementation for now, not proof that every assertion needs private access. The five diagnostics, admission-test, read-freshness, and session-queue algorithm rows still list snapshot `app/` paths; the mapping in Library source closures gives their current homes.
 
 Access: `parent` records a `super::` reference in that file; `crate` records direct runtime/crate paths; `local` means neither was found. These are conservative syntax/access indicators, not compiler visibility results. Fixture tokens are direct source references; all behavior-suite rows additionally inherit the shared fixture contract in the access table. `—` means no direct token, not no transitive dependency. Config entries retain platform and ignore attributes; ordinary `cfg(test)` is omitted.
 

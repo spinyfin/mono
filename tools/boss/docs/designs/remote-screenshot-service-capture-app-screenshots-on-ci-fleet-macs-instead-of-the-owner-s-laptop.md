@@ -530,7 +530,7 @@ Major deliverables:
 - `Cargo.lock`
   Estimated size: ~23 files / ~1150 changed lines
 
-Reasoning: The current request contract centralizes replay, admission and worker-access classification; client/src/replay.rs, app/frontend_event_kind.rs, app/read_admission/lane.rs and worker-policy/src/policy.rs no longer need per-variant edits despite BOSS_COORDINATOR.md's older sizing examples. The 21 named protocol, handler, policy, test, startup, flag, visibility and lockfile paths include both request halves and the exhaustive frontend-event wire test. Keep the conservative 23-file estimate to allow two integration files, still below 25. Large because this is the security boundary between workers and fleet credentials. This is the protocol-and-handler half of the repo's prescribed split; the CLI consumer is its own row.
+Reasoning: The current request contract centralizes replay, admission and worker-access classification; client/src/replay.rs, rpc-session-queue/src/frontend_event_kind.rs, app/read_admission/lane.rs and worker-policy/src/policy.rs no longer need per-variant edits despite BOSS_COORDINATOR.md's older sizing examples. The 21 named protocol, handler, policy, test, startup, flag, visibility and lockfile paths include both request halves and the exhaustive frontend-event wire test. Keep the conservative 23-file estimate to allow two integration files, still below 25. Large because this is the security boundary between workers and fleet credentials. This is the protocol-and-handler half of the repo's prescribed split; the CLI consumer is its own row.
 Scope: in-scope
 Effort: large
 Dependencies: Implement the portable capture client and router

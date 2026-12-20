@@ -1214,6 +1214,8 @@ sh_test(
     data = [
         ":engine_srcs",
         "//tools/boss/engine/app:srcs",
+        "//tools/boss/engine/rpc-read-admission:srcs",
+        "//tools/boss/engine/rpc-session-queue:srcs",
     ],
 )
 
@@ -1233,6 +1235,8 @@ sh_test(
         "//tools/boss/engine/app:srcs",
         "//tools/boss/engine/driver:srcs",
         "//tools/boss/engine/execution-runner:srcs",
+        "//tools/boss/engine/rpc-read-admission:srcs",
+        "//tools/boss/engine/rpc-session-queue:srcs",
         "//tools/boss/engine/settings:srcs",
         "//tools/boss/protocol:srcs",
     ],
