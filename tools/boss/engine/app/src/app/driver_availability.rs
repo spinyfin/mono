@@ -28,12 +28,14 @@ pub(super) struct AvailabilityFingerprint {
     availability: DriverAvailability,
     issues: Vec<(String, String)>,
     conditions: Vec<boss_protocol::EngineCondition>,
+    dispatch: Vec<boss_protocol::DriverDispatchStatus>,
 }
 
 impl AvailabilityFingerprint {
     pub(super) fn of(
         availability: &DriverAvailability,
         conditions: &[boss_protocol::EngineCondition],
+        dispatch: Vec<boss_protocol::DriverDispatchStatus>,
         now_epoch_s: i64,
     ) -> Self {
         let issues = quota_health_issues(availability, now_epoch_s)
@@ -43,6 +45,7 @@ impl AvailabilityFingerprint {
         Self {
             availability: availability.clone(),
             issues,
+            dispatch,
             conditions: conditions
                 .iter()
                 .cloned()
@@ -247,7 +250,14 @@ impl ServerState {
         };
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let current_conditions = conditions::build_current_conditions(self);
-        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, now);
+        let dispatch = match self.work_db.driver_dispatch_statuses() {
+            Ok(dispatch) => dispatch,
+            Err(error) => {
+                tracing::warn!(?error, "driver availability: could not load dispatch projection");
+                Vec::new()
+            }
+        };
+        let fingerprint = AvailabilityFingerprint::of(&availability, &current_conditions, dispatch, now);
         let changed = {
             let mut last = self
                 .driver_availability
@@ -264,8 +274,11 @@ impl ServerState {
                         .any(|condition| condition.kind == boss_protocol::ConditionKind::DriverCreditState)
                 };
                 let credit_presentation_changed = has_credits(&fingerprint) || last.as_ref().is_some_and(has_credits);
+                let dispatch_changed = last
+                    .as_ref()
+                    .is_none_or(|previous| previous.dispatch != fingerprint.dispatch);
                 *last = Some(fingerprint);
-                Some(credit_presentation_changed)
+                Some(credit_presentation_changed || dispatch_changed)
             }
         };
         self.reschedule_reset_deadline(&availability);

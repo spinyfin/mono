@@ -51,6 +51,13 @@ pub(super) fn record(conn: &Connection, entry: &DriverQuotaEntry, now: i64) -> R
     Ok(was_available != available(conn, provider.driver, now)?)
 }
 
+pub(crate) fn coverage_enabled(conn: &Connection, driver: &str) -> Result<bool> {
+    let Some(provider) = provider(driver) else {
+        return Ok(false);
+    };
+    flag_enabled(conn, provider)
+}
+
 fn flag_enabled(conn: &Connection, provider: &Provider) -> Result<bool> {
     let flag: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [provider.flag_key], |r| {
@@ -89,7 +96,7 @@ fn observation(conn: &Connection, provider: &Provider) -> Result<Option<(i64, Op
         .transpose()
 }
 
-pub(super) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
+pub(crate) fn observed_usable(conn: &Connection, driver: &str) -> Result<bool> {
     let Some(provider) = provider(driver) else {
         return Ok(false);
     };

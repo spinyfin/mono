@@ -327,6 +327,55 @@ pub struct DriverQuotaEntry {
     pub outcome: DriverQuotaOutcome,
 }
 
+/// Why dispatch is holding or running a driver, matching the projection
+/// allocation uses. The Settings quota card renders this instead of
+/// inferring a pause from credits, freshness, or quota windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverDispatchState {
+    /// Eligible; no quota, credit, credential, or pacing hold.
+    Available,
+    /// Subscription window is exhausted and confirmed payable credits cover it.
+    RunningOnCredits,
+    /// A positive credit balance is too old for dispatch to rely on, so the
+    /// quota hold still applies. Distinct from [`Self::QuotaHeld`]: the card
+    /// must not phrase this as paused until the subscription reset.
+    WaitingForFreshCredits,
+    /// Subscription or quota window is exhausted and credits do not cover it.
+    QuotaHeld,
+    /// A provider refusal arrived while credits were covering the plan.
+    ProviderRefusal,
+    /// Billing, payment, or spending-limit refusal. Credits cannot cover it.
+    BillingLimit,
+    /// Missing or failed host credentials / sign-in.
+    Credentials,
+    /// CLI admission refused this driver (binary, version, or other non-auth hold).
+    CliAdmission,
+    /// Automatic short-window pacing has cap 0 (time-held until resume).
+    PacingHeld,
+    /// A non-zero concurrency cap is in effect, including a manual override.
+    Paced,
+}
+
+impl DriverDispatchState {
+    /// Dispatch will not start new work on this driver.
+    pub fn holds_dispatch(self) -> bool {
+        !matches!(self, Self::Available | Self::RunningOnCredits | Self::Paced)
+    }
+}
+
+/// Per-driver dispatch hold as allocation sees it. `until_epoch_s` is the
+/// resume instant when the engine has one; the app formats local time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct DriverDispatchStatus {
+    pub driver: String,
+    pub explanation: String,
+    pub state: DriverDispatchState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_epoch_s: Option<i64>,
+}
+
 /// Everything the Preferences pane renders: one entry per implemented
 /// driver, plus when the last probe cycle ran.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, bon::Builder)]
@@ -363,6 +412,12 @@ pub struct DriverQuotaSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[builder(default)]
     pub pacing: Vec<DriverPacingStatus>,
+    /// Engine dispatch hold per driver, the same projection allocation uses.
+    /// Empty on older engines; the card then shows probe headlines only and
+    /// does not infer a pause from credits or quota windows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub dispatch: Vec<DriverDispatchStatus>,
     /// Retained probe outcomes and engine-computed token totals for the
     /// window named on the request. Absent when the caller did not ask
     /// for history (`since_epoch_s` unset) and on partial progress
@@ -665,10 +720,47 @@ mod tests {
             history: None,
             refresh_result: None,
             pacing: Vec::new(),
+            dispatch: Vec::new(),
         };
         let json = serde_json::to_string(&snapshot).expect("serialize");
         let back: DriverQuotaSnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, snapshot);
+    }
+
+    #[test]
+    fn snapshot_without_dispatch_stays_readable() {
+        let old = r#"{"entries":[],"refresh_throttled":false}"#;
+        let snapshot: DriverQuotaSnapshot = serde_json::from_str(old).unwrap();
+        assert!(snapshot.dispatch.is_empty());
+    }
+
+    #[test]
+    fn dispatch_status_round_trips_over_the_wire() {
+        let snapshot = DriverQuotaSnapshot {
+            dispatch: vec![
+                DriverDispatchStatus::builder()
+                    .driver("agy-3p")
+                    .explanation("Waiting for a fresh credit check.")
+                    .state(DriverDispatchState::WaitingForFreshCredits)
+                    .build(),
+            ],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).expect("serialize");
+        let back: DriverQuotaSnapshot = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, snapshot);
+        let wire = serde_json::to_value(&snapshot).expect("serialize");
+        assert_eq!(wire["dispatch"][0]["state"], "waiting_for_fresh_credits");
+        assert!(wire["dispatch"][0].get("until_epoch_s").is_none());
+        for (state, slug) in [
+            (DriverDispatchState::PacingHeld, "pacing_held"),
+            (DriverDispatchState::CliAdmission, "cli_admission"),
+        ] {
+            let value = serde_json::to_value(state).unwrap();
+            assert_eq!(value, slug);
+            let back: DriverDispatchState = serde_json::from_value(value).unwrap();
+            assert_eq!(back, state);
+        }
     }
 
     #[test]
