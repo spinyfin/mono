@@ -240,7 +240,8 @@ pub(super) fn run_repo_with_process_table(
                 };
                 if let Some(retry_soon) = retry_soon {
                     let now = crate::app::util::current_epoch_s()?;
-                    let stamp = if retry_soon {
+                    let hourly = retry_soon && crate::app::store_gc_quiet::store_gc_enabled();
+                    let stamp = if hourly {
                         now - STORE_GC_INTERVAL_SECS + CONCURRENT_RETRY_SECS
                     } else {
                         now
