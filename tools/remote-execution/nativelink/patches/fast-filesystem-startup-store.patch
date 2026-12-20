@@ -192,7 +192,7 @@ index 07253be..4e0e924 100644
              return;
          }
          let from_path = encoded_file_path.get_file_path();
-@@ -863,323 +881,1160 @@ pub fn key_and_generation_from_file_v2(
+@@ -863,323 +881,1156 @@ pub fn key_and_generation_from_file_v2(
      Ok((key, generation))
  }
  
@@ -206,9 +206,8 @@ index 07253be..4e0e924 100644
 +    };
 +    let dir = format!("{content_path}/{v2_folder}");
 +    let mut best: Option<ParsedDiskFile> = None;
-+    let rd = match std::fs::read_dir(&dir) {
-+        Ok(rd) => rd,
-+        Err(_) => return None,
++    let Ok(rd) = std::fs::read_dir(&dir) else {
++        return None;
 +    };
 +    for ent in rd.flatten() {
 +        let Ok(file_name) = ent.file_name().into_string() else {
@@ -712,10 +711,7 @@ index 07253be..4e0e924 100644
 +        let Some(next) = read_dir.next() else {
 +            break;
 +        };
-+        let entry = match next {
-+            Ok(entry) => entry,
-+            Err(err) => return Err(err),
-+        };
++        let entry = next?;
 +        let Ok(file_name) = entry.file_name().into_string() else {
 +            warn!(
 +                file_name = ?entry.file_name(),
@@ -1619,7 +1615,7 @@ index 07253be..4e0e924 100644
  }
  
  // Sometimes we get files to emplace that are identical to the existing files
-@@ -1369,6 +2224,19 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
+@@ -1369,6 +2220,19 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
      write_semaphore: Option<Semaphore>,
      /// A monotonic counter by which we stamp newly added files.
      next_generation: AtomicU64,
@@ -1639,7 +1635,7 @@ index 07253be..4e0e924 100644
      /// See [`FlushCoalescer`]: amortizes the per-blob `F_FULLFSYNC` cost
      /// across concurrent uploads without weakening durability. `None` when
      /// the sentinel could not be created (e.g. read-only content volume);
-@@ -1394,9 +2262,51 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1394,9 +2258,51 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
          Self::new_with_timeout_and_rename_fn(spec, |from, to| std::fs::rename(from, to)).await
      }
  
@@ -1691,7 +1687,7 @@ index 07253be..4e0e924 100644
      ) -> Result<Arc<Self>, Error> {
          async fn create_subdirs(path: &str) -> Result<bool, Error> {
              let mut writable = true;
-@@ -1414,27 +2324,32 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1414,27 +2320,32 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              Ok(writable)
          }
  
@@ -1735,7 +1731,7 @@ index 07253be..4e0e924 100644
          #[cfg(unix)]
          let executable_variants_enabled = {
              let enabled = prepare_executable_dir(&spec.content_path).await?;
-@@ -1445,9 +2360,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1445,9 +2356,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                  );
              }
              if enabled {
@@ -1745,7 +1741,7 @@ index 07253be..4e0e924 100644
                  evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
                      ExecutableVariantRemover {
                          content_path: spec.content_path.clone(),
-@@ -1461,23 +2373,23 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1461,23 +2369,23 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              active_drop_spawns: AtomicU64::new(0),
              temp_path: spec.temp_path.clone(),
              content_path: spec.content_path.clone(),
@@ -1776,7 +1772,7 @@ index 07253be..4e0e924 100644
  
          let read_buffer_size = if spec.read_buffer_size == 0 {
              DEFAULT_BUFF_SIZE
-@@ -1489,9 +2401,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1489,9 +2397,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
          } else {
              None
          };
@@ -1786,7 +1782,7 @@ index 07253be..4e0e924 100644
          #[cfg(target_os = "macos")]
          let flush_coalescer = FlushCoalescer::for_content_path(&shared_context.content_path)
              .await
-@@ -1503,7 +2412,46 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1503,7 +2408,46 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              })
              .ok();
  
@@ -1834,7 +1830,7 @@ index 07253be..4e0e924 100644
              shared_context,
              evicting_map,
              block_size,
-@@ -1512,6 +2460,19 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1512,6 +2456,19 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              weak_self: weak_self.clone(),
              rename_fn,
              next_generation: AtomicU64::new(next_generation.inner()),
@@ -1854,7 +1850,7 @@ index 07253be..4e0e924 100644
              write_semaphore,
              #[cfg(target_os = "macos")]
              flush_coalescer,
-@@ -1519,7 +2480,399 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1519,7 +2476,399 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              executable_locks: std::sync::Mutex::new(HashMap::new()),
              #[cfg(unix)]
              executable_variants_enabled,
@@ -2255,7 +2251,7 @@ index 07253be..4e0e924 100644
      }
  
      pub fn get_arc(&self) -> Option<Arc<Self>> {
-@@ -1541,8 +2894,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1541,8 +2890,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
      }
  
      fn get_and_update_generation(&self) -> Result<Generation, Error> {
@@ -2267,7 +2263,7 @@ index 07253be..4e0e924 100644
                  generation.checked_add(1)
              })
              .map(Generation::new)
-@@ -1551,7 +2905,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1551,7 +2901,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                      Code::ResourceExhausted,
                      "Filesystem generation counter exhausted"
                  )
@@ -2298,7 +2294,7 @@ index 07253be..4e0e924 100644
      }
  
      /// Path of the read-only executable (0o555) variant for `digest`.
-@@ -1595,6 +2971,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1595,6 +2967,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              .collect();
          let mut indexed = vec![None; hit_keys.len()];
          if !hit_keys.is_empty() {
@@ -2306,7 +2302,7 @@ index 07253be..4e0e924 100644
              self.evicting_map
                  .sizes_for_keys(hit_keys.iter(), &mut indexed, false /* peek */)
                  .await;
-@@ -1854,8 +3231,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1854,8 +3227,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                   Callers must materialise empty files directly rather than going through get_file_entry_for_digest."
              ));
          }
@@ -2318,7 +2314,7 @@ index 07253be..4e0e924 100644
              .await
              .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
      }
-@@ -1919,11 +3298,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1919,11 +3294,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
      }
  
      async fn emplace_file(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
@@ -2334,7 +2330,7 @@ index 07253be..4e0e924 100644
  
          // We need to guarantee that this will get to the end even if the parent future is dropped.
          // See: https://github.com/TraceMachina/nativelink/issues/495
-@@ -1936,6 +3319,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1936,6 +3315,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                  return Ok(());
              }
  
@@ -2353,7 +2349,7 @@ index 07253be..4e0e924 100644
              let mut encoded_file_path = entry.get_encoded_file_path().write().await;
  
              let final_path = get_file_path_raw(
-@@ -1970,6 +3365,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1970,6 +3361,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                      warn!(?err, ?from_path, "Failed to set CAS blob read-only");
                  }
              }
@@ -2364,7 +2360,7 @@ index 07253be..4e0e924 100644
              let result = (rename_fn)(&from_path, &final_path).err_tip(|| {
                  format!(
                      "Failed to rename temp file to final path {}",
-@@ -1988,18 +3387,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1988,18 +3383,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              encoded_file_path.key = key.clone();
              // Insertion can unref this entry immediately under cache pressure.
              drop(encoded_file_path);
@@ -2399,7 +2395,7 @@ index 07253be..4e0e924 100644
              Ok(())
          })
          .await
-@@ -2109,7 +3519,30 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2109,7 +3515,31 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
      }
  
      async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
@@ -2409,7 +2405,8 @@ index 07253be..4e0e924 100644
 +        let tombstone = self.next_generation.load(Ordering::Acquire);
 +        self.cold_scan_tracker
 +            .record_superseded(&owned_key, tombstone);
-+        if let Some(snapshot) = self.persisted_snapshot.read().clone()
++        let snapshot = self.persisted_snapshot.read().clone();
++        if let Some(snapshot) = snapshot
 +            && let Some(slot) = snapshot.slot_for_key(&owned_key)
 +            && snapshot.try_claim_slot(slot)
 +        {
@@ -2431,7 +2428,7 @@ index 07253be..4e0e924 100644
      }
  
      async fn has_with_results(
-@@ -2117,6 +3550,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2117,6 +3547,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
          keys: &[StoreKey<'_>],
          results: &mut [Option<u64>],
      ) -> Result<(), Error> {
@@ -2439,7 +2436,7 @@ index 07253be..4e0e924 100644
          let own_keys = keys
              .iter()
              .map(|sk| sk.borrow().into_owned())
-@@ -2301,6 +3735,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2301,6 +3732,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
              return Ok(());
          }
          let owned_key = key.into_owned();
