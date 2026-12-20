@@ -12,7 +12,7 @@ export BOSS_DEVELOPER_TEAM_ID=ABCDE12345
 export BOSS_DEVELOPER_ID_APPLICATION='Developer ID Application: Example Org (ABCDE12345)'
 printf '  1) 1111111111111111111111111111111111111111 "%s"\n' \
   "${BOSS_DEVELOPER_ID_APPLICATION}" >"${FAKE_STATE}/identities"
-for tool in codesign security; do
+for tool in codesign security openssl; do
   cp "${workspace}/tools/boss/installer/testdata/fake_apple_tools.sh" "${root}/bin/${tool}"
 done
 # The real signatures are embedded. The shared Apple stand-in stores them in

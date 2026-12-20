@@ -95,6 +95,16 @@ readonly SCRIPT_DIR
 readonly APP_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/app.entitlements"
 readonly ADAPTER_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/adapter.entitlements"
 readonly CODEX_CLI_ENTITLEMENTS="${SCRIPT_DIR}/entitlements/codex-cli.entitlements"
+# Apple's published Developer ID intermediate certificates
+# (https://www.apple.com/certificateauthority/), checked into the repository and
+# verified by SHA-256 fingerprint before use so a Mac in the release pool does
+# not need any Developer ID intermediate pre-installed.
+readonly CERTS_DIR="${SCRIPT_DIR}/certs"
+readonly DEVELOPER_ID_CA_CN="Developer ID Certification Authority"
+readonly DEVELOPER_ID_G1_CER="${CERTS_DIR}/DeveloperIDCA.cer"
+readonly DEVELOPER_ID_G1_SHA256="7afc9d01a62f03a2de9637936d4afe68090d2de18d03f29c88cfb0b1ba63587f"
+readonly DEVELOPER_ID_G2_CER="${CERTS_DIR}/DeveloperIDG2CA.cer"
+readonly DEVELOPER_ID_G2_SHA256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
 # The commit identity CI verification builds compile into the engine binaries
 # instead of the real sha (PLACEHOLDER_BUILD_GIT_SHA in pkg.bzl;
 # sign_boss_app_test reads it from the generated file, so this cannot drift).
@@ -109,6 +119,17 @@ KEYCHAIN=""
 KEYCHAIN_ARGS=()
 IMPORTED_KEYCHAIN=""
 SEARCH_LIST_EDITED=false
+UNMATCHED_INTERMEDIATE_ISSUER=""
+CERT_SHA1=""
+CERT_SHA256=""
+CERT_SUBJECT_CN=""
+CERT_ISSUER_CN=""
+CERT_ISSUER_OU=""
+CERT_ISSUER_O=""
+CERT_ISSUER_C=""
+CERT_ISSUER_DISPLAY=""
+CERT_NOT_BEFORE=""
+CERT_NOT_AFTER=""
 NOTARY_MODE=""
 NOTARY_ARGS=()
 APP_EXECUTABLE=""
@@ -326,7 +347,16 @@ write_search_list() {
     return 1
   fi
   if [[ -n "${first}" ]]; then
-    security list-keychains -d user -s "${first}" "${kept[@]}" >/dev/null 2>&1
+    security list-keychains -d user -s "${first}" "${kept[@]}" >/dev/null 2>&1 || return 1
+    local after_listing found_first=false
+    after_listing="$(read_search_list)" || return 1
+    while IFS= read -r entry; do
+      if [[ "${entry}" == */"${WORK##*/}/${IMPORT_KEYCHAIN_NAME}" ]]; then
+        found_first=true
+        break
+      fi
+    done < <(printf '%s\n' "${after_listing}")
+    "${found_first}" || return 1
   else
     security list-keychains -d user -s "${kept[@]}" >/dev/null 2>&1
   fi
@@ -351,6 +381,205 @@ remove_imported_keychain() {
   IMPORTED_KEYCHAIN=""
 }
 
+# Split a PEM certificate bundle into <dest_dir>/cert-1.pem, cert-2.pem, ...
+# and print how many certificates were written.
+split_pem_bundle() {
+  local bundle="$1" dest_dir="$2"
+  rm -rf -- "${dest_dir}"
+  mkdir -p "${dest_dir}"
+  if [[ ! -s "${bundle}" ]]; then
+    printf '0'
+    return 0
+  fi
+  local line count=0 in_cert=false current=""
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" == "-----BEGIN CERTIFICATE-----" ]]; then
+      count=$((count + 1))
+      current="${dest_dir}/cert-${count}.pem"
+      : >"${current}"
+      in_cert=true
+    fi
+    if "${in_cert}"; then
+      printf '%s\n' "${line}" >>"${current}"
+    fi
+    if [[ "${line}" == "-----END CERTIFICATE-----" ]]; then
+      in_cert=false
+      current=""
+    fi
+  done <"${bundle}"
+  printf '%s' "${count}"
+}
+
+# Read public X.509 metadata from <cert.pem> into CERT_* globals. Handles both
+# LibreSSL (/usr/bin/openssl) and OpenSSL output spellings.
+parse_cert_pem() {
+  local cert_file="$1"
+  CERT_SHA1=""
+  CERT_SHA256=""
+  CERT_SUBJECT_CN=""
+  CERT_ISSUER_CN=""
+  CERT_ISSUER_OU=""
+  CERT_ISSUER_O=""
+  CERT_ISSUER_C=""
+  CERT_ISSUER_DISPLAY=""
+  CERT_NOT_BEFORE=""
+  CERT_NOT_AFTER=""
+  command -v openssl >/dev/null 2>&1 || return 1
+
+  local meta fp256
+  meta="$(openssl x509 -in "${cert_file}" -noout -fingerprint -sha1 -subject -issuer -dates -nameopt sep_multiline,utf8 2>/dev/null)" || return 1
+  fp256="$(openssl x509 -in "${cert_file}" -noout -fingerprint -sha256 2>/dev/null)" || return 1
+
+  local line section="" attr
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "${line}" in
+      "SHA1 Fingerprint="* | "sha1 Fingerprint="*)
+        section=""
+        attr="${line#*=}"
+        attr="${attr//:/}"
+        CERT_SHA1="$(printf '%s' "${attr}" | tr 'a-f' 'A-F')"
+        ;;
+      subject=*)
+        section="subject"
+        ;;
+      issuer=*)
+        section="issuer"
+        ;;
+      notBefore=*)
+        section=""
+        CERT_NOT_BEFORE="${line#notBefore=}"
+        ;;
+      notAfter=*)
+        section=""
+        CERT_NOT_AFTER="${line#notAfter=}"
+        ;;
+      "    "*)
+        attr="${line#    }"
+        if [[ "${section}" == "subject" && "${attr}" == CN=* ]]; then
+          CERT_SUBJECT_CN="${attr#CN=}"
+        elif [[ "${section}" == "issuer" ]]; then
+          case "${attr}" in
+            CN=*) CERT_ISSUER_CN="${attr#CN=}" ;;
+            OU=*) CERT_ISSUER_OU="${attr#OU=}" ;;
+            O=*) CERT_ISSUER_O="${attr#O=}" ;;
+            C=*) CERT_ISSUER_C="${attr#C=}" ;;
+          esac
+        fi
+        ;;
+    esac
+  done < <(printf '%s\n' "${meta}")
+
+  fp256="${fp256%$'\r'}"
+  fp256="${fp256#*=}"
+  fp256="${fp256//:/}"
+  CERT_SHA256="$(printf '%s' "${fp256}" | tr 'A-F' 'a-f')"
+
+  local parts=()
+  [[ -n "${CERT_ISSUER_CN}" ]] && parts+=("CN=${CERT_ISSUER_CN}")
+  [[ -n "${CERT_ISSUER_OU}" ]] && parts+=("OU=${CERT_ISSUER_OU}")
+  [[ -n "${CERT_ISSUER_O}" ]] && parts+=("O=${CERT_ISSUER_O}")
+  [[ -n "${CERT_ISSUER_C}" ]] && parts+=("C=${CERT_ISSUER_C}")
+  if [[ "${#parts[@]}" -gt 0 ]]; then
+    local idx
+    CERT_ISSUER_DISPLAY="${parts[0]}"
+    for ((idx = 1; idx < ${#parts[@]}; idx++)); do
+      CERT_ISSUER_DISPLAY="${CERT_ISSUER_DISPLAY}, ${parts[idx]}"
+    done
+  fi
+  [[ -n "${CERT_SHA1}" ]]
+}
+
+cert_matches_identity() {
+  local wanted_hash="" hash_re='^[0-9A-Fa-f]{40}$'
+  if [[ "${IDENTITY}" =~ ${hash_re} ]]; then
+    wanted_hash="$(printf '%s' "${IDENTITY}" | tr 'a-f' 'A-F')"
+    [[ "${CERT_SHA1}" == "${wanted_hash}" ]]
+  else
+    [[ "${CERT_SUBJECT_CN}" == "${IDENTITY}" ]]
+  fi
+}
+
+verify_intermediate_cer() {
+  local cer_file="$1" expected_sha256="$2" label="$3"
+  if [[ ! -f "${cer_file}" ]]; then
+    die "missing checked-in Apple ${label} intermediate certificate: ${cer_file}"
+  fi
+  local actual_sha256=""
+  actual_sha256="$(shasum -a 256 "${cer_file}" 2>/dev/null | awk '{ print tolower($1) }')" || true
+  if [[ "${actual_sha256}" != "${expected_sha256}" ]]; then
+    die "SHA-256 fingerprint mismatch for checked-in Apple ${label} intermediate certificate (${cer_file}): got '${actual_sha256:-unreadable}', expected '${expected_sha256}'."
+  fi
+}
+
+# Supply the Apple Developer ID intermediate certificate that issued the
+# imported signing certificate inside the per-job temporary keychain, verified
+# by SHA-256 fingerprint against Apple's published certificate. Macs ship G1 in
+# SystemRootCertificates.keychain but only have G2 if Xcode or a user installed
+# it; putting the matching intermediate in the temporary keychain lets both
+# `security find-identity` and `codesign` build the chain on every Mac.
+supply_apple_intermediate() {
+  local keychain="$1"
+  UNMATCHED_INTERMEDIATE_ISSUER=""
+  local pem_bundle="${WORK}/imported-certs.pem"
+  local cert_dir="${WORK}/imported-certs"
+  if ! security find-certificate -a -p "${keychain}" >"${pem_bundle}" 2>/dev/null; then
+    return 0
+  fi
+  local count
+  count="$(split_pem_bundle "${pem_bundle}" "${cert_dir}")"
+  if [[ "${count}" -eq 0 ]]; then
+    return 0
+  fi
+
+  local i present_sha256=" "
+  for ((i = 1; i <= count; i++)); do
+    if parse_cert_pem "${cert_dir}/cert-${i}.pem" && [[ -n "${CERT_SHA256}" ]]; then
+      present_sha256="${present_sha256}${CERT_SHA256} "
+    fi
+  done
+
+  local cer_file="" expected_sha256="" gen_label=""
+  for ((i = 1; i <= count; i++)); do
+    parse_cert_pem "${cert_dir}/cert-${i}.pem" || continue
+    cert_matches_identity || continue
+    cer_file=""
+    expected_sha256=""
+    gen_label=""
+    if [[ "${CERT_ISSUER_C}" == "US" && "${CERT_ISSUER_O}" == "Apple Inc." && "${CERT_ISSUER_CN}" == "${DEVELOPER_ID_CA_CN}" ]]; then
+      case "${CERT_ISSUER_OU}" in
+        "G2")
+          cer_file="${DEVELOPER_ID_G2_CER}"
+          expected_sha256="${DEVELOPER_ID_G2_SHA256}"
+          gen_label="Developer ID - G2"
+          ;;
+        "Apple Certification Authority")
+          cer_file="${DEVELOPER_ID_G1_CER}"
+          expected_sha256="${DEVELOPER_ID_G1_SHA256}"
+          gen_label="Developer ID - G1"
+          ;;
+        *)
+          UNMATCHED_INTERMEDIATE_ISSUER="${CERT_ISSUER_DISPLAY}"
+          continue
+          ;;
+      esac
+    else
+      continue
+    fi
+
+    verify_intermediate_cer "${cer_file}" "${expected_sha256}" "${gen_label}"
+    if [[ "${present_sha256}" == *" ${expected_sha256} "* ]]; then
+      continue
+    fi
+    if ! security add-certificates -k "${keychain}" "${cer_file}" >/dev/null 2>&1; then
+      die_identity "could not add Apple's ${gen_label} intermediate certificate to the temporary keychain."
+    fi
+    present_sha256="${present_sha256}${expected_sha256} "
+    log "supplied Apple's ${gen_label} intermediate certificate in the temporary keychain"
+  done
+}
+
 # Import the .p12 into a throwaway keychain and point KEYCHAIN at it. The
 # .p12, its password and the keychain password are never echoed: the output of
 # every command that is given one is discarded or checked before it is shown.
@@ -363,7 +592,7 @@ import_identity() {
     KEYCHAIN_ARGS=(--keychain "${KEYCHAIN}")
     return 0
   fi
-  require_tools base64 od tr
+  require_tools base64 od tr openssl shasum awk
   make_work
 
   # A secret store may hold the base64 text wrapped, or with literal "\n".
@@ -429,9 +658,10 @@ import_identity() {
     die_identity "the identity was imported, but codesign could not be authorized to use its private key (security set-key-partition-list failed). Does the .p12 hold the private key as well as the certificate?"
   fi
 
-  # codesign finds an identity only in a keychain on the search list, even
-  # when it is told which keychain to use. The entry is taken off again on
-  # exit.
+  supply_apple_intermediate "${keychain}"
+
+  # codesign and SecTrust find identities and intermediate certificates only in
+  # keychains on the user search list. The entry is taken off again on exit.
   SEARCH_LIST_EDITED=true
   if ! write_search_list "${keychain}"; then
     die_identity "could not add the temporary keychain to this user's keychain search list ('security list-keychains -d user' failed or listed nothing)."
@@ -442,11 +672,163 @@ import_identity() {
   log "imported the signing identity into a temporary keychain for this run"
 }
 
+# Compare all code-signing identities (`security find-identity` without `-v`)
+# against the valid ones (`-v`), and inspect the matching certificate when one
+# is present so expired, not-yet-valid, revoked, missing-issuer and other trust
+# failures are reported separately without printing any secret.
+diagnose_identity_failure() {
+  local where="$1" visible="$2"
+  make_work
+
+  local count_clause="${visible} valid identities are visible to this user"
+  if [[ -n "${IMPORTED_KEYCHAIN}" ]]; then
+    count_clause="it holds ${visible} valid identities"
+  fi
+  local prefix="BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', but no valid code-signing identity in ${where} matches it (${count_clause})."
+
+  local all_listing all_rc=0
+  all_listing="$(security find-identity -p codesigning ${KEYCHAIN:+"${KEYCHAIN}"} 2>&1)" || all_rc=$?
+  if [[ "${all_rc}" -ne 0 ]]; then
+    die_identity "${prefix}"
+  fi
+
+  local status_re='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(.*)"[[:space:]]+\(([^()]+)\)[[:space:]]*$'
+  local plain_re='^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(.*)"[[:space:]]*$'
+  local hash_re='^[0-9A-Fa-f]{40}$'
+  local wanted_hash=""
+  if [[ "${IDENTITY}" =~ ${hash_re} ]]; then
+    wanted_hash="$(printf '%s' "${IDENTITY}" | tr 'a-f' 'A-F')"
+  fi
+
+  local line hash name status seen_all=" " all_total=0 invalid_count=0
+  local matched_hash="" matched_status=""
+  while IFS= read -r line; do
+    if [[ "${line}" == *"Valid identities only"* ]]; then
+      break
+    fi
+    status=""
+    if [[ "${line}" =~ ${status_re} ]]; then
+      hash="$(printf '%s' "${BASH_REMATCH[1]}" | tr 'a-f' 'A-F')"
+      name="${BASH_REMATCH[2]}"
+      status="${BASH_REMATCH[3]}"
+    elif [[ "${line}" =~ ${plain_re} ]]; then
+      hash="$(printf '%s' "${BASH_REMATCH[1]}" | tr 'a-f' 'A-F')"
+      name="${BASH_REMATCH[2]}"
+    else
+      continue
+    fi
+    if [[ "${seen_all}" != *" ${hash} "* ]]; then
+      seen_all="${seen_all}${hash} "
+      all_total=$((all_total + 1))
+      if [[ -n "${status}" ]]; then
+        invalid_count=$((invalid_count + 1))
+      fi
+    fi
+    if [[ -z "${matched_hash}" ]]; then
+      if [[ -n "${wanted_hash}" ]]; then
+        if [[ "${hash}" == "${wanted_hash}" ]]; then
+          matched_hash="${hash}"
+          matched_status="${status}"
+        fi
+      elif [[ "${name}" == "${IDENTITY}" ]]; then
+        matched_hash="${hash}"
+        matched_status="${status}"
+      fi
+    fi
+  done < <(printf '%s\n' "${all_listing}")
+
+  local diag_pem="${WORK}/diag-certs.pem"
+  local diag_dir="${WORK}/diag-certs"
+  local cert_count=0 matched_cert_file=""
+  if security find-certificate -a -p ${KEYCHAIN:+"${KEYCHAIN}"} >"${diag_pem}" 2>/dev/null; then
+    cert_count="$(split_pem_bundle "${diag_pem}" "${diag_dir}")"
+  fi
+
+  local i
+  if [[ -n "${matched_hash}" ]]; then
+    for ((i = 1; i <= cert_count; i++)); do
+      if parse_cert_pem "${diag_dir}/cert-${i}.pem" && [[ "${CERT_SHA1}" == "${matched_hash}" ]]; then
+        matched_cert_file="${diag_dir}/cert-${i}.pem"
+        break
+      fi
+    done
+    if [[ -z "${matched_cert_file}" ]]; then
+      CERT_SHA1=""
+      CERT_ISSUER_DISPLAY=""
+      CERT_NOT_BEFORE=""
+      CERT_NOT_AFTER=""
+    fi
+
+    local verify_out=""
+    if [[ -n "${matched_cert_file}" ]]; then
+      verify_out="$(security verify-cert -c "${matched_cert_file}" -p codeSign ${KEYCHAIN:+-k "${KEYCHAIN}"} -L -v 2>&1 || true)"
+    fi
+
+    local summary_counts="(${all_total} total identities, ${visible} valid)"
+    if [[ "${matched_status}" == *REVOKED* || "${matched_status}" == *SUSPENDED* ||
+          "${verify_out}" == *CSSMERR_TP_CERT_REVOKED* || "${verify_out}" == *CSSMERR_TP_CERT_SUSPENDED* ||
+          "${verify_out}" == *"[Revocation]"* || "${verify_out}" == *"certificate is revoked"* ]]; then
+      die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but the certificate has been revoked."
+    fi
+    if [[ "${matched_status}" == *NOT_VALID_YET* || "${verify_out}" == *CSSMERR_TP_CERT_NOT_VALID_YET* ]]; then
+      die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but the certificate is not valid yet${CERT_NOT_BEFORE:+ (notBefore=${CERT_NOT_BEFORE})}."
+    fi
+    local expired_by_clock=false
+    if [[ -n "${matched_cert_file}" ]] && command -v openssl >/dev/null 2>&1; then
+      if ! openssl x509 -in "${matched_cert_file}" -noout -checkend 0 >/dev/null 2>&1; then
+        expired_by_clock=true
+      fi
+    fi
+    if [[ "${matched_status}" == *EXPIRED* || "${verify_out}" == *CSSMERR_TP_CERT_EXPIRED* ||
+          "${verify_out}" == *"[TemporalValidity]"* ]] || "${expired_by_clock}"; then
+      die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but the certificate has expired${CERT_NOT_AFTER:+ (notAfter=${CERT_NOT_AFTER})}."
+    fi
+    if [[ "${verify_out}" == *"[MissingIntermediate]"* || "${verify_out}" == *"errSecCreateChainFailed"* ||
+          "${verify_out}" == *"Unable to find next certificate in the chain"* ||
+          "${verify_out}" == *"Unable to build chain to root"* ||
+          ( -z "${verify_out}" && -n "${UNMATCHED_INTERMEDIATE_ISSUER}" ) ]]; then
+      local issuer_note=""
+      if [[ -n "${CERT_ISSUER_DISPLAY}" ]]; then
+        issuer_note=" (${CERT_ISSUER_DISPLAY})"
+      elif [[ -n "${UNMATCHED_INTERMEDIATE_ISSUER}" ]]; then
+        issuer_note=" (${UNMATCHED_INTERMEDIATE_ISSUER})"
+      fi
+      if [[ -n "${UNMATCHED_INTERMEDIATE_ISSUER}" ]]; then
+        die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but its issuer${issuer_note} is missing: macOS cannot build the certificate chain and no checked-in Apple intermediate matches that issuer."
+      fi
+      die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but its issuer${issuer_note} is missing: macOS cannot build the certificate chain to the issuing intermediate certificate."
+    fi
+    die_identity "${prefix} The matching identity (SHA-1 ${matched_hash}) is present ${summary_counts}, but macOS does not trust its certificate chain for code signing${matched_status:+ (${matched_status})}."
+  fi
+
+  if [[ -n "${KEYCHAIN}" ]]; then
+    for ((i = 1; i <= cert_count; i++)); do
+      if parse_cert_pem "${diag_dir}/cert-${i}.pem" && cert_matches_identity; then
+        matched_cert_file="${diag_dir}/cert-${i}.pem"
+        break
+      fi
+    done
+    if [[ -n "${matched_cert_file}" ]]; then
+      local cert_verify=""
+      cert_verify="$(security verify-cert -c "${matched_cert_file}" -p codeSign -k "${KEYCHAIN}" -L -v 2>&1 || true)"
+      if [[ "${cert_verify}" == *"[ExtendedKeyUsage]"* ]]; then
+        die_identity "${prefix} A certificate matching '${IDENTITY}' (SHA-1 ${CERT_SHA1}) is present, but its Extended Key Usage does not permit code signing (${all_total} total code-signing identities, ${visible} valid)."
+      fi
+      die_identity "${prefix} A certificate matching '${IDENTITY}' (SHA-1 ${CERT_SHA1}) is present without a paired private key usable for code signing (${all_total} total code-signing identities, ${visible} valid)."
+    fi
+  fi
+
+  if [[ "${all_total}" -eq 0 ]]; then
+    die_identity "${prefix} No code-signing identities (valid or invalid) were found in ${where}."
+  fi
+  die_identity "${prefix} Found ${all_total} code-signing identities total (${visible} valid, ${invalid_count} invalid), none matching '${IDENTITY}'."
+}
 # Resolve BOSS_DEVELOPER_ID_APPLICATION to exactly one valid identity and set
 # IDENTITY_HASH / IDENTITY_NAME. Everything is signed by hash afterwards, so
 # two certificates with the same name can never be confused.
 resolve_identity() {
   require_tools codesign security
+  UNMATCHED_INTERMEDIATE_ISSUER=""
   load_identity_settings
   unlock_keychain_if_configured
   import_identity
@@ -493,11 +875,8 @@ resolve_identity() {
   elif [[ -n "${KEYCHAIN}" ]]; then
     where="${KEYCHAIN}"
   fi
-  if [[ "${matches}" -eq 0 && -n "${IMPORTED_KEYCHAIN}" ]]; then
-    die_identity "BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', but no valid code-signing identity in ${where} matches it (it holds ${visible} valid identities). If the name is right, the certificate has expired or been revoked, or this Mac cannot build its chain to Apple's Developer ID intermediate certificate."
-  fi
   if [[ "${matches}" -eq 0 ]]; then
-    die_identity "BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', but no valid code-signing identity in ${where} matches it (${visible} valid identities are visible to this user)."
+    diagnose_identity_failure "${where}" "${visible}"
   fi
   if [[ "${matches}" -gt 1 ]]; then
     die_identity "BOSS_DEVELOPER_ID_APPLICATION is '${IDENTITY}', which matches ${matches} different certificates in ${where}. Set it to the SHA-1 hash of the one to use, or remove the superseded certificate."
@@ -538,6 +917,9 @@ probe_private_key() {
   signed_team="$(signature_field "${info}" TeamIdentifier)"
   if [[ "${signed_team}" != "${TEAM}" ]]; then
     die_identity "a trial signature reports team '${signed_team}', not ${TEAM} (BOSS_DEVELOPER_TEAM_ID)."
+  fi
+  if [[ "${info}" != *"Authority=${DEVELOPER_ID_CA_CN}"* ]]; then
+    die_identity "a trial signature does not include Apple's '${DEVELOPER_ID_CA_CN}' intermediate certificate in its authority chain."
   fi
 }
 

@@ -99,6 +99,15 @@ exports_files(
 )
 
 filegroup(
+    name = "signing_certs",
+    srcs = [
+        "certs/DeveloperIDCA.cer",
+        "certs/DeveloperIDG2CA.cer",
+    ],
+    visibility = ["//tools/remote-execution:__pkg__"],
+)
+
+filegroup(
     name = "signing_test_tools",
     testonly = True,
     srcs = ["testdata/fake_apple_tools.sh"],
@@ -120,6 +129,8 @@ sh_test(
     size = "medium",
     srcs = ["sign_boss_app_test.sh"],
     data = [
+        "certs/DeveloperIDCA.cer",
+        "certs/DeveloperIDG2CA.cer",
         "entitlements/adapter.entitlements",
         "entitlements/app.entitlements",
         "entitlements/codex-cli.entitlements",
@@ -418,7 +429,10 @@ sh_binary(
         ":boss_pkg_payload",
         # Pre/postinstall scripts for pkgbuild --scripts.
         ":installer_scripts",
-        # The shared signer and the entitlements it applies to the app.
+        # The shared signer, its Apple Developer ID intermediate certificates,
+        # and the entitlements it applies to the app.
+        "certs/DeveloperIDCA.cer",
+        "certs/DeveloperIDG2CA.cer",
         "entitlements/app.entitlements",
         "entitlements/adapter.entitlements",
         "entitlements/codex-cli.entitlements",

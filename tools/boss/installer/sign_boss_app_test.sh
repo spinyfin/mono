@@ -47,15 +47,34 @@ if [[ -z "${placeholder_identity}" ]]; then
   exit 1
 fi
 
-for required in "${signer}" "${fake_tools}" "${entitlements}"; do
+g1_cer="${installer}/certs/DeveloperIDCA.cer"
+g2_cer="${installer}/certs/DeveloperIDG2CA.cer"
+
+for required in "${signer}" "${fake_tools}" "${entitlements}" "${g1_cer}" "${g2_cer}"; do
   if [[ ! -f "${required}" ]]; then
     echo "FAIL: missing test input ${required}" >&2
     exit 1
   fi
 done
 
+# Verify the checked-in Apple Developer ID intermediate certificates are valid
+# DER X.509 CA certificates issued by Apple Root CA and carrying Apple's
+# Developer ID CA marker extension (1.2.840.113635.100.6.2.6).
+python3 -c '
+import sys
+
+dev_id_ca_oid = b"\x06\x0a\x2a\x86\x48\x86\xf7\x63\x64\x06\x02\x06"
+for path, ou in ((sys.argv[1], b"Apple Certification Authority"), (sys.argv[2], b"G2")):
+    data = open(path, "rb").read()
+    assert len(data) > 512 and data[0] == 0x30, f"{path}: not an ASN.1 DER sequence"
+    assert b"Developer ID Certification Authority" in data, f"{path}: missing Developer ID CA subject"
+    assert b"Apple Root CA" in data, f"{path}: missing Apple Root CA issuer"
+    assert ou in data, f"{path}: missing expected OU {ou!r}"
+    assert dev_id_ca_oid in data, f"{path}: missing Apple Developer ID CA OID 1.2.840.113635.100.6.2.6"
+' "${g1_cer}" "${g2_cer}"
+
 mkdir -p "${root}/bin"
-for tool in codesign security xcrun spctl ditto plutil base64; do
+for tool in codesign security xcrun spctl ditto plutil base64 openssl; do
   cp "${fake_tools}" "${root}/bin/${tool}"
   chmod +x "${root}/bin/${tool}"
 done
@@ -146,6 +165,7 @@ begin() {
   unset AC_KEYCHAIN_PROFILE
   unset BOSS_DEVELOPER_ID_P12_BASE64 BOSS_DEVELOPER_ID_P12_PASSWORD
   unset FAKE_CREATE_KEYCHAIN_RC FAKE_PARTITION_LIST_RC FAKE_LIST_KEYCHAINS_RC FAKE_PRIVATE_VAR
+  unset FAKE_ADD_CERTIFICATES_RC FAKE_IGNORE_LIST_KEYCHAINS_SET FAKE_OMIT_INTERMEDIATE_AUTHORITY
   P12_BLOB=""
   # The user's own keychain search list, which every run must leave as it was.
   printf '%s\n' "${case_dir}/login.keychain-db" >"${case_dir}/state/search-list"
@@ -538,10 +558,15 @@ expect_order \
   "security unlock-keychain -p " \
   "security import " \
   "security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k " \
+  "security find-certificate -a -p ${TMPDIR}/" \
+  "security add-certificates -k ${TMPDIR}/" \
   "security list-keychains -d user -s " \
   "security find-identity -v -p codesigning ${TMPDIR}/" \
   "codesign --force --timestamp=none --keychain ${TMPDIR}/" \
   "security delete-keychain "
+expect_out "supplied Apple's Developer ID - G2 intermediate certificate in the temporary keychain"
+expect_log "DeveloperIDG2CA.cer"
+refute_log "DeveloperIDCA.cer"
 # The key is usable by codesign alone, and the keychain never locks itself.
 expect_log "/identity.p12 -k ${TMPDIR}/"
 expect_log "/${IMPORT_KEYCHAIN} -f pkcs12 -P ${P12_PASSWORD} -T /usr/bin/codesign"
@@ -756,6 +781,213 @@ expect_rc 1
 expect_out "BOSS_DEVELOPER_ID_P12_BASE64 and BOSS_CODESIGN_KEYCHAIN are both set."
 refute_tool security
 refute_tool codesign
+
+# ── Apple intermediate certificate selection & verification ──────────────────
+
+begin "imported identity: G1-issued certificate picks DeveloperIDCA.cer and signs without host intermediate"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" "${GOOD_HASH} ${GOOD_NAME}"$'\t'"issuer=g1")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+make_app "${case_dir}"
+run_signer sign "${case_dir}/Boss.app"
+expect_rc 0
+expect_out "supplied Apple's Developer ID - G1 intermediate certificate in the temporary keychain"
+expect_out "signed and verified: ${case_dir}/Boss.app"
+expect_log "DeveloperIDCA.cer"
+refute_log "DeveloperIDG2CA.cer"
+
+begin "imported identity: certificate selected by SHA-1 hash picks the matching generation"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}" \
+  "${OTHER_HASH} ${GOOD_NAME}"$'\t'"issuer=g1")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+export BOSS_DEVELOPER_ID_APPLICATION="${OTHER_HASH}"
+run_signer preflight
+expect_rc 0
+expect_out "supplied Apple's Developer ID - G1 intermediate certificate in the temporary keychain"
+expect_out "certificate SHA-1 ${OTHER_HASH}"
+expect_log "DeveloperIDCA.cer"
+refute_log "DeveloperIDG2CA.cer"
+
+begin "imported identity: .p12 that already bundles the intermediate does not re-add or fail"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}" \
+  "intermediate g2")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_rc 0
+expect_out "signing identity ok: Developer ID Application, team ${TEAM_ID}, certificate SHA-1 ${GOOD_HASH}"
+refute_log "security add-certificates"
+
+begin "imported identity: tampered checked-in intermediate is refused by SHA-256 fingerprint"
+use_p12
+tampered_dir="${case_dir}/tampered-signer"
+mkdir -p "${tampered_dir}/certs" "${tampered_dir}/entitlements"
+cp "${signer}" "${tampered_dir}/sign-boss-app.sh"
+cp "${installer}/entitlements/"*.entitlements "${tampered_dir}/entitlements/"
+cp "${g1_cer}" "${tampered_dir}/certs/DeveloperIDCA.cer"
+printf 'tampered-bytes' >"${tampered_dir}/certs/DeveloperIDG2CA.cer"
+rc=0
+bash "${tampered_dir}/sign-boss-app.sh" preflight >"${out}" 2>&1 || rc=$?
+check_after_run
+expect_rc 1
+expect_out "SHA-256 fingerprint mismatch for checked-in Apple Developer ID - G2 intermediate certificate"
+refute_log "security add-certificates"
+refute_tool codesign
+
+begin "imported identity: missing checked-in intermediate file fails loudly and cleans up"
+use_p12
+missing_dir="${case_dir}/missing-cert-signer"
+mkdir -p "${missing_dir}/certs" "${missing_dir}/entitlements"
+cp "${signer}" "${missing_dir}/sign-boss-app.sh"
+cp "${installer}/entitlements/"*.entitlements "${missing_dir}/entitlements/"
+rc=0
+bash "${missing_dir}/sign-boss-app.sh" preflight >"${out}" 2>&1 || rc=$?
+check_after_run
+expect_rc 1
+expect_out "missing checked-in Apple Developer ID - G2 intermediate certificate"
+refute_log "security add-certificates"
+refute_tool codesign
+
+begin "imported identity: failure adding intermediate to temporary keychain stops and cleans up"
+use_p12
+export FAKE_ADD_CERTIFICATES_RC=1
+run_signer preflight
+expect_identity_failure "could not add Apple's Developer ID - G2 intermediate certificate to the temporary keychain."
+refute_tool codesign
+
+begin "imported identity: silent list-keychains no-op is caught before lookup"
+use_p12
+export FAKE_IGNORE_LIST_KEYCHAINS_SET=1
+run_signer preflight
+expect_identity_failure "could not add the temporary keychain to this user's keychain search list"
+refute_tool codesign
+
+begin "preflight rejects a trial signature missing the Developer ID intermediate authority"
+use_p12
+export FAKE_OMIT_INTERMEDIATE_AUTHORITY=1
+run_signer preflight
+expect_identity_failure "a trial signature does not include Apple's 'Developer ID Certification Authority' intermediate certificate in its authority chain."
+
+# ── distinct identity failure diagnostics ────────────────────────────────────
+
+begin "diagnostic: expired certificate in .p12 is reported as expired"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}"$'\t'"status=expired"$'\t'"not_after=Jan  1 04:44:48 2025 GMT")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities). The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but the certificate has expired (notAfter=Jan  1 04:44:48 2025 GMT)."
+refute_out "revoked"
+refute_out "issuer"
+refute_tool codesign
+
+begin "diagnostic: not-yet-valid certificate in .p12 is reported as not valid yet"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}"$'\t'"status=not_valid_yet"$'\t'"not_before=Dec  2 04:44:49 2030 GMT")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but the certificate is not valid yet (notBefore=Dec  2 04:44:49 2030 GMT)."
+refute_out "revoked"
+refute_tool codesign
+
+begin "diagnostic: revoked certificate in .p12 is reported as revoked"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}"$'\t'"status=revoked")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but the certificate has been revoked."
+refute_out "expired"
+refute_out "issuer"
+refute_tool codesign
+
+begin "diagnostic: unrecognized Apple Developer ID intermediate generation reports missing issuer"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}"$'\t'"issuer=g3")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but its issuer (CN=Developer ID Certification Authority, OU=G3, O=Apple Inc., C=US) is missing: macOS cannot build the certificate chain and no checked-in Apple intermediate matches that issuer."
+refute_out "expired"
+refute_out "revoked"
+refute_tool codesign
+
+begin "diagnostic: missing intermediate on an installed keychain (hand run) reports missing issuer"
+rm -f "${FAKE_STATE}/identities"
+printf 'record\tsha1=%s\tsha256=1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d000000000000000000000000\tcn=%s\tou=%s\to=Example Org\tc=US\tissuer_tag=g2\tissuer_cn=Developer ID Certification Authority\tissuer_ou=G2\tissuer_o=Apple Inc.\tissuer_c=US\tnot_before=Dec  2 04:44:49 2026 GMT\tnot_after=Jan  1 04:44:48 2028 GMT\tstatus=valid\thas_key=yes\tca_gen=\n' \
+  "${GOOD_HASH}" "${GOOD_NAME}" "${TEAM_ID}" >"${FAKE_STATE}/records"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the keychain search list matches it (0 valid identities are visible to this user). The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but its issuer (CN=Developer ID Certification Authority, OU=G2, O=Apple Inc., C=US) is missing: macOS cannot build the certificate chain to the issuing intermediate certificate."
+refute_out "expired"
+refute_out "revoked"
+refute_tool codesign
+
+begin "diagnostic: untrusted root CA reports chain trust failure"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "${GOOD_HASH} ${GOOD_NAME}"$'\t'"issuer=custom"$'\t'"status=untrusted_root")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "The matching identity (SHA-1 ${GOOD_HASH}) is present (1 total identities, 0 valid), but macOS does not trust its certificate chain for code signing (CSSMERR_TP_INVALID_ANCHOR_CERT)."
+refute_out "expired"
+refute_out "revoked"
+refute_tool codesign
+
+begin "diagnostic: certificate with non-codesigning Extended Key Usage is reported specifically"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "cert-only ${GOOD_HASH} ${GOOD_NAME}"$'\t'"status=wrong_eku")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "A certificate matching '${GOOD_NAME}' (SHA-1 ${GOOD_HASH}) is present, but its Extended Key Usage does not permit code signing (0 total code-signing identities, 0 valid)."
+refute_tool codesign
+
+begin "diagnostic: certificate without paired private key is reported specifically"
+use_p12
+P12_BLOB="$(fake_p12 "${P12_PASSWORD}" \
+  "cert-only ${GOOD_HASH} ${GOOD_NAME}")"
+export BOSS_DEVELOPER_ID_P12_BASE64="${P12_BLOB}"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the .p12 imported from BOSS_DEVELOPER_ID_P12_BASE64 matches it (it holds 0 valid identities)."
+expect_out "A certificate matching '${GOOD_NAME}' (SHA-1 ${GOOD_HASH}) is present without a paired private key usable for code signing (0 total code-signing identities, 0 valid)."
+refute_tool codesign
+
+begin "diagnostic: expired and revoked certificates on an installed keychain (hand run) are distinguished"
+rm -f "${FAKE_STATE}/identities"
+printf 'record\tsha1=%s\tsha256=1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d000000000000000000000000\tcn=%s\tou=%s\to=Example Org\tc=US\tissuer_tag=g2\tissuer_cn=Developer ID Certification Authority\tissuer_ou=G2\tissuer_o=Apple Inc.\tissuer_c=US\tnot_before=Dec  2 04:44:49 2023 GMT\tnot_after=Jan  1 04:44:48 2025 GMT\tstatus=expired\thas_key=yes\tca_gen=\n' \
+  "${GOOD_HASH}" "${GOOD_NAME}" "${TEAM_ID}" >"${FAKE_STATE}/records"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the keychain search list matches it (0 valid identities are visible to this user)."
+expect_out "but the certificate has expired (notAfter=Jan  1 04:44:48 2025 GMT)."
+refute_out "revoked"
+refute_out "issuer"
+
+begin "diagnostic: revoked certificate on an installed keychain (hand run) is reported as revoked"
+rm -f "${FAKE_STATE}/identities"
+printf 'record\tsha1=%s\tsha256=1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d000000000000000000000000\tcn=%s\tou=%s\to=Example Org\tc=US\tissuer_tag=g2\tissuer_cn=Developer ID Certification Authority\tissuer_ou=G2\tissuer_o=Apple Inc.\tissuer_c=US\tnot_before=Dec  2 04:44:49 2026 GMT\tnot_after=Jan  1 04:44:48 2028 GMT\tstatus=revoked\thas_key=yes\tca_gen=\n' \
+  "${GOOD_HASH}" "${GOOD_NAME}" "${TEAM_ID}" >"${FAKE_STATE}/records"
+run_signer preflight
+expect_identity_failure "BOSS_DEVELOPER_ID_APPLICATION is '${GOOD_NAME}', but no valid code-signing identity in the keychain search list matches it (0 valid identities are visible to this user)."
+expect_out "but the certificate has been revoked."
+refute_out "expired"
+refute_out "issuer"
+
+begin "imported identity: sign-tool also supplies intermediate and signs with nothing on host"
+use_p12
+macho "${case_dir}/standalone-bin" "standalone"
+run_signer sign-tool "${case_dir}/standalone-bin" "dev.spinyfin.standalone"
+expect_rc 0
+expect_out "supplied Apple's Developer ID - G2 intermediate certificate in the temporary keychain"
+expect_out "standalone tool verified: ${case_dir}/standalone-bin"
 
 # ── notary credentials ───────────────────────────────────────────────────────
 
