@@ -1538,9 +1538,7 @@ pub(super) fn apply_project_plan(
     payload_json: &str,
     proposal_id: &str,
     now: &str,
-    background_coordinator_enabled: bool,
-    submission_gate_enabled: bool,
-    mechanical_refactor_file_count_bypass_enabled: bool,
+    flags: super::proposals::ProposalApplyFlags,
 ) -> Result<proposal_apply::ApplyDecision> {
     let payload: ProjectPlanProposalPayload = match serde_json::from_str(payload_json) {
         Ok(payload) => payload,
@@ -1557,7 +1555,7 @@ pub(super) fn apply_project_plan(
         )));
     }
     let mut context = validation_context_for_execution(tx, execution_id)?;
-    let gated = background_coordinator_enabled && submission_gate_enabled;
+    let gated = flags.background_coordinator && flags.project_plan_submission_gate;
     // The engine fills the payload head from the live PR when it can; the task
     // column only catches up with a push on the next merge-poller pass.
     if gated && let Some(head) = payload.pr_head_sha.as_ref() {
@@ -1574,7 +1572,7 @@ pub(super) fn apply_project_plan(
         &context,
         boss_engine_proposal_validation::DEFAULT_MAX_TASKS,
         boss_engine_proposal_validation::ProjectPlanValidationOptions {
-            allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
+            allow_mechanical_refactor_file_count_bypass: flags.planner_mechanical_refactor_file_count_bypass,
             ..Default::default()
         },
     );
@@ -1588,7 +1586,7 @@ pub(super) fn apply_project_plan(
     }
 
     let previous = load_project_plan_in_tx(tx, &context.design_task_id)?;
-    if background_coordinator_enabled
+    if flags.background_coordinator
         && let Some(ref prev) = previous
         && prev.review.status == ProjectPlanReviewStatus::Escalated
     {
@@ -1611,7 +1609,7 @@ pub(super) fn apply_project_plan(
     }
 
     let delivery_fix_enabled = project_plan_review_delivery_enabled(tx)?;
-    if background_coordinator_enabled
+    if flags.background_coordinator
         && delivery_fix_enabled
         && let Some(ref prev) = previous
         && prev.plan == payload.plan
@@ -1687,7 +1685,7 @@ pub(super) fn apply_project_plan(
     // An approval covers the plan's entries, not the PR head or the review
     // rules in force when it was granted: an identical resubmission from a
     // doc-only revision keeps it.
-    if background_coordinator_enabled
+    if flags.background_coordinator
         && let Some(ref prev) = previous
         && let Some(decision) = keep_approved::keep_approved_plan_in_tx(
             tx,
@@ -1705,9 +1703,9 @@ pub(super) fn apply_project_plan(
     }
 
     let (next_round, history) = match previous {
-        None => (u32::from(background_coordinator_enabled), Vec::new()),
+        None => (u32::from(flags.background_coordinator), Vec::new()),
         Some(prev) => {
-            let round = if !background_coordinator_enabled {
+            let round = if !flags.background_coordinator {
                 0
             } else if delivery_fix_enabled {
                 match prev.review.status {
@@ -1804,7 +1802,7 @@ pub(super) fn apply_project_plan(
         ],
     )?;
 
-    let review_note = if background_coordinator_enabled {
+    let review_note = if flags.background_coordinator {
         let input = ReviewEventInput::builder()
             .design_task_id(&context.design_task_id)
             .proposal_id(proposal_id)
