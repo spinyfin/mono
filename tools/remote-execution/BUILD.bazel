@@ -303,6 +303,7 @@ sh_test(
         "nativelink/patches/duration-histogram-buckets.patch",
         "nativelink/patches/fast-filesystem-startup-core.patch",
         "nativelink/patches/fast-filesystem-startup-store.patch",
+        "nativelink/patches/fast-filesystem-startup-tests.patch",
         "nativelink/patches/grpc-wire.patch",
         "nativelink/patches/hub-cpu-default-test.patch",
         "nativelink/patches/local-network-probe.patch",

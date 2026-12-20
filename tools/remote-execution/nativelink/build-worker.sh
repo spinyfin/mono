@@ -84,6 +84,7 @@ PATCHES=(
   "hub-cpu-default-test.patch - Linux hub"
   "fast-filesystem-startup-core.patch fast-startup Linux hub"
   "fast-filesystem-startup-store.patch - Linux hub"
+  "fast-filesystem-startup-tests.patch - Linux hub"
 )
 
 die() {

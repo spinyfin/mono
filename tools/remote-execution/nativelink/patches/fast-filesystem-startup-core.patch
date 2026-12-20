@@ -3,10 +3,10 @@ See fast-filesystem-startup.md for semantics and rollout.
 
 diff --git a/nativelink-store/src/filesystem_store_index.rs b/nativelink-store/src/filesystem_store_index.rs
 new file mode 100644
-index 0000000..d2b5c43
+index 0000000..9dd8705
 --- /dev/null
 +++ b/nativelink-store/src/filesystem_store_index.rs
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,769 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -40,7 +40,7 @@ index 0000000..d2b5c43
 +    DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, Generation, STR_FOLDER_V1, STR_FOLDER_V2, Version,
 +};
 +
-+const PERSISTED_INDEX_FILE: &str = "content.index";
++pub(crate) const PERSISTED_INDEX_FILE: &str = "content.index";
 +const PERSISTED_INDEX_TMP_FILE: &str = "content.index.tmp";
 +const GENERATION_WATERMARK_FILE: &str = "generation.watermark";
 +const GENERATION_WATERMARK_TMP_FILE: &str = "generation.watermark.tmp";
@@ -326,22 +326,7 @@ index 0000000..d2b5c43
 +        }
 +    }
 +
-+    pub(crate) fn mark_slot_consumed(&self, slot: HydrationSlot) {
-+        match slot {
-+            HydrationSlot::Digest(idx) => {
-+                let word = idx / 64;
-+                let bit = 1_u64 << (idx % 64);
-+                self.digest_consumed[word].fetch_or(bit, Ordering::Release);
-+            }
-+            HydrationSlot::String(idx) => {
-+                let word = idx / 64;
-+                let bit = 1_u64 << (idx % 64);
-+                self.string_consumed[word].fetch_or(bit, Ordering::Release);
-+            }
-+        }
-+    }
-+
-+    pub(crate) fn lookup_key(&self, key: &StoreKey<'_>) -> Option<HydrationSlot> {
++    pub(crate) fn slot_for_key(&self, key: &StoreKey<'_>) -> Option<HydrationSlot> {
 +        match key {
 +            StoreKey::Digest(digest) => {
 +                let target = (**digest.packed_hash(), digest.size_bytes());
@@ -349,22 +334,41 @@ index 0000000..d2b5c43
 +                    .digest_records
 +                    .binary_search_by(|rec| (rec.packed_hash, rec.digest_size).cmp(&target))
 +                    .ok()?;
-+                let slot = HydrationSlot::Digest(idx);
-+                if self.is_slot_consumed(slot) {
-+                    return None;
-+                }
-+                Some(slot)
++                Some(HydrationSlot::Digest(idx))
 +            }
 +            StoreKey::Str(s) => {
 +                let idx = self
 +                    .string_records
 +                    .binary_search_by(|rec| rec.key.as_str().cmp(s.as_ref()))
 +                    .ok()?;
-+                let slot = HydrationSlot::String(idx);
-+                if self.is_slot_consumed(slot) {
-+                    return None;
-+                }
-+                Some(slot)
++                Some(HydrationSlot::String(idx))
++            }
++        }
++    }
++
++    pub(crate) fn lookup_key(&self, key: &StoreKey<'_>) -> Option<HydrationSlot> {
++        let slot = self.slot_for_key(key)?;
++        if self.is_slot_consumed(slot) {
++            return None;
++        }
++        Some(slot)
++    }
++
++    /// Atomically claims `slot` for insert. Returns `true` only for the caller
++    /// that flipped the consumed bit from 0 to 1.
++    pub(crate) fn try_claim_slot(&self, slot: HydrationSlot) -> bool {
++        match slot {
++            HydrationSlot::Digest(idx) => {
++                let word = idx / 64;
++                let bit = 1_u64 << (idx % 64);
++                let old = self.digest_consumed[word].fetch_or(bit, Ordering::AcqRel);
++                (old & bit) == 0
++            }
++            HydrationSlot::String(idx) => {
++                let word = idx / 64;
++                let bit = 1_u64 << (idx % 64);
++                let old = self.string_consumed[word].fetch_or(bit, Ordering::AcqRel);
++                (old & bit) == 0
 +            }
 +        }
 +    }
@@ -839,7 +843,7 @@ index 180900b..a830595 100644
          let stores = {
              let lock = self.stores.read();
 diff --git a/nativelink-util/src/evicting_map.rs b/nativelink-util/src/evicting_map.rs
-index bb781e1..b45c0db 100644
+index bb781e1..e44a320 100644
 --- a/nativelink-util/src/evicting_map.rs
 +++ b/nativelink-util/src/evicting_map.rs
 @@ -44,6 +44,14 @@ pub struct SerializedLRU<K> {
@@ -857,7 +861,7 @@ index bb781e1..b45c0db 100644
  #[derive(Debug)]
  struct EvictionItem<T: LenEntry + Debug> {
      seconds_since_anchor: i32,
-@@ -913,6 +921,120 @@ where
+@@ -913,6 +921,170 @@ where
          (true, futures.collect::<Vec<_>>().await.into_iter().next())
      }
  
@@ -880,6 +884,52 @@ index bb781e1..b45c0db 100644
 +            .collect()
 +    }
 +
++    pub fn contains_key(&self, key: &Q) -> bool {
++        self.state.lock().lru.peek(key).is_some()
++    }
++
++    /// Rebuilds LRU order from stored `seconds_since_anchor` values. Higher
++    /// timestamps become MRU so a cold directory scan can restore recency after
++    /// inserting in readdir order. Live inserts and touches (non-negative
++    /// timestamps) stay ahead of pre-start files (negative atime offsets).
++    pub fn reorder_by_seconds_since_anchor(&self) {
++        let mut state = self.state.lock();
++        let mut items = Vec::with_capacity(state.lru.len());
++        while let Some(item) = state.lru.pop_lru() {
++            items.push(item);
++        }
++        while state.evictable_lru.pop_lru().is_some() {}
++        items.sort_by_key(|(_, item)| item.seconds_since_anchor);
++        for (key, item) in items {
++            let leased = state.is_leased(key.borrow());
++            state.lru.put(key.clone(), item);
++            if !leased {
++                state.evictable_lru.put(key, ());
++            }
++        }
++    }
++
++    /// Runs capacity eviction without inserting. Used after a deferred-eviction
++    /// cold scan has rebuilt recency order.
++    pub async fn evict_to_capacity(&self) -> Vec<T> {
++        let (items_to_unref, removal_futures) = {
++            let mut state = self.state.lock();
++            self.evict_items(&mut state)
++        };
++        self.flush_cache_size_metrics();
++        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
++        while futures.next().await.is_some() {}
++        items_to_unref
++            .into_iter()
++            .map(|item| async move {
++                item.unref().await;
++                item
++            })
++            .collect::<FuturesUnordered<_>>()
++            .collect::<Vec<_>>()
++            .await
++    }
++
 +    /// Inserts pre-existing entries discovered on disk during startup (or
 +    /// hydrated from a persisted shutdown index) without emitting
 +    /// `inserted/committed` upload events.
@@ -893,12 +943,14 @@ index bb781e1..b45c0db 100644
 +    ///
 +    /// When `demote_to_lru` is `true`, newly inserted unleased entries are placed
 +    /// at the LRU tail so post-startup MRU writes and reads stay ahead of cold
-+    /// pre-restart entries.
++    /// pre-restart entries. When `evict` is `false`, capacity eviction is deferred
++    /// so a cold scan can rebuild recency order first.
 +    pub async fn insert_discovered_batch<It, F>(
 +        &self,
 +        entries: It,
 +        mut should_replace: F,
 +        demote_to_lru: bool,
++        evict: bool,
 +    ) -> Vec<T>
 +    where
 +        It: IntoIterator<Item = (K, T, i32)>,
@@ -954,9 +1006,11 @@ index bb781e1..b45c0db 100644
 +                state.pending_entries_delta += 1;
 +            }
 +
-+            let (evicted, futures) = self.evict_items(&mut state);
-+            items_to_unref.extend(evicted);
-+            removal_futures.extend(futures);
++            if evict {
++                let (evicted, futures) = self.evict_items(&mut state);
++                items_to_unref.extend(evicted);
++                removal_futures.extend(futures);
++            }
 +            (items_to_unref, removal_futures)
 +        };
 +

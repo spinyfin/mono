@@ -1,6 +1,6 @@
 # Fast filesystem store startup
 
-The `fast-startup` patch removes the synchronous full-directory scan from `FilesystemStore` construction on the hub's critical startup path, persists a checksummed `EvictingMap` index across clean shutdowns, and subscribes to the process shutdown broadcast before building stores.
+The `fast-startup` patches (`fast-filesystem-startup-core.patch`, `fast-filesystem-startup-store.patch`, and `fast-filesystem-startup-tests.patch`) remove the synchronous full-directory scan from `FilesystemStore` construction on the hub's critical startup path, persist a checksummed `EvictingMap` index across clean shutdowns, and subscribe to the process shutdown broadcast before building stores.
 
 ## Problem
 
@@ -11,7 +11,7 @@ Upstream `FilesystemStore` blocks construction until it walks every entry in `{c
 ### Clean-shutdown persisted index (`{temp_path}/content.index`)
 
 - `StoreManager` gains async shutdown hooks (`register_shutdown_hook` / `shutdown`), invoked by `build_server` on `SIGTERM`/`SIGINT` before dropping the server `ShutdownGuard`.
-- Each `FilesystemStore` freezes content mutations behind an async `RwLock` gate on shutdown, snapshots `EvictingMap` entries in MRU-to-LRU order, and writes `{temp_path}/content.index` atomically (`content.index.tmp.<pid>`, `sync_all`, `rename`).
+- Each `FilesystemStore` freezes content mutations behind an async `RwLock` gate on shutdown (the write guard is dropped immediately after the freeze flag is set so eviction `unref()` can still take the read side), snapshots `EvictingMap` entries in MRU-to-LRU order, and writes `{temp_path}/content.index` atomically (`content.index.tmp`, `sync_all`, `rename`). A completed cold scan also writes that index in the background so the slow first write is not inside the installer stop grace.
 - The index header records a format magic and version, block size, next generation counter, entry counts, `lstat` directory fingerprints `(dev, ino, size, mtime, ctime)` for `{content_path}/{s2,d2,s,d}`, and a trailing 32-byte BLAKE3 checksum over the header and entry records (77-byte fixed digest records plus string-key records).
 - On startup, `FilesystemStore` validates the directory fingerprints and BLAKE3 checksum from a single contiguous read and immediately unlinks `content.index` before returning, ensuring an unclean crash or `SIGKILL` after subsequent mutations forces a fresh scan on the next start.
 - Stores above 4,096 entries return immediately and hydrate `EvictingMap` in background batches while a sorted lookup index serves $O(\log N)$ on-demand promotions (`has_with_results`, `get_part`, `get_file_entry_for_digest`, `update_file`) with zero `stat` syscalls, filtering keys removed before hydration completes.
@@ -20,8 +20,8 @@ Upstream `FilesystemStore` blocks construction until it walks every entry in `{c
 
 - When `content.index` is absent or invalidated and `{content_path}` exceeds 4,096 entries, `FilesystemStore` returns ready immediately and scans `{s2,d2,s,d}` in the background.
 - Each directory pass reads batches via `std::fs::read_dir`, sorts entries by `d_ino` (`DirEntryExt::ino`) to linearize inode-table reads, stats chunks across 4 blocking worker threads, and bulk-inserts discovered entries into `EvictingMap` without overwriting newer live entries.
-- Until the background scan finishes, misses in `EvictingMap` probe the target path on disk directly and promote live files on demand; `ColdScanTracker` records live inserts, replacements, promotions, and removals so the background scan cannot resurrect deleted or superseded entries.
-- `{temp_path}/generation.watermark` persists a monotonic nanosecond counter (floored at `1_577_836_800_000_000_000`) for `EvictingMap`'s synthetic eviction clock so blobs written during or across restarts always sort newer than pre-existing entries discovered from disk `mtime` or `content.index`.
+- Until the background scan finishes, misses in `EvictingMap` scan `{d2,s2}` for `{key}-{generation}` files, promote the newest generation that is not superseded, and `ColdScanTracker` records live inserts, replacements, promotions, and removals so the background scan cannot resurrect deleted or superseded entries. The scan retires only strictly older generations (`<`), records a deletion as the current `next_generation` rather than `u64::MAX`, and rebuilds LRU order from access times after the last chunk so eviction does not follow readdir order.
+- `{temp_path}/generation.watermark` persists a monotonic counter of nanoseconds since `2020-01-01T00:00:00Z`, floored at `MIN_BACKGROUND_GENERATION_FLOOR` (`1 << 40`). It seeds the file generation counter so blobs written during or across restarts always receive a generation newer than pre-existing files discovered from disk or `content.index`.
 
 ### Concurrent partition startup and early shutdown subscription
 
