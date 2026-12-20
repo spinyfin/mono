@@ -1123,12 +1123,12 @@ fn trial_assignment(
             on.push(trial.key);
         }
     }
-    let flag = |name: &str| on.iter().any(|key| *key == name);
+    let flag = |name: &str| on.contains(&name);
     let state = boss_feature_flags::trial_state(boss_feature_flags::ROUTE_TRIAL_REGISTRY.as_slice(), spec.key, &flag);
     let Some(class) = trial_launch_class(task_kind, kind) else {
         return Ok(None);
     };
-    if !spec.eligibility.classes.iter().any(|declared| *declared == class) {
+    if !spec.eligibility.classes.contains(&class) {
         return Ok(None);
     }
     let candidate = trial_candidate_slug(spec);
@@ -1139,14 +1139,7 @@ fn trial_assignment(
     let reasoning = task_reasoning(conn, &family)?;
     // Unclassified roots dispatch as Standard; the trial names that same default.
     let reasoning = reasoning.as_deref().unwrap_or("standard");
-    if !spec.eligibility.root.reasoning.is_empty()
-        && !spec
-            .eligibility
-            .root
-            .reasoning
-            .iter()
-            .any(|declared| *declared == reasoning)
-    {
+    if !spec.eligibility.root.reasoning.is_empty() && !spec.eligibility.root.reasoning.contains(&reasoning) {
         return Ok(None);
     }
     let bucket = experiment_bucket(&family, spec.key);
@@ -1176,7 +1169,7 @@ fn try_treatment_launch(
     let candidate = trial_candidate_slug(spec);
     let split = load_driver_traffic_split_conn(conn)?;
     match crate::driver_exhaustion::available_drivers_with_model(conn, &[candidate], probe, model_override) {
-        Ok(filtered) if filtered.available.iter().any(|driver| *driver == candidate) => {
+        Ok(filtered) if filtered.available.contains(&candidate) => {
             let overflow_candidates: Vec<_> = eligible.iter().copied().filter(|driver| *driver != candidate).collect();
             let (overflow_available, overflow_exhausted) = match crate::driver_exhaustion::available_drivers_with_model(
                 conn,
@@ -1521,17 +1514,7 @@ fn record_allocated_driver(
         }
         Err(err) => return Err(err),
     };
-    record_execution_driver_decision_with_overflow(
-        conn,
-        execution_id,
-        work_item_id,
-        &routing.decision,
-        now,
-        &routing.exhausted_drivers,
-        routing.overflow_from,
-        routing.trial_key,
-        routing.trial_arm,
-    )
+    record_execution_driver_decision_with_overflow(conn, execution_id, work_item_id, now, &routing)
 }
 
 /// Persist `decision` in the transaction that inserts or claims the
@@ -1552,12 +1535,8 @@ pub(crate) fn record_execution_driver_decision(
         conn,
         execution_id,
         work_item_id,
-        decision,
         now,
-        exhausted_drivers,
-        None,
-        None,
-        None,
+        &ProbeDriverRouting::new(decision.clone(), exhausted_drivers.to_vec()),
     )
 }
 
@@ -1565,17 +1544,16 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     conn: &Connection,
     execution_id: &str,
     work_item_id: &str,
-    decision: &DriverDecision,
     now: &str,
-    exhausted_drivers: &[String],
-    overflow_from: Option<&'static str>,
-    trial_key: Option<&'static str>,
-    trial_arm: Option<&'static str>,
+    routing: &ProbeDriverRouting,
 ) -> Result<()> {
+    let decision = &routing.decision;
     let split_json = {
         let mut snapshot = match decision.split_at_decision {
             Some(split) => serde_json::to_value(split)?,
-            None if trial_key.is_some() || decision.reason == REASON_ALLOCATION_OVERFLOW => serde_json::json!({}),
+            None if routing.trial_key.is_some() || decision.reason == REASON_ALLOCATION_OVERFLOW => {
+                serde_json::json!({})
+            }
             None => serde_json::Value::Null,
         };
         if !snapshot.is_null() {
@@ -1593,7 +1571,7 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                         }
                     }
                 }
-                for driver in exhausted_drivers {
+                for driver in &routing.exhausted_drivers {
                     if let Some(reason) = refusals.get(driver) {
                         exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
                     }
@@ -1606,12 +1584,12 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                 }
                 snapshot["exclusions"] = serde_json::to_value(exclusions)?;
             }
-            if let (Some(key), Some(arm)) = (trial_key, trial_arm) {
+            if let (Some(key), Some(arm)) = (routing.trial_key, routing.trial_arm) {
                 snapshot["trial_key"] = serde_json::json!(key);
                 snapshot["trial_arm"] = serde_json::json!(arm);
             }
             if decision.reason == REASON_ALLOCATION_OVERFLOW {
-                match overflow_from {
+                match routing.overflow_from {
                     Some(DRIVER_SLUG_BEDROCK) => {
                         snapshot["bedrock_overflow"] = serde_json::json!(true);
                         snapshot["overflow_from"] = serde_json::json!(DRIVER_SLUG_BEDROCK);

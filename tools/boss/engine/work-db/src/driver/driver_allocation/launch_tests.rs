@@ -822,11 +822,10 @@ fn bedrock_opencode_trial_does_not_enrol_when_the_opencode_harness_is_off() {
         "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
         [&execution.id],
         |row| row.get::<_, Option<String>>(0),
-    ) {
-        if let Some(raw) = snapshot {
-            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
-            assert_ne!(parsed["trial_arm"], serde_json::json!("treatment"));
-        }
+    ) && let Some(raw) = snapshot
+    {
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::json!({}));
+        assert_ne!(parsed["trial_arm"], serde_json::json!("treatment"));
     }
 }
 
