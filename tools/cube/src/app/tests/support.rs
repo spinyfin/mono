@@ -133,11 +133,15 @@ pub(super) fn jj_workspace_list_command(workspace_root: &std::path::Path) -> Exp
     )
 }
 
-/// What retiring a registration with no unpublished work runs in the shared
-/// store: the salvage probe, then the forget.
-pub(super) fn retire_commands(workspace_root: &std::path::Path, workspace_id: &str) -> Vec<ExpectedCommand> {
+/// The salvage probe and forget commands for a registration already known to be
+/// present in the shared store.
+pub(super) fn retire_probe_and_forget_commands(
+    workspace_root: &std::path::Path,
+    workspace_id: &str,
+) -> Vec<ExpectedCommand> {
     let source = mono_source_path(workspace_root);
-    let revset = salvage::unpublished_revset(&format!("{workspace_id}@"), "main");
+    let head = format!("\"{}\"@", crate::reuse_guard::escape_revset_string(workspace_id));
+    let revset = salvage::unpublished_revset(&head, "main");
     vec![
         ExpectedCommand::ok(
             source.clone(),
@@ -162,6 +166,20 @@ pub(super) fn retire_commands(workspace_root: &std::path::Path, workspace_id: &s
             "",
         ),
     ]
+}
+
+/// What retiring a single registration with no unpublished work runs in the
+/// shared store: list registrations, salvage probe, then forget.
+pub(super) fn retire_commands(workspace_root: &std::path::Path, workspace_id: &str) -> Vec<ExpectedCommand> {
+    let source = mono_source_path(workspace_root);
+    let mut commands = vec![ExpectedCommand::ok(
+        source,
+        "jj",
+        &["--ignore-working-copy", "workspace", "list"],
+        &format!("default: abc1234 (empty)\n{workspace_id}: def5678 (empty)\n"),
+    )];
+    commands.extend(retire_probe_and_forget_commands(workspace_root, workspace_id));
+    commands
 }
 
 /// The dirty-reclaim guard's first probe: what `@` is and what bookmarks
@@ -419,19 +437,26 @@ impl FakeRunner {
                     .into_iter()
                     .flat_map(|command| {
                         let mut commands = Vec::new();
-                        let name_index = match command.args.get(3).map(String::as_str) {
-                            Some("add") => 5,
-                            Some("forget") => 4,
+                        let (source_arg, subcmd_offset) =
+                            if command.args.first().map(String::as_str) == Some("--ignore-working-copy") {
+                                (command.args.get(2), 3)
+                            } else {
+                                (command.args.get(1), 2)
+                            };
+                        let name_index = match command.args.get(subcmd_offset + 1).map(String::as_str) {
+                            Some("add") => subcmd_offset + 3,
+                            Some("forget") => subcmd_offset + 2,
                             _ => usize::MAX,
                         };
-                        if command.args.get(2).map(String::as_str) == Some("workspace")
+                        if command.args.get(subcmd_offset).map(String::as_str) == Some("workspace")
+                            && let Some(source) = source_arg
                             && command
                                 .args
                                 .get(name_index)
-                                .is_some_and(|id| mints.remove(&(command.args[1].clone(), id.clone())))
+                                .is_some_and(|id| mints.remove(&(source.clone(), id.clone())))
                         {
                             commands.push(ExpectedCommand::ok(
-                                std::path::PathBuf::from(&command.args[1]),
+                                std::path::PathBuf::from(source),
                                 "jj",
                                 &["--ignore-working-copy", "workspace", "list"],
                                 "default: abc1234 (empty)",

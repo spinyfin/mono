@@ -46,6 +46,7 @@ fn forget_staging_workspace(
         cwd: repo_record.workspace_root.clone(),
         program: "jj".to_string(),
         args: vec![
+            "--ignore-working-copy".to_string(),
             "-R".to_string(),
             canonical.display().to_string(),
             "workspace".to_string(),
@@ -455,16 +456,28 @@ pub(super) fn find_workspace_record(
     database_path: Option<&Path>,
     workspace_path: &Path,
 ) -> Result<Option<crate::metadata::WorkspaceRecord>> {
+    let existing = store.get_workspace_by_path(workspace_path)?;
+    if let Some(record) = &existing
+        && workspace_path_exists(record)
+    {
+        return Ok(existing);
+    }
+    let existing_repo = existing.as_ref().map(|record| record.repo.as_str());
+    let file_name = workspace_path.file_name().map(|name| name.to_string_lossy());
     for repo in store.list_repos()? {
-        if workspace_path.starts_with(&repo.workspace_root) {
-            let Some(_lock) = RepoLock::try_acquire(&repo_lock_path(&repo.repo, database_path)?)? else {
-                return Ok(store
-                    .get_workspace_by_path(workspace_path)?
-                    .filter(workspace_path_exists));
-            };
-            let candidates = discover_workspaces(&repo)?;
-            sync_workspaces(runner, store, database_path, &repo.repo, &candidates)?;
+        let matches_prefix = workspace_path.starts_with(&repo.workspace_root)
+            && file_name
+                .as_deref()
+                .is_some_and(|name| name.starts_with(&repo.workspace_prefix));
+        let matches_existing = existing_repo == Some(repo.repo.as_str());
+        if !matches_prefix && !matches_existing {
+            continue;
         }
+        let Some(_lock) = RepoLock::try_acquire(&repo_lock_path(&repo.repo, database_path)?)? else {
+            continue;
+        };
+        let candidates = discover_workspaces(&repo)?;
+        sync_workspaces(runner, store, database_path, &repo.repo, &candidates)?;
     }
     Ok(store
         .get_workspace_by_path(workspace_path)?

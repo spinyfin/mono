@@ -945,6 +945,7 @@ fn stage_prepared_workspace(
             cwd: repo_record.workspace_root.clone(),
             program: "jj".to_string(),
             args: vec![
+                "--ignore-working-copy".to_string(),
                 "-R".to_string(),
                 canonical.display().to_string(),
                 "workspace".to_string(),
