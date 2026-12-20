@@ -741,10 +741,9 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
             // one card at a time they took 1,717.
             assert_eq!(annotated, 277, "cards named on the seeded board");
             assert_eq!(annotation_statements, 31, "statements to name {annotated} cards");
-            // The epoch read, three point queries plus the queued-display
-            // predecessor lookup for each of the 60 cards waiting on a
-            // dependency (never cached), and the annotation.
-            assert_eq!(statements, 1 + 240 + 31);
+            // The epoch read, three batched input reads for the 60 waiting
+            // cards (never cached), and the annotation.
+            assert_eq!(statements, 1 + 3 + 31);
         } else {
             // 30 cards; one card at a time it was 141.
             assert_eq!((annotated, annotation_statements, statements), (30, 15, 16));
@@ -879,7 +878,7 @@ fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
         let (_, cards, statements) = trace.segment_counts(segment::DB_TASK_RUNTIMES_COMPUTE).unwrap();
         assert_eq!(
             (cards, statements),
-            (Some(6535), Some(19136)),
+            (Some(6535), Some(3)),
             "uncached compute statement budget"
         );
     }

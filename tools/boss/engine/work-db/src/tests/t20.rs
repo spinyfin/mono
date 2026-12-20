@@ -1961,19 +1961,24 @@ fn start_execution_run_does_not_clear_autostart_for_revision_with_live_child() {
     );
 }
 
-/// End-to-end proof that `get_work_tree_instrumented` captures the
-/// per-item runtime N+1: for `N` items that each have a live execution and
-/// a run, the `db.task_runtimes` segment must report `rows == N` and
-/// `db_queries == 2 * N + 2` (one latest-execution lookup + one latest-run
-/// lookup per item, plus bulk positioning-hold and latest-kind lookups). This is the
-/// segment expected to dominate the ~7s live trace, and the reason the
-/// app-side `request` duration scales super-linearly with item count.
+/// Runtime instrumentation counts every card without introducing per-card queries.
 #[test]
-fn get_work_tree_instrumented_reports_task_runtime_nplus1() {
+fn get_work_tree_instrumented_reports_batched_task_runtimes() {
+    let queries = measured_task_runtime_queries(1);
+    for count in [5, 20] {
+        assert_eq!(
+            measured_task_runtime_queries(count),
+            queries,
+            "runtime queries for {count} cards"
+        );
+    }
+}
+
+fn measured_task_runtime_queries(count: usize) -> i64 {
     use boss_metrics::population_timing::{PopulationTrace, segment};
     use std::time::Instant;
 
-    let db = WorkDb::open(temp_db_path("pop-timing-nplus1")).unwrap();
+    let db = WorkDb::open(temp_db_path("pop-timing-batched")).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -1983,12 +1988,9 @@ fn get_work_tree_instrumented_reports_task_runtime_nplus1() {
         )
         .unwrap();
 
-    const N: usize = 5;
-    for i in 0..N {
+    for i in 0..count {
         let chore = create_test_chore(&db, product.id.clone(), format!("Chore {i}"));
-        // A live (running) execution keeps `query_task_runtime` on its
-        // 2-query path: latest-execution is itself live, so no live-fallback
-        // lookup, then one latest-run lookup.
+        // Every card needs both execution and run data.
         let execution = db
             .create_execution(
                 CreateExecutionInput::builder()
@@ -2012,32 +2014,30 @@ fn get_work_tree_instrumented_reports_task_runtime_nplus1() {
         .unwrap();
     }
 
-    let mut trace = PopulationTrace::new(product.id.clone(), "req-nplus1", Some(1), Instant::now());
+    let mut trace = PopulationTrace::new(product.id.clone(), "req-batched", Some(1), Instant::now());
     let tree = db.get_work_tree_instrumented(&product.id, &mut trace).unwrap();
-    assert_eq!(tree.chores.len(), N);
-    assert_eq!(tree.task_runtimes.len(), N);
+    assert_eq!(tree.chores.len(), count);
+    assert_eq!(tree.task_runtimes.len(), count);
 
     let (_dur, rows, db_queries) = trace
         .segment_counts(segment::DB_TASK_RUNTIMES)
         .expect("db.task_runtimes segment must be recorded");
-    assert_eq!(rows, Some(N as i64), "one runtime row per item");
-    assert_eq!(
-        db_queries,
-        Some(2 * N as i64 + 1),
-        "N+1 fan-out: 2 point queries per item (latest execution + latest run) plus the bulk positioning-hold lookup; the latest-kind read is skipped when no live run sits on an in_review item"
-    );
+    assert_eq!(rows, Some(count as i64), "one runtime row per item");
+    let queries = db_queries.expect("runtime statements must be measured");
+    assert!(queries > 0);
 
     // The bulk chores query, by contrast, is a single statement — no
     // per-row count is attributed to it.
     let (_dur, chore_rows, chore_queries) = trace
         .segment_counts(segment::DB_CHORES)
         .expect("db.chores segment must be recorded");
-    assert_eq!(chore_rows, Some(N as i64));
+    assert_eq!(chore_rows, Some(count as i64));
     assert_eq!(chore_queries, None);
 
     // The uninstrumented wrapper returns the identical tree with no trace.
     let plain = db.get_work_tree(&product.id).unwrap();
-    assert_eq!(plain.chores.len(), N);
+    assert_eq!(plain.chores.len(), count);
+    queries
 }
 
 // ── Execution-status regression: revision rows must not jump to in_review ─────────
