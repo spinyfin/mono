@@ -261,6 +261,7 @@ pub(super) fn apply_in_transaction(
             &now_string(),
             ctx.flags.background_coordinator,
             ctx.flags.project_plan_submission_gate,
+            ctx.flags.planner_mechanical_refactor_file_count_bypass,
         ),
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,

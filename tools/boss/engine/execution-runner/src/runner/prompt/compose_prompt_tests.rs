@@ -2678,9 +2678,11 @@ fn design_directive_calibrates_breakdown_size_to_problem_size() {
     assert!(directive.contains("Major deliverables:"));
     assert!(directive.contains("Likely changed files:"));
     assert!(directive.contains("Estimated size: ~N files / ~M changed lines"));
-    assert!(directive.contains("automatic materialization still rejects every entry over the file target"));
+    assert!(
+        directive.contains("Automatic footprint validation accepts a recorded non-empty Mechanical refactor bypass")
+    );
     assert!(directive.contains("the target repo documents"));
-    assert!(directive.contains("Do not auto-populate that row"));
+    assert!(directive.contains("Follow-up shape still reshapes an over-target follow-up estimate"));
     assert!(
         directive.contains(&format!(
             "exceeds 1,500 changed lines or {} files",

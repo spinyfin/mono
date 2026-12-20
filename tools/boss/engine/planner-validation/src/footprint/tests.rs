@@ -68,6 +68,65 @@ fn mechanical_bypass_preserves_markdown_in_moved_paths() {
 }
 
 #[test]
+fn bypass_between_list_items_does_not_drop_later_files() {
+    let doc = "Major deliverables:
+1. Move handlers.
+Likely changed files:
+- `src/handler.rs`
+BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate
+- `tests/handler_*.rs` (~2 files)
+Estimated size: ~60 files / ~400 changed lines";
+    let footprint = parse_task_footprint(doc).unwrap();
+    assert_eq!(
+        footprint.likely_changed_files,
+        ["`src/handler.rs`", "`tests/handler_*.rs` (~2 files)"]
+    );
+    assert!(footprint.brief().contains(MECHANICAL_BYPASS));
+}
+
+#[test]
+fn malformed_bypass_is_an_error_on_under_limit_entries() {
+    let error = parse_task_footprint(&format!("{ENTRY}\nBYPASS_CHANGE_FILE_COUNT=approved move")).unwrap_err();
+    assert!(
+        error.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"),
+        "{error}"
+    );
+    assert!(!error.contains("exceeds limit"), "{error}");
+}
+
+#[test]
+fn extra_bypass_source_honours_bypass_beside_fences_and_prose() {
+    let options = TaskFootprintValidationOptions::default();
+    for extra in [
+        "Closed fence:\n```\nBYPASS_CHANGE_FILE_COUNT=Small-overage allowance: 60 files\n```\nBYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate",
+        "Unclosed fence:\n```\nEstimated size: ~9 files / ~100 changed lines\nBYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate",
+        "Major deliverables: mentioned in prose.\nEstimated size: mentioned in prose.\nBYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate",
+    ] {
+        let footprint =
+            parse_task_footprint_with_options(&ENTRY.replace("~3 files", "~60 files"), Some(extra), options).unwrap();
+        assert!(footprint.brief().contains(MECHANICAL_BYPASS), "{extra}");
+    }
+}
+
+#[test]
+fn mechanical_bypass_kill_switch_rejects_over_limit_and_ignores_directive() {
+    let off = TaskFootprintValidationOptions {
+        allow_mechanical_refactor_file_count_bypass: false,
+    };
+    let over = format!("{}\n{MECHANICAL_BYPASS}", ENTRY.replace("~3 files", "~60 files"));
+    let error = parse_task_footprint_with_options(&over, None, off).unwrap_err();
+    assert!(error.contains("exceeds limit"), "{error}");
+    assert!(
+        !error.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"),
+        "{error}"
+    );
+    assert!(
+        parse_task_footprint_with_options(&format!("{ENTRY}\nBYPASS_CHANGE_FILE_COUNT=approved move"), None, off)
+            .is_ok()
+    );
+}
+
+#[test]
 fn mechanical_bypass_preserves_all_other_footprint_checks() {
     let doc = format!("{}\n{MECHANICAL_BYPASS}", ENTRY.replace("~3 files", "~60 files"));
     for (body, expected) in [

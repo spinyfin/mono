@@ -78,6 +78,9 @@ pub(super) async fn handle_plan_project(ctx: Dispatch, req: FrontendRequest) {
         stored_plan_merge_validation_enabled: server_state
             .feature_flags
             .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
+        mechanical_refactor_file_count_bypass_enabled: server_state
+            .feature_flags
+            .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
     };
 
     if dry_run {

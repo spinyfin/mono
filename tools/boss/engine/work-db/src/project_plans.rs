@@ -1540,6 +1540,7 @@ pub(super) fn apply_project_plan(
     now: &str,
     background_coordinator_enabled: bool,
     submission_gate_enabled: bool,
+    mechanical_refactor_file_count_bypass_enabled: bool,
 ) -> Result<proposal_apply::ApplyDecision> {
     let payload: ProjectPlanProposalPayload = match serde_json::from_str(payload_json) {
         Ok(payload) => payload,
@@ -1568,7 +1569,15 @@ pub(super) fn apply_project_plan(
             payload.design_task_id, context.design_task_id
         )));
     }
-    let violations = boss_engine_proposal_validation::validate_project_plan(&payload.plan, &context);
+    let violations = boss_engine_proposal_validation::validate_project_plan_with_options(
+        &payload.plan,
+        &context,
+        boss_engine_proposal_validation::DEFAULT_MAX_TASKS,
+        boss_engine_proposal_validation::ProjectPlanValidationOptions {
+            allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
+            ..Default::default()
+        },
+    );
     if !violations.is_empty() {
         let reason = violations
             .iter()

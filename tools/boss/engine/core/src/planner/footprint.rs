@@ -1,11 +1,16 @@
 //! Bind author-declared footprints to the planner's one-entry/one-task output.
 
-use boss_engine_planner_validation::footprint::{TaskFootprint, parse_task_footprint};
+use boss_engine_planner_validation::footprint::{
+    TaskFootprint, TaskFootprintValidationOptions, parse_task_footprint_with_options,
+};
 use boss_protocol::PlannerOutput;
 
 use super::{extract_breakdown_entries, extract_breakdown_section};
 
-pub(crate) fn validate_breakdown_footprints(doc: &str) -> Result<Vec<(String, TaskFootprint)>, String> {
+pub(crate) fn validate_breakdown_footprints(
+    doc: &str,
+    options: TaskFootprintValidationOptions,
+) -> Result<Vec<(String, TaskFootprint)>, String> {
     let entries = extract_breakdown_entries(doc);
     if entries.is_empty() && extract_breakdown_section(doc).is_some() {
         return Err("breakdown has no parseable entries; use ### <task name> headings".to_owned());
@@ -13,7 +18,7 @@ pub(crate) fn validate_breakdown_footprints(doc: &str) -> Result<Vec<(String, Ta
     let mut footprints = Vec::new();
     let mut errors = Vec::new();
     for entry in entries {
-        match parse_task_footprint(&entry.body) {
+        match parse_task_footprint_with_options(&entry.body, None, options) {
             Ok(footprint) => footprints.push((entry.title, footprint)),
             Err(reason) => errors.push(format!("- {}: {reason}", entry.title)),
         }
