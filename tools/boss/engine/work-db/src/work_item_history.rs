@@ -530,6 +530,54 @@ fn load_decisions(conn: &Connection, family_ids: &[String]) -> Result<Vec<Histor
             out.push(row?);
         }
     }
+    {
+        // Cross-product follow-ups are audited on the created item. Surface
+        // who filed them and why on the originating item's history too.
+        let sql = format!(
+            "SELECT a.id,
+                    json_extract(a.detail_json, '$.routed_target.originating_item'),
+                    json_extract(a.detail_json, '$.routed_target.product_slug'),
+                    json_extract(a.detail_json, '$.routed_target.repository'),
+                    a.target_id,
+                    a.created_at
+             FROM gatekeeper_actions a
+             WHERE a.action_kind = 'create_followup'
+               AND json_extract(a.detail_json, '$.routed_target.cross_product') = 1
+               AND json_extract(a.detail_json, '$.routed_target.originating_item') IN ({ph})
+             ORDER BY a.created_at ASC, a.id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(family_ids.iter()), |row| {
+            let originating: String = row.get(1)?;
+            let product_slug: Option<String> = row.get(2)?;
+            let repository: Option<String> = row.get(3)?;
+            let created_id: String = row.get(4)?;
+            let title = format!(
+                "Filed a follow-up in product `{}`{}",
+                product_slug.as_deref().unwrap_or("another product"),
+                repository
+                    .as_deref()
+                    .map(|repo| format!(" because it owns repository `{repo}`"))
+                    .unwrap_or_default()
+            );
+            Ok(HistoryDecisionRecord {
+                id: row.get(0)?,
+                short_id: None,
+                work_item_id: originating,
+                source: "gatekeeper_routed_followup".to_owned(),
+                kind: "create_followup".to_owned(),
+                status: "filed".to_owned(),
+                title,
+                actor: Some(crate::gatekeeper_guard::ACTOR.to_owned()),
+                detail: Some(format!("Created {created_id} from this item.")),
+                created_at: row.get(5)?,
+                answered_at: None,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
     Ok(out)
 }
 

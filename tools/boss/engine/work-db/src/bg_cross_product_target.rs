@@ -203,11 +203,18 @@ pub(crate) fn resolve_creation_target(
             [] => return Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
             [only] => (*only).clone(),
             many => {
-                return Err(TargetError::AmbiguousRepo {
-                    repo: repo.to_owned(),
-                    products: many.iter().map(|product| product.slug.clone()).collect(),
+                // Naming a shared repository from a product that already owns
+                // it stays home. Only refuse when the asking product is not
+                // among the owners, so a coordinator must name the product.
+                if let Some(home) = many.iter().find(|product| product.id == asking_product_id) {
+                    (*home).clone()
+                } else {
+                    return Err(TargetError::AmbiguousRepo {
+                        repo: repo.to_owned(),
+                        products: many.iter().map(|product| product.slug.clone()).collect(),
+                    }
+                    .into_error());
                 }
-                .into_error());
             }
         }
     };
@@ -294,6 +301,47 @@ pub(crate) fn record_routed_target(
         "cross_product": target.cross_product,
         "originating_item": originating_item_id,
     });
+    note_routed_followup_on_origin(conn, originating_item_id, created_task_id, target)?;
+    Ok(())
+}
+
+/// Append who filed the cross-product item and why onto the originating item
+/// so the note is visible there, not only on the new item's provenance.
+fn note_routed_followup_on_origin(
+    conn: &Connection,
+    originating_item_id: &str,
+    created_task_id: &str,
+    target: &ResolvedTarget,
+) -> Result<()> {
+    if !target.cross_product || originating_item_id == created_task_id {
+        return Ok(());
+    }
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT description FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            [originating_item_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let repo = target
+        .named_repo
+        .as_deref()
+        .or(target.product.repo_remote_url.as_deref());
+    let note = format!(
+        "**Cross-product follow-up:** Filed {created_task_id} in product `{}` because it owns{}.",
+        target.product.slug,
+        repo.map(|repo| format!(" repository `{repo}`"))
+            .unwrap_or_else(|| " the named repository".to_owned()),
+    );
+    let description = match existing.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(body) => format!("{body}\n\n{note}"),
+        None => note,
+    };
+    conn.execute(
+        "UPDATE tasks SET description = ?2, updated_at = ?3 WHERE id = ?1",
+        params![originating_item_id, description, now_string()],
+    )?;
     Ok(())
 }
 
