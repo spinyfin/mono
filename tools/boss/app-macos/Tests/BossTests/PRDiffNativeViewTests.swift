@@ -36,6 +36,29 @@ final class PRDiffNativeViewTests: XCTestCase {
         XCTAssertEqual(lines.map { document.text(in: $0.byteRange) }, ["same", "old", "new"])
     }
 
+    func testARenameWithoutEditsShowsBothPathsAndARenameNotice() throws {
+        let file = PRDiffFile(path: "new.swift", additions: 0, deletions: 0, status: "renamed",
+                              omissionReason: nil, patch: nil, previousPath: "old.swift")
+        XCTAssertEqual(prDiffFileListTitle(file), "old.swift → new.swift")
+        let parsed = try XCTUnwrap(PRDiffDocumentAdapter.document(snapshot([file])).files.first)
+        XCTAssertEqual(parsed.status, .renamed)
+        XCTAssertNil(parsed.unavailable)
+        XCTAssertTrue(parsed.hunks.isEmpty)
+        XCTAssertEqual(parsed.id, DiffFileID(oldPath: "old.swift", newPath: "new.swift"))
+    }
+
+    func testARenameWithEditsKeepsThePatchAndBothPaths() throws {
+        let file = PRDiffFile(path: "new.swift", additions: 1, deletions: 1, status: "renamed",
+                              omissionReason: nil, patch: "@@ -1 +1 @@\n-old\n+new",
+                              previousPath: "old.swift")
+        XCTAssertEqual(prDiffFileListTitle(file), "old.swift → new.swift")
+        let parsed = try XCTUnwrap(PRDiffDocumentAdapter.document(snapshot([file])).files.first)
+        XCTAssertEqual(parsed.status, .renamed)
+        XCTAssertNil(parsed.unavailable)
+        XCTAssertEqual(parsed.hunks.count, 1)
+        XCTAssertEqual(parsed.id, DiffFileID(oldPath: "old.swift", newPath: "new.swift"))
+    }
+
     func testUnavailableFilesKeepBossExplanationEvenWithPartialPatch() throws {
         for reason in [nil, "binary", "oversized", "incomplete", "future-reason"] as [String?] {
             let file = PRDiffFile(path: "asset", additions: 0, deletions: 0, status: "added",
@@ -160,6 +183,26 @@ final class PRDiffNativeViewTests: XCTestCase {
                        PRDiffLayout.sideBySide.rawValue)
     }
 
+    func testMovesFlagClearsTheOverlayWithoutReloadingTheDocument() async throws {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.engine.simulateConnectedForTesting = true
+        model.featureFlags = [flag(true), movesFlag(true)]
+        let diff = PRDiffComponentScene.snapshot(state: "moves")
+        let reader = model.prDiffs.reader(for: diff.prUrl)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PRDiffView(model: model, url: diff.prUrl))
+        defer { window.close() }
+        try await waitUntil { reader.requestID != nil }
+        reader.receive(diff, requestID: try XCTUnwrap(reader.requestID))
+        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == false }
+        let paths = nativeView(window.contentView)?.document?.files.map(\.id)
+        model.setFeatureFlag(name: "native_diff_moves", enabled: false)
+        try await waitUntil { self.nativeView(window.contentView)?.moves.isEmpty == true }
+        XCTAssertEqual(nativeView(window.contentView)?.document?.files.map(\.id), paths)
+        XCTAssertNotNil(nativeView(window.contentView))
+    }
     func testSelectingAFileScrollsTheSharedDocumentAndScrollingUpdatesSelection() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
@@ -289,6 +332,11 @@ final class PRDiffNativeViewTests: XCTestCase {
 
     private func flag(_ enabled: Bool) -> FeatureFlag {
         FeatureFlag(name: "native_diff_viewer", description: "", category: "app",
+                    defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
+    }
+
+    private func movesFlag(_ enabled: Bool) -> FeatureFlag {
+        FeatureFlag(name: "native_diff_moves", description: "", category: "app",
                     defaultEnabled: true, enabled: enabled, capabilityPresent: nil)
     }
 

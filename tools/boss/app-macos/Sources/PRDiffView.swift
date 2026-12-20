@@ -2,6 +2,7 @@ import Combine
 import SwiftUI
 #if canImport(DiffViewer)
 import DiffModel
+import DiffViewer
 #endif
 
 /// Shared by the navigator tab and the value-keyed PR window.
@@ -9,6 +10,7 @@ struct PRDiffView: View {
     let model: ChatViewModel
     @StateObject private var reader: PRDiffReader
     @State private var nativeViewerEnabled: Bool
+    @State private var nativeMovesEnabled: Bool
     #if canImport(DiffViewer)
     @State private var contentsEnabled: Bool
     #endif
@@ -17,6 +19,7 @@ struct PRDiffView: View {
         self.model = model
         _reader = StateObject(wrappedValue: model.prDiffs.reader(for: url))
         _nativeViewerEnabled = State(initialValue: model.isNativeDiffViewerEnabled)
+        _nativeMovesEnabled = State(initialValue: model.isNativeDiffMovesEnabled)
         #if canImport(DiffViewer)
         _contentsEnabled = State(initialValue: model.isPrFileContentsEnabled)
         #endif
@@ -37,15 +40,24 @@ struct PRDiffView: View {
                 flags.first(where: { $0.name == "pr_file_contents_rpc" })?.enabled ?? true
             }.removeDuplicates()) { contentsEnabled = $0 }
             #endif
+            .onReceive(model.$featureFlags.map { flags in
+                #if canImport(DiffViewer)
+                flags.first(where: { $0.name == "native_diff_moves" })?.enabled ?? true
+                #else
+                false
+                #endif
+            }.removeDuplicates()) { nativeMovesEnabled = $0 }
     }
 
     private var diffContent: PRDiffContent {
         #if canImport(DiffViewer)
         PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
                       contentsEnabled: contentsEnabled, contents: model.prDiffs.contents,
+                      nativeMovesEnabled: nativeMovesEnabled,
                       refresh: { load(refresh: true) })
         #else
         PRDiffContent(url: reader.url, state: reader.state, nativeViewerEnabled: nativeViewerEnabled,
+                      nativeMovesEnabled: nativeMovesEnabled,
                       refresh: { load(refresh: true) })
         #endif
     }
@@ -66,12 +78,15 @@ struct PRDiffContent: View {
     var contents: PRFileContentsProvider? = nil
     var contentsOverride: (any DiffContentProvider)? = nil
     #endif
+    var nativeMovesEnabled = true
+    var initialSelectedPath: String? = nil
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
     @State private var selectedPath: String?
     #if canImport(DiffViewer)
     @State private var scrollTarget: DiffFileID?
     @State private var surfaceID = UUID()
+    @State private var moves = DiffMoves.empty
     #endif
 
     var body: some View {
@@ -97,6 +112,17 @@ struct PRDiffContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityIdentifier("pr-diff")
+        .onAppear {
+            if selectedPath == nil, let initialSelectedPath {
+                selectedPath = initialSelectedPath
+                #if canImport(DiffViewer)
+                if nativeViewerEnabled, case .loaded(let snapshot) = state,
+                   let file = snapshot.files.first(where: { $0.path == initialSelectedPath }) {
+                    scrollTarget = PRDiffDocumentAdapter.fileID(file)
+                }
+                #endif
+            }
+        }
         #if canImport(DiffViewer)
         .onChange(of: state) { _, new in
             switch new {
@@ -141,15 +167,33 @@ struct PRDiffContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(files) { file in
-                        Button { select(file) } label: {
-                            fileRow(file)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .background(file.path == selected.path ? Color.accentColor.opacity(0.14) : .clear)
-                                .contentShape(Rectangle())
+                        HStack(spacing: 8) {
+                            Button { select(file) } label: {
+                                fileRow(file)
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(file.path == selected.path ? Color.accentColor.opacity(0.14) : .clear)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("pr-diff-file:\(file.path)")
+                            .accessibilityAddTraits(file.path == selected.path ? [.isSelected] : [])
+                            #if canImport(DiffViewer)
+                            if let origin = mostlyMovedOrigin(file),
+                               let label = moves.fileSummary(for: PRDiffDocumentAdapter.fileID(file))?.label {
+                                Button {
+                                    selectOrigin(origin, in: files)
+                                } label: {
+                                    Text(label)
+                                        .font(.caption)
+                                        .foregroundStyle(Color(nsColor: DiffTheme.system.moveText))
+                                }
+                                .buttonStyle(.plain)
+                                .help(label)
+                                .padding(.trailing, 12)
+                                .accessibilityIdentifier("pr-diff-moved-from:\(file.path)")
+                            }
+                            #endif
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("pr-diff-file:\(file.path)")
-                        .accessibilityAddTraits(file.path == selected.path ? [.isSelected] : [])
                     }
                 }
             }
@@ -191,17 +235,35 @@ struct PRDiffContent: View {
         #endif
     }
 
+    #if canImport(DiffViewer)
+    private func selectOrigin(_ origin: DiffFileID, in files: [PRDiffFile]) {
+        if let path = PRDiffDocumentAdapter.path(for: origin, in: files) {
+            selectedPath = path
+        }
+        scrollTarget = origin
+    }
+
+    private func mostlyMovedOrigin(_ file: PRDiffFile) -> DiffFileID? {
+        guard nativeViewerEnabled, nativeMovesEnabled, file.status == "added" else { return nil }
+        let summary = moves.fileSummary(for: PRDiffDocumentAdapter.fileID(file))
+        guard summary?.isMostlyMoved == true else { return nil }
+        return summary?.primaryOrigin
+    }
+    #endif
+
     @ViewBuilder
     private func patch(_ file: PRDiffFile, snapshot: PRDiffSnapshot) -> some View {
         #if canImport(DiffViewer)
         if nativeViewerEnabled {
-            PRDiffNativeView(snapshot: snapshot, layout: layout, scrollTarget: $scrollTarget,
+            PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
+                             scrollTarget: $scrollTarget,
                              contents: contentsOverride
-                                ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID)) { id in
+                                ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID),
+                             onVisibleFileChange: { id in
                 if let path = PRDiffDocumentAdapter.path(for: id, in: snapshot.files) {
                     selectedPath = path
                 }
-            }
+            }, onMovesChange: { moves = $0 })
         } else {
             PRDiffPatch(file: file).id(file.path)
         }
@@ -212,12 +274,20 @@ struct PRDiffContent: View {
 
     private func fileRow(_ file: PRDiffFile) -> some View {
         HStack(spacing: 8) {
-            Text(file.path).font(.system(.caption, design: .monospaced))
-                .lineLimit(1).truncationMode(.middle).help(file.path)
+            Text(prDiffFileListTitle(file)).font(.system(.caption, design: .monospaced))
+                .lineLimit(1).truncationMode(.middle).help(prDiffFileListTitle(file))
             Spacer(minLength: 8)
             Text(file.status.capitalized).font(.caption).foregroundStyle(.secondary)
             Text("+\(file.additions)").foregroundStyle(.green)
             Text("−\(file.deletions)").foregroundStyle(.red)
+            #if canImport(DiffViewer)
+            if nativeViewerEnabled, nativeMovesEnabled {
+                let count = moves.movedLineCount(in: PRDiffDocumentAdapter.fileID(file))
+                if count > 0 {
+                    Text("\(count) moved").foregroundStyle(Color(nsColor: DiffTheme.system.moveText))
+                }
+            }
+            #endif
         }
         .font(.caption.monospacedDigit())
     }
@@ -252,4 +322,11 @@ private struct PRDiffPatch: View {
         if line.hasPrefix("-") { return .red }
         return .primary
     }
+}
+
+func prDiffFileListTitle(_ file: PRDiffFile) -> String {
+    if file.status == "renamed", let previous = file.previousPath, previous != file.path {
+        return "\(previous) → \(file.path)"
+    }
+    return file.path
 }

@@ -40,10 +40,16 @@ final class DiffLayoutTests: XCTestCase {
 
         let notices = files.map(DiffLayout.notice(for:))
         XCTAssertEqual(Array(notices.prefix(3)), [
-            "Renamed without changes", "Binary file not shown", "Mode changed from 100644 to 100755",
+            "Renamed, no changes", "Binary file not shown", "Mode changed from 100644 to 100755",
         ])
         XCTAssertTrue(notices[3].hasPrefix("Could not read this diff: "), notices[3])
         XCTAssertEqual(DiffLayout.title(for: files[0]), "old → new")
+
+        let emptyRename = DiffDocument(files: [
+            DiffFileInput(oldPath: "old.swift", newPath: "new.swift", status: .renamed, source: .patch("")),
+        ]).files[0]
+        XCTAssertEqual(DiffLayout.notice(for: emptyRename), "Renamed, no changes")
+        XCTAssertEqual(DiffLayout.title(for: emptyRename), "old.swift → new.swift")
     }
 
     func testChangedWordRangesAreConvertedAndClippedToWhatIsShown() {

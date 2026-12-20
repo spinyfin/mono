@@ -10,6 +10,7 @@ package(
 macos_unit_test(
     name = "DiffModelTests",
     size = "small",
+    data = glob(["Fixtures/*"]),
     env = XCODE_TEST_ENV,
     minimum_os_version = "14.0",
     runner = "//tools/test-sandbox:macos_direct_test_runner",

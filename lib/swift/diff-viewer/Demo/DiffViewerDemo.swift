@@ -46,6 +46,7 @@ struct DiffViewerDemo {
         window.appearance = appearance
         let view = DiffNSView(frame: frame, theme: options.appearance.theme, mode: options.mode,
                               highlighter: DiffHighlighter(), contents: contents)
+        view.showsMoves = options.showsMoves
         window.contentView = view
         // Whether scroll bars show depends on this machine's settings.
         view.scrollView.hasVerticalScroller = false

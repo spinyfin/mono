@@ -8,6 +8,13 @@ public struct DiffFileID: Hashable, Sendable {
         self.oldPath = oldPath
         self.newPath = newPath
     }
+
+    /// Last path component of the side's path, for labels and VoiceOver.
+    public func displayName(on side: DiffSide) -> String {
+        let path = (side == .old ? oldPath : newPath) ?? newPath ?? oldPath ?? "file"
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        return String(path[path.index(after: slash)...])
+    }
 }
 
 public enum DiffSide: Sendable, Hashable { case old, new }

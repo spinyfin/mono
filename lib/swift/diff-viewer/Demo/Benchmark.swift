@@ -38,6 +38,7 @@ struct Benchmark {
         window.appearance = appearance
         view = DiffNSView(frame: frame, theme: options.appearance.theme, mode: options.mode,
                           highlighter: options.highlight ? DiffHighlighter() : nil)
+        view.showsMoves = options.showsMoves
         window.contentView = view
         view.scrollView.hasVerticalScroller = false
         view.scrollView.hasHorizontalScroller = false
@@ -102,7 +103,10 @@ struct Benchmark {
             patch: .init(name: patch.lastPathComponent, bytes: bytes, files: document.files.count),
             open: .init(parseMS: rounded(parse), firstFrameMS: rounded(firstFrame),
                         longestMainThreadBlockMS: rounded(longestBlock), rowsDrawn: rows, linesLaidOut: linesAtOpen,
-                        contentsColouredMS: coloured.map(rounded)),
+                        contentsColouredMS: coloured.map(rounded),
+                        moveDetectionMS: view.lastMoveDetectionMS.map(rounded),
+                        overlayApplyMS: view.lastOverlayApplyMS.map(rounded),
+                        showsMoves: options.showsMoves),
             scrollStep: scroll,
             jump: jumps,
             memory: .init(baselineMB: rounded(baseline.current), openedMB: rounded(opened.current - baseline.current),

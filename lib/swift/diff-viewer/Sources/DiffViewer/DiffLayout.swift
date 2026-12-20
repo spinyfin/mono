@@ -7,6 +7,7 @@ package struct DiffLayout {
     package struct ChangeCounts: Equatable {
         package var additions = 0
         package var deletions = 0
+        package var moved = 0
     }
 
     package let document: DiffDocument
@@ -22,6 +23,8 @@ package struct DiffLayout {
     private var rejected: Set<Int> = []
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
+    /// Overlay computed off the main thread. Applying it does not change heights.
+    package private(set) var moves = DiffMoves.empty
 
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
                  collapsed: Set<Int> = []) {
@@ -77,6 +80,14 @@ package struct DiffLayout {
     /// The document and every diff computed since.
     package var documents: [DiffDocument] { [document] + computed.values }
 
+    /// Each file as currently shown, with the buffer its line ranges refer to.
+    package var moveSources: [(file: DiffFile, bytes: [UInt8])] {
+        (0..<fileCount).map { index in
+            let source = source(ofFile: index)
+            return (source.document.files[source.index], source.document.bytes)
+        }
+    }
+
     /// Shows a diff computed from a file's contents in place of its message.
     /// Only that file's rows and offsets are rebuilt.
     package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
@@ -102,10 +113,38 @@ package struct DiffLayout {
     package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
         var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed)
         layout.rejected = rejected
+        layout.moves = moves
         for (index, computedDocument) in computed {
             layout.replaceFile(at: index, with: computedDocument)
         }
+        layout.applyMovedCounts()
         return layout
+    }
+
+    /// Restyles lines without changing row heights or scroll position.
+    package mutating func setMoves(_ moves: DiffMoves) {
+        self.moves = moves
+        applyMovedCounts()
+    }
+
+    private mutating func applyMovedCounts() {
+        for index in counts.indices {
+            counts[index].moved = moves.movedLineCount(in: document.files[index].id)
+        }
+    }
+
+    /// The row showing `address`, if that line is visible.
+    package func position(of address: DiffLineAddress) -> DiffRowPosition? {
+        projection.position(of: address)
+    }
+
+    /// "Mostly moved from …" for an added file whose additions are at least half moved.
+    package func mostlyMoved(ofFile index: Int) -> DiffMoveFileSummary? {
+        let file = diffFile(at: index)
+        guard file.status == .added, let summary = moves.fileSummary(for: file.id), summary.isMostlyMoved else {
+            return nil
+        }
+        return summary
     }
 
     package mutating func setCollapsed(_ isCollapsed: Bool, file: Int) {
@@ -212,7 +251,7 @@ package struct DiffLayout {
         if file.isBinary { return "Binary file not shown" }
         if let old = file.oldMode, let new = file.newMode, old != new { return "Mode changed from \(old) to \(new)" }
         switch file.status {
-        case .renamed: return "Renamed without changes"
+        case .renamed: return "Renamed, no changes"
         case .copied: return "Copied without changes"
         case .added, .deleted: return "Empty file"
         case .modified: return "No changes to show"
