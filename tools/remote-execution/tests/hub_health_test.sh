@@ -82,11 +82,12 @@ export PATH="${tmp}/bin:${PATH}"
 
 status_ok='[{"namespace":"/nativelink/stores/CAS_MAIN_STORE/FilesystemStore","status":{"Ok":{"struct_name":"nativelink_store::filesystem_store::FilesystemStore","message":"FilesystemStore::check_health: ok"}}}]'
 
-# worker <name> <running> <max> <paused> <draining>: one entry of the worker
-# listing.
+# worker <name> <running> <max> <paused> <draining> [<available_cpus>]: one
+# entry of the worker listing. available_cpus defaults to unused slots, which
+# is what 1-CPU actions leave behind.
 worker() {
   printf '{"id":"%s-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280","running_actions":%s,"max_inflight_tasks":%s,"is_paused":%s,"is_draining":%s,"last_update_timestamp":1795040758,"platform_properties":{"cpu_count":"%s","container-image":"","OSFamily":""},"available_platform_properties":{"container-image":"","OSFamily":"","cpu_count":"%s"},"free_memory_kb":null}' \
-    "$1" "$2" "$3" "$4" "$5" "$3" "$(($3 - $2))"
+    "$1" "$2" "$3" "$4" "$5" "$3" "${6:-$(($3 - $2))}"
 }
 
 # set_workers <entry>...: the listing the hub answers with.
@@ -101,11 +102,20 @@ set_workers() {
 # machine can take seconds between writing a fixture and the check reading it.
 now="$(date +%s)"
 
-# set_queue <seconds queued>...: one queued action per argument.
+# set_queue <seconds queued>[:cpu_count]...: one queued action per argument.
+# A bare age is an ordinary 1-CPU wait (empty platform_properties; the check
+# defaults omitted cpu_count to 1). age:N is a queued N-CPU action.
 set_queue() {
-  local entries=() age
-  for age in "$@"; do
-    entries+=("{\"operation_id\":\"52eeadfb-9b7e-4633-8bfb-4df45f3e3fd9\",\"queued_since_ms\":$(((now - age) * 1000)),\"priority\":0,\"platform_properties\":{},\"client_last_seen_ms\":$((now * 1000))}")
+  local entries=() spec age cpu props
+  for spec in "$@"; do
+    age="${spec%%:*}"
+    if [[ "$spec" == *:* ]]; then
+      cpu="${spec#*:}"
+      props="{\"cpu_count\":\"${cpu}\"}"
+    else
+      props="{}"
+    fi
+    entries+=("{\"operation_id\":\"52eeadfb-9b7e-4633-8bfb-4df45f3e3fd9\",\"queued_since_ms\":$(((now - age) * 1000)),\"priority\":0,\"platform_properties\":${props},\"client_last_seen_ms\":$((now * 1000))}")
   done
   local IFS=,
   printf '[%s]' "${entries[*]-}" > "${hub}/demand.body"
@@ -289,6 +299,40 @@ reset_hub
 set_queue 30
 check
 expect "fresh queue" 0 "healthy:" "1 queued (oldest "
+
+# A 4-CPU action occupies four CPUs and one running_actions slot. Unused
+# inflight slots are not capacity the scheduler can use.
+reset_hub
+set_workers \
+  "$(worker anaplian 1 4 false false 0)" "$(worker arbitrary 1 4 false false 0)" \
+  "$(worker determinist 1 4 false false 0)" "$(worker rascal 1 4 false false 0)" \
+  "$(worker skaffen 1 4 false false 0)" "$(worker zakalwe 1 4 false false 0)"
+set_queue 400
+check
+expect "worker filled by a 4-CPU action" 0 "healthy:" "6 of 24 slots busy, 1 queued (oldest 4"
+
+# A 4-CPU action waiting beside 1-3 free CPUs is waiting for CPUs, not a
+# stuck scheduler. Restarting the hub would throw away that wait.
+reset_hub
+set_workers \
+  "$(worker anaplian 1 4 false false 3)" "$(worker arbitrary 1 4 false false 3)" \
+  "$(worker determinist 1 4 false false 3)" "$(worker rascal 1 4 false false 3)" \
+  "$(worker skaffen 1 4 false false 3)" "$(worker zakalwe 1 4 false false 3)"
+set_queue 400:4
+check
+expect "queued 4-CPU action with fewer than 4 CPUs free" 0 "healthy:" "waiting for 4 CPUs"
+if [[ "$line" == *"slots are free"* ]]; then
+  fail "queued 4-CPU action with fewer than 4 CPUs free: reported as stuck: ${line}"
+fi
+# The same wait is stuck when a worker actually has 4 free CPUs.
+reset_hub
+set_workers \
+  "$(worker anaplian 0 4 false false 4)" "$(worker arbitrary 4 4 false false 0)" \
+  "$(worker determinist 4 4 false false 0)" "$(worker rascal 4 4 false false 0)" \
+  "$(worker skaffen 4 4 false false 0)" "$(worker zakalwe 4 4 false false 0)"
+set_queue 400:4
+check
+expect "queued 4-CPU action with a free 4-CPU worker" 1 "1 actions are queued, the oldest for 4" "s, while 4 slots are free (limit 300s)"
 
 # ---------------------------------------------------------------------------
 # A hub that does not answer, or says a store has failed.

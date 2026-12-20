@@ -59,8 +59,11 @@
         additional_environment: { NL_ACTION_DIRECTORY: "action_directory" },
         // Slots, sized by RAM under the 36G MemoryMax drop-in (about 2.25 GB
         // per slot on this host, which shares ~61 GiB with the hub, Buildkite
-        // and observability). Keep the two numbers equal. release/config.py
-        // substitutes each Linux host's hosts.json slots into these fields.
+        // and observability). The hub gives every action cpu_count=1 unless
+        // the client asks for more, so cpu_count bounds reserved CPUs and
+        // max_inflight_tasks bounds the number of actions. Keep the two
+        // numbers equal. release/config.py substitutes each Linux host's
+        // hosts.json slots into these fields.
         max_inflight_tasks: 16,
         platform_properties: {
           cpu_count: { values: ["16"] },

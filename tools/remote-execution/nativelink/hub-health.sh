@@ -50,7 +50,7 @@
 #   NL_HEALTH_MAX_LOST_RESULTS      4  Actions queued again because their
 #                                      worker no longer had them.
 #   NL_HEALTH_MAX_QUEUE_AGE_S     300  Age of the oldest queued action while
-#                                      some worker has a free slot.
+#                                      some worker has free capacity for it.
 set -u
 
 # The scheduler's name in hub.json5; the admin API is addressed by it.
@@ -152,25 +152,60 @@ total_slots="?"
 free_slots=0
 queued="?"
 oldest_queued_s=0
+oldest_need=1
+schedulable=0
 if [[ "$answers" == 1 ]]; then
   workers_code="$(http_get "/admin/scheduler/${SCHEDULER_NAME}/workers" "$scratch/workers")"
   demand_code="$(http_get "/admin/scheduler/${SCHEDULER_NAME}/demand" "$scratch/demand")"
   if [[ "$workers_code" != 200 || "$demand_code" != 200 ]]; then
     problems+=("the hub's admin API did not answer (workers: HTTP ${workers_code:-000}, queue: HTTP ${demand_code:-000})")
   else
-    # One match per worker. The fields are in the order NativeLink writes
-    # them; a release that changes it makes this count zero workers, which
-    # reads as unhealthy and not as fine.
-    read -r workers busy_slots total_slots free_slots < <(
-      grep -o '"running_actions":[0-9]*,"max_inflight_tasks":[0-9]*,"is_paused":[a-z]*,"is_draining":[a-z]*' "$scratch/workers" |
-        awk -F'[:,]' '
-          { n++; busy += $2; total += $4; if ($6 == "false" && $8 == "false" && $4 > $2) free += $4 - $2 }
-          END { printf "%d %d %d %d\n", n, busy, total, free }'
-    )
-    read -r queued oldest_queued_ms < <(
-      grep -o '"queued_since_ms":[0-9]*' "$scratch/demand" |
-        awk -F: 'NR == 1 || $2 < oldest { oldest = $2 } { n++ } END { printf "%d %d\n", n, oldest }'
-    )
+    # Free capacity is min(unused slots, available cpu_count): a 4-CPU action
+    # counts as one running_actions entry and still occupies 4 CPUs. Compare
+    # that against the oldest queued action's cpu_count so 1-3 leftover CPUs
+    # next to a 4-CPU wait are "waiting for CPUs", not a stuck scheduler.
+    # python3 -c, not a here-document: macOS bash writes those outside TMPDIR.
+    if ! python3 -c '
+import json, sys
+
+def as_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+workers = json.load(open(sys.argv[1]))
+demand = json.load(open(sys.argv[2]))
+n = busy = total = free = 0
+caps = []
+for worker in workers:
+    running = as_int(worker.get("running_actions"), 0)
+    max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
+    n += 1
+    busy += running
+    total += max_tasks
+    slot_free = max(0, max_tasks - running)
+    available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
+    cap = min(slot_free, max(0, available))
+    if worker.get("is_paused") is False and worker.get("is_draining") is False:
+        free += cap
+        caps.append(cap)
+
+queued = len(demand)
+oldest_ms = 0
+oldest_need = 1
+schedulable = 0
+if demand:
+    oldest = min(demand, key=lambda action: as_int(action.get("queued_since_ms"), 0))
+    oldest_ms = as_int(oldest.get("queued_since_ms"), 0)
+    oldest_need = max(1, as_int((oldest.get("platform_properties") or {}).get("cpu_count"), 1))
+    schedulable = sum(1 for cap in caps if cap >= oldest_need)
+print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable)
+' "$scratch/workers" "$scratch/demand" > "$scratch/capacity"
+    then
+      die "could not parse the hub's worker and queue listings"
+    fi
+    read -r workers busy_slots total_slots free_slots queued oldest_queued_ms oldest_need schedulable < "$scratch/capacity"
     if ((queued > 0)); then
       oldest_queued_s=$((now_s - oldest_queued_ms / 1000))
       ((oldest_queued_s >= 0)) || oldest_queued_s=0
@@ -181,7 +216,7 @@ if [[ "$answers" == 1 ]]; then
     elif [[ -n "$expected_workers" ]] && ((workers < expected_workers)); then
       problems+=("${workers} of ${expected_workers} workers are connected")
     fi
-    if ((queued > 0 && free_slots > 0 && oldest_queued_s > max_queue_age_s)); then
+    if ((queued > 0 && schedulable > 0 && oldest_queued_s > max_queue_age_s)); then
       problems+=("${queued} actions are queued, the oldest for ${oldest_queued_s}s, while ${free_slots} slots are free (limit ${max_queue_age_s}s)")
     fi
   fi
@@ -253,7 +288,11 @@ fi
 
 facts="${workers}${expected_workers:+/${expected_workers}} workers, ${busy_slots} of ${total_slots} slots busy, ${queued} queued"
 if [[ "$queued" != "?" ]] && ((queued > 0)); then
-  facts+=" (oldest ${oldest_queued_s}s)"
+  facts+=" (oldest ${oldest_queued_s}s"
+  if ((schedulable == 0 && oldest_need > 1 && free_slots > 0)); then
+    facts+=", waiting for ${oldest_need} CPUs"
+  fi
+  facts+=")"
 fi
 facts+="; last ${window_s}s: ${forced_evictions} forced evictions, ${operation_timeouts} operation timeouts, ${lost_results} lost results, ${log_lines} log lines"
 
