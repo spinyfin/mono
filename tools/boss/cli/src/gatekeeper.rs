@@ -46,6 +46,30 @@ pub(crate) enum GatekeeperCommand {
         #[command(subcommand)]
         command: Box<FollowupCommand>,
     },
+    /// Replace an item filed in the wrong product with one in the product that
+    /// owns the named repository, in one transaction: dependency edges move to
+    /// the replacement, open worker questions on the old item close, and the
+    /// old item is archived with a reason naming the replacement. Refused for
+    /// an item with a live run, a pull request, or a project.
+    Repair(RepairArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RepairArgs {
+    /// The gatekeeper event this turn is handling.
+    event: String,
+    /// The misfiled item (id or friendly selector).
+    item: String,
+    /// Product (id or slug) that owns the work.
+    #[arg(long = "product-id")]
+    product: Option<String>,
+    /// Repository (`owner/name` or remote URL) the work belongs to; resolves to
+    /// the one active product that owns it. Name at least one of the two.
+    #[arg(long = "target-repo")]
+    target_repo: Option<String>,
+    /// Why the item is being replaced; recorded on both items.
+    #[arg(long)]
+    reason: String,
 }
 
 #[derive(Debug, Subcommand)]
@@ -103,6 +127,15 @@ pub(crate) struct FollowupAcceptArgs {
     description_file: Option<std::path::PathBuf>,
     #[arg(long = "project-id", value_name = boss_protocol::WORK_ITEM_ID_VALUE_NAME)]
     project_id: Option<String>,
+    /// Product (id or slug) that owns the work when it is not the asking
+    /// item's product. Must be an active product.
+    #[arg(long = "product-id")]
+    product: Option<String>,
+    /// Repository (`owner/name` or remote URL) the work belongs to. The work is
+    /// created in the one active product that owns it; with none or several the
+    /// acceptance is refused. Never guess this from the proposal's words.
+    #[arg(long = "target-repo")]
+    target_repo: Option<String>,
     #[arg(long)]
     effort: Option<String>,
     #[arg(long = "work-kind")]
@@ -609,8 +642,9 @@ impl FollowupCommand {
                             description,
                             effort: args.effort,
                             work_kind: args.work_kind,
-                            product_id: None,
+                            product_id: args.product,
                             project_id: args.project_id,
+                            target_repo_remote_url: args.target_repo,
                         },
                         reason: args.reason,
                     },
@@ -656,6 +690,7 @@ impl FollowupCommand {
                             work_kind: args.work_kind,
                             product_id: None,
                             project_id: args.project_id,
+                            target_repo_remote_url: None,
                         },
                     },
                 })
@@ -708,6 +743,13 @@ pub(crate) async fn run(command: GatekeeperCommand, ctx: &RunContext) -> Result<
             },
         },
         GatekeeperCommand::Followup { command } => command.request()?,
+        GatekeeperCommand::Repair(args) => FrontendRequest::RepairMisfiledItem {
+            event_id: args.event,
+            item_id: args.item,
+            product_id: args.product,
+            target_repo: args.target_repo,
+            reason: args.reason,
+        },
         GatekeeperCommand::Bug { command } => command.request()?,
     };
     let mut client = connect_for_work(ctx).await?;
@@ -1092,6 +1134,10 @@ mod tests {
             desc_file.path().to_str().unwrap(),
             "--project-id",
             "proj_target",
+            "--product-id",
+            "nativelink",
+            "--target-repo",
+            "spinyfin/nativelink",
             "--effort",
             "small",
             "--reason",
@@ -1126,6 +1172,8 @@ mod tests {
                     Some("Tightened follow-up description")
                 );
                 assert_eq!(overrides.project_id.as_deref(), Some("proj_target"));
+                assert_eq!(overrides.product_id.as_deref(), Some("nativelink"));
+                assert_eq!(overrides.target_repo_remote_url.as_deref(), Some("spinyfin/nativelink"));
                 assert_eq!(overrides.effort.as_deref(), Some("small"));
                 assert_eq!(reason.as_deref(), Some("Verified against current source"));
             }

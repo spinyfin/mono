@@ -197,6 +197,12 @@ pub struct FollowupMemberOverride {
     pub product_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Repository the work belongs to, named explicitly. Only background
+    /// follow-up triage reads it: the work is created in the one active
+    /// product that owns this repository (or in `product_id`, which must own
+    /// it). Never inferred from the proposal's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo_remote_url: Option<String>,
 }
 
 /// One row of the `attention_merges` provenance ledger. Records every fold

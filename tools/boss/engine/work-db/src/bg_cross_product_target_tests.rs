@@ -1,0 +1,772 @@
+//! End-to-end fixtures for background cross-product creation: each test builds
+//! its own database with the products it needs.
+
+use super::*;
+use crate::gatekeeper_guard::GatekeeperBinding;
+use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product_with_repo, open_db};
+use crate::work_provenance_tests::setup_gatekeeper_event;
+use boss_protocol::{
+    AddDependencyInput, CreateChoreInput, FollowupMemberOverride, FollowupShapeAssessment, FrontendEvent,
+    FrontendRequest, GatekeeperFollowupAction, Product, Task, WorkItem, WorkItemPatch,
+};
+
+const MONO_REPO: &str = "https://github.com/spinyfin/mono";
+const NATIVELINK_REPO: &str = "git@github.com:spinyfin/nativelink.git";
+const NATIVELINK_SLUG: &str = "spinyfin/nativelink";
+
+struct World {
+    _dir: tempfile::TempDir,
+    db: WorkDb,
+    mono: Product,
+    nativelink: Product,
+    origin: Task,
+}
+
+fn world() -> World {
+    let (dir, db) = open_db();
+    let mono = create_test_product_with_repo(&db, "mono", Some(MONO_REPO));
+    let nativelink = create_test_product_with_repo(&db, "nativelink", Some(NATIVELINK_REPO));
+    let origin = create_test_chore(&db, mono.id.clone(), "Origin");
+    World {
+        _dir: dir,
+        db,
+        mono,
+        nativelink,
+        origin,
+    }
+}
+
+fn task_of(item: WorkItem) -> Task {
+    match item {
+        WorkItem::Task(task) | WorkItem::Chore(task) => task,
+        other => panic!("expected a task or chore, got {other:?}"),
+    }
+}
+
+fn read(db: &WorkDb, id: &str) -> Task {
+    task_of(db.get_work_item(id).unwrap())
+}
+
+fn task_count(db: &WorkDb, name: &str) -> i64 {
+    db.connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM tasks WHERE name = ?1", [name], |row| row.get(0))
+        .unwrap()
+}
+
+fn shape() -> FollowupShapeAssessment {
+    FollowupShapeAssessment {
+        estimated_pr_count: 1,
+        estimated_file_count: 4,
+        single_pr_file_target: 25,
+        rationale: "One handler and its tests in four files".into(),
+    }
+}
+
+/// A follow-up triage event on the world's origin item, with one pending
+/// proposal named `name`.
+fn followup_event(w: &World, name: &str) -> (GatekeeperBinding, String) {
+    let execution = create_ready_chore_execution(&w.db, &w.origin.id);
+    let payload = serde_json::json!({
+        "proposed_name": name,
+        "proposed_description": "Exit promptly when SIGTERM arrives during start-up.",
+        "proposed_work_kind": "chore",
+        "rationale": "Observed while handling the origin item",
+    })
+    .to_string();
+    let proposal =
+        w.db.submit_worker_proposal_with_apply_flags(
+            SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &w.origin.id,
+                kind: boss_protocol::ProposalKind::FollowupTask,
+                payload_json: &payload,
+                idempotency_key: name,
+            },
+            ProposalApplyFlags {
+                background_coordinator: true,
+                bg_coordinator_followup_triage: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .proposal
+        .id;
+    let event = w.db.list_gatekeeper_events_for_item(&w.origin.id).unwrap().remove(0);
+    w.db.mark_gatekeeper_event_evaluating(&event.id, Some("xp-token"))
+        .unwrap()
+        .unwrap();
+    (
+        GatekeeperBinding {
+            event_id: event.id,
+            spawn_token: "xp-token".into(),
+        },
+        proposal,
+    )
+}
+
+fn accept(overrides: FollowupMemberOverride) -> GatekeeperFollowupAction {
+    GatekeeperFollowupAction::Accept {
+        overrides,
+        reason: None,
+        shape: shape(),
+    }
+}
+
+fn error_text(err: anyhow::Error) -> String {
+    err.downcast_ref::<crate::gatekeeper_guard::GatekeeperError>()
+        .map_or_else(|| err.to_string(), |e| e.message.clone())
+}
+
+fn create_chore_request(product_id: &str, repo: Option<&str>, name: &str) -> FrontendRequest {
+    FrontendRequest::CreateChore {
+        input: CreateChoreInput::builder()
+            .product_id(product_id)
+            .name(name)
+            .maybe_repo_remote_url(repo.map(str::to_owned))
+            .build(),
+    }
+}
+
+fn apply(w: &World, binding: &GatekeeperBinding, request: FrontendRequest) -> anyhow::Result<FrontendEvent> {
+    w.db.apply_gatekeeper_mutation(binding, request, |_| false)
+        .map(|result| result.response)
+}
+
+fn created_task(response: FrontendEvent) -> Task {
+    match response {
+        FrontendEvent::WorkItemCreated { item } => task_of(item),
+        other => panic!("expected a created item, got {other:?}"),
+    }
+}
+
+// --- accepted follow-ups ---------------------------------------------------
+
+#[test]
+fn accepted_followup_lands_in_the_product_that_owns_the_named_repository() {
+    let w = world();
+    let (binding, proposal) = followup_event(&w, "Exit promptly on SIGTERM during start-up");
+    let result =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let created = read(&w.db, &result.created_task_id.unwrap());
+    assert_eq!(created.product_id, w.nativelink.id);
+    assert!(!created.autostart, "accepted follow-ups stay parked");
+
+    let proposals =
+        w.db.list_worker_proposals(None, Some(&w.origin.id), None, None, None)
+            .unwrap();
+    assert_eq!(
+        proposals[0].decided_by,
+        Some(boss_protocol::ProposalDecider::Coordinator)
+    );
+    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
+    let action = detail
+        .actions
+        .iter()
+        .find(|a| a.action_kind == boss_protocol::GatekeeperActionKind::CreateFollowup)
+        .expect("the creation is audited");
+    let detail_json: serde_json::Value = serde_json::from_str(&action.detail_json).unwrap();
+    let routed = &detail_json["routed_target"];
+    assert_eq!(routed["product_slug"], "nativelink");
+    assert_eq!(routed["originating_item"], w.origin.id);
+    assert_eq!(repo_mismatch(&w.db.connect().unwrap(), &created.id).unwrap(), None);
+}
+
+#[test]
+fn accepted_followup_naming_the_product_lands_there_without_a_repository() {
+    let w = world();
+    let (binding, proposal) = followup_event(&w, "Name the product, not the repository");
+    let result =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                product_id: Some(w.nativelink.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        read(&w.db, &result.created_task_id.unwrap()).product_id,
+        w.nativelink.id
+    );
+}
+
+#[test]
+fn followup_for_a_repository_no_product_owns_creates_nothing_and_names_it() {
+    let w = world();
+    let (binding, proposal) = followup_event(&w, "Fix the widget in the unknown repo");
+    let err =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                target_repo_remote_url: Some("spinyfin/unknown".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    let text = error_text(err);
+    assert!(
+        text.contains("spinyfin/unknown") && text.contains("has no product"),
+        "{text}"
+    );
+    assert_eq!(task_count(&w.db, "Fix the widget in the unknown repo"), 0);
+    let proposals =
+        w.db.list_worker_proposals(None, Some(&w.origin.id), None, None, None)
+            .unwrap();
+    assert!(proposals[0].decided_by.is_none(), "the proposal stays undecided");
+}
+
+#[test]
+fn repository_shared_by_two_active_products_is_ambiguous_until_the_product_is_named() {
+    let w = world();
+    let fork = create_test_product_with_repo(&w.db, "nativelink-fork", Some("https://github.com/spinyfin/nativelink"));
+    let (binding, proposal) = followup_event(&w, "Shared repository work");
+    let err =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    let text = error_text(err);
+    assert!(
+        text.contains("more than one active product") && text.contains(&fork.slug),
+        "{text}"
+    );
+    assert_eq!(task_count(&w.db, "Shared repository work"), 0);
+
+    let result =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                product_id: Some(fork.id.clone()),
+                target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(read(&w.db, &result.created_task_id.unwrap()).product_id, fork.id);
+}
+
+#[test]
+fn product_naming_a_repository_it_does_not_own_is_refused() {
+    let w = world();
+    let (binding, proposal) = followup_event(&w, "Mismatched product and repository");
+    let err =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                product_id: Some(w.nativelink.id.clone()),
+                target_repo_remote_url: Some("spinyfin/elsewhere".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(error_text(err).contains("does not own repository"));
+    assert_eq!(task_count(&w.db, "Mismatched product and repository"), 0);
+}
+
+#[test]
+fn archived_product_is_not_a_target() {
+    let w = world();
+    w.db.update_product(
+        &w.nativelink.id,
+        WorkItemPatch {
+            status: Some("archived".to_owned()),
+            ..Default::default()
+        },
+        "test",
+    )
+    .unwrap();
+    let (binding, proposal) = followup_event(&w, "Work for an archived product");
+    for overrides in [
+        FollowupMemberOverride {
+            target_repo_remote_url: Some(NATIVELINK_SLUG.into()),
+            ..Default::default()
+        },
+        FollowupMemberOverride {
+            product_id: Some(w.nativelink.id.clone()),
+            ..Default::default()
+        },
+    ] {
+        let err =
+            w.db.triage_followup_proposal(&binding, &proposal, accept(overrides))
+                .unwrap_err();
+        let text = error_text(err);
+        assert!(
+            text.contains("has no product") || text.contains("is archived"),
+            "{text}"
+        );
+    }
+    assert_eq!(task_count(&w.db, "Work for an archived product"), 0);
+}
+
+#[test]
+fn turning_the_flag_off_restores_the_refusal() {
+    let w = world();
+    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
+    let (binding, proposal) = followup_event(&w, "Flag off follow-up");
+    let err =
+        w.db.triage_followup_proposal(
+            &binding,
+            &proposal,
+            accept(FollowupMemberOverride {
+                product_id: Some(w.nativelink.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error_text(err),
+        "Follow-up acceptance must stay in the event's product."
+    );
+
+    let err = apply(
+        &w,
+        &binding,
+        create_chore_request(&w.nativelink.id, None, "Flag off prerequisite"),
+    )
+    .unwrap_err();
+    assert_eq!(error_text(err), "Creation must stay in the asking product.");
+    let err = apply(
+        &w,
+        &binding,
+        create_chore_request(&w.mono.id, Some(NATIVELINK_SLUG), "Flag off repository"),
+    )
+    .unwrap_err();
+    assert_eq!(error_text(err), "Background creation cannot set repo_remote_url.");
+    assert_eq!(
+        task_count(&w.db, "Flag off prerequisite") + task_count(&w.db, "Flag off repository"),
+        0
+    );
+
+    // The same acceptance stays in the event's product while the flag is off.
+    let result =
+        w.db.triage_followup_proposal(&binding, &proposal, accept(FollowupMemberOverride::default()))
+            .unwrap();
+    assert_eq!(read(&w.db, &result.created_task_id.unwrap()).product_id, w.mono.id);
+}
+
+// --- prerequisites -----------------------------------------------------------
+
+#[test]
+fn prerequisite_for_another_products_repository_is_created_there_and_gates_the_asker() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let prerequisite = created_task(
+        apply(
+            &w,
+            &binding,
+            create_chore_request(&w.mono.id, Some(NATIVELINK_REPO), "Port the store-lookups patch"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(prerequisite.product_id, w.nativelink.id);
+    assert!(
+        prerequisite.repo_remote_url.is_none(),
+        "the product owns the repository"
+    );
+    assert!(!prerequisite.autostart);
+
+    let provenance = read(&w.db, &prerequisite.id).provenance.expect("creation provenance");
+    let origin_link = serde_json::to_string(&provenance).unwrap();
+    assert!(origin_link.contains(&w.origin.id), "{origin_link}");
+
+    apply(
+        &w,
+        &binding,
+        FrontendRequest::AddDependency {
+            input: AddDependencyInput {
+                dependent: w.origin.id.clone(),
+                prerequisite: prerequisite.id.clone(),
+                relation: None,
+            },
+        },
+    )
+    .unwrap();
+    let edges = crate::work_dependencies::list_edges_touching(&w.db.connect().unwrap(), &w.origin.id).unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.dependent_id == w.origin.id && e.prerequisite_id == prerequisite.id),
+        "the asking item waits on the new item"
+    );
+}
+
+#[test]
+fn a_dependency_on_a_cross_product_item_the_event_did_not_create_is_still_refused() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let stranger = create_test_chore(&w.db, w.nativelink.id.clone(), "Unrelated native work");
+    let err = apply(
+        &w,
+        &binding,
+        FrontendRequest::AddDependency {
+            input: AddDependencyInput {
+                dependent: w.origin.id.clone(),
+                prerequisite: stranger.id,
+                relation: None,
+            },
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error_text(err), "Dependency changes must stay in the asking product.");
+}
+
+#[test]
+fn prerequisite_for_an_unknown_or_archived_target_is_not_created() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let err = apply(
+        &w,
+        &binding,
+        create_chore_request(&w.mono.id, Some("spinyfin/unknown"), "Unknown repository prerequisite"),
+    )
+    .unwrap_err();
+    assert!(error_text(err).contains("spinyfin/unknown"));
+    let err = apply(
+        &w,
+        &binding,
+        create_chore_request("prod_missing", None, "Unknown product prerequisite"),
+    )
+    .unwrap_err();
+    assert!(error_text(err).contains("No product `prod_missing` exists"));
+    w.db.update_product(
+        &w.nativelink.id,
+        WorkItemPatch {
+            status: Some("archived".to_owned()),
+            ..Default::default()
+        },
+        "test",
+    )
+    .unwrap();
+    let err = apply(
+        &w,
+        &binding,
+        create_chore_request(&w.nativelink.id, None, "Archived product prerequisite"),
+    )
+    .unwrap_err();
+    assert!(error_text(err).contains("is archived"));
+    for name in [
+        "Unknown repository prerequisite",
+        "Unknown product prerequisite",
+        "Archived product prerequisite",
+    ] {
+        assert_eq!(task_count(&w.db, name), 0, "{name}");
+    }
+}
+
+#[test]
+fn naming_the_asking_products_own_repository_stays_home() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    let created = created_task(
+        apply(
+            &w,
+            &binding,
+            create_chore_request(
+                &w.mono.id,
+                Some("git@github.com:spinyfin/mono.git"),
+                "Home repository work",
+            ),
+        )
+        .unwrap(),
+    );
+    assert_eq!(created.product_id, w.mono.id);
+    assert!(created.repo_remote_url.is_none());
+}
+
+// --- dispatch ---------------------------------------------------------------
+
+#[test]
+fn item_declared_for_another_repository_is_never_dispatched() {
+    let w = world();
+    let misplaced = create_test_chore(&w.db, w.mono.id.clone(), "Port the patch to nativelink");
+    let execution = create_ready_chore_execution(&w.db, &misplaced.id);
+    declare_target_repo_in_tx(&w.db.connect().unwrap(), &misplaced.id, NATIVELINK_SLUG, "test", None).unwrap();
+
+    let mismatch = repo_mismatch(&w.db.connect().unwrap(), &misplaced.id).unwrap().unwrap();
+    assert_eq!(mismatch.declared, NATIVELINK_SLUG);
+    assert_eq!(mismatch.product_slug, w.mono.slug);
+
+    let outcome = w.db.claim_execution_for_dispatch(&execution.id).unwrap();
+    assert_eq!(outcome, crate::DispatchClaimOutcome::Rejected);
+    let err =
+        w.db.request_execution(
+            boss_protocol::RequestExecutionInput::builder()
+                .work_item_id(&misplaced.id)
+                .explicit_start(true)
+                .build(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("is not dispatched"), "{err}");
+
+    // An item declared for its own product's repository dispatches normally.
+    let home = create_test_chore(&w.db, w.mono.id.clone(), "Work in mono");
+    declare_target_repo_in_tx(
+        &w.db.connect().unwrap(),
+        &home.id,
+        "git@github.com:spinyfin/mono.git",
+        "test",
+        None,
+    )
+    .unwrap();
+    assert_eq!(repo_mismatch(&w.db.connect().unwrap(), &home.id).unwrap(), None);
+}
+
+#[test]
+fn spellings_of_one_repository_share_a_key() {
+    let spellings = [
+        "spinyfin/nativelink",
+        "git@github.com:spinyfin/nativelink.git",
+        "https://github.com/spinyfin/nativelink",
+        "https://github.com/Spinyfin/NativeLink/",
+    ];
+    let keys: std::collections::HashSet<_> = spellings.iter().map(|s| repo_key(s)).collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_ne!(repo_key("spinyfin/nativelink"), repo_key("spinyfin/mono"));
+}
+
+// --- repair of an item already in the wrong product --------------------------
+
+fn repair_request(item: &str, product: Option<&str>, repo: Option<&str>) -> FrontendRequest {
+    FrontendRequest::RepairMisfiledItem {
+        event_id: String::new(),
+        item_id: item.to_owned(),
+        product_id: product.map(str::to_owned),
+        target_repo: repo.map(str::to_owned),
+        reason: "Work belongs to the nativelink repository".to_owned(),
+    }
+}
+
+fn sql(w: &World, statement: &str, params: impl rusqlite::Params) {
+    w.db.connect().unwrap().execute(statement, params).unwrap();
+}
+
+fn query_status(w: &World, table: &str, id: &str) -> String {
+    w.db.connect()
+        .unwrap()
+        .query_row(&format!("SELECT status FROM {table} WHERE id = ?1"), [id], |r| r.get(0))
+        .unwrap()
+}
+
+fn edge_exists(w: &World, dependent: &str, prerequisite: &str) -> bool {
+    crate::work_dependencies::list_edges_touching(&w.db.connect().unwrap(), dependent)
+        .unwrap()
+        .iter()
+        .any(|e| e.dependent_id == dependent && e.prerequisite_id == prerequisite)
+}
+
+fn edges_touching(w: &World, id: &str) -> usize {
+    crate::work_dependencies::list_edges_touching(&w.db.connect().unwrap(), id)
+        .unwrap()
+        .len()
+}
+
+fn open_question_on(w: &World, item: &str) -> String {
+    let id = next_id("oq");
+    let question = serde_json::to_string(&boss_protocol::OperatorQuestion {
+        text: "Port the patch?".into(),
+        explanation: "Context:\nWorker asked.\nYes:\nPort.\nNo:\nSkip.\nRecommendation:\nYes.".into(),
+        answer_type: boss_protocol::OperatorAnswerType::YesNo,
+    })
+    .unwrap();
+    w.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
+             VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, NULL, 0)",
+            rusqlite::params![id, item, question, now_string()],
+        )
+        .unwrap();
+    id
+}
+
+/// An item filed in mono that waits on `blocker` and gates `w.origin`.
+fn misfiled_with_edges(w: &World) -> (Task, Task) {
+    let misfiled = create_test_chore(&w.db, w.mono.id.clone(), "Port store-lookups patch to nativelink");
+    let blocker = create_test_chore(&w.db, w.mono.id.clone(), "Unfinished blocker");
+    for (dependent, prerequisite) in [(&w.origin.id, &misfiled.id), (&misfiled.id, &blocker.id)] {
+        w.db.add_dependency(AddDependencyInput {
+            dependent: dependent.clone(),
+            prerequisite: prerequisite.clone(),
+            relation: None,
+        })
+        .unwrap();
+    }
+    (read(&w.db, &misfiled.id), blocker)
+}
+
+#[test]
+fn repair_replaces_the_item_in_the_owning_product_and_carries_every_edge() {
+    let w = world();
+    let (misfiled, blocker) = misfiled_with_edges(&w);
+    let question = open_question_on(&w, &misfiled.id);
+    let queued = create_ready_chore_execution(&w.db, &misfiled.id);
+    let before = read(&w.db, &misfiled.id);
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+
+    let replacement =
+        created_task(apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap());
+    assert_eq!(replacement.product_id, w.nativelink.id);
+    assert_eq!(replacement.name, before.name);
+    assert_eq!(replacement.description, before.description);
+    assert_eq!(replacement.autostart, before.autostart);
+    assert_eq!(replacement.effort_level, before.effort_level);
+    assert_eq!(replacement.priority, before.priority);
+
+    // Dependencies on both sides moved; nothing is left on the old item.
+    assert!(
+        edge_exists(&w, &w.origin.id, &replacement.id),
+        "the asker now waits on the replacement"
+    );
+    assert!(
+        edge_exists(&w, &replacement.id, &blocker.id),
+        "the replacement waits on the old blocker"
+    );
+    assert_eq!(edges_touching(&w, &misfiled.id), 0);
+    assert!(
+        !w.db.gating_prereqs_for(&w.origin.id).unwrap().contains(&misfiled.id)
+            && w.db.gating_prereqs_for(&w.origin.id).unwrap().contains(&replacement.id),
+        "the asker is still gated"
+    );
+
+    // The old item is closed with a reason naming the replacement, and its
+    // question and queued run are retired.
+    let old = read(&w.db, &misfiled.id);
+    assert_eq!(old.status, TaskStatus::Archived);
+    assert!(old.archived_reason.as_deref().unwrap().contains(&replacement.id));
+    assert_eq!(query_status(&w, "operator_questions", &question), "withdrawn");
+    assert_eq!(query_status(&w, "work_executions", &queued.id), "cancelled");
+
+    // Who did it and why shows on both items.
+    let provenance = serde_json::to_string(&read(&w.db, &replacement.id).provenance.unwrap()).unwrap();
+    assert!(provenance.contains(&misfiled.id), "{provenance}");
+    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
+    let repair = detail
+        .actions
+        .iter()
+        .find(|a| a.action_kind == boss_protocol::GatekeeperActionKind::RepairMisfiledItem)
+        .expect("the repair is audited");
+    assert_eq!(repair.target_id, replacement.id);
+    assert_eq!(repo_mismatch(&w.db.connect().unwrap(), &replacement.id).unwrap(), None);
+}
+
+#[test]
+fn repair_that_fails_part_way_changes_nothing() {
+    let w = world();
+    let (misfiled, _blocker) = misfiled_with_edges(&w);
+    let question = open_question_on(&w, &misfiled.id);
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+    // The replacement is created and its first edge is written before the
+    // cross-product edge for the asker is refused.
+    w.db.set_cross_product_dependencies_enabled(false).unwrap();
+
+    let err = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
+    assert!(format!("{err:#}").contains("single product"), "{err:#}");
+
+    assert_eq!(task_count(&w.db, &misfiled.name), 1, "no replacement was left behind");
+    assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
+    assert!(edge_exists(&w, &w.origin.id, &misfiled.id));
+    assert_eq!(edges_touching(&w, &misfiled.id), 2);
+    assert_eq!(query_status(&w, "operator_questions", &question), "open");
+    let detail = w.db.gatekeeper_event_detail(&binding.event_id).unwrap();
+    assert!(detail.actions.is_empty(), "no action was recorded");
+}
+
+#[test]
+fn repair_is_refused_for_a_live_run_a_pull_request_or_a_project() {
+    let w = world();
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+
+    let live = create_test_chore(&w.db, w.mono.id.clone(), "Item with a live run");
+    let execution = create_ready_chore_execution(&w.db, &live.id);
+    sql(
+        &w,
+        "UPDATE work_executions SET status = 'running' WHERE id = ?1",
+        [&execution.id],
+    );
+    let with_pr = create_test_chore(&w.db, w.mono.id.clone(), "Item with a pull request");
+    sql(
+        &w,
+        "UPDATE tasks SET pr_url = 'https://github.com/spinyfin/mono/pull/1' WHERE id = ?1",
+        [&with_pr.id],
+    );
+    let in_project = create_test_chore(&w.db, w.mono.id.clone(), "Item in a project");
+    let project =
+        w.db.create_project(
+            boss_protocol::CreateProjectInput::builder()
+                .product_id(&w.mono.id)
+                .name("Plan")
+                .build(),
+        )
+        .unwrap();
+    sql(
+        &w,
+        "UPDATE tasks SET project_id = ?2 WHERE id = ?1",
+        params![in_project.id, project.id],
+    );
+    for item in [&live, &with_pr, &in_project] {
+        sql(
+            &w,
+            "INSERT OR IGNORE INTO work_item_dependencies (dependent_id, prerequisite_id, created_at, relation)
+             VALUES (?1, ?2, ?3, 'blocks')",
+            params![w.origin.id, item.id, now_string()],
+        );
+    }
+
+    for (item, needle) in [
+        (&live, "live or starting run"),
+        (&with_pr, "pull request"),
+        (&in_project, "belongs to a project"),
+    ] {
+        let err = apply(&w, &binding, repair_request(&item.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
+        let text = error_text(err);
+        assert!(text.contains(needle) && text.contains("owner"), "{text}");
+        assert_eq!(
+            task_count(&w.db, &item.name),
+            1,
+            "nothing was created for {}",
+            item.name
+        );
+        assert_ne!(read(&w.db, &item.id).status, TaskStatus::Archived);
+    }
+}
+
+#[test]
+fn repair_needs_a_named_target_and_the_flag() {
+    let w = world();
+    let (misfiled, _) = misfiled_with_edges(&w);
+    let (_event_id, binding) = setup_gatekeeper_event(&w.db, &w.mono.id, &w.origin);
+
+    let err = apply(&w, &binding, repair_request(&misfiled.id, None, None)).unwrap_err();
+    assert!(error_text(err).contains("Name the product or repository"));
+    let err = apply(
+        &w,
+        &binding,
+        repair_request(&misfiled.id, None, Some("spinyfin/unknown")),
+    )
+    .unwrap_err();
+    assert!(error_text(err).contains("has no product"));
+
+    w.db.set_bg_cross_product_creation_enabled(false).unwrap();
+    let err = apply(&w, &binding, repair_request(&misfiled.id, None, Some(NATIVELINK_SLUG))).unwrap_err();
+    assert!(error_text(err).contains("is disabled"));
+    assert_eq!(read(&w.db, &misfiled.id).status, misfiled.status);
+}

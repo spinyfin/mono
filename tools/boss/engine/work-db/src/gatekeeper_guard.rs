@@ -371,7 +371,9 @@ impl WorkDb {
             ));
         }
         for (id, autostart) in created {
-            if autostart && !is_bug_filing {
+            // A repair replaces an item that was already queued for dispatch,
+            // so it grants no new autonomy and keeps the old autostart setting.
+            if autostart && !is_bug_filing && kind != GatekeeperActionKind::RepairMisfiledItem {
                 if is_over_limit_split {
                     check_over_limit_split_autostart(&tx, &event, &id)?;
                 } else {
