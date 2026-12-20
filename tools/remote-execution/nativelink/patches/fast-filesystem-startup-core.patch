@@ -3,10 +3,10 @@ See fast-filesystem-startup.md for semantics and rollout.
 
 diff --git a/nativelink-store/src/filesystem_store_index.rs b/nativelink-store/src/filesystem_store_index.rs
 new file mode 100644
-index 0000000..9dd8705
+index 0000000..e1306a2
 --- /dev/null
 +++ b/nativelink-store/src/filesystem_store_index.rs
-@@ -0,0 +1,769 @@
+@@ -0,0 +1,811 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -424,12 +424,16 @@ index 0000000..9dd8705
 +    block_size: u64,
 +    next_generation: u64,
 +    entries_mru_to_lru: Vec<EntryToPersist>,
-+) -> Result<usize, Error> {
++    is_cancelled: impl Fn() -> bool,
++) -> Result<Option<usize>, Error> {
 +    if content_path == temp_path {
 +        return Err(make_err!(
 +            Code::InvalidArgument,
 +            "Refusing to persist filesystem index when temp_path equals content_path"
 +        ));
++    }
++    if is_cancelled() {
++        return Ok(None);
 +    }
 +
 +    let fingerprints = capture_content_fingerprints(content_path)
@@ -440,6 +444,9 @@ index 0000000..9dd8705
 +    let mut strings = Vec::new();
 +
 +    for (rank, item) in entries_mru_to_lru.into_iter().enumerate() {
++        if rank.trailing_zeros() >= 12 && is_cancelled() {
++            return Ok(None);
++        }
 +        let lru_order = u32::try_from(rank).unwrap_or(u32::MAX);
 +        let version = version_to_u8(item.version);
 +        match item.key {
@@ -469,10 +476,19 @@ index 0000000..9dd8705
 +        }
 +    }
 +
++    if is_cancelled() {
++        return Ok(None);
++    }
 +    digests.sort_unstable_by(|a, b| {
 +        (a.packed_hash, a.digest_size).cmp(&(b.packed_hash, b.digest_size))
 +    });
++    if is_cancelled() {
++        return Ok(None);
++    }
 +    strings.sort_unstable_by(|a, b| a.key.cmp(&b.key));
++    if is_cancelled() {
++        return Ok(None);
++    }
 +
 +    let tmp_file_path = format!("{temp_path}/{PERSISTED_INDEX_TMP_FILE}");
 +    let final_file_path = format!("{temp_path}/{PERSISTED_INDEX_FILE}");
@@ -497,12 +513,22 @@ index 0000000..9dd8705
 +        .and_then(|()| writer.write_all(&(strings.len() as u64).to_le_bytes()))
 +        .map_err(|e| Error::from(e).append("Failed writing persisted index header"))?;
 +
-+    for rec in &digests {
++    for (idx, rec) in digests.iter().enumerate() {
++        if idx.trailing_zeros() >= 12 && is_cancelled() {
++            drop(writer);
++            drop(fs::remove_file(&tmp_file_path));
++            return Ok(None);
++        }
 +        writer
 +            .write_all(&rec.to_bytes())
 +            .map_err(|e| Error::from(e).append("Failed writing persisted digest record"))?;
 +    }
-+    for rec in &strings {
++    for (idx, rec) in strings.iter().enumerate() {
++        if idx.trailing_zeros() >= 12 && is_cancelled() {
++            drop(writer);
++            drop(fs::remove_file(&tmp_file_path));
++            return Ok(None);
++        }
 +        let key_bytes = rec.key.as_bytes();
 +        let key_len = u32::try_from(key_bytes.len()).map_err(|_| {
 +            make_err!(
@@ -522,6 +548,12 @@ index 0000000..9dd8705
 +            .map_err(|e| Error::from(e).append("Failed writing persisted string record"))?;
 +    }
 +
++    if is_cancelled() {
++        drop(writer);
++        drop(fs::remove_file(&tmp_file_path));
++        return Ok(None);
++    }
++
 +    let digest_checksum = *writer.hasher.finalize().as_bytes();
 +    let mut buf_writer = writer.inner;
 +    buf_writer
@@ -531,9 +563,19 @@ index 0000000..9dd8705
 +    let file = buf_writer.into_inner().map_err(|e| {
 +        Error::from(e.into_error()).append("Failed finalizing persisted index buffer")
 +    })?;
++    if is_cancelled() {
++        drop(file);
++        drop(fs::remove_file(&tmp_file_path));
++        return Ok(None);
++    }
 +    file.sync_all()
 +        .map_err(|e| Error::from(e).append("Failed syncing persisted index"))?;
 +    drop(file);
++
++    if is_cancelled() {
++        drop(fs::remove_file(&tmp_file_path));
++        return Ok(None);
++    }
 +
 +    // Confirm content directories did not change while writing.
 +    let after_fingerprints = capture_content_fingerprints(content_path)
@@ -554,7 +596,7 @@ index 0000000..9dd8705
 +    if let Err(err) = write_generation_watermark_sync(temp_path, next_generation) {
 +        warn!(%temp_path, ?err, "Failed persisting generation watermark after index write");
 +    }
-+    Ok(total_count)
++    Ok(Some(total_count))
 +}
 +
 +pub(crate) fn try_load_persisted_index_sync(

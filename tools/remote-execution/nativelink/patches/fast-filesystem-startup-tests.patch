@@ -4,10 +4,10 @@ Apply after fast-filesystem-startup-store.patch.
 
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..a33be1a
+index 0000000..fffa91b
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
-@@ -0,0 +1,841 @@
+@@ -0,0 +1,908 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -847,5 +847,72 @@ index 0000000..a33be1a
 +        Bytes::from_static(b"new!"),
 +        "hydration must not evict a key that was removed and re-uploaded"
 +    );
++    Ok(())
++}
++
++#[nativelink_test]
++async fn shutdown_reuses_live_index_from_cold_scan() -> Result<(), Error> {
++    #[cfg(unix)]
++    use std::os::unix::fs::MetadataExt;
++
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c7-reuse-content"),
++        temp_path: make_temp_path("c7-reuse-temp"),
++        ..Default::default()
++    };
++    let keys: Vec<DigestInfo> = (0u8..4).map(|i| digest_for(70 + i, 4)).collect();
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for &digest in &keys {
++            store
++                .update_oneshot(digest, Bytes::from_static(b"keep"))
++                .await?;
++        }
++    }
++
++    let index_file = format!("{}/content.index", spec.temp_path);
++    assert!(!Path::new(&index_file).exists());
++
++    let store = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
++    store.wait_for_background_scan().await;
++    timeout(Duration::from_secs(5), async {
++        loop {
++            if Path::new(&index_file).exists() {
++                break;
++            }
++            sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .expect("cold-scan index write did not finish");
++    // Give persist_index_after_cold_scan a moment to flip `live_index_valid`
++    // after rename.
++    sleep(Duration::from_millis(20)).await;
++    #[cfg(unix)]
++    let ino_before = std::fs::metadata(&index_file)
++        .expect("index metadata before shutdown")
++        .ino();
++
++    store.persist_index_on_shutdown().await;
++    #[cfg(unix)]
++    {
++        let ino_after = std::fs::metadata(&index_file)
++            .expect("index metadata after shutdown")
++            .ino();
++        assert_eq!(
++            ino_before, ino_after,
++            "shutdown should reuse an unmutated live index written after cold scan"
++        );
++    }
++    drop(store);
++
++    let reopened = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
++    reopened.wait_for_background_scan().await;
++    for digest in keys {
++        assert_eq!(
++            reopened.get_part_unchunked(digest, 0, None).await?,
++            Bytes::from_static(b"keep")
++        );
++    }
 +    Ok(())
 +}
