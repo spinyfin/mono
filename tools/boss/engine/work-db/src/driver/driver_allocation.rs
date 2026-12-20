@@ -91,6 +91,7 @@
 //! an allocated row is actually routed to its driver rather than the
 //! recorded decision being an inert audit trail.
 
+use boss_feature_flags::{ExperimentArm, TrialCandidate};
 use boss_protocol::{
     DRIVER_SLUG_BEDROCK, DRIVER_SLUG_KIRO, DriverTrafficLevel, DriverTrafficLevels, DriverTrafficLevelsStatus,
     DriverTrafficSplit,
@@ -125,15 +126,9 @@ pub(crate) fn bedrock_traffic_allocation_enabled(conn: &Connection) -> Result<bo
 }
 
 /// Default-off 5% Bedrock OpenCode route trial. Absent is off: only an
-/// explicit `"true"` metadata mirror enrolls families.
-pub const BEDROCK_OPENCODE_TRIAL_5PCT_FLAG: &str = "bedrock_opencode_trial_5pct";
-/// Treatment share compiled into [`BEDROCK_OPENCODE_TRIAL_5PCT_FLAG`]. Changing
-/// the share is a new trial key; keep this in lockstep with the flags crate.
-pub const BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS: u8 = 5;
-
-pub(crate) fn bedrock_opencode_trial_5pct_enabled(conn: &Connection) -> Result<bool> {
-    metadata_flag_on(conn, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
-}
+/// explicit `"true"` metadata mirror enrolls families. Key, share, candidate
+/// and eligibility live on the collected [`boss_feature_flags::RouteTrialSpec`].
+pub use boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG;
 
 /// Live kill switch for unpinned automation triage. Absent or anything other
 /// than `"false"` is on (the registry default), matching Bedrock's mirror.
@@ -357,6 +352,8 @@ pub(crate) struct ProbeDriverRouting {
     pub decision: DriverDecision,
     pub exhausted_drivers: Vec<String>,
     pub overflow_from: Option<&'static str>,
+    pub trial_key: Option<&'static str>,
+    pub trial_arm: Option<&'static str>,
 }
 
 impl ProbeDriverRouting {
@@ -365,6 +362,8 @@ impl ProbeDriverRouting {
             decision,
             exhausted_drivers,
             overflow_from: None,
+            trial_key: None,
+            trial_arm: None,
         }
     }
 
@@ -373,7 +372,28 @@ impl ProbeDriverRouting {
             decision,
             exhausted_drivers,
             overflow_from: Some(from),
+            trial_key: None,
+            trial_arm: None,
         }
+    }
+
+    fn with_trial(mut self, key: &'static str, arm: ExperimentArm) -> Self {
+        self.trial_key = Some(key);
+        self.trial_arm = Some(arm.as_str());
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TrialAssignment {
+    key: &'static str,
+    arm: ExperimentArm,
+}
+
+fn stamp_trial(routing: ProbeDriverRouting, trial: Option<TrialAssignment>) -> ProbeDriverRouting {
+    match trial {
+        Some(assignment) => routing.with_trial(assignment.key, assignment.arm),
+        None => routing,
     }
 }
 
@@ -1048,9 +1068,8 @@ pub(crate) fn decide_execution_driver_for_probe(
     )
 }
 
-/// Coarse trial class for a launch. `implementation` and `revision` match the
-/// strings declared on [`BEDROCK_OPENCODE_TRIAL_5PCT_FLAG`]; other classes are
-/// ineligible and leave the row on the traffic split.
+/// Coarse trial class for a launch. Compared against
+/// [`boss_feature_flags::RouteTrialSpec::eligibility`] `classes`.
 fn trial_launch_class(task_kind: &TaskKind, execution_kind: &ExecutionKind) -> Option<&'static str> {
     match (task_kind, execution_kind) {
         (TaskKind::Revision, _) | (_, ExecutionKind::RevisionImplementation) => Some("revision"),
@@ -1072,50 +1091,122 @@ fn task_reasoning(conn: &Connection, task_id: &str) -> Result<Option<String>> {
     }
 }
 
-/// When the 5% Bedrock trial is on, send an eligible treatment family to
-/// Bedrock even at a 0% traffic share. Pins, pool routing, and control-arm
-/// families fall through to the ordinary split. Bedrock must still clear the
-/// capability/`launch_implemented()` gate for the launch.
-fn try_route_trial(
+fn trial_candidate_slug(spec: boss_feature_flags::RouteTrialSpec) -> &'static str {
+    match spec.candidate {
+        TrialCandidate::Driver(slug) | TrialCandidate::Model { driver: slug, .. } => slug,
+    }
+}
+
+fn availability_hold(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DriverAllocationWait>().is_some() || err.downcast_ref::<crate::DriverPacingSlotWait>().is_some()
+}
+
+/// Enrol an eligible family in the collected route trial, or `None` when the
+/// trial is off, held, the ACP harness is off, or the launch is out of spec.
+fn trial_assignment(
     conn: &Connection,
     work_item_id: &str,
     kind: &ExecutionKind,
     task_kind: &TaskKind,
     eligible: &[&'static str],
-    probe: Option<&str>,
-) -> Result<Option<ProbeDriverRouting>> {
-    if !bedrock_opencode_trial_5pct_enabled(conn)? {
+) -> Result<Option<TrialAssignment>> {
+    // Codex-harness Bedrock runs must not enter the OpenCode trial readout.
+    if !metadata_flag_enabled(conn, boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)? {
         return Ok(None);
     }
+    let Some(spec) = boss_feature_flags::route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG) else {
+        return Ok(None);
+    };
+    let mut on = Vec::new();
+    for trial in boss_feature_flags::ROUTE_TRIAL_REGISTRY.iter() {
+        if metadata_flag_on(conn, trial.key)? {
+            on.push(trial.key);
+        }
+    }
+    let flag = |name: &str| on.iter().any(|key| *key == name);
+    let state = boss_feature_flags::trial_state(boss_feature_flags::ROUTE_TRIAL_REGISTRY.as_slice(), spec.key, &flag);
     let Some(class) = trial_launch_class(task_kind, kind) else {
         return Ok(None);
     };
-    if !matches!(class, "implementation" | "revision") {
+    if !spec.eligibility.classes.iter().any(|declared| *declared == class) {
         return Ok(None);
     }
-    if !eligible.contains(&DRIVER_SLUG_BEDROCK) {
+    let candidate = trial_candidate_slug(spec);
+    if !eligible.contains(&candidate) {
         return Ok(None);
     }
     let family = crate::experiment_family_root(conn, kind, work_item_id)?;
     let reasoning = task_reasoning(conn, &family)?;
     // Unclassified roots dispatch as Standard; the trial names that same default.
-    if reasoning.as_deref().unwrap_or("standard") != "standard" {
+    let reasoning = reasoning.as_deref().unwrap_or("standard");
+    if !spec.eligibility.root.reasoning.is_empty()
+        && !spec
+            .eligibility
+            .root
+            .reasoning
+            .iter()
+            .any(|declared| *declared == reasoning)
+    {
         return Ok(None);
     }
-    let bucket = experiment_bucket(&family, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
-    if bucket >= BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS {
+    let bucket = experiment_bucket(&family, spec.key);
+    let Some(arm) = boss_feature_flags::assign_trial_arm(state, bucket, spec.treatment_buckets) else {
         return Ok(None);
-    }
-    let exhausted = crate::driver_exhaustion::available_drivers(conn, &[DRIVER_SLUG_BEDROCK], probe)?.exhausted;
+    };
+    Ok(Some(TrialAssignment { key: spec.key, arm }))
+}
+
+/// Send a treatment family to the trial candidate when that driver is
+/// available. A credential hold, CLI refusal, quota exhaustion, or pacing
+/// hold returns `None` so the caller can fall through to the ordinary split
+/// while still recording the treatment arm. Overflow candidates are the
+/// availability-filtered remainder, not the raw eligible list.
+fn try_treatment_launch(
+    conn: &Connection,
+    work_item_id: &str,
+    task_kind: &TaskKind,
+    eligible: &[&'static str],
+    model_override: Option<&str>,
+    probe: Option<&str>,
+    trial_key: &'static str,
+) -> Result<Option<ProbeDriverRouting>> {
+    let Some(spec) = boss_feature_flags::route_trial_spec(trial_key) else {
+        return Ok(None);
+    };
+    let candidate = trial_candidate_slug(spec);
     let split = load_driver_traffic_split_conn(conn)?;
-    Ok(Some(enforce_concurrency_limit(
-        conn,
-        work_item_id,
-        Some(task_kind),
-        eligible,
-        probe,
-        ProbeDriverRouting::new(DriverDecision::trial(DRIVER_SLUG_BEDROCK, split), exhausted),
-    )?))
+    match crate::driver_exhaustion::available_drivers_with_model(conn, &[candidate], probe, model_override) {
+        Ok(filtered) if filtered.available.iter().any(|driver| *driver == candidate) => {
+            let overflow_candidates: Vec<_> = eligible.iter().copied().filter(|driver| *driver != candidate).collect();
+            let (overflow_available, overflow_exhausted) = match crate::driver_exhaustion::available_drivers_with_model(
+                conn,
+                &overflow_candidates,
+                probe,
+                model_override,
+            ) {
+                Ok(available) => (available.available, available.exhausted),
+                Err(err) if availability_hold(&err) => (
+                    Vec::new(),
+                    overflow_candidates.iter().map(|driver| (*driver).to_owned()).collect(),
+                ),
+                Err(err) => return Err(err),
+            };
+            let mut exhausted = filtered.exhausted;
+            exhausted.extend(overflow_exhausted);
+            let routing = ProbeDriverRouting::new(DriverDecision::trial(candidate, split), exhausted);
+            Ok(Some(enforce_concurrency_limit(
+                conn,
+                work_item_id,
+                Some(task_kind),
+                &overflow_available,
+                probe,
+                routing,
+            )?))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if availability_hold(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Place unpinned work on the traffic split among drivers eligible for
@@ -1136,8 +1227,21 @@ fn allocate_from_task_kind(
     // no zero-share fallback exists.
     let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
-    if let Some(trial) = try_route_trial(conn, work_item_id, &kind, &task_kind, &eligible, probe)? {
-        return Ok(trial);
+    let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
+    if let Some(assignment) = trial
+        .as_ref()
+        .filter(|assignment| assignment.arm == ExperimentArm::Treatment)
+        && let Some(routing) = try_treatment_launch(
+            conn,
+            work_item_id,
+            &task_kind,
+            &eligible,
+            model_override,
+            probe,
+            assignment.key,
+        )?
+    {
+        return Ok(routing.with_trial(assignment.key, assignment.arm));
     }
     // Capability gate + launch availability alone, without the model/tier
     // filters. Used to tell a capability-stranded kind (every driver that
@@ -1172,7 +1276,8 @@ fn allocate_from_task_kind(
             &[],
             probe,
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
-        );
+        )
+        .map(|routing| stamp_trial(routing, trial));
     }
     let mut host_capability_dropped = Vec::new();
     if traffic_split_host_capability_enabled(conn)?
@@ -1223,7 +1328,8 @@ fn allocate_from_task_kind(
                 &[],
                 probe,
                 ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
-            );
+            )
+            .map(|routing| stamp_trial(routing, trial));
         }
         (eligible, Vec::new())
     } else {
@@ -1262,6 +1368,7 @@ fn allocate_from_task_kind(
         probe,
         ProbeDriverRouting::new(DriverDecision::allocated(driver, split), exhausted_drivers),
     )
+    .map(|routing| stamp_trial(routing, trial))
 }
 
 /// When allocation (or a pin) chose a concurrency-capped driver (Kiro or
@@ -1422,6 +1529,8 @@ fn record_allocated_driver(
         now,
         &routing.exhausted_drivers,
         routing.overflow_from,
+        routing.trial_key,
+        routing.trial_arm,
     )
 }
 
@@ -1447,6 +1556,8 @@ pub(crate) fn record_execution_driver_decision(
         now,
         exhausted_drivers,
         None,
+        None,
+        None,
     )
 }
 
@@ -1458,39 +1569,46 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
     now: &str,
     exhausted_drivers: &[String],
     overflow_from: Option<&'static str>,
+    trial_key: Option<&'static str>,
+    trial_arm: Option<&'static str>,
 ) -> Result<()> {
-    let split_json = decision
-        .split_at_decision
-        .map(|split| -> Result<String> {
-            let mut snapshot = serde_json::to_value(split)?;
-            let mut exclusions = split.zero_share_exclusions();
-            let now = boss_engine_utils::epoch_time::now_epoch_secs();
-            let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
-            let refusals = crate::driver_cli_admission::refusals(conn)?;
-            if traffic_split_host_capability_enabled(conn)?
-                && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-            {
-                for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
-                    if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
-                        exclusions.push(host_capability_exclusion(driver));
+    let split_json = {
+        let mut snapshot = match decision.split_at_decision {
+            Some(split) => serde_json::to_value(split)?,
+            None if trial_key.is_some() || decision.reason == REASON_ALLOCATION_OVERFLOW => serde_json::json!({}),
+            None => serde_json::Value::Null,
+        };
+        if !snapshot.is_null() {
+            if let Some(split) = decision.split_at_decision {
+                let mut exclusions = split.zero_share_exclusions();
+                let now = boss_engine_utils::epoch_time::now_epoch_secs();
+                let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
+                let refusals = crate::driver_cli_admission::refusals(conn)?;
+                if traffic_split_host_capability_enabled(conn)?
+                    && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
+                {
+                    for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+                        if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+                            exclusions.push(host_capability_exclusion(driver));
+                        }
                     }
                 }
-            }
-            for driver in exhausted_drivers {
-                if let Some(reason) = refusals.get(driver) {
-                    exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
+                for driver in exhausted_drivers {
+                    if let Some(reason) = refusals.get(driver) {
+                        exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
+                    }
+                    if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
+                        exclusions.push(format!(
+                            "{driver}: quota exhausted until {}",
+                            boss_engine_utils::iso8601::format_epoch_iso8601(until)
+                        ));
+                    }
                 }
-                if let Some(until) = crate::driver_exhaustion::driver_blocking_until(&entries, driver, None, now) {
-                    exclusions.push(format!(
-                        "{driver}: quota exhausted until {}",
-                        boss_engine_utils::iso8601::format_epoch_iso8601(until)
-                    ));
-                }
+                snapshot["exclusions"] = serde_json::to_value(exclusions)?;
             }
-            snapshot["exclusions"] = serde_json::to_value(exclusions)?;
-            if decision.reason == REASON_TRIAL {
-                snapshot["trial_key"] = serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
-                snapshot["trial_arm"] = serde_json::json!("treatment");
+            if let (Some(key), Some(arm)) = (trial_key, trial_arm) {
+                snapshot["trial_key"] = serde_json::json!(key);
+                snapshot["trial_arm"] = serde_json::json!(arm);
             }
             if decision.reason == REASON_ALLOCATION_OVERFLOW {
                 match overflow_from {
@@ -1509,9 +1627,11 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
                     }
                 }
             }
-            Ok(serde_json::to_string(&snapshot)?)
-        })
-        .transpose()?;
+            Some(serde_json::to_string(&snapshot)?)
+        } else {
+            None
+        }
+    };
     conn.execute(
         "INSERT INTO execution_driver_decisions
             (execution_id, work_item_id, driver, reason, split_at_decision, created_at)

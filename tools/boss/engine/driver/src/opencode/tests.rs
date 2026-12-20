@@ -482,36 +482,28 @@ fn private_provisioning_guards_and_teardown_preserve_the_durable_journal() {
 
 #[test]
 fn loopback_bedrock_endpoint_is_written_and_remote_urls_are_ignored() {
+    assert_eq!(
+        config::loopback_bedrock_endpoint(Some("http://127.0.0.1:18791")).as_deref(),
+        Some("http://127.0.0.1:18791")
+    );
+    assert_eq!(
+        config::loopback_bedrock_endpoint(Some("http://localhost:18791")).as_deref(),
+        Some("http://localhost:18791")
+    );
+    assert_eq!(
+        config::loopback_bedrock_endpoint(Some("http://[::1]:18791")).as_deref(),
+        Some("http://[::1]:18791")
+    );
+    assert!(config::loopback_bedrock_endpoint(Some("https://bedrock-runtime.us-east-2.amazonaws.com")).is_none());
+    assert!(config::loopback_bedrock_endpoint(Some("")).is_none());
+    assert!(config::loopback_bedrock_endpoint(None).is_none());
+
     let rendered = config::render(std::path::Path::new("/tmp/opencode-home"));
     assert!(
         rendered["provider"]["amazon-bedrock"]["options"]
             .get("endpoint")
             .is_none()
     );
-
-    let prev = std::env::var_os(config::BOSS_BEDROCK_ENDPOINT_ENV);
-    unsafe { std::env::set_var(config::BOSS_BEDROCK_ENDPOINT_ENV, "http://127.0.0.1:18791") };
-    let loopback = config::render(std::path::Path::new("/tmp/opencode-home"));
-    assert_eq!(
-        loopback["provider"]["amazon-bedrock"]["options"]["endpoint"],
-        "http://127.0.0.1:18791"
-    );
-    unsafe {
-        std::env::set_var(
-            config::BOSS_BEDROCK_ENDPOINT_ENV,
-            "https://bedrock-runtime.us-east-2.amazonaws.com",
-        )
-    };
-    let remote = config::render(std::path::Path::new("/tmp/opencode-home"));
-    assert!(
-        remote["provider"]["amazon-bedrock"]["options"]
-            .get("endpoint")
-            .is_none()
-    );
-    match prev {
-        Some(value) => unsafe { std::env::set_var(config::BOSS_BEDROCK_ENDPOINT_ENV, value) },
-        None => unsafe { std::env::remove_var(config::BOSS_BEDROCK_ENDPOINT_ENV) },
-    }
 }
 
 fn guard_denies(guard: &Value, payload: &Value, workspace: &Path) -> bool {

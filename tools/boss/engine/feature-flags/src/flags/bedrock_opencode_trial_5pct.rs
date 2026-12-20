@@ -45,12 +45,6 @@ mod tests {
     fn the_bedrock_opencode_trial_is_collected_in_the_routing_lane() {
         let spec = route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG).expect("collectors must emit GENERATED_TRIALS");
         assert_eq!(spec, TRIAL);
-        assert_eq!(spec.key, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
-        assert_eq!(spec.treatment_buckets, 5);
-        assert_eq!(spec.candidate, TrialCandidate::Driver("bedrock"));
-        assert_eq!(spec.eligibility.classes, &["implementation", "revision"]);
-        assert_eq!(spec.eligibility.root.reasoning, &["standard"]);
-        assert_eq!(spec.guardrails, TrialGuardrails::DEFAULT);
         assert_eq!(ExperimentLane::Routing.as_str(), "routing");
         assert!(
             ROUTE_TRIAL_REGISTRY.iter().any(|trial| trial.key == spec.key),
@@ -79,11 +73,15 @@ mod tests {
             ExperimentState::Split
         );
         assert_eq!(
-            assign_trial_arm(ExperimentState::Split, 4, spec.treatment_buckets),
+            assign_trial_arm(
+                ExperimentState::Split,
+                spec.treatment_buckets.saturating_sub(1),
+                spec.treatment_buckets
+            ),
             Some(crate::ExperimentArm::Treatment)
         );
         assert_eq!(
-            assign_trial_arm(ExperimentState::Split, 5, spec.treatment_buckets),
+            assign_trial_arm(ExperimentState::Split, spec.treatment_buckets, spec.treatment_buckets),
             Some(crate::ExperimentArm::Control)
         );
     }

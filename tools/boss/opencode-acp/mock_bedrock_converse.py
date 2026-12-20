@@ -1,15 +1,9 @@
 """Deterministic ConverseStream peer. No AWS credentials or network are used."""
-import argparse
 import json
-import os
-import select
-import socket
 import struct
-import sys
 import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 
 def frame(event, payload):
@@ -46,17 +40,11 @@ def response(tool=None, stop_reason="end_turn", text="contract complete"):
     return b"".join(frame(name, payload) for name, payload in events)
 
 
-SCENARIOS = ("contract", "brief", "max_tokens", "throttle_storm", "expired", "cancel")
-
-
 class MockBedrock(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, scenario="contract"):
+    def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
-        if scenario not in SCENARIOS:
-            raise ValueError(f"unknown mock scenario {scenario!r}")
-        self.scenario = scenario
         self.requests = []
         self.release = threading.Event()
         self.cancel_started = threading.Event()
@@ -95,29 +83,6 @@ class Handler(BaseHTTPRequestHandler):
             self.server.errors.append(
                 f"unexpected Authorization header: {self.headers.get('Authorization')!r}"
             )
-        scenario = self.server.scenario
-        if scenario == "brief":
-            self._ok(response(text="brief delivered"), f"mock-brief-{number}")
-            return
-        if scenario == "expired":
-            self._error(403, "ExpiredTokenException", "mock credential expired", "mock-expired-token")
-            return
-        if scenario == "throttle_storm":
-            if number <= 5:
-                self._error(429, "ThrottlingException", "retry this mock request", f"mock-throttle-{number}")
-                return
-            self._ok(response(text="brief delivered"), f"mock-success-{number}")
-            return
-        if scenario == "max_tokens":
-            stop = "max_tokens" if number == 1 else "end_turn"
-            text = "truncated" if stop == "max_tokens" else "continued"
-            self._ok(response(stop_reason=stop, text=text), f"mock-success-{number}")
-            return
-        if scenario == "cancel":
-            self.server.cancel_started.set()
-            self.server.release.wait(60)
-            self._ok(response(text="cancelled turn"), f"mock-cancel-{number}")
-            return
         if number == 1:
             self._error(429, "ThrottlingException", "retry this mock request", "mock-throttle-1")
             return
@@ -139,87 +104,3 @@ class Handler(BaseHTTPRequestHandler):
             self.server.release.wait(60)
         wire = response(actions.get(number), stop_reason="max_tokens" if number == 11 else "end_turn")
         self._ok(wire, f"mock-success-{number}")
-
-
-def bridge(host, runtime, root):
-    root = Path(root)
-    sock = str(root / "a.sock")
-    child = __import__("subprocess").Popen(
-        [host, "--socket", sock, "--journal", str(root / "host.jsonl"), "--", runtime, "acp"]
-    )
-    connection = socket.socket(socket.AF_UNIX)
-    try:
-        for _ in range(1000):
-            if child.poll() is not None:
-                raise RuntimeError(f"host exited {child.returncode}")
-            try:
-                connection.connect(sock)
-                break
-            except FileNotFoundError:
-                __import__("time").sleep(.01)
-        else:
-            raise RuntimeError("host socket did not appear")
-        connection.sendall(b'{"replay_from":1}\n')
-        buffer = b""
-        while True:
-            readable, _, _ = select.select([connection, sys.stdin.buffer], [], [])
-            if sys.stdin.buffer in readable:
-                line = os.read(sys.stdin.fileno(), 65536)
-                if not line:
-                    break
-                connection.sendall(line)
-            if connection in readable:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    break
-                buffer += chunk
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    record = json.loads(line)
-                    if record.get("dir") == "from_agent":
-                        update = json.loads(record["line"]).get("params", {}).get("update", {})
-                        if update.get("status") == "in_progress" and any(
-                            "TOKEN_SCRUBBED" in part.get("content", {}).get("text", "").splitlines()
-                            for part in update.get("content", [])
-                        ):
-                            (root / "work/CAPTURE_ACK").touch()
-                        print(record["line"], flush=True)
-    finally:
-        connection.close()
-        child.terminate()
-        code = child.wait()
-        print(f"host teardown exit code: {code}", file=sys.stderr)
-
-
-def serve_cli(scenario, port_file):
-    mock = MockBedrock(scenario)
-    threading.Thread(target=mock.serve_forever, daemon=True).start()
-    if port_file:
-        Path(port_file).write_text(str(mock.server_port))
-    else:
-        print(mock.server_port, flush=True)
-    try:
-        sys.stdin.read()
-    finally:
-        mock.release.set()
-        mock.shutdown()
-        mock.server_close()
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Mock Bedrock ConverseStream peer")
-    parser.add_argument("--bridge", nargs=3, metavar=("HOST", "RUNTIME", "ROOT"))
-    parser.add_argument("--serve", action="store_true")
-    parser.add_argument(
-        "--scenario",
-        default=os.environ.get("BOSS_MOCK_BEDROCK_SCENARIO", "contract"),
-        choices=SCENARIOS,
-    )
-    parser.add_argument("--port-file")
-    args = parser.parse_args()
-    if args.bridge:
-        bridge(*args.bridge)
-    elif args.serve:
-        serve_cli(args.scenario, args.port_file)
-    else:
-        parser.error("pass --serve or --bridge HOST RUNTIME ROOT")

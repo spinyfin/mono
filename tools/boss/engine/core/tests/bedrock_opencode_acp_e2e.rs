@@ -1,12 +1,15 @@
 //! Isolated-engine acceptance for the default-off 5% Bedrock OpenCode route
 //! trial and the packaged ACP worker against a local mock ConverseStream peer.
 //!
-//! Routing, overflow, credential holds, live `bedrock_opencode_acp` rollback,
-//! and 4-class USD pricing run on every host. The ACP worker path (real
-//! `boss-agent-host` + packaged opencode 1.19.6) is macOS-only, matching the
-//! signed runtime. Cube-leased `PaneSpawnRunner` dispatch is not used: TestEngine
-//! isolates cube, and the spawn command here is the same `boss-agent-host --
-//! opencode acp` plan `PaneSpawnRunner` execs after provisioning.
+//! Routing (including trial-arm snapshots and ordinary-split Bedrock overflow),
+//! credential holds, live `bedrock_opencode_acp` rollback, and 4-class USD
+//! pricing run on every host. The ACP worker path (real `boss-agent-host` +
+//! packaged opencode 1.19.6) is macOS-only, matching the signed runtime.
+//!
+//! Cube-leased `PaneSpawnRunner` dispatch cannot run under the Bazel macOS
+//! seatbelt (`process-exec` of `tmux` is denied). Packaged tests spawn the
+//! same `boss-agent-host -- opencode acp` plan `PaneSpawnRunner` execs after
+//! provisioning, against an in-process Rust ConverseStream peer.
 //!
 //! Live Bash / `task` subagent guard denial and shell-env token scrubbing are
 //! owned by `//tools/boss/opencode-acp:acp_contract_test`. This suite asserts
@@ -20,14 +23,14 @@ use anyhow::{Context, Result, anyhow};
 use boss_client::BossClient;
 use boss_engine::cost_pricing::RateTableUsdEstimator;
 use boss_engine::work::{
-    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS, DriverDecision,
-    REASON_ALLOCATION_OVERFLOW, REASON_TRIAL, WorkDb, experiment_bucket,
+    BEDROCK_OPENCODE_TRIAL_5PCT_FLAG, DriverDecision, REASON_ALLOCATION_OVERFLOW, REASON_TRIAL, WorkDb,
+    experiment_bucket,
 };
 use boss_engine_driver::{HARNESS_CODEX, HARNESS_OPENCODE};
-use boss_feature_flags::{TrialCandidate, TrialGuardrails, route_trial_spec};
+use boss_feature_flags::route_trial_spec;
 use boss_protocol::{
-    CreateChoreInput, CreateExecutionInput, CreateProductInput, ExecutionKind, ExecutionStatus, FrontendEvent,
-    FrontendRequest, Task, WorkItem,
+    CreateChoreInput, CreateExecutionInput, CreateProductInput, DriverTrafficSplit, ExecutionKind, ExecutionStatus,
+    FrontendEvent, FrontendRequest, Task, WorkItem,
 };
 use boss_usage_report::{PricedTokens, UsdEstimator};
 
@@ -40,7 +43,14 @@ fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+fn trial_treatment_buckets() -> u8 {
+    route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+        .expect("production trial is collected")
+        .treatment_buckets
+}
+
 fn enroll_trial_chore(db: &WorkDb, product_id: &str, prefix: &str, treatment: bool) -> Task {
+    let buckets = trial_treatment_buckets();
     for i in 0..400 {
         let chore = db
             .create_chore(
@@ -52,7 +62,7 @@ fn enroll_trial_chore(db: &WorkDb, product_id: &str, prefix: &str, treatment: bo
             )
             .expect("create chore");
         let bucket = experiment_bucket(&chore.id, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
-        if (bucket < BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS) == treatment {
+        if (bucket < buckets) == treatment {
             return chore;
         }
     }
@@ -60,6 +70,20 @@ fn enroll_trial_chore(db: &WorkDb, product_id: &str, prefix: &str, treatment: bo
         "could not enroll a {} family in 400 draws",
         if treatment { "treatment" } else { "control" }
     );
+}
+
+fn decision_snapshot(db: &WorkDb, execution_id: &str) -> serde_json::Value {
+    let raw: Option<String> = db
+        .connect()
+        .expect("connect")
+        .query_row(
+            "SELECT split_at_decision FROM execution_driver_decisions WHERE execution_id=?1",
+            [execution_id],
+            |row| row.get(0),
+        )
+        .expect("snapshot");
+    raw.map(|value| serde_json::from_str(&value).expect("snapshot json"))
+        .unwrap_or(serde_json::Value::Null)
 }
 
 fn ready_chore(db: &WorkDb, work_item_id: &str) -> boss_protocol::WorkExecution {
@@ -109,17 +133,6 @@ async fn create_product(client: &mut BossClient) -> Result<String> {
     }
 }
 
-#[test]
-fn trial_constants_match_the_flags_crate() {
-    let spec = route_trial_spec(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG).expect("production trial is collected");
-    assert_eq!(spec.key, BEDROCK_OPENCODE_TRIAL_5PCT_FLAG);
-    assert_eq!(spec.treatment_buckets, BEDROCK_OPENCODE_TRIAL_TREATMENT_BUCKETS);
-    assert_eq!(spec.candidate, TrialCandidate::Driver("bedrock"));
-    assert_eq!(spec.eligibility.classes, &["implementation", "revision"]);
-    assert_eq!(spec.eligibility.root.reasoning, &["standard"]);
-    assert_eq!(spec.guardrails, TrialGuardrails::DEFAULT);
-}
-
 #[tokio::test]
 async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> Result<()> {
     let engine = TestEngine::spawn_with(TestEngineOptions {
@@ -149,6 +162,12 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
         .context("treatment decision")?;
     assert_eq!(treatment_decision.reason, REASON_TRIAL);
     assert_eq!(treatment_decision.driver.as_deref(), Some("bedrock"));
+    let treatment_snapshot = decision_snapshot(&db, &treatment_exec.id);
+    assert_eq!(
+        treatment_snapshot["trial_key"],
+        serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+    );
+    assert_eq!(treatment_snapshot["trial_arm"], serde_json::json!("treatment"));
 
     let control = enroll_trial_chore(&db, &product_id, "e2e control", false);
     let control_exec = ready_chore(&db, &control.id);
@@ -157,6 +176,12 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
         .context("control decision")?;
     assert_ne!(control_decision.reason, REASON_TRIAL);
     assert_ne!(control_decision.driver.as_deref(), Some("bedrock"));
+    let control_snapshot = decision_snapshot(&db, &control_exec.id);
+    assert_eq!(
+        control_snapshot["trial_key"],
+        serde_json::json!(BEDROCK_OPENCODE_TRIAL_5PCT_FLAG)
+    );
+    assert_eq!(control_snapshot["trial_arm"], serde_json::json!("control"));
 
     db.connect()?.execute(
         "UPDATE tasks SET reasoning='investigation' WHERE id=?1",
@@ -183,6 +208,74 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
         .context("overflow decision")?;
     assert_eq!(overflow.reason, REASON_ALLOCATION_OVERFLOW);
     assert_ne!(overflow.driver.as_deref(), Some("bedrock"));
+    let overflow_snapshot = decision_snapshot(&db, &overflow_exec.id);
+    assert_eq!(overflow_snapshot["trial_arm"], serde_json::json!("treatment"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()> {
+    let engine = TestEngine::spawn_with(TestEngineOptions {
+        on_disk_db: true,
+        ..Default::default()
+    })
+    .await?;
+    let db = WorkDb::open(engine.db_path.clone())?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product_id = create_product(&mut client).await?;
+    db.set_driver_traffic_split(DriverTrafficSplit {
+        bedrock: 50,
+        claude: 50,
+        ..DriverTrafficSplit::new(0, 50, 0, 0)
+    })?;
+
+    let mut live = None;
+    for i in 0..40 {
+        let chore = db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name(format!("ordinary live {i}"))
+                .autostart(false)
+                .build(),
+        )?;
+        let execution = ready_chore(&db, &chore.id);
+        if db
+            .get_execution_driver_decision(&execution.id)?
+            .is_some_and(|decision| decision.driver.as_deref() == Some("bedrock"))
+        {
+            db.connect()?.execute(
+                "UPDATE work_executions SET status='running', driver='bedrock' WHERE id=?1",
+                [&execution.id],
+            )?;
+            live = Some(execution.id);
+            break;
+        }
+    }
+    live.context("ordinary split must place at least one family on Bedrock")?;
+
+    let mut overflowed = None;
+    for i in 0..40 {
+        let chore = db.create_chore(
+            CreateChoreInput::builder()
+                .product_id(&product_id)
+                .name(format!("ordinary overflow {i}"))
+                .autostart(false)
+                .build(),
+        )?;
+        let execution = ready_chore(&db, &chore.id);
+        let decision = db
+            .get_execution_driver_decision(&execution.id)?
+            .context("ordinary overflow decision")?;
+        assert_ne!(decision.driver.as_deref(), Some("bedrock"));
+        if decision.reason == REASON_ALLOCATION_OVERFLOW {
+            overflowed = Some(execution.id);
+            break;
+        }
+    }
+    let overflow_id = overflowed.context("ordinary-split Bedrock work must overflow the 1-worker cap")?;
+    let snapshot = decision_snapshot(&db, &overflow_id);
+    assert_eq!(snapshot["bedrock_overflow"], serde_json::json!(true));
+    assert_eq!(snapshot["overflow_from"], serde_json::json!("bedrock"));
     Ok(())
 }
 
@@ -367,11 +460,22 @@ mod packaged_acp {
         wire
     }
 
+    struct MockControl {
+        requests: AtomicUsize,
+        shutdown: AtomicBool,
+        release: (Mutex<bool>, Condvar),
+        responded: AtomicBool,
+    }
+
+    struct CapturedRequest {
+        path: Option<String>,
+        body: Option<Vec<u8>>,
+    }
+
     struct MockPeer {
         port: u16,
-        requests: Arc<AtomicUsize>,
-        shutdown: Arc<AtomicBool>,
-        release: Arc<(Mutex<bool>, Condvar)>,
+        control: Arc<MockControl>,
+        captured: Arc<Mutex<CapturedRequest>>,
         join: Option<thread::JoinHandle<()>>,
     }
 
@@ -380,20 +484,22 @@ mod packaged_acp {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Bedrock");
             let port = listener.local_addr().expect("mock addr").port();
             listener.set_nonblocking(true).expect("nonblocking accept");
-            let requests = Arc::new(AtomicUsize::new(0));
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let control = Arc::new(MockControl {
+                requests: AtomicUsize::new(0),
+                shutdown: AtomicBool::new(false),
+                release: (Mutex::new(false), Condvar::new()),
+                responded: AtomicBool::new(false),
+            });
+            let captured = Arc::new(Mutex::new(CapturedRequest { path: None, body: None }));
             let join = thread::spawn({
-                let requests = Arc::clone(&requests);
-                let shutdown = Arc::clone(&shutdown);
-                let release = Arc::clone(&release);
-                move || serve_mock(listener, scenario, requests, shutdown, release)
+                let control = Arc::clone(&control);
+                let captured = Arc::clone(&captured);
+                move || serve_mock(listener, scenario, control, captured)
             });
             Self {
                 port,
-                requests,
-                shutdown,
-                release,
+                control,
+                captured,
                 join: Some(join),
             }
         }
@@ -403,11 +509,23 @@ mod packaged_acp {
         }
 
         fn request_count(&self) -> usize {
-            self.requests.load(Ordering::SeqCst)
+            self.control.requests.load(Ordering::SeqCst)
+        }
+
+        fn last_path(&self) -> Option<String> {
+            self.captured.lock().expect("capture lock").path.clone()
+        }
+
+        fn last_body(&self) -> Option<Vec<u8>> {
+            self.captured.lock().expect("capture lock").body.clone()
+        }
+
+        fn responded(&self) -> bool {
+            self.control.responded.load(Ordering::SeqCst)
         }
 
         fn release_held_turn(&self) {
-            let (lock, cv) = &*self.release;
+            let (lock, cv) = &self.control.release;
             *lock.lock().expect("release lock") = true;
             cv.notify_all();
         }
@@ -416,7 +534,7 @@ mod packaged_acp {
     impl Drop for MockPeer {
         fn drop(&mut self) {
             self.release_held_turn();
-            self.shutdown.store(true, Ordering::SeqCst);
+            self.control.shutdown.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect(("127.0.0.1", self.port));
             if let Some(join) = self.join.take() {
                 let _ = join.join();
@@ -427,13 +545,12 @@ mod packaged_acp {
     fn serve_mock(
         listener: TcpListener,
         scenario: Scenario,
-        requests: Arc<AtomicUsize>,
-        shutdown: Arc<AtomicBool>,
-        release: Arc<(Mutex<bool>, Condvar)>,
+        control: Arc<MockControl>,
+        captured: Arc<Mutex<CapturedRequest>>,
     ) {
-        while !shutdown.load(Ordering::SeqCst) {
+        while !control.shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => handle_mock(stream, scenario, &requests, &release),
+                Ok((stream, _)) => handle_mock(stream, scenario, &control, &captured),
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -445,8 +562,8 @@ mod packaged_acp {
     fn handle_mock(
         mut stream: TcpStream,
         scenario: Scenario,
-        requests: &AtomicUsize,
-        release: &(Mutex<bool>, Condvar),
+        control: &MockControl,
+        captured: &Mutex<CapturedRequest>,
     ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -467,11 +584,18 @@ mod packaged_acp {
                                 Err(_) => return,
                             }
                         }
+                        let request_line = headers.lines().next().unwrap_or_default();
+                        let path = request_line.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                        {
+                            let mut seen = captured.lock().expect("capture lock");
+                            seen.path = Some(path);
+                            seen.body = Some(buf[header_end..header_end + length].to_vec());
+                        }
                         if !headers.contains("Bearer FAKE_CONTRACT_SECRET") {
                             write_http_error(&mut stream, 403, "UnrecognizedClientException", "bad token");
                             return;
                         }
-                        let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
+                        let number = control.requests.fetch_add(1, Ordering::SeqCst) + 1;
                         match scenario {
                             Scenario::Expired => {
                                 write_http_error(&mut stream, 403, "ExpiredTokenException", "mock credential expired");
@@ -480,21 +604,26 @@ mod packaged_acp {
                                 write_http_error(&mut stream, 429, "ThrottlingException", "retry this mock request");
                             }
                             Scenario::MaxTokens if number == 1 => {
+                                control.responded.store(true, Ordering::SeqCst);
                                 write_event_stream(&mut stream, &converse_ok("max_tokens", "truncated"));
                             }
                             Scenario::Cancel => {
-                                let (lock, cv) = release;
-                                let started = Instant::now();
+                                let (lock, cv) = &control.release;
                                 let mut released = lock.lock().expect("cancel lock");
-                                while !*released && started.elapsed() < Duration::from_secs(8) {
+                                while !*released && !control.shutdown.load(Ordering::SeqCst) {
                                     let (guard, _) = cv
                                         .wait_timeout(released, Duration::from_millis(50))
                                         .expect("cancel wait");
                                     released = guard;
                                 }
+                                if control.shutdown.load(Ordering::SeqCst) && !*released {
+                                    return;
+                                }
+                                control.responded.store(true, Ordering::SeqCst);
                                 write_event_stream(&mut stream, &converse_ok("end_turn", "cancelled turn"));
                             }
                             _ => {
+                                control.responded.store(true, Ordering::SeqCst);
                                 write_event_stream(&mut stream, &converse_ok("end_turn", "brief delivered"));
                             }
                         }
@@ -775,6 +904,15 @@ mod packaged_acp {
             "{:?}",
             outcome.stop_reason
         );
+        let path = mock.last_path().context("mock recorded a path")?;
+        assert!(path.contains("converse-stream"), "ConverseStream path, got {path}");
+        assert!(path.contains(MODEL), "request must name {MODEL}, got {path}");
+        let body = mock.last_body().context("mock recorded a body")?;
+        let parsed: serde_json::Value = serde_json::from_slice(&body).context("converse body json")?;
+        assert!(
+            parsed.get("messages").is_some() || parsed.get("inferenceConfig").is_some() || parsed.is_object(),
+            "converse body must be a JSON object, got {parsed}"
+        );
         wait_for_path(&session.usage_path, Duration::from_secs(15))?;
         let usage = fs::read_to_string(&session.usage_path)?;
         let record: serde_json::Value = serde_json::from_str(usage.lines().next().context("usage.jsonl line")?)?;
@@ -837,17 +975,27 @@ mod packaged_acp {
             .wait_dispatched()
             .await
             .map_err(|err| anyhow!("dispatched: {err}"))?;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let held = Instant::now();
+        while mock.request_count() == 0 && held.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::ensure!(
+            mock.request_count() >= 1,
+            "mock never received the held ConverseStream request"
+        );
         session
             .controller
             .cancel_active_turn()
             .await
             .map_err(|err| anyhow!("cancel: {err}"))?;
-        mock.release_held_turn();
-        let outcome = handle
-            .wait_completed()
+        let outcome = tokio::time::timeout(Duration::from_secs(20), handle.wait_completed())
             .await
+            .context("cancel must complete while the mock still holds the response")?
             .map_err(|err| anyhow!("cancelled turn: {err}"))?;
+        assert!(
+            !mock.responded(),
+            "the mock must still be holding when the cancelled turn completes"
+        );
         assert!(
             matches!(outcome.stop_reason, AcpStopReason::Cancelled | AcpStopReason::EndTurn),
             "{:?}",

@@ -413,8 +413,9 @@ families stay on the ordinary split (Bedrock 0% by default). Pins and pool
 routing skip the trial. Treatment ignores the 0% Bedrock share and the
 `bedrock_traffic_allocation` kill switch. The 1-worker cap still applies:
 a second concurrent treatment launch overflows with `allocation_overflow`
-rather than queueing. Allocation snapshots on treatment rows include
-`trial_key` and `trial_arm=treatment`.
+rather than queueing. Allocation snapshots on every eligible launch while
+the trial is on include `trial_key` and `trial_arm` (`treatment`, including
+when the candidate overflows or is held, or `control`).
 
 **Disable.** `bossctl flags set bedrock_opencode_trial_5pct false` stops new
 trial enrollment immediately. Running workers keep their recorded driver.
@@ -422,9 +423,11 @@ trial enrollment immediately. Running workers keep their recorded driver.
 **Live OpenCode fallback.** `bedrock_opencode_acp` defaults **on**.
 `bossctl flags set bedrock_opencode_acp false` restores
 `CodexDriver(CodexProvider::Bedrock)` for **new** launches with no engine
-restart. In-flight runs stay on the harness recorded in their runtime
-state (`opencode` or `codex`) for teardown, progress, controls, and
-transcripts.
+restart and **stops trial enrolment** so Codex-harness Bedrock runs are
+not recorded as `bedrock_opencode_trial_5pct` treatment. In-flight runs
+stay on the harness recorded in their runtime state (`opencode` or
+`codex`) for teardown, progress, controls, and transcripts. Turn the
+trial off as well if you want the 5% split itself to stop.
 
 ### Graduation gates before retiring `CodexProvider::Bedrock`
 

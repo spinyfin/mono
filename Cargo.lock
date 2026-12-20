@@ -2709,6 +2709,7 @@ dependencies = [
  "boss-engine-utils",
  "boss-engine-worker-bin",
  "boss-event-bus",
+ "boss-feature-flags",
  "boss-gh-telemetry",
  "boss-github",
  "boss-host-execution",

@@ -1414,7 +1414,6 @@ rust_test(
         "//tools/boss/agent-host:boss-agent-host",
     ] + select({
         "@platforms//os:osx": [
-            "//tools/boss/opencode-acp:mock_bedrock_converse",
             "//tools/boss/opencode-acp:runtime",
         ],
         "//conditions:default": [],
@@ -1424,11 +1423,9 @@ rust_test(
         "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
     } | select({
         "@platforms//os:osx": {
-            "BOSS_MOCK_BEDROCK_CONVERSE": "$(rootpath //tools/boss/opencode-acp:mock_bedrock_converse)",
             "BOSS_OPENCODE_BIN": "$(rootpath //tools/boss/opencode-acp:runtime)",
         },
         "//conditions:default": {
-            "BOSS_MOCK_BEDROCK_CONVERSE": "",
             "BOSS_OPENCODE_BIN": "",
         },
     }),
