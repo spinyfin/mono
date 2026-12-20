@@ -23,6 +23,92 @@ fn large_effort_addendum_is_shared_across_drivers() {
     }
 }
 
+fn command_is_refusal(command: &str) -> bool {
+    command.contains("refused") || command.contains("failed") || command.contains("exit 1")
+}
+
+fn command_mentions_exec_token(command: &str, name: &str) -> bool {
+    command
+        .split_whitespace()
+        .any(|tok| tok == name || tok.ends_with(&format!("/{name}")))
+}
+
+/// Probe and launch share one lookup: PATH spawn execs the lookup token,
+/// an env override is authoritative with no PATH fallback, and a bundled
+/// runtime is the resolver launch uses — never a PATH copy.
+#[test]
+fn every_registered_driver_spawn_exec_matches_lookup() {
+    let registry = registry::DriverRegistry::default();
+    for slug in registry.slugs() {
+        let driver = registry.require(slug).expect("slug came from the registry");
+        let lookup = driver.local_binary_lookup();
+        match lookup {
+            LocalBinaryLookup::Path(name) => {
+                let request = SpawnRequest::builder()
+                    .model(driver.descriptor().model_menu.engine_default)
+                    .non_opus_auto_mode(false)
+                    .build();
+                let command = driver.spawn_invocation(request).command;
+                if command_is_refusal(&command) {
+                    continue;
+                }
+                assert!(
+                    command_mentions_exec_token(&command, name),
+                    "{slug} Path spawn must exec {name}: {command}"
+                );
+            }
+            LocalBinaryLookup::OverrideThenPath { binary, env } => {
+                let lookup = LocalBinaryLookup::OverrideThenPath { binary, env };
+                assert!(lookup.is_available_with_env(|_| true, |_| true, |_| None));
+                assert!(!lookup.is_available_with_env(|_| false, |_| true, |_| None));
+                let override_path = PathBuf::from("/tmp/boss-override-bin");
+                assert!(lookup.is_available_with_env(
+                    |_| false,
+                    |path| path == override_path.as_path(),
+                    |_| Some(override_path.clone().into()),
+                ));
+                assert!(!lookup.is_available_with_env(|_| true, |_| false, |_| Some("/missing-override".into()),));
+            }
+            LocalBinaryLookup::Bundled { resolve } => {
+                let lookup = LocalBinaryLookup::Bundled { resolve };
+                assert!(
+                    !lookup.is_available_with(|_| true, |_| false),
+                    "{slug} bundled lookup must ignore PATH"
+                );
+                match resolve() {
+                    Some(path) => {
+                        assert!(lookup.is_available_with(|_| false, |p| p == path.as_path()));
+                        let request = SpawnRequest::builder()
+                            .model(driver.descriptor().model_menu.engine_default)
+                            .non_opus_auto_mode(false)
+                            .build();
+                        let command = driver.spawn_invocation(request).command;
+                        if !command_is_refusal(&command) {
+                            assert!(
+                                command.contains(&path.display().to_string()),
+                                "{slug} bundled spawn must exec {}: {command}",
+                                path.display()
+                            );
+                        }
+                    }
+                    None => {
+                        assert!(!lookup.is_available_with(|_| true, |_| true));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bedrock_harness_off_follows_codex_path_lookup() {
+    let _guard = test_support::bedrock_opencode_override(false);
+    let registry = registry::DriverRegistry::default();
+    let driver = registry.get("bedrock").expect("bedrock is registered");
+    assert_eq!(driver.descriptor().binary, "codex");
+    assert_eq!(driver.local_binary_lookup(), LocalBinaryLookup::Path("codex"));
+}
+
 /// The trait default must be the *safe* answer. A new driver that says
 /// nothing about mid-turn stdin gets `Rejects`, so the engine never writes
 /// into a pane whose foreground process might leave the bytes in the tty

@@ -21,13 +21,14 @@
 //! ## Installed drivers
 //!
 //! In addition to `os=` / `arch=` / `gh-authed=`, discovery records which
-//! agent-driver binaries are invocable on the host's non-interactive PATH
-//! as `driver=<slug>` tags (one per installed driver). The candidate set
-//! is the engine's registered driver slugs; detection is a real PATH probe
-//! (`command -v <binary>`), never an assumption that a fixed set is
-//! present. A host that has been probed always also carries
-//! [`DRIVERS_PROBED_CAPABILITY`] so "never probed for drivers" is
-//! distinguishable from "probed and found none".
+//! agent drivers a local launch can actually exec as `driver=<slug>` tags
+//! (one per registered driver). Each driver declares how it locates that
+//! binary ([`crate::driver::LocalBinaryLookup`]); the local probe uses the
+//! same lookup so availability cannot drift from launch. Remote discovery
+//! still probes the non-interactive PATH (`command -v <binary>`), matching
+//! how a remote wrapper finds `$BOSS_DRIVER`. A host that has been probed
+//! always also carries [`DRIVERS_PROBED_CAPABILITY`] so "never probed for
+//! drivers" is distinguishable from "probed and found none".
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -90,10 +91,14 @@ pub use boss_execution_contracts::driver_capability;
 /// Re-exported from `boss_execution_contracts`.
 pub use boss_execution_contracts::DRIVERS_PROBED_CAPABILITY;
 
-/// `(slug, binary)` pairs the driver probe checks. Source of truth is the
-/// engine's registered drivers — the candidate set is whatever this binary
-/// can launch, not a hand-maintained list that drifts when a driver is
-/// added. Detection is still a real PATH probe per binary.
+/// Same executable-file predicate launch uses for bundled and override paths.
+pub(crate) use crate::driver::is_executable_file;
+
+/// `(slug, binary)` pairs the remote driver probe checks. Source of truth is
+/// the engine's registered drivers — the candidate set is whatever this
+/// binary can launch, not a hand-maintained list that drifts when a driver
+/// is added. Remote detection is a PATH probe per binary; local detection
+/// uses each driver's [`crate::driver::LocalBinaryLookup`].
 pub fn registered_driver_binaries() -> Vec<(&'static str, &'static str)> {
     registered_driver_binaries_in(&crate::driver::DriverRegistry::default())
 }
@@ -196,13 +201,43 @@ pub async fn discover_remote_driver_capabilities(transport: &impl RemoteRunner) 
 /// Probe registered driver binaries on the local host (same vocabulary as
 /// the remote probe). Used by local auto-capability refresh.
 pub fn discover_local_driver_capabilities() -> Vec<String> {
-    discover_local_driver_capabilities_with(local_driver_available)
+    let registry = crate::driver::DriverRegistry::default();
+    discover_local_driver_capabilities_in(&registry, |slug| local_slug_available(&registry, slug))
 }
 
-fn discover_local_driver_capabilities_with(lookup: impl Fn(&str) -> bool) -> Vec<String> {
+/// Whether a local launch of `slug` can exec the binary its driver declared.
+pub fn local_driver_slug_available(slug: &str) -> bool {
+    let registry = crate::driver::DriverRegistry::default();
+    local_slug_available(&registry, slug)
+}
+
+/// Whether a local launch of `slug` can exec the binary its driver declared.
+fn local_slug_available(registry: &crate::driver::DriverRegistry, slug: &str) -> bool {
+    let Some(driver) = registry.get(slug) else {
+        return false;
+    };
+    let started = Instant::now();
+    let found = driver.local_binary_lookup().is_available(local_command_on_path);
+    tracing::info!(
+        driver = slug,
+        binary = driver.descriptor().binary,
+        found,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "host_capability_probe: local driver probe complete",
+    );
+    found
+}
+
+fn discover_local_driver_capabilities_in(
+    registry: &crate::driver::DriverRegistry,
+    lookup: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut slugs: Vec<&str> = registry.slugs().collect();
+    slugs.sort_unstable();
     let mut caps = Vec::new();
-    for (slug, binary) in registered_driver_binaries() {
-        if lookup(binary) {
+    for slug in slugs {
+        let binary = registry.get(slug).map(|d| d.descriptor().binary).unwrap_or("");
+        if lookup(slug) {
             caps.push(driver_capability(slug));
         } else {
             tracing::debug!(
@@ -216,60 +251,9 @@ fn discover_local_driver_capabilities_with(lookup: impl Fn(&str) -> bool) -> Vec
     caps
 }
 
-fn local_driver_override_path(binary: &str) -> Option<std::path::PathBuf> {
-    if binary == "agy" {
-        return std::env::var_os(crate::driver::agy::AGY_BIN_ENV)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from);
-    }
-    None
-}
-
-pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Check whether `binary` is locally runnable, honouring explicit driver binary
-/// overrides (such as `BOSS_AGY_BIN`, which both `agy` and `agy-3p` launch by
-/// absolute path without consulting the pane login shell's `PATH`).
-///
-/// When an override is set, it is authoritative: a missing or non-executable
-/// override reports unavailable rather than falling back to `PATH`, matching
-/// `resolve_agy_binary`.
-fn local_driver_available(binary: &str) -> bool {
-    local_driver_available_with(binary, local_driver_override_path, local_command_on_path)
-}
-
-fn local_driver_available_with(
-    binary: &str,
-    override_path: impl Fn(&str) -> Option<std::path::PathBuf>,
-    path_lookup: impl Fn(&str) -> bool,
-) -> bool {
-    if let Some(path) = override_path(binary) {
-        let found = is_executable_file(&path);
-        tracing::info!(
-            %binary,
-            found,
-            override_path = %path.display(),
-            "host_capability_probe: local driver override checked",
-        );
-        return found;
-    }
-    path_lookup(binary)
+#[cfg(test)]
+fn discover_local_driver_capabilities_with(lookup: impl Fn(&str) -> bool) -> Vec<String> {
+    discover_local_driver_capabilities_in(&crate::driver::DriverRegistry::default(), lookup)
 }
 
 /// Run a probe that is expected to print one line, returning `None` when it
@@ -316,11 +300,11 @@ fn local_command_on_path_with(pane_launch: &crate::spawn_flow::WorkerPaneLaunch,
     let script = format!("command -v {binary} >/dev/null 2>&1");
     let started = Instant::now();
     let found = local_command_on_path_inner(pane_launch, binary, &script);
-    tracing::info!(
+    tracing::debug!(
         %binary,
         found,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "host_capability_probe: local driver probe complete",
+        "host_capability_probe: local PATH probe complete",
     );
     found
 }
@@ -547,37 +531,51 @@ mod tests {
     }
 
     #[test]
-    fn local_driver_override_satisfies_both_agy_and_agy_3p_without_path_hit() {
-        let temp = tempfile::tempdir().unwrap();
-        let agy_bin = temp.path().join("agy");
-        fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let caps = discover_local_driver_capabilities_with(|binary| {
-            local_driver_available_with(binary, |b| (b == "agy").then(|| agy_bin.clone()), |_| false)
-        });
-        assert!(caps.contains(&"driver=agy".to_owned()), "got {caps:?}");
-        assert!(caps.contains(&"driver=agy-3p".to_owned()), "got {caps:?}");
+    fn local_driver_probe_keys_on_slug_not_binary_name() {
+        let caps = discover_local_driver_capabilities_with(|slug| slug == "bedrock");
+        assert!(caps.contains(&"driver=bedrock".to_owned()), "got {caps:?}");
         assert!(!caps.contains(&"driver=claude".to_owned()), "got {caps:?}");
         assert!(caps.contains(&DRIVERS_PROBED_CAPABILITY.to_owned()), "got {caps:?}");
     }
 
     #[test]
-    fn missing_or_non_executable_override_does_not_fall_back_to_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let non_exec = temp.path().join("agy-non-exec");
-        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-        let missing = temp.path().join("does-not-exist");
+    fn harness_off_bedrock_probes_the_codex_binary() {
+        let _guard = crate::driver::test_support::bedrock_opencode_override(false);
+        let registry = crate::driver::DriverRegistry::default();
+        let driver = registry.get("bedrock").expect("bedrock is registered");
+        let lookup = driver.local_binary_lookup();
+        assert_eq!(lookup, crate::driver::LocalBinaryLookup::Path("codex"));
+        assert!(
+            lookup.is_available_with(|name| name == "codex", |_| true),
+            "harness-off Bedrock is available when only Codex is on PATH"
+        );
+        assert!(
+            !lookup.is_available_with(|name| name == "opencode", |_| true),
+            "harness-off Bedrock must not treat a PATH opencode copy as Codex"
+        );
+        let pairs = registered_driver_binaries_in(&registry);
+        assert_eq!(
+            pairs
+                .iter()
+                .find(|(slug, _)| *slug == "bedrock")
+                .map(|(_, binary)| *binary),
+            Some("codex")
+        );
+    }
 
-        for bad in [&non_exec, &missing] {
-            let caps = discover_local_driver_capabilities_with(|binary| {
-                local_driver_available_with(binary, |b| (b == "agy").then(|| bad.clone()), |_| true)
-            });
-            assert!(!caps.contains(&"driver=agy".to_owned()), "bad={bad:?}, got {caps:?}");
-            assert!(!caps.contains(&"driver=agy-3p".to_owned()), "bad={bad:?}, got {caps:?}");
-            assert!(caps.contains(&"driver=claude".to_owned()), "bad={bad:?}, got {caps:?}");
-        }
+    #[test]
+    fn harness_on_bedrock_ignores_a_path_copy_of_either_harness() {
+        let _guard = crate::driver::test_support::bedrock_opencode_override(true);
+        let registry = crate::driver::DriverRegistry::default();
+        let lookup = registry
+            .get("bedrock")
+            .expect("bedrock is registered")
+            .local_binary_lookup();
+        assert!(matches!(lookup, crate::driver::LocalBinaryLookup::Bundled { .. }));
+        assert!(
+            !lookup.is_available_with(|_| true, |_| false),
+            "harness-on Bedrock must not treat a PATH copy as the bundled runtime"
+        );
     }
 
     #[test]

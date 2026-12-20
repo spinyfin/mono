@@ -1342,7 +1342,11 @@ pub fn build_codex_command_with_options(request: &SpawnRequest<'_>, options: &La
     // never-started (see `codex_sandbox_for_worker_kind`'s doc comment). Do
     // not add a default here, or an empty reviewer policy could silently
     // retain one.
-    let mut cmd = String::from("codex --strict-config --no-alt-screen -a never");
+    let binary = CodexDriver::default()
+        .local_binary_lookup()
+        .path_spawn_token()
+        .unwrap_or("codex");
+    let mut cmd = format!("{binary} --strict-config --no-alt-screen -a never");
     cmd.push_str(" -m ");
     // Model / effort tokens come from operator config and work-item metadata;
     // shell-quote so a future slug with spaces/metacharacters cannot break

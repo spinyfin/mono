@@ -52,9 +52,17 @@ static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
 
 pub struct OpencodeBedrockDriver;
 
+pub(crate) fn resolve_runtime() -> Option<PathBuf> {
+    let runtime = boss_engine_worker_bin::resolve_opencode_from_process()?;
+    let host = boss_engine_worker_bin::resolve_boss_agent_host_from_process()?;
+    (runtime.is_file() && host.is_file()).then_some(runtime)
+}
+
 fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
-    let runtime =
-        boss_engine_worker_bin::resolve_opencode_from_process().context("packaged opencode 1.19.6 is unavailable")?;
+    let runtime = OpencodeBedrockDriver
+        .local_binary_lookup()
+        .host_path(|_| None)
+        .context("packaged opencode 1.19.6 is unavailable")?;
     let host = boss_engine_worker_bin::resolve_boss_agent_host_from_process()
         .context("packaged boss-agent-host is unavailable")?;
     ensure!(
@@ -130,6 +138,11 @@ impl AgentDriver for OpencodeBedrockDriver {
         binaries()
             .map(|_| ())
             .map_err(|error| CliAdmissionRefusal(error.to_string()).into())
+    }
+    fn local_binary_lookup(&self) -> LocalBinaryLookup {
+        LocalBinaryLookup::Bundled {
+            resolve: resolve_runtime,
+        }
     }
     fn spawn_invocation(&self, request: SpawnRequest<'_>) -> SpawnPlan {
         self.spawn(request).unwrap_or_else(|e| SpawnPlan {

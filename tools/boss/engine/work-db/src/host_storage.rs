@@ -79,6 +79,36 @@ impl WorkDb {
     }
 }
 
+/// Drivers reported on at least one enabled host, or `None` when no enabled
+/// host has finished a driver probe. `None` is fail-open: allocation must
+/// not starve work before the first probe writes `drivers-probed=true`.
+pub(crate) fn hosted_drivers_on_enabled_hosts(conn: &Connection) -> Result<Option<BTreeSet<String>>> {
+    let probed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM host_capabilities hc
+         JOIN hosts h ON h.id = hc.host_id
+         WHERE h.enabled = 1 AND hc.capability = 'drivers-probed=true'",
+        [],
+        |row| row.get(0),
+    )?;
+    if probed == 0 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT hc.capability FROM host_capabilities hc
+         JOIN hosts h ON h.id = hc.host_id
+         WHERE h.enabled = 1 AND hc.capability LIKE 'driver=%'",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut hosted = BTreeSet::new();
+    for cap in rows {
+        let cap = cap?;
+        if let Some(slug) = cap.strip_prefix("driver=") {
+            hosted.insert(slug.to_owned());
+        }
+    }
+    Ok(Some(hosted))
+}
+
 /// Replace every `auto`-sourced capability row for `host_id` with `caps`.
 /// User-tagged rows (`source = 'user'`) are left untouched, so an operator
 /// `--tag` always survives a re-probe.
@@ -1052,6 +1082,35 @@ mod tests {
             .into_iter()
             .map(|c| (c.source, c.capability))
             .collect()
+    }
+
+    #[test]
+    fn hosted_drivers_fail_open_until_an_enabled_host_is_probed() {
+        let db = open_db();
+        insert_host_capability(&db, "local", "driver=claude", "auto");
+        {
+            let conn = db.connect().unwrap();
+            assert_eq!(hosted_drivers_on_enabled_hosts(&conn).unwrap(), None);
+        }
+
+        insert_host_capability(&db, "local", "drivers-probed=true", "auto");
+        let conn = db.connect().unwrap();
+        let hosted = hosted_drivers_on_enabled_hosts(&conn).unwrap().expect("probed");
+        assert_eq!(hosted, BTreeSet::from(["claude".to_owned()]));
+    }
+
+    #[test]
+    fn hosted_drivers_ignore_disabled_hosts() {
+        let db = open_db();
+        insert_host_capability(&db, "local", "drivers-probed=true", "auto");
+        insert_host_capability(&db, "local", "driver=claude", "auto");
+        db.add_host("anaplian", "anaplian", 1, &[]).unwrap();
+        insert_host_capability(&db, "anaplian", "drivers-probed=true", "auto");
+        insert_host_capability(&db, "anaplian", "driver=bedrock", "auto");
+        db.set_host_enabled("anaplian", false).unwrap();
+        let conn = db.connect().unwrap();
+        let hosted = hosted_drivers_on_enabled_hosts(&conn).unwrap().expect("probed");
+        assert_eq!(hosted, BTreeSet::from(["claude".to_owned()]));
     }
 
     #[test]

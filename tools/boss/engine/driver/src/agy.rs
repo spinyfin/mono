@@ -190,6 +190,10 @@ impl AgentDriver for AgyDriver {
         environment::check_cli_admission()
     }
 
+    fn local_binary_lookup(&self) -> crate::LocalBinaryLookup {
+        environment::agy_local_binary_lookup()
+    }
+
     fn model_api_base_url(&self, _env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         // The scoped CLI's model continuation service; see the shared-home
         // investigation's captured TLS failure, rather than Google's public API.

@@ -129,6 +129,16 @@ pub(crate) fn zero_share_capability_fallback_enabled(conn: &Connection) -> Resul
     metadata_flag_enabled(conn, "zero_share_capability_fallback")
 }
 
+/// Live kill switch for skipping traffic-split drivers that no enabled host
+/// can run. Absent or anything other than `"false"` is on.
+pub(crate) fn traffic_split_host_capability_enabled(conn: &Connection) -> Result<bool> {
+    metadata_flag_enabled(conn, "traffic_split_host_capability")
+}
+
+pub(crate) fn host_capability_exclusion(driver: &str) -> String {
+    format!("{driver} excluded: no enabled host can run it")
+}
+
 fn metadata_flag_enabled(conn: &Connection, key: &str) -> Result<bool> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM metadata WHERE key=?1", [key], |row| row.get(0))
@@ -952,7 +962,23 @@ fn allocate_from_task_kind(
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
         );
     }
+    let mut host_capability_dropped = Vec::new();
+    if traffic_split_host_capability_enabled(conn)?
+        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
+    {
+        host_capability_dropped = eligible
+            .iter()
+            .copied()
+            .filter(|driver| !hosted.contains(*driver))
+            .collect();
+        eligible.retain(|driver| hosted.contains(*driver));
+    }
     let split = load_driver_traffic_split_conn(conn)?;
+    let host_capability_exclusions: Vec<String> = host_capability_dropped
+        .into_iter()
+        .filter(|driver| split.share_for(driver).is_some_and(|share| share > 0))
+        .map(host_capability_exclusion)
+        .collect();
     let funded: Vec<_> = eligible
         .iter()
         .copied()
@@ -1007,12 +1033,14 @@ fn allocate_from_task_kind(
     };
     let exclusions = split.zero_share_exclusions_among(&eligible);
     let driver = allocate_among(split, work_item_id, &task_kind, &eligible).map_err(|err| {
-        let message = if exclusions.is_empty() {
-            err.to_string()
-        } else {
-            format!("{err}; {}", exclusions.join("; "))
-        };
-        allocation_refused_with_split(message, split)
+        let mut parts = vec![err.to_string()];
+        if !exclusions.is_empty() {
+            parts.push(exclusions.join("; "));
+        }
+        if !host_capability_exclusions.is_empty() {
+            parts.push(host_capability_exclusions.join("; "));
+        }
+        allocation_refused_with_split(parts.join("; "), split)
     })?;
     enforce_concurrency_limit(
         conn,
@@ -1227,6 +1255,15 @@ pub(crate) fn record_execution_driver_decision_with_overflow(
             let now = boss_engine_utils::epoch_time::now_epoch_secs();
             let entries = crate::driver_exhaustion::effective_exhaustion(conn)?;
             let refusals = crate::driver_cli_admission::refusals(conn)?;
+            if traffic_split_host_capability_enabled(conn)?
+                && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
+            {
+                for driver in DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER {
+                    if split.share_for(driver).is_some_and(|share| share > 0) && !hosted.contains(driver) {
+                        exclusions.push(host_capability_exclusion(driver));
+                    }
+                }
+            }
             for driver in exhausted_drivers {
                 if let Some(reason) = refusals.get(driver) {
                     exclusions.push(format!("{driver}: CLI admission refused: {reason}"));
@@ -1810,3 +1847,6 @@ mod launch_tests;
 
 #[cfg(test)]
 mod capability_tests;
+
+#[cfg(test)]
+mod host_capability_tests;

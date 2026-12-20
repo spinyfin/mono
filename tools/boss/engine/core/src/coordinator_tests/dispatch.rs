@@ -934,6 +934,59 @@ async fn host_selection_fails_closed_when_enabled_local_has_no_driver_capability
     assert!(err.to_string().contains("local: missing driver claude"), "got: {err:#}");
 }
 
+#[tokio::test]
+async fn pinned_unhosted_bedrock_fails_host_selection_without_reroute() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    db.replace_auto_host_capabilities("local", &["drivers-probed=true".to_owned(), "driver=claude".to_owned()])
+        .unwrap();
+    let product = create_test_product(&db);
+    let chore = create_test_chore(&db, product.id.clone(), "Pinned unhosted bedrock");
+    db.update_work_item(
+        &chore.id,
+        WorkItemPatch {
+            driver: Some("bedrock".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.reconcile_product_executions(&product.id).unwrap();
+    let execution = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
+    assert_eq!(execution.driver.as_deref(), Some("bedrock"));
+
+    let cube = Arc::new(FakeCubeClient::default());
+    let runner = Arc::new(FakeExecutionRunner {
+        pending: true,
+        ..FakeExecutionRunner::default()
+    });
+    let coordinator = Arc::new(
+        ExecutionCoordinator::new(db.clone(), WorkerPool::new(1), cube.clone(), runner)
+            .with_pre_start_retry_delays(Vec::new()),
+    );
+    let worker_id = coordinator
+        .worker_pool()
+        .claim_worker(&execution.id, None)
+        .await
+        .expect("worker available");
+    let err = coordinator
+        .schedule_execution_for_test(&execution, &worker_id, DispatchAdmission::Queued)
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("no enabled host has driver bedrock") || message.contains("missing driver bedrock"),
+        "got: {message}"
+    );
+    assert!(db.active_run_ids_for_execution(&execution.id).unwrap().is_empty());
+    assert_eq!(cube.ensure_calls.lock().await.len(), 0);
+    let refreshed = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
+    assert_eq!(
+        refreshed.driver.as_deref(),
+        Some("bedrock"),
+        "the pin must not be rerouted onto another driver"
+    );
+}
+
 /// The `no_eligible_host` pre-start failure used to emit NO dispatch
 /// event, so the per-execution timeline went silent after
 /// `worker_claimed` and the stall watchdog mislabelled it a

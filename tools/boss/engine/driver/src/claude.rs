@@ -1034,7 +1034,11 @@ impl AgentDriver for ClaudeDriver {
 
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let args = claude_spawn_args(request, options);
-        let mut cmd = String::from("claude");
+        let binary = self
+            .local_binary_lookup()
+            .path_spawn_token()
+            .unwrap_or(CLAUDE_DESCRIPTOR.binary);
+        let mut cmd = String::from(binary);
         let mut quote_next = false;
         for arg in args {
             cmd.push(' ');
