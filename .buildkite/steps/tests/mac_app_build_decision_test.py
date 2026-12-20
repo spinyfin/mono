@@ -913,7 +913,7 @@ class PipelineTest(unittest.TestCase):
 
 
 class AssemblySelectionTest(unittest.TestCase):
-    def commands(self, script_name="mac-app-build.sh", **metadata):
+    def commands(self, script_name="mac-app-build.sh", fail_phase="", **metadata):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = BUILDKITE / 'steps' / script_name
@@ -923,7 +923,7 @@ class AssemblySelectionTest(unittest.TestCase):
                             root / 'clippy-manual-targets.sh')
             (root / 'ci-env.sh').write_text(
                 'bazel_verify_only() { printf "%s\\t" "$@" >> "$COMMANDS"; '
-                'printf "\\n" >> "$COMMANDS"; }\n')
+                'printf "\\n" >> "$COMMANDS"; [[ "$1" != "$FAIL_PHASE" ]]; }\n')
             stub = root / 'tools/boss/app-macos/scripts/stub-ghosttykit-xcframework.sh'
             stub.parent.mkdir(parents=True)
             stub.write_text('#!/bin/bash\nexit 0\n')
@@ -934,22 +934,22 @@ class AssemblySelectionTest(unittest.TestCase):
             log = root / 'commands'
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith('BUILDKITE_')}
-            env.update(metadata, COMMANDS=str(log), CI_REAL_BAZEL=str(query_bazel))
+            env.update(metadata, COMMANDS=str(log), CI_REAL_BAZEL=str(query_bazel),
+                       FAIL_PHASE=fail_phase)
             subprocess.run(['bash', str(root / script.name)], cwd=root,
                            env=env, check=True, capture_output=True, text=True)
             return [line.rstrip('\t').split('\t') for line in log.read_text().splitlines()]
 
-    def assert_selection(self, assemble, skip_tests=False, **metadata):
+    def assert_selection(self, assemble, **metadata):
         commands = self.commands(**metadata)
-        expected_cmds = ['build'] if skip_tests else ['build', 'test', 'test']
+        expected_cmds = ['build', 'test', 'test']
         self.assertEqual([command[0] for command in commands], expected_cmds)
         self.assertIn('//tools/boss/app-macos/...', commands[0])
         self.assertIn('//tools/boss/installer/...', commands[0])
-        if not skip_tests:
-            self.assertIn('--build_tests_only', commands[1])
-            self.assertIn('--build_tests_only', commands[2])
-            self.assertIn('//tools/boss/app-macos/...', commands[1])
-            self.assertIn('//tools/boss/installer/...', commands[2])
+        self.assertIn('--build_tests_only', commands[1])
+        self.assertIn('--build_tests_only', commands[2])
+        self.assertIn('//tools/boss/app-macos/...', commands[1])
+        self.assertIn('//tools/boss/installer/...', commands[2])
         excluded = {word[1:] for word in commands[0] if word.startswith('-//')}
         assembly = {'//tools/boss/app-macos:Boss',
                     '//tools/boss/installer:boss_pkg_payload',
@@ -958,11 +958,10 @@ class AssemblySelectionTest(unittest.TestCase):
                     '//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test',
                     '//tools/boss/installer:sign_boss_app_plan_test'}
         self.assertEqual(excluded, set() if assemble else assembly)
-        if not skip_tests:
-            payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
-            self.assertEqual(payload_test in commands[2], not assemble)
-            sign_test = '-//tools/boss/installer:sign_boss_app_plan_test'
-            self.assertEqual(sign_test in commands[2], not assemble)
+        payload_test = '-//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test'
+        self.assertEqual(payload_test in commands[2], not assemble)
+        sign_test = '-//tools/boss/installer:sign_boss_app_plan_test'
+        self.assertEqual(sign_test in commands[2], not assemble)
         if not assemble:
             self.assert_installer_closure(excluded)
 
@@ -1009,13 +1008,17 @@ class AssemblySelectionTest(unittest.TestCase):
             with self.subTest(metadata=metadata):
                 self.assert_selection(False, **metadata)
 
-    def test_native_merge_group_skips_assembly_and_tests(self):
+    def test_native_merge_group_skips_assembly_and_runs_tests(self):
         # The event must take precedence even if branch/PR metadata is absent.
         for branch in ['gh-readonly-queue/main/pr-4407', '', 'main']:
             with self.subTest(branch=branch):
-                self.assert_selection(False, skip_tests=True,
+                self.assert_selection(False,
                                       BUILDKITE_GITHUB_EVENT='merge_group',
                                       BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    self.commands(fail_phase='test', BUILDKITE_GITHUB_EVENT='merge_group',
+                                  BUILDKITE_BRANCH=branch, BUILDKITE_PULL_REQUEST='false')
+                self.assertNotEqual(failure.exception.returncode, 0)
 
     def test_release_checks_run_bundle_dependent_installer_tests(self):
         for source in ['schedule', 'ui', 'api']:
