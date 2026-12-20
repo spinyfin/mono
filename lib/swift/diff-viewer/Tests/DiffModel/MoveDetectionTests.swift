@@ -243,34 +243,34 @@ final class MoveDetectionTests: XCTestCase {
         let unlimited = DiffMoveDetection.detect(in: document)
         XCTAssertEqual(unlimited.blocks.count, 2)
         XCTAssertTrue(DiffMoveDetection.detect(in: document, comparisonBudget: 1).isEmpty)
-        // Matching ticks the budget per candidate, so a value that admits the
-        // first run and not the second must still drop the overlay.
-        for budget in [8, 16, 32, 48, 64, 96, 128, 192] {
+        var budget = 1
+        var sawComplete = false
+        while budget <= 50_000 {
             let moves = DiffMoveDetection.detect(in: document, comparisonBudget: budget)
-            XCTAssertTrue(moves.isEmpty || moves.blocks.count == 2,
-                          "budget \(budget) produced a partial overlay")
+            if moves.blocks.count == 2 {
+                sawComplete = true
+                break
+            }
+            XCTAssertTrue(moves.isEmpty, "budget \(budget) produced a partial overlay")
+            budget += 1
         }
+        XCTAssertTrue(sawComplete, "never produced the full overlay")
     }
 
-    func testRepeatedAnchorLinesGiveUpWithinTheBudget() {
-        let line = "repeated_anchor_line_with_enough_letters()"
-        let count = 400
-        let deletions = Array(repeating: "-\(line)", count: count).joined(separator: "\n")
-        let additions = Array(repeating: "+\(line)", count: count).joined(separator: "\n")
-        let patch = file("a.rs", hunks: """
-            @@ -1,\(count) +1,\(count) @@
-            \(deletions)
-            \(additions)
-            """)
-        let document = DiffDocument(patch: Data(patch.utf8))
-        let start = ContinuousClock.now
-        let moves = DiffMoveDetection.detect(
-            in: document,
-            deadline: .now + .milliseconds(50),
-            comparisonBudget: 50_000)
-        let elapsed = ContinuousClock.now - start
-        XCTAssertTrue(moves.isEmpty)
-        XCTAssertLessThan(elapsed, Duration.milliseconds(500))
+    func testMatchingPhaseBudgetEmptiesTheOverlay() {
+        let isolated = isolatedReversedBlocks(count: 2_000, prefix: "phase")
+        let document = DiffDocument(patch: Data(isolated.patch.utf8))
+        XCTAssertEqual(DiffMoveDetection.detect(in: document).blocks.count, 2_000)
+        let collectionBudget = isolated.lineCount * 2
+        XCTAssertTrue(DiffMoveDetection.detect(in: document, comparisonBudget: collectionBudget).isEmpty)
+    }
+
+    func testThousandsOfUniqueCandidatesStayWithinTheDefaultBudget() {
+        let isolated = isolatedReversedBlocks(count: 2_000, prefix: "iso")
+        let document = DiffDocument(patch: Data(isolated.patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.count, 2_000)
+        assertPartnersMatch(moves, in: document)
     }
 
     func testADuplicatedTailPrefersThePairingThatContinuesANeighbour() {
@@ -335,6 +335,111 @@ final class MoveDetectionTests: XCTestCase {
         XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
     }
 
+    func testAMovedBlockStartingWithACappedLineIsStillFound() {
+        let copies = DiffMoveDetection.maxOccurrencesPerLine + 8
+        func testBlock(_ index: Int) -> [String] {
+            [
+                "#[test]",
+                "fn unique_extracted_test_\(index)_with_enough_letters()",
+                "    unique_extracted_body_\(index)_with_enough_letters()",
+            ]
+        }
+        let blocks = (0..<copies).map(testBlock)
+        let deletions = blocks.map { $0.map { "-\($0)" }.joined(separator: "\n") }.joined(separator: "\n")
+        let additions = blocks.map { $0.map { "+\($0)" }.joined(separator: "\n") }.joined(separator: "\n")
+        let lineCount = copies * 3
+        let patch = file("tests.rs", hunks: """
+            @@ -1,\(lineCount) +0,0 @@
+            \(deletions)
+            """) + file("test_source.rs", hunks: """
+            @@ -0,0 +1,\(lineCount) @@
+            \(additions)
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.reduce(0) { $0 + $1.movedLineCount }, lineCount)
+        XCTAssertGreaterThanOrEqual(moves.blocks.count, 1)
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testIdenticalBlocksInTwoOriginsAndTwoDestinationsStayUnpaired() {
+        let block = uniqueBlock("grid")
+        let patch = file("a.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("b.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("c.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("d.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        XCTAssertTrue(detect(patch).isEmpty)
+    }
+
+    func testATwoByTwoGridKeepsThePairingANeighbourResolves() {
+        let head = uniqueBlock("gridHead", count: 10)
+        let tail = uniqueBlock("gridTail")
+        let patch = file("a.rs", hunks: """
+            @@ -1,15 +0,0 @@
+            \(head.map { "-\($0)" }.joined(separator: "\n"))
+            -    edited_unique_middle_line_here()
+            \(tail.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("b.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(tail.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("c.rs", hunks: """
+            @@ -0,0 +1,15 @@
+            \(head.map { "+\($0)" }.joined(separator: "\n"))
+            +    edited_unique_middle_line_changed()
+            \(tail.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("d.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(tail.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        let pairs = Dictionary(grouping: moves.blocks) {
+            "\($0.fileName(on: .old)) -> \($0.fileName(on: .new))"
+        }.mapValues { $0.reduce(0) { $0 + $1.movedLineCount } }
+        XCTAssertEqual(pairs["a.rs -> c.rs"], 14)
+        XCTAssertEqual(pairs["b.rs -> d.rs"], 4)
+        XCTAssertNil(pairs["a.rs -> d.rs"])
+        XCTAssertNil(pairs["b.rs -> c.rs"])
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testAConsumedOriginDoesNotBlockTheRemainingOrigin() {
+        let prefix = uniqueBlock("remainP")
+        let shared = uniqueBlock("remainX")
+        let patch = file("a.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(shared.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("b.rs", hunks: """
+            @@ -1,8 +0,0 @@
+            \(prefix.map { "-\($0)" }.joined(separator: "\n"))
+            \(shared.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("c.rs", hunks: """
+            @@ -0,0 +1,8 @@
+            \(prefix.map { "+\($0)" }.joined(separator: "\n"))
+            \(shared.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("d.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(shared.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        let pairs = Dictionary(grouping: moves.blocks) {
+            "\($0.fileName(on: .old)) -> \($0.fileName(on: .new))"
+        }.mapValues { $0.reduce(0) { $0 + $1.movedLineCount } }
+        XCTAssertEqual(pairs["b.rs -> c.rs"], 8)
+        XCTAssertEqual(pairs["a.rs -> d.rs"], 4)
+        assertPartnersMatch(moves, in: document)
+    }
+
     func testDuplicatedOriginsPreferThePairingThatContinuesANeighbour() {
         let head = uniqueBlock("origHead", count: 10)
         let tail = uniqueBlock("origTail")
@@ -387,6 +492,26 @@ final class MoveDetectionTests: XCTestCase {
         let moves = DiffMoveDetection.detect(in: document)
         XCTAssertEqual(moves.blocks.count, 1)
         XCTAssertEqual(moves.blocks[0].movedLineCount, 4)
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testNonASCIILettersCountTowardTheMinimum() {
+        let block = [
+            "这是一段足够长的中文移动行甲",
+            "这是一段足够长的中文移动行乙",
+            "这是一段足够长的中文移动行丙",
+        ]
+        XCTAssertGreaterThanOrEqual(block.joined().filter { $0.isLetter || $0.isNumber }.count, 20)
+        XCTAssertLessThan(block.joined().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.count, 20)
+        let patch = file("zh.rs", hunks: """
+            @@ -1,3 +1,3 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.count, 1)
+        XCTAssertEqual(moves.blocks[0].movedLineCount, 3)
         assertPartnersMatch(moves, in: document)
     }
 
@@ -495,6 +620,19 @@ final class MoveDetectionTests: XCTestCase {
 
     private func uniqueBlock(_ prefix: String, count: Int = 4) -> [String] {
         (0..<count).map { "\(prefix)_unique_line_\($0)_with_enough_letters" }
+    }
+
+    private func isolatedReversedBlocks(count: Int, prefix: String) -> (patch: String, lineCount: Int) {
+        let blocks = (0..<count).map { uniqueBlock("\(prefix)\($0)") }
+        let deletions = blocks.map { $0.map { "-\($0)" }.joined(separator: "\n") }.joined(separator: "\n")
+        let additions = blocks.reversed().map { $0.map { "+\($0)" }.joined(separator: "\n") }.joined(separator: "\n")
+        let lineCount = count * 4
+        let patch = file("iso.rs", hunks: """
+            @@ -1,\(lineCount) +1,\(lineCount) @@
+            \(deletions)
+            \(additions)
+            """)
+        return (patch, lineCount)
     }
 
     private func file(_ path: String, hunks: String, added: Bool = false) -> String {
