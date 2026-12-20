@@ -74,6 +74,16 @@ Anywhere in mono, design new functionality as a focused, modular crate/package (
 - **Cost:** a new crate costs about 4 fixed files (`BUILD.bazel`, `Cargo.toml`, the root `Cargo.toml` members, `Cargo.lock`) plus 2–3 per consumer. That is acceptable and expected; do not avoid a crate to save files.
 - **Boss engine:** `tools/boss/engine/app` and `tools/boss/engine/core` (runtime) are the crates to keep thin. See `tools/boss/docs/designs/shorten-the-boss-engine-s-rust-build-critical-path.md`.
 
+### Crate sources live in the crate's own folder
+
+A crate's sources live in that crate's own folder. Extracting a crate means moving its files there in the same PR.
+
+Do not use `#[path]`, `include!`, filegroups, cross-package source labels, or symlinks to compile another package's source files, and do not carve files out of a package with `exclude` lists so another target can claim them.
+
+Shared test helpers go in a `testonly` library, not in several targets' `srcs`.
+
+This applies to first-party code. Third-party patches and generated sources are not covered.
+
 ### Rust dependencies and lockfiles
 
 Third-party crates are resolved by [rules_rs](https://github.com/hermeticbuild/rules_rs) from the workspace `Cargo.toml` / `Cargo.lock`. `MODULE.bazel.lock` records only per-crate registry metadata, so editing a member manifest (adding `{ workspace = true }`, changing a description) does not rewrite it. A third-party version or crate change does, typically by one facts line.
@@ -97,9 +107,13 @@ When a CI check or repository check (checkleft, file-size, lint, test) is failin
 
 Required behavior: fix the real problem — split the oversized file, fix the lint/compile error, fix the test failure, resolve the root cause. If a check genuinely SHOULD be relaxed (a legitimately needed exclusion or threshold change), that is a human decision — STOP and surface it for operator approval with full justification. Do not decide this autonomously.
 
+**Named exception:** a mechanical `change/file-count` refactor, as documented in the section below and in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md).
+
 ### `change/file-count` failures: split automatically
 
-Do not bypass the 45-file `change/file-count` limit in `CHECKS.yaml` on your own. Estimate the footprint early; if the change will exceed 45 files, stop adding scope and follow the split protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). The engine auto-applies a named first PR as a prerequisite. It asks Split / Bypass limit only when the change is still within 20% of the limit and the split is clunky; it asks Yes / No when no coherent split exists.
+The 45-file `change/file-count` limit in `CHECKS.yaml` stays. Feature work over it still splits: estimate the footprint early; if the change will exceed 45 files, stop adding scope and follow the split protocol in [`tools/boss/docs/change-file-count-protocol.md`](tools/boss/docs/change-file-count-protocol.md). The engine auto-applies a named first PR as a prerequisite. It asks Split / Bypass limit only when the change is still within 20% of the limit and the split is clunky; it asks Yes / No when no coherent split exists.
+
+**Mechanical refactor exception.** A mechanical refactor (moving files, a crate extraction, a coordinated rename, with no behaviour change) may exceed the limit. Apply `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the commit description without asking, and say so in the PR body. Content changes beyond what the move needs go in their own PR. Never choose a worse permanent source layout, API, or abstraction to fit the limit. If the good layout does not fit and the change is not mechanical, split along capability lines.
 
 **Small-overage allowance.** A PR whose cumulative non-deleted file count against its base is over 45 but at most `ceil(45 * 1.1)` (50) is allowed without a split or owner question, for first implementations and revisions alike. Report the count through the split proposal; when the `file_count_small_overage_allowance` kill switch is on, the engine records the allowance on the work item and returns the exact `BYPASS_CHANGE_FILE_COUNT=Small-overage allowance: N / 45 files (within 50-file allowance)` line to put in the commit description. The review guide and PR merge-gate details show the overage plainly. The allowance is not planning budget: estimate early and split before building when the change is heading past 45; it absorbs small overruns, typically review or CI fixes. A revision that pushes an allowed PR past 50 takes the existing split path, and with the kill switch off behaviour is exactly as before. The `CHECKS.yaml` limit stays 45; the allowance exists only through the recorded engine path.
 

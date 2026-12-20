@@ -88,13 +88,14 @@ pub(crate) fn prepush_rebase_pointer() -> &'static str {
 /// control briefs.
 pub(crate) fn check_bypass_prohibition_body() -> &'static str {
     "**Hard constraint — fix failing checks at the root cause; never bypass them.**\n\
-     Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), lint-disable comments, `allow_bypass` or override flags, `--no-verify` or skipped hooks, broad `#[allow(...)]` / `// swiftlint:disable` / `# noqa`, deleted/ignored/xfail/skipped tests, weakened assertions, or raised thresholds/limits. Fix the underlying code, tests, lint, or file size instead. A genuinely necessary check relaxation requires approval by the repo owner with full justification: STOP and surface it. Use the typed question flags on a blocked declaration when that channel is enabled; never decide autonomously.\n"
+     Do not suppress failures with exclusions/allowlists (`CHECKS.yaml`, checkleft), lint-disable comments, `allow_bypass` or override flags, `--no-verify` or skipped hooks, broad `#[allow(...)]` / `// swiftlint:disable` / `# noqa`, deleted/ignored/xfail/skipped tests, weakened assertions, or raised thresholds/limits. Fix the underlying code, tests, lint, or file size instead. A genuinely necessary check relaxation requires approval by the repo owner with full justification: STOP and surface it. Use the typed question flags on a blocked declaration when that channel is enabled; never decide autonomously.\n\
+     **Named exception:** a mechanical file-count refactor the target repo documents (moving files, a crate extraction, a coordinated rename, with no behaviour change). Content changes beyond the move do not qualify.\n"
 }
 
 /// One-line pointer for treated briefs when [`check_bypass_prohibition_body`]
 /// lives in the worker rules.
 pub(crate) fn check_bypass_prohibition_pointer() -> &'static str {
-    "\nFollow the \"Fix failing checks at the root cause\" section in the worker rules — never bypass or suppress a failing check.\n"
+    "\nFollow the \"Fix failing checks at the root cause\" section in the worker rules — never bypass or suppress a failing check, except a mechanical file-count refactor the target repo documents.\n"
 }
 
 /// Long-form details of the no-`timeout` and command-diagnosis rules for

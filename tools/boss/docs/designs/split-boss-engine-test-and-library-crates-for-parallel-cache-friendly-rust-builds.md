@@ -11,7 +11,7 @@ The central bet is that separately compiled test suites, sharing compiled fixtur
 
 Split the public-behavior suites first, extract narrowly owned runtime and app libraries alongside that work, and retain private tests with their implementation owners. Introduce a failing source-ownership and size ratchet before the migration, not a warning after it. Keep the existing cache, compiler settings, sandbox, native execution shards, and credential boundaries.
 
-Use new crate roots over existing module paths initially. Compilation ownership, not physical relocation, creates the cache boundary; a repository-wide rename would add review work without improving it. The implementation plan budgets import and interface changes, build declarations, tests, and manifests, but does not disguise large file moves as small edits.
+Move each crate's and test suite's sources into that crate's own folder in the same PR that creates it. Compilation ownership is the cache boundary, and a predictable source layout is the ownership boundary: do not leave files in the old tree and compile them through filegroups, `#[path]`, `include!`, or `exclude` lists. A mechanical file move may exceed the changed-file limit; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the row. Content changes beyond the move go in their own PR.
 
 ## Goals
 
@@ -71,7 +71,7 @@ Today's question covers the common WorkDb/protocol edit classes, larger compilat
 
 The original extraction created genuine boundaries: app-only edits stopped rebuilding runtime, and WorkDb/dispatch/completion/merge polling became independent crates. It did not make their consumers independent of them. In the current tree, app/runtime retain broad source globs and `rust_test(crate = ...)`, while runtime fixture aliases compile another complete library variant. Coordinator tests already exercise the extracted dispatch crate through public operations but remain inside runtime's unit binary. New features and tests have continued entering these convenient roots.
 
-The original design required one-way dependencies but recorded no enforced aggregate crate-size ceiling or ownership ratchet. A file-size limit and worker guidance do not bound a crate containing hundreds of individually legal files. No recorded exception authorizing indefinite regrowth was found; the missing enforceable decision is itself the finding. The new guard measures compilation ownership, including in-place sources, so changing directories cannot evade it.
+The original design required one-way dependencies but recorded no enforced aggregate crate-size ceiling or ownership ratchet. A file-size limit and worker guidance do not bound a crate containing hundreds of individually legal files. No recorded exception authorizing indefinite regrowth was found; the missing enforceable decision is itself the finding. The new guard measures compilation ownership of the files each crate compiles, so leaving sources in the old tree cannot evade it.
 
 ## Alternatives considered
 
@@ -80,7 +80,7 @@ The original design required one-way dependencies but recorded no enforced aggre
 | Increase native shard counts                                                        | Existing sharding successfully reduced execution latency and eliminated duplicate full-crate compiles. It still produces one Rustc and one Clippy action per test binary; it cannot parallelize that front end. Retain shards where execution needs them.                                                     |
 | Several filtered targets inheriting `crate = :app` or `:runtime`                    | Each target recompiles the same production source. A configured action-input census detects the duplication. This recreates the failure that native sharding previously fixed.                                                                                                                                |
 | External tests only, with all libraries unchanged                                   | Removes repeated test bodies and isolates test edits, but app's 94-second production action and runtime's fixture variant remain predecessors. It is a useful first landing, not the complete design.                                                                                                         |
-| Move every source file to a new directory immediately                               | Rust compilation boundaries can be established without the rename. Hundreds of touched files violate current review limits; the original extraction's mechanical-move exceptions are not available here. Physical ownership may follow normal maintenance, but is not a scheduled cleanup campaign.           |
+| Wholesale directory cleanup as a separate campaign                                  | File moves belong in the same PR as the crate or suite that compiles them. A separate rename-everything PR is not this design.                                                                                                                                                                                |
 | Introduce one universal engine-service interface or split all WorkDb/protocol types | High-fanout contracts would still invalidate consumers, while broad interface and transaction changes exceed this build-focused scope. Existing narrow credential, publisher, runner, and host contracts are good precedent precisely because their implementations are separate and their consumers bounded. |
 | Enforce only action wall-time thresholds                                            | Queueing and host load can fail an unrelated PR, while cache hits can conceal a growing crate. Timing remains an acceptance metric; a deterministic source/ownership test provides the continuing merge gate.                                                                                                 |
 
@@ -88,7 +88,7 @@ The original design required one-way dependencies but recorded no enforced aggre
 
 ### Compilation ownership and fixture identity
 
-Add independent `rust_test(srcs = ..., crate_root = ..., deps = [...])` targets. A suite's root contains imports and test modules, never `include!`/`#[path]` of app/runtime production roots. Existing test files may stay at their paths through declared filegroups and `#[path]` module declarations. Remove their ownership from the original test tree and from production `srcs` in the same PR. Cargo manifests describe the same roots; Bazel remains the build/test runner.
+Add independent `rust_test(srcs = ..., crate_root = ..., deps = [...])` targets. A suite's root contains imports and test modules, never `include!`/`#[path]` of app/runtime production roots. Move those files into the suite crate's folder in the same PR. Remove their ownership from the original test tree and from production `srcs` in that PR. Do not compile them through filegroups, `#[path]`, `include!`, or `exclude` lists. Cargo manifests describe the same roots; Bazel remains the build/test runner.
 
 Create two **testonly ordinary libraries**: `engine-test-support` for storage/service fixtures and `app-test-support` for server/socket fixtures. Reuse `recovery-fixtures`, `test-git`, WorkDb's fixture API, execution-contract doubles, and existing `ServerStateOverrides`. Do not copy their implementations or put fixtures in a facade every production crate imports. The first consumers land in the same PR as each support boundary.
 
@@ -121,13 +121,13 @@ Start with **16 independent behavior-test crates**, plus the retained private-un
 
 This is nine app groups and seven runtime groups. The admission investigation produces an exhaustive source-derived ownership map, including inline private items and nested modules; this table names the architecture, not a second hand-maintained test inventory. A compile group is not a PR: the breakdown lands two suite crates in one PR where they come from one test tree or share one boundary and fixtures, which edits the shared wiring once.
 
-The breakdown is sized against the 45-changed-file PR limit and the 40-file planning target set in mono#5088. Suites are re-rooted in place, so only test files that name a crate path or an unshared private field need an edit; estimates still count every transferred file unless a row says otherwise. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that row; never assume the scheduler will split an oversized task.
+The breakdown is sized against the 45-changed-file PR limit and the 40-file planning target set in mono#5088. Suites move their files into the new crate folder; a purely mechanical move may exceed the limit with `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` recorded in the row. Estimates count every transferred file unless a row says otherwise. If an import/privacy conversion actually exceeds the footprint, amend and revalidate the plan **before** starting that row; never assume the scheduler will split an oversized task.
 
 Preserve module-qualified test names where practical. At every transfer, run libtest listing through `bazel test ... --test_arg=--list` on old/new revisions and compare derived identities, including ignored/platform-gated cases; record intentional prefix changes as a mapping. A count alone cannot prove preservation. Do not execute test binaries directly. Keep real socket composition tests, sandbox runfiles, deadlines, jj twins, manual live-test tags, and native sharding attached to the new owner.
 
 ### Library seams
 
-All new owners receive explicit consumer visibility and minimal dependencies. The root/BUILD can initially live beside the new manifest while its declared source files remain in the old tree. The owning crate root supplies explicit imports instead of a broad `pub use runtime::*`. Production source must be compiled by only that owner; compatibility re-exports in runtime/app point down to it.
+All new owners receive explicit consumer visibility and minimal dependencies. The crate's BUILD, manifest, and sources live in that crate's folder. The owning crate root supplies explicit imports instead of a broad `pub use runtime::*`. Production source must be compiled by only that owner; compatibility re-exports in runtime/app point down to it.
 
 | New owner             | Concrete cut and interface                                                                                                                                                                                                                     | Expected path/cache effect; validation                                                                                                                                                                                                                                                                      |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -173,7 +173,7 @@ Fail the required CI check when any of these occurs:
 
 1. An owned compilation unit exceeds its reviewed ceiling, or a changed source appears in several independent production owners. A library and its own private-unit variant are one logical owner; they still have separate compile-size reports.
 2. A new test target inherits a large app/runtime root, or includes that root indirectly through `srcs`, `crate_root`, `include!`, or a module path. Merely spelling `rust_test(srcs = ...)` is not sufficient compliance.
-3. A relocated test source is still declared in a production Rustc source set, a reachable source is undeclared, or an extracted implementation imports the upper app/runtime/facade. Follow actual module roots and declared graph edges across old filesystem paths.
+3. A relocated test source is still declared in a production Rustc source set, a reachable source is undeclared, or an extracted implementation imports the upper app/runtime/facade. Follow actual module roots and declared graph edges. Fail when a stale glob or module declaration in the old package still lists a file that moved.
 4. A covered test/source disappears from ownership during transfer, or a fixture alias graph mixes incompatible crate variants. Derive membership from real source/target graphs and libtest lists, never a hand-written count or enum inventory.
 
 The test runs in ordinary `bazel-build-test` and integrity target sets, is not `manual`, and is independently selected by the repository check wiring when engine/build ownership changes. Wire a required external check through the existing checkleft mechanism if necessary; do not depend on an optional comment bot. Missing graph inputs, unsupported module syntax, or unresolved ownership fail closed with a diagnostic. Include mutation tests for alias hiding, a renamed large root, broadened globs, hidden `include!`, duplicate ownership and a new unregistered crate. These parser tests complement actual configured-action checks; they do not replace them.
@@ -196,7 +196,7 @@ Clippy is part of the cost model. Every new test root adds a Clippy front end an
 
 - **Privacy and footprint:** the complete access classification is an explicit investigation gate. Existing app tests access private `ServerState`, nested handlers and sibling helpers. A narrow test API may be more expensive than expected; the plan must be amended before an oversized conversion, not after starting it. The API design is selected here; no blanket visibility widening is authorized.
 - **Residual compile cost:** private inline tests and whole-library fixture variants remain real work. The final report must measure them, state any missed target, and revise the design if further cuts are necessary. Renaming a surviving giant action is not success.
-- **In-place ownership:** old source paths are intentional. Module-root and configured-action checks must prevent broad globs from recapturing them. Rust visibility remains narrow at crate/package boundaries; filesystem location does not grant ownership.
+- **Stale old-package declarations:** after a move, a glob or module path left in the old package can recapture transferred files and compile them twice. Module-root and configured-action checks must fail when the old package still lists a moved file. Rust visibility remains narrow at crate/package boundaries; filesystem location does not grant ownership.
 - **Behavioral equivalence:** preserve transaction atomicity, commit-before-publication, shutdown/cancellation, response ordering, and process isolation. A fixture that simulates routing is not equivalent to the real server. Library extractions must have exercising production callers and real composition tests in the same PR.
 - **Concurrent changes:** the scale-test removal and credential project may change target names or aliases. Rebase each PR on the default branch and preserve their changes; no stacked PR or dependency on an unmerged implementation is required by this design.
 - **Activation:** this design ships inert until implementation PRs land. Structural build/test extractions require no production runtime flag. If an implementation changes admission, dispatch, background activity, or external-service behavior, it has exceeded the behavior-preserving boundary and must separately satisfy the default-on engine kill-switch policy.
@@ -214,13 +214,13 @@ Shared BUILD/root, fixture and budget edits are handled by non-blocking merge-or
 
 ## Proposed implementation task breakdown
 
-Breakdown size: 19 entries (19 in-scope, 0 deferred) — Sized against the 45-changed-file PR limit and 40-file planning target that mono#5088 put in place (this plan was first cut at 28 entries for the old 30-file limit and 25-file target). Nine former pairs that split one capability, or two halves of one boundary, now land as one entry each. The two fixture rows and the guard stay separate because each is a contract other rows consume and merging them would pass 1,500 changed lines. Board/dispatch, coordinator conversations, worker settings, live status, conflict reconciliation and the completion/merge adapters stay separate because they are unrelated capabilities or would pass 40 files together. There are no deferred entries. With more than ten entries, the plan needs the repo owner's approval before implementation starts. Estimates count the files a new crate costs (BUILD.bazel, Cargo.toml, crate root, root Cargo.toml, Cargo.lock), shared wiring once per PR, and the transferred source files from a census of the current tree. Success is measured on ordinary CI after the last migration: PR p50 at most 8 minutes and p90 at most 18 minutes (11.4 and 24.7 today), and the largest Linux engine Rustc action at a median of at most 100 seconds (about 190 today).
+Breakdown size: 19 entries (19 in-scope, 0 deferred) — Sized against the 45-changed-file PR limit and 40-file planning target that mono#5088 put in place (this plan was first cut at 28 entries for the old 30-file limit and 25-file target). Nine former pairs that split one capability, or two halves of one boundary, now land as one entry each. The two fixture rows and the guard stay separate because each is a contract other rows consume and merging them would pass 1,500 changed lines. Board/dispatch, coordinator conversations, worker settings, live status, conflict reconciliation and the completion/merge adapters stay separate because they are unrelated capabilities. There are no deferred entries. With more than ten entries, the plan needs the repo owner's approval before implementation starts. Estimates count the files a new crate costs (BUILD.bazel, Cargo.toml, crate root, root Cargo.toml, Cargo.lock), shared wiring once per PR, and the transferred source files from a census of the current tree. A purely mechanical move of those files into the new crate may exceed 45; the row records `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>`. Success is measured on ordinary CI after the last migration: PR p50 at most 8 minutes and p90 at most 18 minutes (11.4 and 24.7 today), and the largest Linux engine Rustc action at a median of at most 100 seconds (about 190 today).
 
 ### Freeze compiler baseline and test ownership
 
 Goal served: "Cut the Boss engine's CI critical path and worker CPU"; this fixes the before-picture that claim is measured against.
 
-Freeze a reproducible Buildkite cohort and classify every app/runtime test module by owning production module, private access and fixture dependencies. Validate the chosen split and compare the proposed library-cut ranking before any migration begins. Produce exact per-suite source sets and check the estimates below against the 40-file target; amend and resubmit the plan before starting any row whose real footprint does not fit.
+Freeze a reproducible Buildkite cohort and classify every app/runtime test module by owning production module, private access and fixture dependencies. Validate the chosen split and compare the proposed library-cut ranking before any migration begins. Produce exact per-suite source sets and check the estimates below against the 40-file target; amend and resubmit the plan before starting any non-mechanical row whose real footprint does not fit; a mechanical move records the file-count bypass in the row.
 
 Projected effect: 0 seconds removed from Rustc actions and no cache-hit change. This establishes the measured critical path and invalidation baseline before claiming a gain.
 
@@ -315,6 +315,10 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/BUILD.bazel`
 - `tools/boss/engine/engine-test-support/Cargo.toml`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
+- `tools/boss/engine/coordinator-admission/BUILD.bazel`
+- `tools/boss/engine/coordinator-admission/Cargo.toml`
+- `tools/boss/engine/coordinator-admission/src/lib.rs`
+- `tools/boss/engine/coordinator-admission/src/**/*.rs` (~14 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -322,14 +326,11 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/core/src/test_support.rs`
-- `tools/boss/engine/core/tests/coordinator_admission.rs`
-- `tools/boss/engine/core/src/coordinator_tests/helpers.rs`
 - `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~14 files)
 
-Estimated size: ~27 files / ~1400 changed lines
+Estimated size: ~29 files / ~1400 changed lines
 
-Reasoning: Files: 13 for the new crate and shared wiring plus all 14 transferred test files. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
+Reasoning: Files: the `engine-test-support` crate, the `coordinator-admission` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 14 transferred test files), plus old-package wiring. Estimates count every transferred file. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
 
 Scope: in-scope
 
@@ -359,21 +360,23 @@ Likely changed files:
 - `tools/boss/engine/app-test-support/BUILD.bazel`
 - `tools/boss/engine/app-test-support/Cargo.toml`
 - `tools/boss/engine/app-test-support/src/lib.rs`
+- `tools/boss/engine/app-test-support/src/server.rs`
+- `tools/boss/engine/frontend-session/BUILD.bazel`
+- `tools/boss/engine/frontend-session/Cargo.toml`
+- `tools/boss/engine/frontend-session/src/lib.rs`
+- `tools/boss/engine/frontend-session/src/**/*.rs` (~8 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app-test-support/src/server.rs`
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
-- `tools/boss/engine/app/tests/frontend_session.rs`
 - `tools/boss/engine/core/runtime.bzl`
-- `tools/boss/engine/app/src/app/tests/{app_channel,invalidation_routing,peer_disconnect,read_freshness,server_fixture,session_*}.rs` (~8 files)
 
-Estimated size: ~21 files / ~1450 changed lines
+Estimated size: ~24 files / ~1450 changed lines
 
-Reasoning: Files: 13 for the new crate and shared wiring plus all eight session test files. It stays separate from the engine fixtures: the two fixture libraries together are about 2,850 changed lines and each is a contract other rows consume.
+Reasoning: Files: the `app-test-support` crate, the `frontend-session` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all eight transferred session test files), plus old-package wiring. Estimates count every transferred file. It stays separate from the engine fixtures: the two fixture libraries together are about 2,850 changed lines and each is a contract other rows consume.
 
 Scope: in-scope
 
@@ -385,7 +388,7 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move the tests for how the app runs a worker pane and talks to the worker in it out of app_test, as two suite crates in one PR. `worker_pane_lifecycle` (18 files) covers interaction, lifecycle, reattach, readoption, teardown, viewer, reaping and shutdown. `probe_progress` (14 files) covers probe delivery, interruption, deadlines, resumed turns and semantic progress. Compile the shared tmux doubles and probe helpers once in `app-test-support`; preserve the real process-isolation and runfiles boundaries. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+Move the tests for how the app runs a worker pane and talks to the worker in it out of app_test, as two suite crates in one PR. `worker_pane_lifecycle` (18 files) covers interaction, lifecycle, reattach, readoption, teardown, viewer, reaping and shutdown. `probe_progress` (14 files) covers probe delivery, interruption, deadlines, resumed turns and semantic progress. Compile the shared tmux doubles and probe helpers once in `app-test-support`; preserve the real process-isolation and runfiles boundaries. Move the files into the new crate's folder, compile them against the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 12–22 seconds (pane) and 10–20 seconds (probe) from app_test execution, with 0–22 seconds off the critical path from the pane suite alone. Edits to either suite become suite-local; WorkDb/protocol and shared fixture edits keep their real fanout.
 
@@ -401,20 +404,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/worker-pane-lifecycle/BUILD.bazel`
+- `tools/boss/engine/worker-pane-lifecycle/Cargo.toml`
+- `tools/boss/engine/worker-pane-lifecycle/src/lib.rs`
+- `tools/boss/engine/worker-pane-lifecycle/src/**/*.rs` (~18 files)
+- `tools/boss/engine/probe-progress/BUILD.bazel`
+- `tools/boss/engine/probe-progress/Cargo.toml`
+- `tools/boss/engine/probe-progress/src/lib.rs`
+- `tools/boss/engine/probe-progress/src/**/*.rs` (~14 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/worker_pane_lifecycle.rs`
-- `tools/boss/engine/app/tests/probe_progress.rs`
-- `tools/boss/engine/app/src/app/tests/{worker_pane_*,worker_readoption*,worker_process_reaping,worker_tier,tmux_*,viewer_reconcile,unpark_reconcile,shutdown_workers,reveal_deadline,open_document,answer_agent_lifecycle,transient_recovery_slot_release}.rs` (~18 files)
-- `tools/boss/engine/app/src/app/tests/{probe_*,probe_interrupt/*,worker_probe_dispatch,semantic_progress_ingress,resumed_turn_activity,driver_start_signal,hung_progress_broadcast,awaiting_input_status}.rs` (~14 files)
 
-Estimated size: ~40 files / ~1250 changed lines
+Estimated size: ~44 files / ~1250 changed lines
 
-Reasoning: Merged because both suites cover one worker-pane boundary and share tmux and slot fixtures; landing them apart edits the same shared wiring twice. Files: eight wiring files plus all 32 test files, so 40 is the upper bound; 28 of the 32 need an import or private-field edit today.
+Reasoning: Merged because both suites cover one worker-pane boundary and share tmux and slot fixtures; landing them apart edits the same shared wiring twice. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and every transferred test file) plus old-package wiring. Estimates count every transferred file. This is a mechanical move of those suites into their crate folders; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: worker pane lifecycle and probe progress test suites`.
 
 Scope: in-scope
 
@@ -426,7 +433,7 @@ Dependencies: Share app fixtures and split frontend session tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move all worker-proposal handling tests out of app_test, as two suite crates in one PR. `proposal_lifecycle` (15 files) covers submission, terminal outcomes, PR publication, no-op declarations and review loops. `proposal_questions` (21 files) covers questions, prerequisites, decisions, gatekeeper cases and project plans, including the nested regression modules. They stay two compile groups because together they are about 21,000 lines, over the 15,000-line suite ceiling. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+Move all worker-proposal handling tests out of app_test, as two suite crates in one PR. `proposal_lifecycle` (15 files) covers submission, terminal outcomes, PR publication, no-op declarations and review loops. `proposal_questions` (21 files) covers questions, prerequisites, decisions, gatekeeper cases and project plans, including the nested regression modules. They stay two compile groups because together they are about 21,000 lines, over the 15,000-line suite ceiling. Move the files into the new crate's folder, compile them against the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 10–20 seconds (lifecycle) and 10–18 seconds (questions and plans) from app_test execution, with 0–20 seconds off the critical path from the lifecycle suite alone. Proposal-test edits no longer recompile production app or sibling suites; WorkDb/protocol invalidation is unchanged.
 
@@ -441,21 +448,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/proposal-lifecycle/BUILD.bazel`
+- `tools/boss/engine/proposal-lifecycle/Cargo.toml`
+- `tools/boss/engine/proposal-lifecycle/src/lib.rs`
+- `tools/boss/engine/proposal-lifecycle/src/**/*.rs` (~15 files)
+- `tools/boss/engine/proposal-questions/BUILD.bazel`
+- `tools/boss/engine/proposal-questions/Cargo.toml`
+- `tools/boss/engine/proposal-questions/src/lib.rs`
+- `tools/boss/engine/proposal-questions/src/**/*.rs` (~21 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/proposal_lifecycle.rs`
-- `tools/boss/engine/app/tests/proposal_questions.rs`
-- `tools/boss/engine/app/src/app/tests/proposals.rs`
-- `tools/boss/engine/app/src/app/tests/proposals/**/*.rs` (~19 files)
-- `tools/boss/engine/app/src/app/tests/{no_op_declarations,unobserved_proposals,create_revision_actor,parked_delivery,revision_no_op_live_seam_reproduction,run_done_finalize_retry,mismatch_answer_dispatch,gatekeeper_adversarial,gatekeeper_adversarial/*}.rs` (~8 files)
 
-Estimated size: ~36 files / ~950 changed lines
+Estimated size: ~44 files / ~950 changed lines
 
-Reasoning: Merged because both suites come from one proposal test tree and were separate rows only to fit the old 25-file target. Files: eight wiring files plus 28 of the 36 test files. 19 of them name a crate path or an unshared private field today, and nine more are allowed for imports that now arrive through the parent module. If every file changed the PR would be 44 files, still inside the 45-file limit.
+Reasoning: Merged because both suites come from one proposal test tree and were separate rows only to fit the old 25-file target. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 36 transferred test files) plus old-package wiring. Estimates count every transferred file. This is a mechanical move of the proposal test tree into those crates; record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: proposal lifecycle and questions test suites`. The 44-file count is over the 40-file planning target and inside the 45-file limit.
 
 Scope: in-scope
 
@@ -467,7 +477,7 @@ Dependencies: Share app fixtures and split frontend session tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Finish moving the 32,600-line coordinator test tree out of engine_lib_test, as two suite crates in one PR. `coordinator_recovery` (16 files) covers preserved work, predecessor and lease handling, positioning, restaging and recovery. `coordinator_launch` (14 files) covers dispatch, execution bookmarks and contracts, progression, spawn failures and review launches. They stay two compile groups because together they are about 23,000 lines, over the suite ceiling. Keep the real cube and lifecycle adapters with their current injected doubles, and do not move dispatch implementation back into runtime. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
+Finish moving the 32,600-line coordinator test tree out of engine_lib_test, as two suite crates in one PR. `coordinator_recovery` (16 files) covers preserved work, predecessor and lease handling, positioning, restaging and recovery. `coordinator_launch` (14 files) covers dispatch, execution bookmarks and contracts, progression, spawn failures and review launches. They stay two compile groups because together they are about 23,000 lines, over the suite ceiling. Keep the real cube and lifecycle adapters with their current injected doubles, and do not move dispatch implementation back into runtime. Move the files into the new crate's folder, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 12–20 seconds (recovery) and 10–18 seconds (launch) from engine_lib_test execution, with 0–20 seconds off the critical path from the recovery suite alone. Edits to either suite become suite-local; WorkDb/protocol changes still reach these integration suites.
 
@@ -482,19 +492,23 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/coordinator-recovery/BUILD.bazel`
+- `tools/boss/engine/coordinator-recovery/Cargo.toml`
+- `tools/boss/engine/coordinator-recovery/src/lib.rs`
+- `tools/boss/engine/coordinator-recovery/src/**/*.rs` (~16 files)
+- `tools/boss/engine/coordinator-launch/BUILD.bazel`
+- `tools/boss/engine/coordinator-launch/Cargo.toml`
+- `tools/boss/engine/coordinator-launch/src/lib.rs`
+- `tools/boss/engine/coordinator-launch/src/**/*.rs` (~14 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/coordinator_recovery.rs`
-- `tools/boss/engine/core/tests/coordinator_launch.rs`
-- `tools/boss/engine/core/src/coordinator_tests/mod.rs`
-- `tools/boss/engine/core/src/coordinator_tests/**/*.rs` (~30 files)
 
-Estimated size: ~38 files / ~1200 changed lines
+Estimated size: ~39 files / ~1200 changed lines
 
-Reasoning: Merged because both suites come from one test tree with one helper module, and the second half is what empties that tree. Files: eight wiring files plus all 30 remaining test files; 29 of them name a crate path today, on about 320 lines.
+Reasoning: Merged because both suites come from one test tree with one helper module, and the second half is what empties that tree. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 30 remaining transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -506,7 +520,7 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move the remaining request-handler tests out of app_test, as two suite crates in one PR. `review_service_rpc` (11 files) covers the review guide and drivers, PR status, credentials, attachments, engine health and spoke projections. `policy_rpc` (17 files) covers the numbered RPC modules, flags, trust and authorization, automation payloads, approval prompts and task notices. Private inline cases stay with their owner and are explicitly counted, never silently dropped. Keep the genuine socket tests as positive controls for production composition. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+Move the remaining request-handler tests out of app_test, as two suite crates in one PR. `review_service_rpc` (11 files) covers the review guide and drivers, PR status, credentials, attachments, engine health and spoke projections. `policy_rpc` (17 files) covers the numbered RPC modules, flags, trust and authorization, automation payloads, approval prompts and task notices. Private inline cases stay with their owner and are explicitly counted, never silently dropped. Keep the genuine socket tests as positive controls for production composition. Move the files into the new crate's folder, compile them against the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 8–15 seconds (review and service) and 10–18 seconds (policy) from app_test execution, with 0–18 seconds off the critical path from the policy suite alone. Edits to either suite become suite-local; this is not isolation from WorkDb/protocol changes.
 
@@ -521,20 +535,24 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/review-service-rpc/BUILD.bazel`
+- `tools/boss/engine/review-service-rpc/Cargo.toml`
+- `tools/boss/engine/review-service-rpc/src/lib.rs`
+- `tools/boss/engine/review-service-rpc/src/**/*.rs` (~11 files)
+- `tools/boss/engine/policy-rpc/BUILD.bazel`
+- `tools/boss/engine/policy-rpc/Cargo.toml`
+- `tools/boss/engine/policy-rpc/src/lib.rs`
+- `tools/boss/engine/policy-rpc/src/**/*.rs` (~17 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/review_service_rpc.rs`
-- `tools/boss/engine/app/tests/policy_rpc.rs`
-- `tools/boss/engine/app/src/app/tests/{attachments,context,credentials,engine_health_report,engine_pool_config,frontend_metrics,pr_status,review_drivers,review_guide*,spoke_projection}.rs` (~11 files)
-- `tools/boss/engine/app/src/app/tests/{approval_prompt,automation_payloads,blocking_dialog,driver_traffic_split,experiment_eligibility,feature_flags,guardrail_events,metadata_persistence,t0*,task_*,trust_authorization}.rs` (~17 files)
 
-Estimated size: ~36 files / ~1100 changed lines
+Estimated size: ~40 files / ~1100 changed lines
 
-Reasoning: Merged because both are request/response tests of individual RPC handlers through the same test server. They remain two compile groups because together they are about 21,000 lines. Files: eight wiring files plus all 28 test files; 26 of them need an edit today.
+Reasoning: Merged because both are request/response tests of individual RPC handlers through the same test server. They remain two compile groups because together they are about 21,000 lines. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 28 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -546,7 +564,7 @@ Dependencies: Share app fixtures and split frontend session tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move board-drag admission, launch and refusal, work-tree, selected-product, pause and dispatch-focus tests (13 files) into one `board_dispatch` suite crate. Keep public database operations and production event publication in the path. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+Move board-drag admission, launch and refusal, work-tree, selected-product, pause and dispatch-focus tests (13 files) into one `board_dispatch` suite crate. Keep public database operations and production event publication in the path. Move the files into the new crate's folder, compile them against the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 10–20 seconds from app_test execution, at most 20 seconds off the largest action and 0–20 seconds off the critical path. Board-test-only edits stop entering production app inputs. WorkDb/protocol changes still invalidate this suite; the gain for those edits is smaller parallel compiles.
 
@@ -561,18 +579,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/board-dispatch/BUILD.bazel`
+- `tools/boss/engine/board-dispatch/Cargo.toml`
+- `tools/boss/engine/board-dispatch/src/lib.rs`
+- `tools/boss/engine/board-dispatch/src/**/*.rs` (~13 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/board_dispatch.rs`
-- `tools/boss/engine/app/src/app/tests/{board_drag_*,dispatch_focus,dispatch_pause,pause_*,project_archive_cascade,selected_product,transition_dispatch_gap,work_tree_delta}.rs` (~13 files)
 
-Estimated size: ~20 files / ~650 changed lines
+Estimated size: ~22 files / ~650 changed lines
 
-Reasoning: Board and dispatch behavior is its own capability; pairing it with an unrelated suite would only lower the row count. Files: seven wiring files plus all 13 test files; 12 need an edit today.
+Reasoning: Board and dispatch behavior is its own capability; pairing it with an unrelated suite would only lower the row count. Files: the `board-dispatch` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 13 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -584,7 +604,7 @@ Dependencies: Share app fixtures and split frontend session tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move coordinator chat, history, guidance and reset tests plus background handoff and confinement tests (16 files) into one `coordinator_conversation` suite crate. Reuse the nested coordinator_reset modules and their shared fixture rather than creating new coordinator abstractions. Re-root the existing files in place through the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
+Move coordinator chat, history, guidance and reset tests plus background handoff and confinement tests (16 files) into one `coordinator_conversation` suite crate. Reuse the nested coordinator_reset modules and their shared fixture rather than creating new coordinator abstractions. Move the files into the new crate's folder, compile them against the shared test API, keep genuinely private cases with their owner, and preserve real request routing.
 
 Projected effect: remove 8–15 seconds from app_test execution; the largest remaining action can fall by up to 15 seconds and the critical path by 0–15 seconds. Conversation-test edits stop rebuilding unrelated app tests; coordinator/WorkDb/protocol dependencies remain real.
 
@@ -599,18 +619,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/coordinator-conversation/BUILD.bazel`
+- `tools/boss/engine/coordinator-conversation/Cargo.toml`
+- `tools/boss/engine/coordinator-conversation/src/lib.rs`
+- `tools/boss/engine/coordinator-conversation/src/**/*.rs` (~16 files)
 - `tools/boss/engine/app/BUILD.bazel`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/tests.rs`
 - `tools/boss/engine/app/src/app/test_api.rs`
 - `tools/boss/engine/app-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/app/tests/coordinator_conversation.rs`
-- `tools/boss/engine/app/src/app/tests/{coordinator_*,coordinator_reset/*,bg_*,background_confinement}.rs` (~16 files)
 
-Estimated size: ~23 files / ~700 changed lines
+Estimated size: ~25 files / ~700 changed lines
 
-Reasoning: A single conversation capability that already fills one suite at about 13,100 lines. Files: seven wiring files plus all 16 test files; 13 need an edit today.
+Reasoning: A single conversation capability that already fills one suite at about 13,100 lines. Files: the `coordinator-conversation` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 16 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -622,7 +644,7 @@ Dependencies: Share app fixtures and split frontend session tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Extract two handler owners from app over one shared contract. A small `rpc-handler-context` crate holds the typed request context, response publisher and publication callbacks the handlers use today through ServerState. `rpc-reporting` owns the cost, history and attention-report handlers; `rpc-work-catalog` owns the product, project, idea, dependency and design-document handlers. Reuse the report services and WorkDb rather than adding a generic service layer, and preserve mutation-before-publication and existing response revisions. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+Extract two handler owners from app over one shared contract. A small `rpc-handler-context` crate holds the typed request context, response publisher and publication callbacks the handlers use today through ServerState. `rpc-reporting` owns the cost, history and attention-report handlers; `rpc-work-catalog` owns the product, project, idea, dependency and design-document handlers. Reuse the report services and WorkDb rather than adding a generic service layer, and preserve mutation-before-publication and existing response revisions. Move the files into the new crate's folder, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR.
 
 Projected effect: remove 5–12 seconds (reporting) and 2–6 seconds (catalog) from app/app_test execution, with 0–12 seconds off the critical path from reporting alone. Both still depend on WorkDb and protocol, so for those edits this is parallelism and smaller actions, not cache isolation: they stop waiting for runtime and compile beside it. Handler edits leave the other owner cached.
 
@@ -644,9 +666,11 @@ Likely changed files:
 - `tools/boss/engine/rpc-reporting/BUILD.bazel`
 - `tools/boss/engine/rpc-reporting/Cargo.toml`
 - `tools/boss/engine/rpc-reporting/src/lib.rs`
+- `tools/boss/engine/rpc-reporting/src/**/*.rs` (~3 files)
 - `tools/boss/engine/rpc-work-catalog/BUILD.bazel`
 - `tools/boss/engine/rpc-work-catalog/Cargo.toml`
 - `tools/boss/engine/rpc-work-catalog/src/lib.rs`
+- `tools/boss/engine/rpc-work-catalog/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -655,15 +679,13 @@ Likely changed files:
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/app/src/app/dispatch.rs`
 - `tools/boss/engine/app/src/app/handler_helpers.rs`
-- `tools/boss/engine/app/src/app/{cost,history,attention_report}*.rs` (~3 files)
-- `tools/boss/engine/app/src/app/{products,projects,ideas,dependencies,design_docs}*.rs` (~5 files)
 - `tools/boss/engine/work-db/BUILD.bazel`
 - `tools/boss/engine/usage-report/BUILD.bazel`
 - `tools/boss/engine/design-docs/BUILD.bazel`
 
 Estimated size: ~28 files / ~1350 changed lines
 
-Reasoning: Merged because both owners need the same request context; as separate rows each would define it or wait for the other. Files: nine for three new crates, three shared manifests and budgets, five app wiring files, eight handler files and three visibility lists.
+Reasoning: Merged because both owners need the same request context; as separate rows each would define it or wait for the other. Files: three new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred handler files in each crate folder) plus old-package wiring and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -675,7 +697,7 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move the whole storage orchestration tree (24 files, about 11,700 lines) out of engine_lib_test, as two suite crates in one PR. `storage_lifecycle` covers lifecycle, automation, cost and host cases; `storage_review` covers review, evidence and follow-up cases. Share seeding helpers through `engine-test-support`, keep explicit file-backed seeding and transaction behavior, and do not expose the connection lock. Preserve any scale-test changes already merged by their separate owner. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
+Move the whole storage orchestration tree (24 files, about 11,700 lines) out of engine_lib_test, as two suite crates in one PR. `storage_lifecycle` covers lifecycle, automation, cost and host cases; `storage_review` covers review, evidence and follow-up cases. Share seeding helpers through `engine-test-support`, keep explicit file-backed seeding and transaction behavior, and do not expose the connection lock. Preserve any scale-test changes already merged by their separate owner. Move the files into the new crate's folder, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 5–10 seconds (review) and 4–8 seconds (lifecycle) from engine_lib_test execution, with 0–10 seconds off the critical path from the review suite alone. Edits to either suite become suite-local; WorkDb/protocol edits still rebuild these real storage consumers.
 
@@ -690,19 +712,23 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/storage-lifecycle/BUILD.bazel`
+- `tools/boss/engine/storage-lifecycle/Cargo.toml`
+- `tools/boss/engine/storage-lifecycle/src/lib.rs`
+- `tools/boss/engine/storage-lifecycle/src/**/*.rs` (~12 files)
+- `tools/boss/engine/storage-review/BUILD.bazel`
+- `tools/boss/engine/storage-review/Cargo.toml`
+- `tools/boss/engine/storage-review/src/lib.rs`
+- `tools/boss/engine/storage-review/src/**/*.rs` (~12 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/storage_lifecycle.rs`
-- `tools/boss/engine/core/tests/storage_review.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/mod.rs`
-- `tools/boss/engine/core/src/storage_orchestration_tests/*.rs` (~23 files)
 
-Estimated size: ~31 files / ~900 changed lines
+Estimated size: ~35 files / ~900 changed lines
 
-Reasoning: Merged because both suites come from one test tree with one module file and were separate rows only to fit the old 25-file target. Files: eight wiring files plus all 23 test files, nearly all of which name a crate path today (about 190 lines).
+Reasoning: Merged because both suites come from one test tree with one module file and were separate rows only to fit the old 25-file target. Files: two suite crates (`BUILD.bazel`, `Cargo.toml`, crate root, and all 24 transferred test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -714,7 +740,7 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Extract usage accounting from runtime as two layers in one PR. `run-cost-capture` owns transcript parsing and capture, reusing transcript-tail and cost-report; WorkDb and hub path and persistence adapters stay above it in runtime. `coordinator-usage` consumes that capture API, with transcript paths and prepared usage facts injected at the existing coordinator callers instead of importing handoff and background-coordinator code. Preserve capture and settlement semantics. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+Extract usage accounting from runtime as two layers in one PR. `run-cost-capture` owns transcript parsing and capture, reusing transcript-tail and cost-report; WorkDb and hub path and persistence adapters stay above it in runtime. `coordinator-usage` consumes that capture API, with transcript paths and prepared usage facts injected at the existing coordinator callers instead of importing handoff and background-coordinator code. Preserve capture and settlement semantics. Move the files into the new crate's folder, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR.
 
 Projected effect: remove 4–12 seconds (run cost) and 2–6 seconds (coordinator usage) from engine_lib_test, and about 2–5 and 1–3 seconds from runtime execution, with 0–12 seconds off the critical path. Coordinator usage compiles after run cost, so do not add their savings. Parser and capture actions must survive WorkDb implementation edits; usage keeps WorkDb/protocol coupling where persistence requires it.
 
@@ -733,9 +759,11 @@ Likely changed files:
 - `tools/boss/engine/run-cost-capture/BUILD.bazel`
 - `tools/boss/engine/run-cost-capture/Cargo.toml`
 - `tools/boss/engine/run-cost-capture/src/lib.rs`
+- `tools/boss/engine/run-cost-capture/src/**/*.rs` (~9 files)
 - `tools/boss/engine/coordinator-usage/BUILD.bazel`
 - `tools/boss/engine/coordinator-usage/Cargo.toml`
 - `tools/boss/engine/coordinator-usage/src/lib.rs`
+- `tools/boss/engine/coordinator-usage/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -743,12 +771,7 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/run_cost.rs`
-- `tools/boss/engine/core/src/run_cost/**/*.rs` (~8 files)
 - `tools/boss/engine/core/src/run_cost_adapter.rs`
-- `tools/boss/engine/core/src/coordinator_usage.rs`
-- `tools/boss/engine/core/src/coordinator_usage/**/*.rs` (~5 files)
-- `tools/boss/engine/core/src/coordinator_usage_context_tests.rs`
 - `tools/boss/engine/core/src/coordinator_handoff.rs`
 - `tools/boss/engine/core/src/bg_coordinator.rs`
 - `tools/boss/engine/cost-report/BUILD.bazel`
@@ -756,7 +779,7 @@ Likely changed files:
 
 Estimated size: ~34 files / ~1300 changed lines
 
-Reasoning: Merged because coordinator usage is the first consumer of the capture API; landing them together proves that interface and removes a serial wait between two rows. Files: nine for two new crates, shared manifests and budgets, four runtime wiring files, nine run-cost files, one adapter, seven usage files, two callers and two visibility lists.
+Reasoning: Merged because coordinator usage is the first consumer of the capture API; landing them together proves that interface and removes a serial wait between two rows. Files: two new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred capture and usage files in each crate folder) plus persistence adapters kept in runtime, callers, shared manifests, and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -768,7 +791,7 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Extract worker_setup and its submodules, directly reusing driver, execution-runner and ssh contracts. Keep its private tests with the new owner and establish a storage-independent compile closure. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+Extract worker_setup and its submodules, directly reusing driver, execution-runner and ssh contracts. Keep its private tests with the new owner and establish a storage-independent compile closure. Move the files into the new crate's folder, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR.
 
 Projected effect: remove 3–10 seconds from engine_lib_test and about 1–3 seconds from runtime execution; largest-action improvement is bounded by 10 seconds and critical-path saving by 0–10 seconds. The new owner must exclude WorkDb from its configured compile closure, which addresses that frequent invalidator directly; protocol can still propagate through driver contracts.
 
@@ -786,6 +809,7 @@ Likely changed files:
 - `tools/boss/engine/worker-settings/BUILD.bazel`
 - `tools/boss/engine/worker-settings/Cargo.toml`
 - `tools/boss/engine/worker-settings/src/lib.rs`
+- `tools/boss/engine/worker-settings/src/**/*.rs` (~27 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -793,15 +817,12 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/worker_setup.rs`
-- `tools/boss/engine/core/src/worker_setup/*.rs` (~4 files)
-- `tools/boss/engine/core/src/worker_setup_tests/*.rs` (~13 files)
 - `tools/boss/engine/driver/BUILD.bazel`
 - `tools/boss/engine/execution-runner/BUILD.bazel`
 
-Estimated size: ~30 files / ~800 changed lines
+Estimated size: ~39 files / ~800 changed lines
 
-Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, the 18 of 27 source and test files that name an outside path or need wider visibility, and two visibility lists. The old 22-file estimate missed most of the private tests.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: the `worker-settings` crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 27 transferred source and private-test files) plus old-package wiring and visibility lists. Estimates count every transferred file, including files that move unchanged. The old 22-file and 30-file estimates counted only files that needed an edit.
 
 Scope: in-scope
 
@@ -813,7 +834,7 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Move public conflict-watch behavior (18 test files plus the module file, about 7,900 lines) into one `conflict_reconciliation` suite crate. Add only an exercised observation or sweep hook where needed; genuinely private algorithm tests stay with their owning module and remain counted in the residual unit budget. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
+Move public conflict-watch behavior (18 test files plus the module file, about 7,900 lines) into one `conflict_reconciliation` suite crate. Add only an exercised observation or sweep hook where needed; genuinely private algorithm tests stay with their owning module and remain counted in the residual unit budget. Move the files into the new crate's folder, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 4–10 seconds from engine_lib_test execution for public cases, with at most that largest-action reduction and 0–10 seconds critical-path saving. Private cases retained in the owner are excluded from this forecast. Public conflict-test edits become suite-local; WorkDb/protocol exposure remains.
 
@@ -828,19 +849,20 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/conflict-reconciliation/BUILD.bazel`
+- `tools/boss/engine/conflict-reconciliation/Cargo.toml`
+- `tools/boss/engine/conflict-reconciliation/src/lib.rs`
+- `tools/boss/engine/conflict-reconciliation/src/**/*.rs` (~19 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/conflict_reconciliation.rs`
 - `tools/boss/engine/core/src/conflict_watch.rs`
-- `tools/boss/engine/core/src/conflict_watch_tests/mod.rs`
-- `tools/boss/engine/core/src/conflict_watch_tests/*.rs` (~18 files)
 
-Estimated size: ~26 files / ~850 changed lines
+Estimated size: ~28 files / ~850 changed lines
 
-Reasoning: Kept apart from the completion and merge adapters: together the two suites would reach about 43 files, over the 40-file target, and they test different services. Files: six wiring files, the owning module and all 19 test files; 17 need an edit today.
+Reasoning: Kept apart from the completion and merge adapters: together the two suites would reach about 43 files, over the 40-file planning target, and they test different services. Files: the `conflict-reconciliation` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 19 transferred test files) plus old-package wiring and the owning module. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -852,7 +874,7 @@ Dependencies: Share engine fixtures and split coordinator admission tests
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Separate live status processing and refresh observations using the existing broadcaster and resolver interfaces. Inject the stale-worker observation it reads from runtime today, keep composition and refresh scheduling unchanged, and prove there is no upward dependency. Compile the existing source paths in place from the new owner, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR. Do not bundle physical relocation.
+Separate live status processing and refresh observations using the existing broadcaster and resolver interfaces. Inject the stale-worker observation it reads from runtime today, keep composition and refresh scheduling unchanged, and prove there is no upward dependency. Move the files into the new crate's folder, re-export compatibility paths downward, and land an exercising production caller and the private-test target in the same PR.
 
 Projected effect: remove 3–8 seconds from engine_lib_test and about 1–4 seconds from runtime execution; largest-action reduction is at most 8 seconds and critical-path saving 0–8 seconds. Status edits no longer rebuild sibling production owners. No immunity from WorkDb or protocol through live-state and driver dependencies is claimed without configured-closure proof.
 
@@ -870,6 +892,7 @@ Likely changed files:
 - `tools/boss/engine/live-status-runtime/BUILD.bazel`
 - `tools/boss/engine/live-status-runtime/Cargo.toml`
 - `tools/boss/engine/live-status-runtime/src/lib.rs`
+- `tools/boss/engine/live-status-runtime/src/**/*.rs` (~5 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -877,18 +900,13 @@ Likely changed files:
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/runtime/Cargo.toml`
 - `tools/boss/engine/core/src/lib.rs`
-- `tools/boss/engine/core/src/live_status.rs`
-- `tools/boss/engine/core/src/live_status_loop.rs`
-- `tools/boss/engine/core/src/worker_refresh_liveness.rs`
-- `tools/boss/engine/core/src/live_status_refresh_tests.rs`
-- `tools/boss/engine/core/src/live_status_codex_input_tests.rs`
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/engine/live-worker-state/BUILD.bazel`
 - `tools/boss/engine/utility-model/BUILD.bazel`
 
 Estimated size: ~18 files / ~800 changed lines
 
-Reasoning: One bounded production owner, unrelated to the other library rows. Files: six for the new crate, shared manifests and budgets, four runtime wiring files, five status source and test files, the app caller and two visibility lists.
+Reasoning: One bounded production owner, unrelated to the other library rows. Files: the `live-status-runtime` crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all five transferred source and private-test files) plus old-package wiring, the app caller, and visibility lists. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -900,7 +918,7 @@ Dependencies: Enforce engine compilation ownership and growth budgets
 
 Goal served: "breaking the giant app and runtime crates and their monolithic test binaries into crates that compile in parallel and invalidate narrowly".
 
-Re-root the completion and merge-poller integration module trees (17 files, about 5,700 lines) as one `completion_merge` service-adapter suite. Keep the real runtime adapters under test with their existing lower-service feature variants; include no production source in the test root. Re-root the existing files in place, keep helper semantics and assertions, and keep genuinely private cases with their owner.
+Re-root the completion and merge-poller integration module trees (17 files, about 5,700 lines) as one `completion_merge` service-adapter suite. Keep the real runtime adapters under test with their existing lower-service feature variants; include no production source in the test root. Move the files into the new crate's folder, keep helper semantics and assertions, and keep genuinely private cases with their owner.
 
 Projected effect: remove 3–7 seconds from engine_lib_test execution, yielding at most 7 seconds off the largest action and 0–7 seconds off the critical path. Adapter-test-only edits become local to this suite; lower-service, WorkDb and protocol changes remain legitimate inputs.
 
@@ -915,20 +933,19 @@ Major deliverables:
 
 Likely changed files:
 
+- `tools/boss/engine/completion-merge/BUILD.bazel`
+- `tools/boss/engine/completion-merge/Cargo.toml`
+- `tools/boss/engine/completion-merge/src/lib.rs`
+- `tools/boss/engine/completion-merge/src/**/*.rs` (~17 files)
 - `tools/boss/engine/core/BUILD.bazel`
 - `tools/boss/engine/core/runtime.bzl`
 - `tools/boss/engine/core/src/lib.rs`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
-- `tools/boss/engine/core/tests/completion_merge.rs`
-- `tools/boss/engine/core/src/completion_integration_tests.rs`
-- `tools/boss/engine/core/src/merge_poller_integration_tests.rs`
-- `tools/boss/engine/core/src/completion_integration_tests/*.rs` (~8 files)
-- `tools/boss/engine/core/src/merge_poller_integration_tests/*.rs` (~7 files)
 
-Estimated size: ~23 files / ~650 changed lines
+Estimated size: ~25 files / ~650 changed lines
 
-Reasoning: Already one suite over two adapter trees. Files: six wiring files plus all 17 module and test files; about 14 need an edit today.
+Reasoning: Already one suite over two adapter trees. Files: the `completion-merge` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 17 transferred module and test files) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 
@@ -959,9 +976,11 @@ Likely changed files:
 - `tools/boss/engine/rpc-session-queue/BUILD.bazel`
 - `tools/boss/engine/rpc-session-queue/Cargo.toml`
 - `tools/boss/engine/rpc-session-queue/src/lib.rs`
+- `tools/boss/engine/rpc-session-queue/src/**/*.rs` (~7 files)
 - `tools/boss/engine/rpc-read-admission/BUILD.bazel`
 - `tools/boss/engine/rpc-read-admission/Cargo.toml`
 - `tools/boss/engine/rpc-read-admission/src/lib.rs`
+- `tools/boss/engine/rpc-read-admission/src/**/*.rs` (~7 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -981,7 +1000,7 @@ Likely changed files:
 
 Estimated size: ~26 files / ~1050 changed lines
 
-Reasoning: Merged because both are small WorkDb-free parts of one connection path with the same app caller. They stay two crates so a queue edit leaves admission cached. Files: nine for two new crates, shared manifests and budgets, three app wiring files, five queue and connection files, seven admission files and two queue tests.
+Reasoning: Merged because both are small WorkDb-free parts of one connection path with the same app caller. They stay two crates so a queue edit leaves admission cached. Files: two new crates (`BUILD.bazel`, `Cargo.toml`, crate root, and the transferred queue, connection, admission, and queue-test files in each crate folder) plus old-package wiring. Estimates count every transferred file.
 
 Scope: in-scope
 

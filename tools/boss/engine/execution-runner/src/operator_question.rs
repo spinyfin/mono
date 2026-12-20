@@ -170,8 +170,13 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              Estimate the file count early from the target repo's documented per-change costs (not the \
              number of deliverables); check the footprint once the shape is clear and again before \
              final validation. When the change would exceed the `change/file-count` limit, stop adding \
-             scope and report a proposed split through the proposal below (do not file a plain \
-             blocker, plain Yes/No, or `followup-task`):\n\
+             scope. A mechanical refactor the target repo documents (moving files, a crate extraction, \
+             a coordinated rename, with no behaviour change) may exceed the limit: put \
+             `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the commit description \
+             without asking, and say so in the PR body. Content changes beyond what the move needs do \
+             not qualify and go in their own PR. Never choose a worse permanent source layout, API, or \
+             abstraction to fit the limit. Feature work still splits through the proposal below (do \
+             not file a plain blocker, plain Yes/No, or `followup-task`):\n\
              \n\
              ```\n\
              {boss} propose done --outcome blocked --summary \"<blocker>\" --answer-type create-prerequisite-task --prerequisite-name \"<first PR title>\" --prerequisite-brief \"<self-contained description of that first PR>\" --file-count <n> --file-count-limit <limit> --explanation-file /tmp/explanation.txt\n\
@@ -184,8 +189,8 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              `BYPASS_CHANGE_FILE_COUNT` directive line to put in the commit description before pushing, \
              then declare `delivered`. The allowance is not planning budget: estimate early and split \
              before building, and a revision that grows an allowed PR past the band takes the split \
-             path. The only bypass a worker may apply without an owner answer is that engine-returned \
-             directive, for the recorded count and PR.\n\
+             path. Without an owner answer, a worker may apply that engine-returned small-overage \
+             directive (for the recorded count and PR) or a mechanical-refactor directive as above.\n\
              \n\
              With a named first PR, the proposal above automatically creates the prerequisite and waits. Use `Context:`, `Recommendation:` and optional `Details:` for that auto-split explanation, without option sections. Far-over changes always split. Only when `files <= ceil(limit * 1.2)` (within 20% of the limit) and the split is clunky, add `--split-clunky-reason \"<why the split is clunky>\"` to request Split / Bypass limit.\n\
              When no coherent split exists, omit `--prerequisite-name` and `--prerequisite-brief`, still pass `--file-count` / `--file-count-limit`, and use `Context:`, `Why no split:`, `Yes:`, `No:`, `Recommendation:` and optional `Details:`. Explain why no split works; Yes authorizes the exception and No resumes finding a coherent split.\n\
@@ -197,8 +202,8 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
              count (`--file-count`), the limit, and what lands in this PR versus the prerequisite or \
              follow-up along capability boundaries. Recommend **Split** by default (`I recommend Split \
              because <one-line reason>`); recommend **Bypass limit** only for the unsplittable cases \
-             named in the target repo's `CHECKS.yaml` (in spinyfin/mono, coordinated renames and \
-             generated trees).\n\
+             named in the target repo's `CHECKS.yaml` (in spinyfin/mono, generated trees). Mechanical \
+             refactors apply the bypass above instead of this question.\n\
              \n\
              **Split** creates the first coherent capability as a prerequisite PR and waits for it; \
              **Bypass limit** authorizes a file-count exception for this PR only and redispatches so \
@@ -215,10 +220,13 @@ pub(crate) fn render_slim_guidance(execution_kind: &str, boss: &str) -> String {
                 "\nThe cube push gate runs `checkleft run` for every revision push; do not run a separate pre-push pass. If addressing review pushes the \
                  PR's cumulative non-deleted count past the limit but not past `ceil(limit * 1.1)`, \
                  report the count through the same proposal and push with the engine-returned \
-                 small-overage directive. Past the allowance band, or with the kill switch off, stop \
-                 adding scope, finish the in-scope work that fits, and report the proposed split \
-                 through the same proposal, recommending Split; never silently grow the PR. An earlier \
-                 approval or allowance covers only the file count it was given.\n",
+                 small-overage directive. A revision of a mechanical extraction that already carries a \
+                 valid mechanical-refactor directive keeps that \
+                 directive while the revision stays within the move; content beyond the move goes in \
+                 its own PR. For other (non-mechanical) changes, past the allowance band, or with the \
+                 kill switch off, stop adding scope, finish the in-scope work that fits, and report \
+                 the proposed split through the same proposal, recommending Split; never silently grow \
+                 the PR. An earlier approval or allowance covers only the file count it was given.\n",
             );
         }
     }
