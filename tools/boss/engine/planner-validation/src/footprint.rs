@@ -110,17 +110,25 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
         {
             directive = inner.trim();
         }
-        if let Some(value) = directive.strip_prefix("BYPASS_CHANGE_FILE_COUNT") {
+        if let Some(value) = directive
+            .trim_start_matches(['*', '`'])
+            .strip_prefix("BYPASS_CHANGE_FILE_COUNT")
+        {
             active = "";
             if !seen.insert("file-count bypass") {
                 errors.push("duplicate file-count bypass field".to_owned());
             }
-            if value.strip_prefix("=Mechanical refactor:").is_some_and(|moved| {
-                !moved
-                    .trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '`')
-                    .is_empty()
-            }) {
-                mechanical_refactor_bypass = Some(directive.to_owned());
+            let moved = value
+                .trim_start_matches(['*', '`'])
+                .strip_prefix("=Mechanical refactor:")
+                .map(|moved| moved.trim_start_matches(['*', '`']).trim())
+                .filter(|moved| {
+                    !moved
+                        .trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '`')
+                        .is_empty()
+                });
+            if let Some(moved) = moved {
+                mechanical_refactor_bypass = Some(format!("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: {moved}"));
             } else {
                 errors.push("expected BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved> with a non-empty description of what moved".to_owned());
             }

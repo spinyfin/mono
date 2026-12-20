@@ -20,6 +20,8 @@ fn mechanical_refactor_bypass_accepts_markdown_and_survives_brief() {
         format!("- **{MECHANICAL_BYPASS}**"),
         format!("* `{MECHANICAL_BYPASS}`"),
         format!("- **`{MECHANICAL_BYPASS}`**"),
+        "- **BYPASS_CHANGE_FILE_COUNT=Mechanical refactor:** move handlers into a focused crate".to_owned(),
+        "**BYPASS_CHANGE_FILE_COUNT**=Mechanical refactor: move handlers into a focused crate".to_owned(),
     ] {
         let doc = ENTRY.replace("~3 files", "~60 files");
         let footprint = parse_task_footprint(&format!("{doc}\n{line}")).unwrap();
