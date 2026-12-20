@@ -16,7 +16,7 @@ use crate::*;
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct RuntimePassCost {
     pub statements: u64,
-    /// The epoch read and the cache probe; absent on the uncached path.
+    /// The epoch read and the cache probe, including initially empty caches.
     pub cache: Option<RuntimeCacheCost>,
     /// The execution projection of every card the cache could not serve.
     pub computed: RuntimePhaseCost,
@@ -80,58 +80,24 @@ pub(crate) struct RuntimePhaseCost {
     pub millis: f64,
 }
 
-/// Hydrate the per-item runtime for every task and chore. This is the
-/// primary N+1 on the `get_work_tree` path: one call per work item, each
-/// running execution point queries. The wait of every card with nothing
-/// pending is then named for all of them together, with statements that do
-/// not grow with the board. Returns the runtimes alongside what the pass
-/// cost, so `boss_engine::population_timing` can attribute the per-row
-/// subquery fan-out.
+/// Hydrate every task and chore through the same batched runtime collector
+/// used by cached full loads and incremental patches. An empty cache computes
+/// all inputs from this snapshot without retaining results across requests.
 pub(crate) fn collect_task_runtimes(
     conn: &Connection,
     tasks: &[Task],
     chores: &[Task],
     now: i64,
 ) -> Result<(Vec<TaskRuntime>, RuntimePassCost)> {
-    let started = std::time::Instant::now();
-    let mut runtimes = Vec::with_capacity(tasks.len() + chores.len());
-    let mut queries = 0u64;
-    let ids: Vec<&str> = tasks.iter().chain(chores.iter()).map(|task| task.id.as_str()).collect();
-    let walked = wait_roots_for_board(conn, &ids)?;
-    for task in tasks.iter().chain(chores.iter()) {
-        runtimes.push(
-            compute_task_runtime_with_walk(
-                conn,
-                &task.id,
-                &mut queries,
-                now,
-                ReviewNaming::Deferred,
-                crate::queued_wait::RootWalk::Skip,
-                walked.get(&task.id),
-            )?
-            .runtime,
-        );
-    }
-    let computed = RuntimePhaseCost {
-        cards: runtimes.len(),
-        statements: queries,
-        millis: started.elapsed().as_secs_f64() * 1000.0,
-    };
-    let annotation = {
-        let counter = crate::db_diagnostics::StatementCounter::install(conn);
-        crate::queued_wait::annotate_unscheduled_many(
-            conn,
-            tasks.iter().chain(chores.iter()).zip(runtimes.iter_mut()),
-            Some(&counter),
-        )?
-    };
-    let cost = RuntimePassCost {
-        statements: computed.statements + annotation.statements(),
-        cache: None,
-        computed,
-        annotation,
-    };
-    Ok((runtimes, cost))
+    crate::cached_task_runtimes::collect_task_runtimes_cached(
+        conn,
+        "",
+        tasks,
+        chores,
+        &crate::board_runtime_cache::BoardRuntimeCache::default(),
+        now,
+        None,
+    )
 }
 
 /// Runtime snapshot for a single work item. `queries` is incremented by the
@@ -275,7 +241,71 @@ pub(crate) fn compute_task_runtime_with_walk(
             None => latest,
         }
     };
-    let mut wait = crate::queued_wait::for_execution_naming(conn, execution.as_ref(), now, review, walk)?;
+    project_runtime(
+        conn,
+        queries,
+        execution,
+        RuntimeProjection {
+            work_item_id,
+            now,
+            review,
+            walk,
+            precomputed,
+        },
+        None,
+    )
+}
+
+struct RuntimeProjection<'a> {
+    work_item_id: &'a str,
+    now: i64,
+    review: ReviewNaming,
+    walk: crate::queued_wait::RootWalk,
+    precomputed: Option<&'a crate::wait_root::WaitRoot>,
+}
+
+pub(crate) fn compute_board_task_runtime(
+    conn: &Connection,
+    work_item_id: &str,
+    queries: &mut u64,
+    now: i64,
+    mut inputs: crate::board_runtime_inputs::RuntimeInputs,
+    precomputed: Option<&crate::wait_root::WaitRoot>,
+) -> Result<ComputedRuntime> {
+    let execution = inputs.execution.take();
+    project_runtime(
+        conn,
+        queries,
+        execution,
+        RuntimeProjection {
+            work_item_id,
+            now,
+            review: ReviewNaming::Deferred,
+            walk: crate::queued_wait::RootWalk::Skip,
+            precomputed,
+        },
+        Some(inputs),
+    )
+}
+
+fn project_runtime(
+    conn: &Connection,
+    queries: &mut u64,
+    execution: Option<WorkExecution>,
+    projection: RuntimeProjection<'_>,
+    mut inputs: Option<crate::board_runtime_inputs::RuntimeInputs>,
+) -> Result<ComputedRuntime> {
+    let RuntimeProjection {
+        work_item_id,
+        now,
+        review,
+        walk,
+        precomputed,
+    } = projection;
+    let mut wait = match inputs.as_mut().and_then(|input| input.gated_wait.take()) {
+        Some(wait) => wait,
+        None => crate::queued_wait::for_execution_naming(conn, execution.as_ref(), now, review, walk)?,
+    };
     if wait.reason.as_deref()
         == Some(boss_engine_storage_values::dispatch_wait::DISPATCH_WAIT_REASON_WAITING_DEPENDENCY)
         && let Some(root) = precomputed
@@ -283,13 +313,30 @@ pub(crate) fn compute_task_runtime_with_walk(
         wait.apply_root(root);
     }
     let mut display_expires_at = None;
-    let queued_display =
-        crate::queued_display::for_execution(conn, execution.as_ref(), &wait, now, &mut display_expires_at)?;
-    *queries += u64::from(queued_display.is_some());
+    let queued_display = match inputs.as_mut() {
+        Some(input) => crate::queued_display::for_execution_with_outcome(
+            execution.as_ref(),
+            &wait,
+            now,
+            &mut display_expires_at,
+            input.previous_outcome.take(),
+        )?,
+        None => {
+            let display =
+                crate::queued_display::for_execution(conn, execution.as_ref(), &wait, now, &mut display_expires_at)?;
+            *queries += u64::from(display.is_some());
+            display
+        }
+    };
     let (execution_status, run_status, execution_id, current_run_id, dispatch_retry_at, dispatch_wait_since) =
         if let Some(execution) = execution {
-            *queries += 1;
-            let latest_run = query_latest_run(conn, &execution.id)?;
+            let latest_run = match inputs.as_mut() {
+                Some(input) => input.latest_run.take(),
+                None => {
+                    *queries += 1;
+                    query_latest_run(conn, &execution.id)?
+                }
+            };
             let (run_status, run_id) = match latest_run {
                 Some((id, status)) => (Some(status), Some(id)),
                 None => (None, None),

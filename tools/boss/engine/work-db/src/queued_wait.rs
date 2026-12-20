@@ -261,6 +261,51 @@ fn for_gated(conn: &Connection, execution: &WorkExecution, walk: RootWalk) -> Re
     Ok(wait)
 }
 
+/// Batch the direct dependency inputs before the board overlays its shared
+/// root walk. Ungated parked executions still use the project-order/start rule.
+pub(super) fn for_gated_many(
+    conn: &Connection,
+    executions: &[WorkExecution],
+    roots: &HashMap<String, super::wait_root::WaitRoot>,
+    now: i64,
+) -> Result<HashMap<String, DispatchWait>> {
+    let gated: Vec<_> = executions
+        .iter()
+        .filter(|e| e.status == ExecutionStatus::WaitingDependency)
+        .collect();
+    let ids: Vec<_> = gated.iter().map(|e| e.work_item_id.as_str()).collect();
+    let prerequisites = deps::gating_prereqs_many(conn, &ids)?;
+    // The root overlay replaces the immediate blocker. Reuse its already
+    // projected blocker instead of computing a review-family projection that
+    // would immediately be discarded. Empty roots/cycles retain the direct one.
+    let root_blockers: HashMap<_, _> = roots
+        .iter()
+        .filter_map(|(id, root)| root.first_blocker().map(|blocker| (id, blocker)))
+        .collect();
+    let blocker_ids: Vec<_> = prerequisites
+        .iter()
+        .filter(|(id, _)| !root_blockers.contains_key(id))
+        .filter_map(|(_, ids)| ids.first().map(String::as_str))
+        .collect();
+    let blockers = super::status_reason::dispatch_blockers_many(conn, &blocker_ids)?;
+    let mut waits = HashMap::new();
+    for execution in gated {
+        let wait = if let Some(first) = prerequisites.get(&execution.work_item_id).and_then(|ids| ids.first()) {
+            let blocker = root_blockers
+                .get(&execution.work_item_id)
+                .or_else(|| blockers.get(first))
+                .cloned();
+            let mut wait = DispatchWait::behind(DISPATCH_WAIT_REASON_WAITING_DEPENDENCY, blocker);
+            wait.reads_other_items = true;
+            wait
+        } else {
+            for_execution_naming(conn, Some(execution), now, ReviewNaming::Deferred, RootWalk::Skip)?
+        };
+        waits.insert(execution.work_item_id.clone(), wait);
+    }
+    Ok(waits)
+}
+
 /// Codes that describe a claimed run's startup. A row that left `claimed` by a
 /// path that does not clear them must not render them as a recorded hold.
 fn is_startup_phase_code(reason: &str) -> bool {

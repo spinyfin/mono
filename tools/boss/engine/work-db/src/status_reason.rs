@@ -229,6 +229,13 @@ pub(crate) fn dispatch_blocker_for(conn: &Connection, id: &str) -> Result<Option
     Ok(rows.get(id).map(BlockerRow::to_dispatch_blocker))
 }
 
+pub(crate) fn dispatch_blockers_many(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, DispatchWaitBlocker>> {
+    Ok(load_blocker_rows(conn, ids)?
+        .into_iter()
+        .map(|(id, row)| (id, row.to_dispatch_blocker()))
+        .collect())
+}
+
 fn load_blocker_rows(conn: &Connection, ids: &[&str]) -> Result<HashMap<String, BlockerRow>> {
     if ids.is_empty() {
         return Ok(HashMap::new());

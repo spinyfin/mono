@@ -7,8 +7,9 @@ mod runtime;
 
 pub use runtime::ComputedRuntime;
 pub(crate) use runtime::{
-    RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, collect_task_runtimes, compute_task_runtime,
-    compute_task_runtime_with_walk, dispatch_retry_at_for_execution, query_task_runtime, wait_roots_for_board,
+    RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, collect_task_runtimes, compute_board_task_runtime,
+    compute_task_runtime, compute_task_runtime_with_walk, dispatch_retry_at_for_execution, query_task_runtime,
+    wait_roots_for_board,
 };
 
 /// Typed marker for "this item already owns a PR, so a fresh implementation

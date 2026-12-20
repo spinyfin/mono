@@ -12,7 +12,9 @@
 
 use anyhow::{Context, Result};
 
+mod batch;
 pub(crate) mod cycle;
+pub(crate) use batch::gating_prereqs_many;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use boss_protocol::WorkItemDependency;

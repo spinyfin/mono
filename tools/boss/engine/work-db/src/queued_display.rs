@@ -36,6 +36,25 @@ pub(super) fn for_execution(
     now: i64,
     expires_at: &mut Option<i64>,
 ) -> Result<Option<QueuedDisplay>> {
+    let previous = match execution.filter(|e| {
+        matches!(
+            e.status,
+            ExecutionStatus::Queued | ExecutionStatus::Ready | ExecutionStatus::WaitingDependency
+        )
+    }) {
+        Some(execution) => previous_abnormal_outcome(conn, execution)?,
+        None => None,
+    };
+    for_execution_with_outcome(execution, wait, now, expires_at, previous)
+}
+
+pub(super) fn for_execution_with_outcome(
+    execution: Option<&WorkExecution>,
+    wait: &super::queued_wait::DispatchWait,
+    now: i64,
+    expires_at: &mut Option<i64>,
+    previous: Option<(String, Option<String>)>,
+) -> Result<Option<QueuedDisplay>> {
     let Some(execution) = execution.filter(|e| {
         matches!(
             e.status,
@@ -112,7 +131,7 @@ pub(super) fn for_execution(
         format!("Next up — {}", hold.strip_prefix("Queued — ").unwrap_or(&hold))
     };
     let mut text = hold;
-    if let Some((outcome, finished)) = previous_abnormal_outcome(conn, execution)? {
+    if let Some((outcome, finished)) = previous {
         let verb = if outcome == "failed" {
             "failed".to_owned()
         } else {
@@ -167,20 +186,27 @@ fn previous_abnormal_outcome(conn: &Connection, execution: &WorkExecution) -> Re
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?;
-    let Some((status, finished_at, kind)) = previous else {
-        return Ok(None);
-    };
-    if kind != execution.kind.as_str() {
-        return Ok(None);
+    Ok(restart_outcome(execution, None, previous))
+}
+
+pub(super) fn restart_outcome(
+    execution: &WorkExecution,
+    current_run: Option<(String, Option<String>)>,
+    previous: Option<(String, Option<String>, String)>,
+) -> Option<(String, Option<String>)> {
+    if let Some((status, finished)) = current_run {
+        return abnormal_outcome(status, finished);
     }
-    let Some(finished) = finished_at.as_deref().and_then(|s| s.parse::<i64>().ok()) else {
-        return Ok(None);
-    };
+    let (status, finished_at, kind) = previous?;
+    if kind != execution.kind.as_str() {
+        return None;
+    }
+    let finished = finished_at.as_deref()?.parse::<i64>().ok()?;
     let created = execution.created_at.parse::<i64>().unwrap_or(finished);
     if created.saturating_sub(finished) > RESTART_PREFIX_MAX_AGE_SECS {
-        return Ok(None);
+        return None;
     }
-    Ok(abnormal_outcome(status, finished_at))
+    abnormal_outcome(status, finished_at)
 }
 
 fn abnormal_outcome(status: String, finished_at: Option<String>) -> Option<(String, Option<String>)> {
