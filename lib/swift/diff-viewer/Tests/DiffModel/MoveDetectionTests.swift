@@ -242,11 +242,35 @@ final class MoveDetectionTests: XCTestCase {
         let document = DiffDocument(patch: Data(patch.utf8))
         let unlimited = DiffMoveDetection.detect(in: document)
         XCTAssertEqual(unlimited.blocks.count, 2)
-        // 16 tokens + 8 generation comparisons + 4 for the first acceptance = 28.
-        // The second acceptance's first extendForward step exceeds 28 and must
-        // drop the overlay rather than keep the first run.
-        let limited = DiffMoveDetection.detect(in: document, comparisonBudget: 28)
-        XCTAssertTrue(limited.isEmpty)
+        XCTAssertTrue(DiffMoveDetection.detect(in: document, comparisonBudget: 1).isEmpty)
+        // Matching ticks the budget per candidate, so a value that admits the
+        // first run and not the second must still drop the overlay.
+        for budget in [8, 16, 32, 48, 64, 96, 128, 192] {
+            let moves = DiffMoveDetection.detect(in: document, comparisonBudget: budget)
+            XCTAssertTrue(moves.isEmpty || moves.blocks.count == 2,
+                          "budget \(budget) produced a partial overlay")
+        }
+    }
+
+    func testRepeatedAnchorLinesGiveUpWithinTheBudget() {
+        let line = "repeated_anchor_line_with_enough_letters()"
+        let count = 400
+        let deletions = Array(repeating: "-\(line)", count: count).joined(separator: "\n")
+        let additions = Array(repeating: "+\(line)", count: count).joined(separator: "\n")
+        let patch = file("a.rs", hunks: """
+            @@ -1,\(count) +1,\(count) @@
+            \(deletions)
+            \(additions)
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let start = ContinuousClock.now
+        let moves = DiffMoveDetection.detect(
+            in: document,
+            deadline: .now + .milliseconds(50),
+            comparisonBudget: 50_000)
+        let elapsed = ContinuousClock.now - start
+        XCTAssertTrue(moves.isEmpty)
+        XCTAssertLessThan(elapsed, Duration.milliseconds(500))
     }
 
     func testADuplicatedTailPrefersThePairingThatContinuesANeighbour() {
@@ -293,6 +317,77 @@ final class MoveDetectionTests: XCTestCase {
             """, added: true)
         let document = DiffDocument(patch: Data(patch.utf8))
         XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
+    }
+
+    func testDuplicatedOriginsWithOneDestinationStayUnpaired() {
+        let block = uniqueBlock("twoOrigin")
+        let patch = file("a.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("b.rs", hunks: """
+            @@ -1,4 +0,0 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("c.rs", hunks: """
+            @@ -0,0 +1,4 @@
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        XCTAssertTrue(DiffMoveDetection.detect(in: document).isEmpty)
+    }
+
+    func testDuplicatedOriginsPreferThePairingThatContinuesANeighbour() {
+        let head = uniqueBlock("origHead", count: 10)
+        let tail = uniqueBlock("origTail")
+        let decoyPad = uniqueBlock("origDecoy")
+        let patch = file("b.rs", hunks: """
+            @@ -1,8 +0,0 @@
+            \(decoyPad.map { "-\($0)" }.joined(separator: "\n"))
+            \(tail.map { "-\($0)" }.joined(separator: "\n"))
+            """) + file("dest.rs", hunks: """
+            @@ -0,0 +1,15 @@
+            \(head.map { "+\($0)" }.joined(separator: "\n"))
+            +    edited_unique_middle_line_changed()
+            \(tail.map { "+\($0)" }.joined(separator: "\n"))
+            """, added: true) + file("a.rs", hunks: """
+            @@ -1,15 +0,0 @@
+            \(head.map { "-\($0)" }.joined(separator: "\n"))
+            -    edited_unique_middle_line_here()
+            \(tail.map { "-\($0)" }.joined(separator: "\n"))
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.count, 1)
+        XCTAssertEqual(moves.blocks[0].originFile, document.files[2].id)
+        XCTAssertEqual(moves.blocks[0].movedLineCount, 14)
+        XCTAssertEqual(moves.movedLineCount(in: document.files[0].id), 0)
+        assertPartnersMatch(moves, in: document)
+    }
+
+    func testCanonicallyEquivalentLinesAreNotMoves() {
+        let composed = (0..<4).map { "café_unique_nfc_line_\($0)_with_enough_letters" }
+        let decomposed = (0..<4).map { "cafe\u{0301}_unique_nfc_line_\($0)_with_enough_letters" }
+        XCTAssertEqual(composed[0], decomposed[0], "Swift String == uses canonical equivalence")
+        XCTAssertNotEqual(Array(composed[0].utf8), Array(decomposed[0].utf8))
+        let patch = file("accent.swift", hunks: """
+            @@ -1,4 +1,4 @@
+            \(composed.map { "-\($0)" }.joined(separator: "\n"))
+            \(decomposed.map { "+\($0)" }.joined(separator: "\n"))
+            """)
+        XCTAssertTrue(detect(patch).isEmpty)
+    }
+
+    func testByteIdenticalNonASCIILinesStillMove() {
+        let block = (0..<4).map { "café_unique_real_line_\($0)_with_enough_letters" }
+        let patch = file("accent.swift", hunks: """
+            @@ -1,4 +1,4 @@
+            \(block.map { "-\($0)" }.joined(separator: "\n"))
+            \(block.map { "+\($0)" }.joined(separator: "\n"))
+            """)
+        let document = DiffDocument(patch: Data(patch.utf8))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertEqual(moves.blocks.count, 1)
+        XCTAssertEqual(moves.blocks[0].movedLineCount, 4)
+        assertPartnersMatch(moves, in: document)
     }
 
     func testAnOverlappingCandidateKeepsItsUnusedRemainder() {
@@ -453,7 +548,8 @@ final class MoveDetectionTests: XCTestCase {
             XCTAssertEqual(moves.partners[destination], origin, "asymmetric pair \(origin)", file: file, line: line)
             let left = byAddress[origin]
             let right = byAddress[destination]
-            XCTAssertEqual(left?.text, right?.text, "moved text differs \(origin)", file: file, line: line)
+            XCTAssertEqual(left.map { Array($0.text.utf8) }, right.map { Array($0.text.utf8) },
+                           "moved text differs \(origin)", file: file, line: line)
             XCTAssertNotEqual(origin, destination, file: file, line: line)
         }
         for block in moves.blocks {

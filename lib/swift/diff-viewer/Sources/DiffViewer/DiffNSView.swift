@@ -91,6 +91,8 @@ public final class DiffNSView: NSView {
 
     /// Drops a stale overlay when the document or the option changes.
     private var moveGeneration = 0
+    /// The off-main-thread match currently running, cancelled when replaced.
+    private var moveDetectionTask: Task<DiffMoves, Never>?
     /// True while detection is running off the main thread.
     private var moveDetectionPending = false
     /// True after reload until the first layout has scheduled detection.
@@ -112,6 +114,7 @@ public final class DiffNSView: NSView {
     public func cancelContents() {
         canvas.syntax?.cancel()
         contents?.cancel()
+        cancelMoveDetection()
     }
 
     public override var isFlipped: Bool { true }
@@ -459,6 +462,8 @@ public final class DiffNSView: NSView {
         moveGeneration += 1
         moveDetectionPending = false
         startMovesAfterLayout = false
+        moveDetectionTask?.cancel()
+        moveDetectionTask = nil
     }
 
     /// Finds moves off the main thread after the first frame is on screen.
@@ -471,14 +476,16 @@ public final class DiffNSView: NSView {
         let generation = moveGeneration
         let sources = model.moveSources
         moveDetectionPending = true
+        let detection = Task.detached(priority: .utility) {
+            DiffMoveDetection.detect(
+                sources: sources,
+                deadline: .now + DiffMoveDetection.defaultTimeBudget
+            )
+        }
+        moveDetectionTask = detection
         Task { [weak self] in
             let detectStart = ContinuousClock.now
-            let moves = await Task.detached(priority: .utility) {
-                DiffMoveDetection.detect(
-                    sources: sources,
-                    deadline: .now + DiffMoveDetection.defaultTimeBudget
-                )
-            }.value
+            let moves = await detection.value
             let detectionMS = (ContinuousClock.now - detectStart) / .milliseconds(1)
             guard let self, self.moveGeneration == generation else { return }
             self.moveDetectionPending = false

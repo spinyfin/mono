@@ -110,13 +110,18 @@ public struct DiffMoves: Sendable, Equatable {
 }
 
 /// Finds deleted lines that reappear as added lines, within a file and across
-/// the whole patch. Matching ignores leading spaces and tabs.
+/// the whole patch. Matching ignores leading spaces and tabs, and compares the
+/// remaining UTF-8 bytes so canonically equivalent spellings stay distinct.
 public enum DiffMoveDetection {
     public static let minimumLines = 3
     public static let minimumAlphanumerics = 20
     /// Wall-clock budget used by the viewer. Exceeding it yields no overlay.
     public static let defaultTimeBudget: Duration = .milliseconds(200)
     public static let defaultComparisonBudget = 5_000_000
+    /// A line that appears more often than this on either side is not a move.
+    public static let maxOccurrencesPerLine = 32
+    /// More candidate runs than this yields no overlay.
+    public static let maxCandidates = 10_000
 
     public static func detect(
         in document: DiffDocument,
@@ -138,6 +143,7 @@ public enum DiffMoveDetection {
         deadline: ContinuousClock.Instant? = nil,
         comparisonBudget: Int = defaultComparisonBudget
     ) -> DiffMoves {
+        if Task.isCancelled { return .empty }
         var budget = Budget(deadline: deadline, limit: comparisonBudget)
         let tokens = collectTokens(sources, budget: &budget)
         guard !budget.exceeded, !tokens.dels.isEmpty, !tokens.adds.isEmpty else { return .empty }
@@ -151,8 +157,9 @@ public enum DiffMoveDetection {
         let file: Int
         let id: DiffFileID
         let lineNumber: Int
-        let normalized: String
-        let indent: String
+        /// Line text after leading spaces and tabs, as UTF-8 bytes.
+        let normalized: [UInt8]
+        let indent: [UInt8]
         let alphanumerics: Int
         let isAnchor: Bool
     }
@@ -160,7 +167,7 @@ public enum DiffMoveDetection {
     fileprivate struct Tokens {
         let dels: [Token]
         let adds: [Token]
-        let addIndex: [String: [Int]]
+        let addIndex: [[UInt8]: [Int]]
     }
 
     private static func collectTokens(_ sources: [(file: DiffFile, bytes: [UInt8])],
@@ -179,7 +186,7 @@ public enum DiffMoveDetection {
             if budget.exceeded { return Tokens(dels: [], adds: [], addIndex: [:]) }
         }
         guard !adds.isEmpty else { return Tokens(dels: [], adds: [], addIndex: [:]) }
-        var addIndex: [String: [Int]] = [:]
+        var addIndex: [[UInt8]: [Int]] = [:]
         addIndex.reserveCapacity(adds.count)
         for (index, token) in adds.enumerated() {
             addIndex[token.normalized, default: []].append(index)
@@ -191,8 +198,7 @@ public enum DiffMoveDetection {
                                      into tokens: inout [Token], budget: inout Budget) {
         for hunk in file.hunks {
             for line in hunk.lines where line.kind == kind {
-                let raw = String(decoding: bytes[line.byteRange], as: UTF8.self)
-                let parsed = parse(raw)
+                let parsed = parse(bytes[line.byteRange])
                 let number = (kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
                 tokens.append(Token(file: index, id: file.id, lineNumber: number, normalized: parsed.body,
                                     indent: parsed.indent, alphanumerics: parsed.alphanumerics,
@@ -202,20 +208,41 @@ public enum DiffMoveDetection {
         }
     }
 
-    private static func parse(_ line: String) -> (indent: String, body: String, alphanumerics: Int, isAnchor: Bool) {
+    private static func parse(_ line: ArraySlice<UInt8>) -> (indent: [UInt8], body: [UInt8], alphanumerics: Int,
+                                                            isAnchor: Bool) {
         var index = line.startIndex
-        while index < line.endIndex, line[index] == " " || line[index] == "\t" {
-            index = line.index(after: index)
+        while index < line.endIndex {
+            let byte = line[index]
+            if byte != 0x20 && byte != 0x09 { break }
+            index += 1
         }
-        let indent = String(line[..<index])
-        let body = String(line[index...])
-        let trimmed = body.trimmingCharacters(in: .whitespaces)
+        let indent = Array(line[..<index])
+        let body = Array(line[index...])
+        var trimEnd = body.endIndex
+        while trimEnd > body.startIndex {
+            let byte = body[trimEnd - 1]
+            if byte != 0x20 && byte != 0x09 { break }
+            trimEnd -= 1
+        }
+        let trimmed = body[..<trimEnd]
         var alphanumerics = 0
-        for character in body where character.isLetter || character.isNumber { alphanumerics += 1 }
-        let braces = CharacterSet(charactersIn: "{}()[];,")
-        let onlyBraces = trimmed.unicodeScalars.allSatisfy { braces.contains($0) }
-        let isImport = trimmed.hasPrefix("import ") || trimmed.hasPrefix("use ") || trimmed.hasPrefix("#include")
-            || trimmed.hasPrefix("from ") || trimmed.hasPrefix("package ") || trimmed.hasPrefix("using ")
+        for byte in body {
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isUpper = byte >= 0x41 && byte <= 0x5a
+            let isLower = byte >= 0x61 && byte <= 0x7a
+            if isDigit || isUpper || isLower { alphanumerics += 1 }
+        }
+        let isBrace: (UInt8) -> Bool = { byte in
+            byte == 0x7b || byte == 0x7d || byte == 0x28 || byte == 0x29
+                || byte == 0x5b || byte == 0x5d || byte == 0x3b || byte == 0x2c
+        }
+        let onlyBraces = !trimmed.isEmpty && trimmed.allSatisfy(isBrace)
+        let isImport = trimmed.starts(with: "import ".utf8)
+            || trimmed.starts(with: "use ".utf8)
+            || trimmed.starts(with: "#include".utf8)
+            || trimmed.starts(with: "from ".utf8)
+            || trimmed.starts(with: "package ".utf8)
+            || trimmed.starts(with: "using ".utf8)
         let isAnchor = !trimmed.isEmpty && !onlyBraces && !isImport
         return (indent, body, alphanumerics, isAnchor)
     }
@@ -239,6 +266,12 @@ public enum DiffMoveDetection {
         let adds = tokens.adds
         var usedDel = [Bool](repeating: false, count: dels.count)
         var usedAdd = [Bool](repeating: false, count: adds.count)
+
+        var delFrequency: [[UInt8]: Int] = [:]
+        delFrequency.reserveCapacity(dels.count)
+        for token in dels {
+            delFrequency[token.normalized, default: 0] += 1
+        }
 
         func extendForward(del i: Int, add j: Int) -> Int {
             var length = 0
@@ -271,8 +304,13 @@ public enum DiffMoveDetection {
         var candidates: [Run] = []
         var seen: Set<RunKey> = []
         for (i, token) in dels.enumerated() {
+            if !budget.tick() { return .empty }
             guard token.isAnchor, !usedDel[i] else { continue }
-            for j in tokens.addIndex[token.normalized] ?? [] {
+            let js = tokens.addIndex[token.normalized] ?? []
+            if js.count > maxOccurrencesPerLine { continue }
+            if delFrequency[token.normalized, default: 0] > maxOccurrencesPerLine { continue }
+            for j in js {
+                if !budget.tick() { return .empty }
                 guard !usedAdd[j] else { continue }
                 if i > 0, j > 0, dels[i - 1].isAnchor, !usedDel[i - 1], !usedAdd[j - 1],
                    dels[i - 1].normalized == adds[j - 1].normalized,
@@ -291,11 +329,13 @@ public enum DiffMoveDetection {
                 let startAdd = j - back
                 if seen.insert(RunKey(delStart: startDel, addStart: startAdd)).inserted {
                     candidates.append(Run(delStart: startDel, addStart: startAdd, length: length))
+                    if candidates.count > maxCandidates { return .empty }
                 }
             }
         }
 
         candidates.sort(by: shouldAcceptBefore)
+        var pending = Pending(candidates)
 
         func unusedStretches(_ run: Run) -> [Run] {
             var stretches: [Run] = []
@@ -337,43 +377,69 @@ public enum DiffMoveDetection {
         }
 
         var accepted: [Run] = []
-        var queue = candidates
-        while !queue.isEmpty {
-            if budget.exceeded { return .empty }
-            let candidate = queue.removeFirst()
+        func hasNeighbour(_ run: Run) -> Bool? {
+            for existing in accepted {
+                if !budget.tick() { return nil }
+                if neighbors(run, existing) { return true }
+            }
+            return false
+        }
+
+        while let candidate = pending.pop() {
+            if !budget.tick() { return .empty }
             let stretches = unusedStretches(candidate)
             if stretches.isEmpty { continue }
             if stretches.count != 1 || stretches[0].length != candidate.length {
-                for stretch in stretches { enqueue(stretch, into: &queue) }
+                for stretch in stretches { pending.push(stretch) }
                 continue
             }
 
-            var ties = [candidate]
-            while let next = queue.first, next.length == candidate.length, next.delStart == candidate.delStart {
-                queue.removeFirst()
-                let other = unusedStretches(next)
-                if other.count == 1, other[0].length == next.length {
-                    ties.append(next)
+            var destTies = [candidate]
+            while let next = pending.peek(), next.length == candidate.length, next.delStart == candidate.delStart {
+                guard let popped = pending.pop() else { break }
+                if !budget.tick() { return .empty }
+                let other = unusedStretches(popped)
+                if other.count == 1, other[0].length == popped.length {
+                    destTies.append(popped)
                 } else {
-                    for stretch in other { enqueue(stretch, into: &queue) }
+                    for stretch in other { pending.push(stretch) }
                 }
             }
-
-            func hasNeighbour(_ run: Run) -> Bool {
-                accepted.contains { neighbors(run, $0) }
+            guard let originOthers = pending.takeOriginTies(of: candidate, budget: &budget) else {
+                return .empty
             }
-            let neighbouring = ties.filter(hasNeighbour)
+
+            var destNeighbouring: [Run] = []
+            for run in destTies {
+                guard let nearby = hasNeighbour(run) else { return .empty }
+                if nearby { destNeighbouring.append(run) }
+            }
+            let originGroup = [candidate] + originOthers
+            var originNeighbouring: [Run] = []
+            for run in originGroup {
+                guard let nearby = hasNeighbour(run) else { return .empty }
+                if nearby { originNeighbouring.append(run) }
+            }
+
+            let destFiles = Set(destTies.map { adds[$0.addStart].file })
+            let originFiles = Set(originGroup.map { dels[$0.delStart].file })
             let chosen: Run?
-            if !neighbouring.isEmpty {
-                chosen = neighbouring.min { $0.addStart < $1.addStart }
-            } else if Set(ties.map { adds[$0.addStart].file }).count == 1 {
-                chosen = ties.min { $0.addStart < $1.addStart }
-            } else if ties.count == 1 {
-                chosen = ties[0]
-            } else {
+            if destNeighbouring.isEmpty && destFiles.count > 1 {
                 // Several destinations in different files and no neighbour to
                 // prefer: a wrong pairing is worse than none.
                 chosen = nil
+            } else if originNeighbouring.isEmpty && originFiles.count > 1 {
+                // The same block deleted from several files and added once:
+                // pairing the first origin would be arbitrary.
+                chosen = nil
+            } else if !originNeighbouring.isEmpty {
+                chosen = originNeighbouring.min {
+                    $0.delStart != $1.delStart ? $0.delStart < $1.delStart : $0.addStart < $1.addStart
+                }
+            } else if !destNeighbouring.isEmpty {
+                chosen = destNeighbouring.min { $0.addStart < $1.addStart }
+            } else {
+                chosen = destTies.min { $0.addStart < $1.addStart }
             }
             guard let chosen else { continue }
 
@@ -389,7 +455,7 @@ public enum DiffMoveDetection {
         if budget.exceeded { return .empty }
 
         return assemble(accepted, dels: dels, adds: adds, minimumLines: minimumLines,
-                        minimumAlphanumerics: minimumAlphanumerics)
+                        minimumAlphanumerics: minimumAlphanumerics, budget: &budget)
     }
 
     private static func shouldAcceptBefore(_ left: Run, _ right: Run) -> Bool {
@@ -398,25 +464,164 @@ public enum DiffMoveDetection {
         return left.addStart < right.addStart
     }
 
-    private static func enqueue(_ run: Run, into queue: inout [Run]) {
-        var low = 0
-        var high = queue.count
-        while low < high {
-            let mid = (low + high) / 2
-            if shouldAcceptBefore(run, queue[mid]) {
-                high = mid
-            } else {
-                low = mid + 1
+    /// Sorted candidates walked with a cursor, plus a heap of remainder stretches.
+    private struct Pending {
+        let sorted: [Run]
+        var taken: [Bool]
+        var index = 0
+        var extra = RunHeap()
+
+        init(_ sorted: [Run]) {
+            self.sorted = sorted
+            self.taken = [Bool](repeating: false, count: sorted.count)
+        }
+
+        mutating func skipTaken() {
+            while index < sorted.count, taken[index] { index += 1 }
+        }
+
+        mutating func peek() -> Run? {
+            skipTaken()
+            let head = index < sorted.count ? sorted[index] : nil
+            let extraHead = extra.peek()
+            switch (head, extraHead) {
+            case (nil, nil): return nil
+            case (let run?, nil): return run
+            case (nil, let run?): return run
+            case (let left?, let right?):
+                return shouldAcceptBefore(left, right) ? left : right
             }
         }
-        queue.insert(run, at: low)
+
+        mutating func pop() -> Run? {
+            skipTaken()
+            let head = index < sorted.count ? sorted[index] : nil
+            let extraHead = extra.peek()
+            switch (head, extraHead) {
+            case (nil, nil): return nil
+            case (_?, nil):
+                taken[index] = true
+                let run = sorted[index]
+                index += 1
+                return run
+            case (nil, _):
+                return extra.pop()
+            case (let left?, let right?):
+                if shouldAcceptBefore(left, right) {
+                    taken[index] = true
+                    index += 1
+                    return left
+                }
+                return extra.pop()
+            }
+        }
+
+        mutating func push(_ run: Run) {
+            extra.push(run)
+        }
+
+        /// Remaining same-length runs that share `run.addStart` and a different origin.
+        mutating func takeOriginTies(of run: Run, budget: inout Budget) -> [Run]? {
+            var ties: [Run] = []
+            skipTaken()
+            var cursor = index
+            while cursor < sorted.count, sorted[cursor].length == run.length {
+                if !budget.tick() { return nil }
+                if !taken[cursor], sorted[cursor].addStart == run.addStart,
+                   sorted[cursor].delStart != run.delStart {
+                    taken[cursor] = true
+                    ties.append(sorted[cursor])
+                }
+                cursor += 1
+            }
+            ties.append(contentsOf: extra.removeAll {
+                $0.length == run.length && $0.addStart == run.addStart && $0.delStart != run.delStart
+            })
+            return ties
+        }
+    }
+
+    /// Longest-first heap of remainder stretches. Original candidates stay in a
+    /// sorted array walked with a cursor, so accepting one is not an O(n) memmove.
+    private struct RunHeap {
+        private var items: [Run] = []
+
+        mutating func push(_ run: Run) {
+            items.append(run)
+            siftUp(items.count - 1)
+        }
+
+        mutating func pop() -> Run? {
+            guard !items.isEmpty else { return nil }
+            let value = items[0]
+            let last = items.removeLast()
+            if !items.isEmpty {
+                items[0] = last
+                siftDown(0)
+            }
+            return value
+        }
+
+        func peek() -> Run? { items.first }
+
+        mutating func removeAll(where matches: (Run) -> Bool) -> [Run] {
+            guard !items.isEmpty else { return [] }
+            var kept: [Run] = []
+            var removed: [Run] = []
+            kept.reserveCapacity(items.count)
+            for item in items {
+                if matches(item) { removed.append(item) } else { kept.append(item) }
+            }
+            items = kept
+            heapify()
+            return removed
+        }
+
+        private mutating func heapify() {
+            guard items.count >= 2 else { return }
+            for offset in stride(from: items.count / 2 - 1, through: 0, by: -1) {
+                siftDown(offset)
+            }
+        }
+
+        private mutating func siftUp(_ offset: Int) {
+            var child = offset
+            while child > 0 {
+                let parent = (child - 1) / 2
+                if shouldAcceptBefore(items[child], items[parent]) {
+                    items.swapAt(child, parent)
+                    child = parent
+                } else {
+                    return
+                }
+            }
+        }
+
+        private mutating func siftDown(_ offset: Int) {
+            var parent = offset
+            while true {
+                let left = parent * 2 + 1
+                let right = left + 1
+                var best = parent
+                if left < items.count, shouldAcceptBefore(items[left], items[best]) {
+                    best = left
+                }
+                if right < items.count, shouldAcceptBefore(items[right], items[best]) {
+                    best = right
+                }
+                guard best != parent else { return }
+                items.swapAt(parent, best)
+                parent = best
+            }
+        }
     }
 
     /// Groups neighbouring exact runs in the same file pair so a block moved
     /// with small edits inside stays one move. Only the matched lines are
     /// partners; gap lines stay ordinary changes.
     private static func assemble(_ runs: [Run], dels: [Token], adds: [Token],
-                                 minimumLines: Int, minimumAlphanumerics: Int) -> DiffMoves {
+                                 minimumLines: Int, minimumAlphanumerics: Int,
+                                 budget: inout Budget) -> DiffMoves {
         let ordered = runs.sorted {
             let left = dels[$0.delStart]
             let right = dels[$1.delStart]
@@ -432,6 +637,7 @@ public enum DiffMoveDetection {
         for run in ordered {
             var attached = false
             for index in groups.indices.reversed() {
+                if !budget.tick() { return .empty }
                 guard let last = groups[index].last else { continue }
                 let lastDel = dels[last.delStart]
                 let nextDel = dels[run.delStart]
@@ -531,12 +737,35 @@ private struct Budget {
 
     mutating func add(_ count: Int = 1) -> Bool {
         guard !exceeded else { return false }
+        if Task.isCancelled {
+            exceeded = true
+            return false
+        }
         comparisons += count
         if comparisons > limit {
             exceeded = true
             return false
         }
         if comparisons.isMultiple(of: 4_096), let deadline, ContinuousClock.now >= deadline {
+            exceeded = true
+            return false
+        }
+        return true
+    }
+
+    /// Counts one unit of matching-phase work and checks the deadline often.
+    mutating func tick() -> Bool {
+        guard !exceeded else { return false }
+        if Task.isCancelled {
+            exceeded = true
+            return false
+        }
+        comparisons += 1
+        if comparisons > limit {
+            exceeded = true
+            return false
+        }
+        if comparisons.isMultiple(of: 64), let deadline, ContinuousClock.now >= deadline {
             exceeded = true
             return false
         }

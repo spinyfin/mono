@@ -12,7 +12,7 @@ Results against the [design targets](../../../../tools/boss/docs/designs/standal
 
 ## Move detection
 
-Move matching runs off the main thread after the first frame, with a 200 ms wall-clock budget and a 5,000,000 comparison budget. Exceeding either budget leaves the plain added/removed diff. First paint does not wait for the overlay, and applying it does not change row heights. The existing demo `bench` command honours `--moves on|off` and reports `moveDetectionMS`, `overlayApplyMS`, `firstFrameMS`, and `longestMainThreadBlockMS`.
+Move matching runs off the main thread after the first frame, with a 200 ms wall-clock budget and a 5,000,000 comparison budget. The matching loop consults both bounds, skips a line that repeats more than 32 times on either side, and gives up after 10,000 candidate runs. Exceeding any of those leaves the plain added/removed diff. First paint does not wait for the overlay, and applying it does not change row heights. The existing demo `bench` command honours `--moves on|off` and reports `moveDetectionMS`, `overlayApplyMS`, `firstFrameMS`, and `longestMainThreadBlockMS`.
 
 **Verdict: no measurable change** to first paint or the longest main-thread block when the overlay is on. Detection is after the first draw; unit tests no longer assert wall-clock limits.
 
