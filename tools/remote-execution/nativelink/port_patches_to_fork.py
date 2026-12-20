@@ -107,6 +107,9 @@ LEDGER = {
         "Regression tests for hub.json5 default cpu_count=1 and OSFamily routing",
         "Fork only (tests mono's hub.json5)",
         "hub.json5 scheduler tests move elsewhere"),
+    "fast-filesystem-startup": (
+        "Persist EvictingMap index on clean shutdown and move cold directory scans off startup",
+        "Candidate (high), not yet sent", CARRIED),
 }
 
 
