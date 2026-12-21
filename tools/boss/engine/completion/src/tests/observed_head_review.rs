@@ -558,6 +558,9 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
                 .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                 .await;
         } else {
+            // Under recovery-only enforcement an undeclared stop is deferred to
+            // the backstop; this case exercises the stop path of a declared run.
+            crate::test_support::declare_delivered(&db, &execution);
             handler.on_stop(&execution).await;
         }
         for _ in 0..200 {
