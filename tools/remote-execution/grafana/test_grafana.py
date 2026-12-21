@@ -75,6 +75,17 @@ class DashboardsTest(unittest.TestCase):
     def setUp(self):
         self.bundle = load_bundle(HERE)
 
+    def test_overview_stats_query_current_samples(self):
+        for panel in self.bundle["nativelink-overview.json"]["panels"]:
+            if panel["type"] != "stat":
+                continue
+            with self.subTest(panel=panel["title"]):
+                self.assertEqual(["last"], panel["options"]["reduceOptions"]["calcs"])
+                for target in panel["targets"]:
+                    self.assertTrue(target["instant"])
+                    self.assertFalse(target["range"])
+                    self.assertNotIn("$__", target["expr"])
+
     def test_duration_units_are_compact(self):
         for name in DASHBOARDS:
             with self.subTest(dashboard=name):
@@ -86,7 +97,7 @@ class DashboardsTest(unittest.TestCase):
         # 400 ms rather than 0 s. Tenths of a second are not useful on this panel.
         self.assertEqual("s", drain["fieldConfig"]["defaults"]["unit"])
         self.assertEqual(0, drain["fieldConfig"]["defaults"]["decimals"])
-        self.assertEqual("area", drain["options"]["graphMode"])
+        self.assertEqual("none", drain["options"]["graphMode"])
         self.assertNotIn("transformations", drain)
         self.assertNotIn("* 60", drain["targets"][0]["expr"])
         latency = next(p for p in overview if p["id"] == 150)
