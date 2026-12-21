@@ -19,6 +19,7 @@ package struct DiffColumn: Equatable {
 
 extension DiffLayout {
     package func columns(inWidth viewport: CGFloat) -> [DiffColumn] {
+        let viewport = holdsViewportWidth ? viewportWidth : viewport
         guard mode == .sideBySide else {
             return [DiffColumn(side: nil, minX: 0, width: viewport, gutterWidth: gutterWidth)]
         }

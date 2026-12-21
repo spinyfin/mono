@@ -282,8 +282,15 @@ public final class DiffNSView: NSView {
         redraw()
     }
 
+    public override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        model?.holdsViewportWidth = true
+    }
+
     public override func viewDidEndLiveResize() {
         super.viewDidEndLiveResize()
+        model?.holdsViewportWidth = false
+        updateGeometry()
         flushDeferredWrapping()
     }
 
@@ -405,7 +412,8 @@ public final class DiffNSView: NSView {
             let oldY = scrollView.contentView.bounds.minY
             let wasRepositioning = isRepositioning
             isRepositioning = true
-            scrollClip(toY: clamped(model.offset(of: scrollRestore.top, keepingInset: scrollRestore.inset)))
+            scrollClip(toY: clamped(model.offset(of: scrollRestore.top, keepingInset: scrollRestore.inset,
+                                                coveredHeight: scrollRestore.covered)))
             isRepositioning = wasRepositioning
             let delta = scrollView.contentView.bounds.minY - oldY
             request?.offset += delta
@@ -420,17 +428,17 @@ public final class DiffNSView: NSView {
 
     /// Sizes wrapped Markdown to the current clip width. Returns the top row
     /// anchor to restore when heights changed outside a `reposition` block.
-    private func applyViewport() -> (top: DiffRowPosition, inset: CGFloat)? {
-        guard var model else { return nil }
+    private func applyViewport() -> (top: DiffRowPosition, inset: CGFloat, covered: CGFloat)? {
+        guard var model, !model.holdsViewportWidth else { return nil }
         let clip = scrollView.contentView.bounds
         let width = clip.width
         let next = width > 1 ? width : .greatestFiniteMagnitude
         guard abs(next - model.viewportWidth) >= 1 else { return nil }
 
-        let anchor: (top: DiffRowPosition, inset: CGFloat)? = isRepositioning
+        let anchor: (top: DiffRowPosition, inset: CGFloat, covered: CGFloat)? = isRepositioning
             ? nil
             : model.position(atOffset: clip.minY + canvas.coveredHeight).map {
-                ($0, model.offset(of: $0) - clip.minY)
+                ($0, model.offset(of: $0) - clip.minY, canvas.coveredHeight)
             }
         let deferOffscreen = model.viewportWidth.isFinite && model.fileCount > 1
             && (inLiveResize || (0..<model.fileCount).filter { model.wraps($0) }.count > 1)
@@ -483,6 +491,7 @@ public final class DiffNSView: NSView {
         let clip = scrollView.contentView.bounds
         let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
         let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
         guard model.flushWrappingFiles(files) else { return }
         self.model = model
         canvas.cache.removeAll()
@@ -491,7 +500,7 @@ public final class DiffNSView: NSView {
             if canvas.frame.size != canvasSize { canvas.setFrameSize(canvasSize) }
             if let top, let inset {
                 let oldY = scrollView.contentView.bounds.minY
-                scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset)))
+                scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset, coveredHeight: covered)))
                 let delta = scrollView.contentView.bounds.minY - oldY
                 request?.offset += delta
                 hunkCursor?.offset += delta
@@ -509,6 +518,7 @@ public final class DiffNSView: NSView {
         let clip = scrollView.contentView.bounds
         let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
         let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
         model.setWrapsLines(wrapsLines)
         canvas.cache.removeAll()
         textWidth = 0
@@ -518,7 +528,7 @@ public final class DiffNSView: NSView {
         reposition {
             updateGeometry()
             if let top, let inset, let current = self.model {
-                scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset)))
+                scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset, coveredHeight: covered)))
             }
         }
     }
@@ -657,6 +667,7 @@ public final class DiffNSView: NSView {
         let clip = scrollView.contentView.bounds
         let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
         let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
         model.setMoves(moves)
         self.model = model
         onMovesChange?(moves)
@@ -665,7 +676,7 @@ public final class DiffNSView: NSView {
             reposition {
                 updateGeometry()
                 if let top, let inset, let current = self.model {
-                    scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset)))
+                    scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset, coveredHeight: covered)))
                 }
             }
         } else {

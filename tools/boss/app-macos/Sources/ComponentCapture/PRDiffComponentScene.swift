@@ -12,7 +12,7 @@ enum PRDiffComponentScene {
         summary: "Shared pull request diff surface and navigator tab",
         defaultSize: CGSize(width: 960, height: 760),
         states: ["files", "single", "empty", "error", "loading", "omitted", "oversized", "computed",
-                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown"],
+                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             if context.arguments.contains("--legacy")
@@ -27,6 +27,18 @@ enum PRDiffComponentScene {
             guard nativeView(host)?.isSettled == true else {
                 throw NSError(domain: "PRDiffComponentScene", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "Native diff did not finish preparing"])
+            }
+            if let native = nativeView(host), context.state == "markdown-anchor",
+               let scroll = native.subviews.compactMap({ $0 as? NSScrollView }).first {
+                scroll.contentView.scroll(to: CGPoint(x: 0, y: 180))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                native.wrapsLines = false
+                native.layoutSubtreeIfNeeded()
+            }
+            if let native = nativeView(host), context.state == "markdown-resize" {
+                native.viewWillStartLiveResize()
+                native.frame.size.width -= 160
+                native.layoutSubtreeIfNeeded()
             }
             if context.state == "computed" {
                 let computedDeadline = Date().addingTimeInterval(2)
@@ -108,6 +120,16 @@ enum PRDiffComponentScene {
     #endif
 
     static func snapshot(state: String, longPath: Bool = false) -> PRDiffSnapshot {
+        if state == "markdown-anchor" || state == "markdown-resize" {
+            let lines = [String(repeating: "Reader anchor paragraph with wrapped words. ", count: 40)]
+                + (0..<80).map { "Following source line \($0)" }
+            let patch = "@@ -0,0 +1,\(lines.count) @@\n" + lines.map { "+\($0)\n" }.joined()
+            return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
+                                  baseSha: "1234567890", headSha: "abcdef1234",
+                                  fetchedAt: "2026-12-17T15:00:00Z",
+                                  files: [PRDiffFile(path: "README.md", additions: UInt64(lines.count), deletions: 0,
+                                                     status: "added", omissionReason: nil, patch: patch, previousPath: nil)])
+        }
         if state == "markdown" {
             let old = "Every host runs NativeLink **1.8.5** (hub plus workers), and the hub and the worker share that version so CAS and AC stay compatible across the fleet during a rollout window that can last several hours."
             let new = "Every host runs NativeLink **1.8.6** (hub plus workers), and the hub and the worker share that version so CAS and AC stay compatible across the fleet during a rollout window that can last several hours."

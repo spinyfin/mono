@@ -6,6 +6,7 @@ struct DiffTopAnchor {
     let row: DiffRowAnchor
     /// From the top of the view down to the row, negative when partly above it.
     let inset: CGFloat
+    let coveredHeight: CGFloat
     /// Where the switch left the view, to tell whether it has scrolled since.
     var offset: CGFloat
 }
@@ -23,7 +24,8 @@ extension DiffNSView {
         if kept.map({ abs($0.offset - clip.minY) > 0.5 }) ?? true {
             // The first row the sticky header leaves in sight.
             kept = old.position(atOffset: clip.minY + canvas.coveredHeight).map {
-                DiffTopAnchor(row: old.anchor(of: $0), inset: old.offset(of: $0) - clip.minY, offset: clip.minY)
+                DiffTopAnchor(row: old.anchor(of: $0), inset: old.offset(of: $0) - clip.minY,
+                              coveredHeight: canvas.coveredHeight, offset: clip.minY)
             }
         }
 
@@ -38,7 +40,7 @@ extension DiffNSView {
             updateGeometry()
             var offset = clip.minY
             if let kept, let position = layout.position(of: kept.row) {
-                offset = layout.offset(of: position, keepingInset: kept.inset)
+                offset = layout.offset(of: position, keepingInset: kept.inset, coveredHeight: kept.coveredHeight)
             }
             offset = clamped(offset)
             // A file asked for stays the current one.

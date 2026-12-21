@@ -36,6 +36,8 @@ package struct DiffLayout {
     package private(set) var wrapsLines: Bool
     /// Viewport width that sizes wrap columns. Infinite until the view has a size.
     package private(set) var viewportWidth: CGFloat
+    /// During live resize, columns and heights keep the same applied width.
+    package var holdsViewportWidth = false
     /// Cached wrap counts (text lines only) per file, keyed by byte range and
     /// quantized wrap width.
     private var wrapCache: [Int: [WrapCacheKey: Int]] = [:]
@@ -144,6 +146,7 @@ package struct DiffLayout {
     package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
         var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed,
                                 wrapsLines: wrapsLines, viewportWidth: viewportWidth)
+        layout.holdsViewportWidth = holdsViewportWidth
         layout.rejected = rejected
         // `setMoves` rebuilds wrapping heights so a move label that needs its own
         // visual line is counted. Assigning `moves` would leave those rows short.
@@ -355,10 +358,12 @@ package struct DiffLayout {
 
     /// Where to scroll to keep `position` `inset` below the top of the view. A
     /// wrapped row can shrink under a view scrolled part-way into it, so the
-    /// part scrolled off is limited to what is left of the row after its first line.
-    package func offset(of position: DiffRowPosition, keepingInset inset: CGFloat) -> CGFloat {
-        let limit = -max(0, heights.height(of: position) - metrics.lineHeight)
-        return heights.offset(of: position) - max(inset, limit)
+    /// part scrolled off leaves its last line visible below the sticky header.
+    package func offset(of position: DiffRowPosition, keepingInset inset: CGFloat, coveredHeight: CGFloat = 0) -> CGFloat {
+        let height = heights.height(of: position)
+        guard inset + height <= coveredHeight else { return heights.offset(of: position) - inset }
+        let visibleInset = coveredHeight - max(0, height - metrics.lineHeight)
+        return heights.offset(of: position) - visibleInset
     }
     package func position(atOffset y: CGFloat) -> DiffRowPosition? { heights.position(atOffset: y) }
     package func position(after position: DiffRowPosition) -> DiffRowPosition? { heights.position(after: position) }

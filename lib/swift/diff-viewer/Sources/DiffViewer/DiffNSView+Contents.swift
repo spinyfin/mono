@@ -62,6 +62,7 @@ extension DiffNSView {
         let clip = scrollView.contentView.bounds
         let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
         let inset = top.map { model.offset(of: $0) - clip.minY }
+        let covered = canvas.coveredHeight
         model.replaceFile(at: file, with: computed)
         canvas.cache.removeAll()
         self.model = model
@@ -69,7 +70,7 @@ extension DiffNSView {
         reposition {
             updateGeometry()
             guard let top, let inset else { return }
-            scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset)))
+            scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset, coveredHeight: covered)))
             // What was asked for has moved with the rows.
             let delta = scrollView.contentView.bounds.minY - clip.minY
             request?.offset += delta
