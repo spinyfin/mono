@@ -162,7 +162,8 @@ pub(crate) fn restore_awaiting_answer(tx: &rusqlite::Transaction<'_>, work_item_
 impl WorkDb {
     /// Whether forwarding a stopped worker requires a decision rewrite.
     pub fn forwarded_card_decision_enabled(&self) -> Result<bool> {
-        forward_requires_decision(&self.connect()?)
+        let conn = self.connect()?;
+        forward_requires_decision(&conn)
     }
 
     /// Mirror `forwarded_card_decision` into the transactional read model.
