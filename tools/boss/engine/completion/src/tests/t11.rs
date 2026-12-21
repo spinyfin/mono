@@ -916,8 +916,8 @@ async fn proposal_only_reports_skip_remote_pr_collection_but_preserve_review_col
     });
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
         .handler
-        .with_feature_flags(flags.clone())
-        .with_host_adapter_provider(Arc::new(FixedAdapterProvider(adapter)));
+        .with_feature_flags(flags.clone());
+    handler.set_host_adapter_provider(Arc::new(FixedAdapterProvider(adapter)));
     let run = db.get_execution(&execution).unwrap();
     assert!(matches!(
         handler

@@ -19,6 +19,7 @@ fn report_pr(db: &WorkDb, execution: &str, item: &str) -> boss_protocol::WorkerP
     })
     .unwrap()
     .unwrap()
+    .proposal
 }
 
 fn declare_delivery(db: &WorkDb, execution: &str, item: &str) {
