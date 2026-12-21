@@ -2023,8 +2023,8 @@ pub(super) async fn handle_set_driver_pacing_override(ctx: Dispatch, req: Fronte
         Ok(_) => {
             tracing::info!(%driver, ?override_mode, "driver_pacing: override updated");
             server_state.execution_coordinator.kick();
-            server_state.publish_driver_availability_if_changed().await;
-            send_response(&sink, &request_id, server_state.traffic_split_event());
+            let event = server_state.publish_and_traffic_split_event().await;
+            send_response(&sink, &request_id, event);
         }
         Err(err) => {
             tracing::warn!(%driver, ?override_mode, %err, "driver_pacing: override rejected");
@@ -2181,8 +2181,8 @@ async fn reply_driver_traffic_split(
                     "request_id": request_id,
                 }),
             );
-            server_state.publish_driver_availability_if_changed().await;
-            send_response(&sink, &request_id, server_state.traffic_split_event());
+            let event = server_state.publish_and_traffic_split_event().await;
+            send_response(&sink, &request_id, event);
         }
         Err(err) => {
             log_driver_traffic_split(proposed, Some(&err));

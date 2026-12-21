@@ -682,6 +682,157 @@ async fn set_driver_pacing_override_updates_routing_and_publishes_to_subscribers
     assert_eq!(sub_routing.pacing, reply_routing.pacing);
 }
 
+#[tokio::test]
+async fn set_driver_pacing_override_and_traffic_split_share_snapshot_across_clock_tick() {
+    let (state, _dir) = test_server_state();
+    let caller = make_session_sink();
+    let subscriber = make_session_sink();
+    for (id, sink) in [("caller", &caller), ("subscriber", &subscriber)] {
+        state.topic_broker.register_session(id, sink.clone()).await;
+    }
+    state
+        .topic_broker
+        .subscribe("subscriber", &[boss_protocol::TOPIC_DRIVER_TRAFFIC_SPLIT.to_owned()])
+        .await;
+    let dispatch = |request_id: &str| {
+        Dispatch::builder()
+            .server_state(state.clone())
+            .work_db(state.work_db.clone())
+            .sink(caller.clone())
+            .session_id("caller")
+            .request_id(request_id)
+            .recv_instant(std::time::Instant::now())
+            .decode_ms(0.0)
+            .build()
+    };
+
+    let base_now = 1_700_000_000;
+    let clock = boss_engine_utils::epoch_time::NowGuard::set(base_now);
+    let snapshot = boss_protocol::DriverQuotaSnapshot {
+        entries: vec![boss_protocol::DriverQuotaEntry {
+            driver: "claude".into(),
+            observed_at_epoch_s: base_now,
+            outcome: boss_protocol::DriverQuotaOutcome::Reading(boss_protocol::DriverQuotaReading::from_windows(
+                vec![
+                    boss_protocol::DriverQuotaLimit::builder()
+                        .id("five_hour")
+                        .label("Current session")
+                        .applies_to_dispatch(true)
+                        .used_percent(96.0)
+                        .window(boss_protocol::DriverQuotaWindow::from_minutes(300))
+                        .resets_at_epoch_s(base_now + 3600)
+                        .source("claude -p /usage")
+                        .build(),
+                ],
+                0,
+            )),
+        }],
+        generated_at_epoch_s: Some(base_now),
+        ..Default::default()
+    };
+    super::super::engine_meta::apply_quota_availability(&state, &snapshot);
+    state.publish_driver_availability_if_changed().await;
+    let _initial_split = subscriber.next().await.unwrap();
+    let _initial_quota = subscriber.next().await.unwrap();
+
+    // Advance the clock by one second on every read so separate availability
+    // queries for broadcast and reply would observe different remaining_secs.
+    drop(clock);
+    let ticking = boss_engine_utils::epoch_time::NowGuard::set_advancing(base_now, 1);
+
+    crate::app::engine_meta::handle_set_driver_pacing_override(
+        dispatch("override-tick"),
+        FrontendRequest::SetDriverPacingOverride {
+            driver: "claude".into(),
+            override_mode: boss_protocol::DriverPacingOverride::Cap { max_workers: 4 },
+        },
+    )
+    .await;
+    let reply = caller.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: reply_routing, ..
+    } = reply.payload
+    else {
+        panic!("expected split reply");
+    };
+    let sub_push = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: sub_routing, ..
+    } = sub_push.payload
+    else {
+        panic!("expected subscriber split push");
+    };
+    assert_eq!(sub_routing.pacing, reply_routing.pacing);
+    let _override_quota = next_quota_snapshot(&subscriber).await;
+
+    // Exercise reply_driver_traffic_split under the same advancing clock.
+    let updated_split = boss_protocol::DriverTrafficSplit::new(25, 25, 25, 25);
+    crate::app::engine_meta::handle_set_driver_traffic_split(
+        dispatch("split-tick"),
+        FrontendRequest::SetDriverTrafficSplit { split: updated_split },
+    )
+    .await;
+    let split_reply = caller.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        split: reply_split,
+        routing: split_reply_routing,
+        ..
+    } = split_reply.payload
+    else {
+        panic!("expected split reply");
+    };
+    assert_eq!(reply_split, updated_split);
+    let split_sub_push = subscriber.next().await.unwrap();
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: split_sub_routing,
+        ..
+    } = split_sub_push.payload
+    else {
+        panic!("expected subscriber split push");
+    };
+    assert_eq!(split_sub_routing.pacing, split_reply_routing.pacing);
+
+    // Repeating the same override at a pinned instant must not publish another
+    // split event, while still returning the current reply to the caller.
+    drop(ticking);
+    let _pinned = boss_engine_utils::epoch_time::NowGuard::set(base_now + 10);
+    crate::app::engine_meta::handle_set_driver_pacing_override(
+        dispatch("override-noop-1"),
+        FrontendRequest::SetDriverPacingOverride {
+            driver: "claude".into(),
+            override_mode: boss_protocol::DriverPacingOverride::Cap { max_workers: 4 },
+        },
+    )
+    .await;
+    let _ = caller.next().await.unwrap();
+    let _ = subscriber.next().await.unwrap();
+
+    crate::app::engine_meta::handle_set_driver_pacing_override(
+        dispatch("override-noop-2"),
+        FrontendRequest::SetDriverPacingOverride {
+            driver: "claude".into(),
+            override_mode: boss_protocol::DriverPacingOverride::Cap { max_workers: 4 },
+        },
+    )
+    .await;
+    let noop_reply = caller.next().await.unwrap();
+    assert_eq!(noop_reply.request_id.as_deref(), Some("override-noop-2"));
+    let FrontendEvent::DriverTrafficSplitResult {
+        routing: noop_routing, ..
+    } = noop_reply.payload
+    else {
+        panic!("expected split reply");
+    };
+    let claude = noop_routing.pacing.iter().find(|p| p.driver == "claude").unwrap();
+    assert_eq!(claude.cap, Some(4));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), subscriber.next())
+            .await
+            .is_err(),
+        "unchanged state must not broadcast a duplicate split event"
+    );
+}
+
 async fn next_quota_snapshot(sink: &SessionSink) -> boss_protocol::DriverQuotaSnapshot {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
