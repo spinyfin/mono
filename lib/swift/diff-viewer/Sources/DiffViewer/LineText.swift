@@ -127,34 +127,20 @@ package struct LineText {
                              width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))]
         }
         let typesetter = CTTypesetterCreateWithAttributedString(attributed)
-        var start = 0
-        var fragments: [Fragment] = []
-        fragments.reserveCapacity(8)
-        while start < length {
-            var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
-            if count <= 0 { count = 1 }
-            var line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
-            var lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let visibleWidth = lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line))
-            if visibleWidth > width + 0.5 {
-                count = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(width)))
-                line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
-                lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            }
-            fragments.append(Fragment(line: line, range: start..<(start + count), width: lineWidth))
-            start += count
+        return breakRanges(typesetter, length: length, width: width).map { range in
+            let line = CTTypesetterCreateLine(typesetter, CFRange(location: range.lowerBound, length: range.count))
+            return Fragment(line: line, range: range,
+                            width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
         }
-        return fragments
     }
 
-    package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat) -> Int {
-        guard !string.isEmpty, width.isFinite, width > 0 else { return 1 }
-        let attributed = attributed(string, font: font, tabInterval: tabInterval)
-        let length = attributed.length
-        guard length > 0 else { return 1 }
-        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+    /// The one line-break loop behind both `wrap` and `wrapCount`, so the height
+    /// of a row always matches what is drawn. A word that does not fit is broken
+    /// at a grapheme cluster.
+    private static func breakRanges(_ typesetter: CTTypesetter, length: Int, width: CGFloat) -> [Range<Int>] {
         var start = 0
-        var lines = 0
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(8)
         while start < length {
             var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
             if count <= 0 { count = 1 }
@@ -163,20 +149,53 @@ package struct LineText {
                 if cluster < count {
                     let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
                     let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                    let visibleWidth = lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line))
-                    if visibleWidth > width + 0.5 {
+                    if lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line)) > width + 0.5 {
                         count = cluster
                     }
                 }
             }
-            lines += 1
+            ranges.append(start..<(start + count))
             start += count
         }
-        return max(1, lines)
+        return ranges
+    }
+
+    package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat) -> Int {
+        guard !string.isEmpty, width.isFinite, width > 0 else { return 1 }
+        let attributed = attributed(string, font: font, tabInterval: tabInterval)
+        let length = attributed.length
+        guard length > 0 else { return 1 }
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        return max(1, breakRanges(typesetter, length: length, width: width).count)
     }
 
     static func badgeWidth(_ text: String, font: NSFont) -> CGFloat {
         CGFloat(CTLineGetTypographicBounds(layOut(text, font: font), nil, nil, nil)) + 8
+    }
+
+    /// Where each end-of-line badge goes: `line` counts visual lines after the
+    /// last fragment (0 is beside it) and `x` is its offset from the code edge.
+    /// Painting and row heights both use this.
+    static func badgePlacements(lastFragmentWidth: CGFloat, badgeWidths: [CGFloat], advance: CGFloat,
+                                availableWidth: CGFloat?) -> [(line: Int, x: CGFloat)] {
+        var line = 0
+        var cursor = lastFragmentWidth
+        var placements: [(line: Int, x: CGFloat)] = []
+        for badgeWidth in badgeWidths {
+            if let availableWidth, availableWidth.isFinite, availableWidth > 0 {
+                if cursor > 0, cursor + advance + badgeWidth > availableWidth + 0.5 {
+                    line += 1
+                    cursor = 0
+                } else if cursor > 0 {
+                    cursor += advance
+                }
+            } else {
+                cursor += advance
+            }
+            placements.append((line, cursor))
+            cursor += badgeWidth
+        }
+        return placements
     }
 
     /// Extra visual lines needed after the last wrapped fragment for end-of-line
@@ -184,19 +203,8 @@ package struct LineText {
     static func extraBadgeLines(lastFragmentWidth: CGFloat, badgeWidths: [CGFloat],
                                 advance: CGFloat, availableWidth: CGFloat) -> Int {
         guard !badgeWidths.isEmpty, availableWidth.isFinite, availableWidth > 0 else { return 0 }
-        var extraLines = 0
-        var cursor = lastFragmentWidth
-        for badgeWidth in badgeWidths {
-            if cursor > 0, cursor + advance + badgeWidth > availableWidth + 0.5 {
-                extraLines += 1
-                cursor = badgeWidth
-            } else if cursor > 0 {
-                cursor += advance + badgeWidth
-            } else {
-                cursor = badgeWidth
-            }
-        }
-        return extraLines
+        return badgePlacements(lastFragmentWidth: lastFragmentWidth, badgeWidths: badgeWidths, advance: advance,
+                               availableWidth: availableWidth).last?.line ?? 0
     }
 
     /// Fast check for printable ASCII lines that certainly fit on one visual

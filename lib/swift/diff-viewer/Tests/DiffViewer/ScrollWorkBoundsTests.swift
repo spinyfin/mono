@@ -59,6 +59,34 @@ final class ScrollWorkBoundsTests: XCTestCase {
         view.canvas.cacheDisplay(in: strip, to: bitmap)
     }
 
+    /// Same document, width sequence and fresh per-view wrap caches on both
+    /// paths. Report timing rather than asserting a machine-dependent deadline.
+    func testMarkdownLiveResizeBenchmark() async throws {
+        let paragraph = String(repeating: "Markdown **words** and [links](example.md) to wrap. ", count: 6)
+        let document = diffDocument(addedFile("large.md", lines: (0..<3_000).map { "Paragraph \($0): " + paragraph }))
+        for live in [false, true] {
+            let view = DiffNSView(theme: .light)
+            view.scrollView.scrollerStyle = .overlay
+            view.frame = frame
+            view.document = document
+            view.layoutSubtreeIfNeeded()
+            let start = ContinuousClock.now
+            if live { view.viewWillStartLiveResize() }
+            for width in stride(from: 1390, through: 1200, by: -10) {
+                view.frame.size.width = CGFloat(width)
+                view.layoutSubtreeIfNeeded()
+            }
+            if live { view.viewDidEndLiveResize() }
+            let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
+            print("Markdown resize benchmark: live=\(live), lines=3000, widths=20, milliseconds=\(elapsed)")
+            let actual = try XCTUnwrap(view.model)
+            let expected = DiffLayout(document: document, metrics: actual.metrics, viewportWidth: actual.viewportWidth)
+            XCTAssertEqual(actual.viewportWidth, view.scrollView.contentView.bounds.width, accuracy: 1)
+            XCTAssertEqual(actual.totalHeight, expected.totalHeight, accuracy: 0.01)
+            try await settle(view)
+        }
+    }
+
     func testThePatchIsTheSizeUnderTest() async {
         let document = await Self.patch.value
         XCTAssertGreaterThanOrEqual(document.files.flatMap(\.hunks).reduce(0) { $0 + $1.lines.count }, 200_000)

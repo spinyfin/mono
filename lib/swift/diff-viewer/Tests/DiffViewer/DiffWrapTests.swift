@@ -27,6 +27,21 @@ final class DiffWrapTests: XCTestCase {
         XCTAssertEqual(layout.rowCount(inFile: 0), 3)
     }
 
+    func testARestoredScrollOffsetNeverLeavesTheShrunkRow() {
+        let layout = DiffLayout(document: diffDocument(addedFile("README.md", lines: [long, "after"])),
+                                metrics: metrics, viewportWidth: 400)
+        let row = DiffRowPosition(file: 0, row: 2)
+        let rowHeight = layout.height(of: row)
+        XCTAssertGreaterThan(rowHeight, metrics.lineHeight)
+        // Scrolled into the row, within its height: kept as it was.
+        XCTAssertEqual(layout.offset(of: row, keepingInset: -metrics.lineHeight),
+                       layout.offset(of: row) + metrics.lineHeight)
+        // Scrolled further into the row than it is now tall: stays on its last line.
+        XCTAssertEqual(layout.offset(of: row, keepingInset: -rowHeight * 5),
+                       layout.offset(of: row) + rowHeight - metrics.lineHeight)
+        XCTAssertEqual(layout.offset(of: row, keepingInset: 7), layout.offset(of: row) - 7)
+    }
+
     func testACodeFileStaysOneLineTall() {
         let document = diffDocument(modifiedFile("main.swift", old: long, new: long + "x"))
         let layout = DiffLayout(document: document, metrics: metrics, mode: .sideBySide, viewportWidth: 500)
@@ -395,6 +410,73 @@ final class DiffWrapViewTests: XCTestCase {
         XCTAssertEqual(secondEnd, firstEnd)
     }
 
+    func testShiftDownFromHunkHeaderReachesSourceRow() async throws {
+        let view = try await makeView(diffDocument(twoHunkFile("README.md")))
+        view.canvas.selection = DiffSelection(caret: DiffTextPosition(row: DiffRowPosition(file: 0, row: 1), offset: 0))
+        view.moveDownAndModifySelection(nil)
+        XCTAssertEqual(view.canvas.selection?.head.row, DiffRowPosition(file: 0, row: 2))
+    }
+
+    func testShiftDownFromFillerReachesNextSourceRowOnSelectedSide() async throws {
+        let document = diffDocument("diff --git a/s.md b/s.md\n--- a/s.md\n+++ b/s.md\n@@ -1,4 +1,3 @@\n"
+            + " alpha\n-old one\n-old two\n+new one\n omega\n")
+        let view = try await makeView(document, mode: .sideBySide)
+        let layout = try XCTUnwrap(view.model)
+        let filler = DiffRowPosition(file: 0, row: 4)
+        guard case let .lines(_, _, new) = layout[filler] else { return XCTFail("expected filler row") }
+        XCTAssertNil(new)
+        let column = layout.column(.new, inWidth: view.scrollView.contentView.bounds.width)
+        try click(view, at: CGPoint(x: layout.codeX(column) + metrics.advance,
+                                   y: layout.offset(of: filler) + metrics.lineHeight / 2))
+        XCTAssertEqual(view.canvas.selection?.side, .new)
+        XCTAssertEqual(view.canvas.selection?.head.row, filler)
+        view.moveDownAndModifySelection(nil)
+        XCTAssertEqual(view.canvas.selection?.head.row, DiffRowPosition(file: 0, row: 5))
+        XCTAssertEqual(view.canvas.selection?.side, .new)
+    }
+
+    func testShiftDownAfterTripleClickingLastHunkLineReachesNextHunkSource() async throws {
+        let view = try await makeView(diffDocument(twoHunkFile("README.md")))
+        let layout = try XCTUnwrap(view.model)
+        let last = DiffRowPosition(file: 0, row: 5)
+        try click(view, at: CGPoint(x: layout.codeX(layout.column(nil, inWidth: view.frame.width)) + metrics.advance,
+                                   y: layout.offset(of: last) + metrics.lineHeight / 2), clicks: 3)
+        XCTAssertEqual(view.canvas.selection?.head.row, DiffRowPosition(file: 0, row: 6))
+        view.moveDownAndModifySelection(nil)
+        XCTAssertEqual(view.canvas.selection?.head.row, DiffRowPosition(file: 0, row: 7))
+    }
+
+    func testVerticalMovementPastTruncatedLastFragmentReachesWholeLineEnd() async throws {
+        let truncated = String(repeating: "w", count: LineText.maximumLength) + " hidden tail"
+        let view = try await makeView(diffDocument(addedFile("README.md", lines: [truncated])),
+                                      frame: NSRect(x: 0, y: 0, width: 420, height: 800))
+        let layout = try XCTUnwrap(view.model)
+        let row = DiffRowPosition(file: 0, row: 2)
+        let width = layout.wrapWidth(layout.column(nil, inWidth: view.frame.width))
+        let shown = LineText(ArraySlice(truncated.utf8)).string
+        let fragments = LineText.wrap(shown, font: metrics.font, tabInterval: metrics.tabInterval, width: width)
+        let previous = fragments[fragments.count - 2]
+        XCTAssertGreaterThan(previous.width, fragments.last!.width)
+        view.canvas.selection = DiffSelection(caret: DiffTextPosition(row: row, offset: previous.range.upperBound - 1))
+        view.moveDownAndModifySelection(nil)
+        XCTAssertEqual(view.canvas.selection?.head.row, row)
+        XCTAssertEqual(view.canvas.selection?.head.offset, truncated.utf16.count)
+    }
+
+    func testTurningWrapOffKeepsShrunkRowBelowStickyHeader() async throws {
+        let view = try await makeView(diffDocument(addedFile("README.md", lines: [String(repeating: long, count: 8)]
+            + (0..<80).map { "Following line \($0)" })), frame: NSRect(x: 0, y: 0, width: 420, height: 240))
+        view.scroll(by: CGPoint(x: 0, y: 200))
+        XCTAssertGreaterThan((view.stickyHeader.isHidden ? 0 : view.stickyHeader.frame.maxY), metrics.lineHeight)
+        let before = try XCTUnwrap(view.model)
+        let row = try XCTUnwrap(before.position(atOffset: view.scrollView.contentView.bounds.minY + (view.stickyHeader.isHidden ? 0 : view.stickyHeader.frame.maxY)))
+        XCTAssertEqual(row, DiffRowPosition(file: 0, row: 2))
+        view.wrapsLines = false
+        let after = try XCTUnwrap(view.model)
+        let visibleTop = view.scrollView.contentView.bounds.minY + (view.stickyHeader.isHidden ? 0 : view.stickyHeader.frame.maxY)
+        XCTAssertGreaterThanOrEqual(after.offset(of: row) + after.height(of: row) - visibleTop, metrics.lineHeight - 0.5)
+    }
+
     func testShiftUpAcrossUnequalWidthFragmentsDoesNotStick() async throws {
         let prev = "previous line"
         let wrapped = "short supercalifragilisticexpialidociousword1234567890 trailing"
@@ -510,6 +592,95 @@ final class DiffWrapViewTests: XCTestCase {
         try click(view, at: CGPoint(x: hit.frame.midX, y: hit.frame.midY))
         XCTAssertFalse(view.isCollapsed(destination))
         XCTAssertEqual(view.visibleFile, destination)
+    }
+
+    func testLiveResizeKeepsPaintingAndHeightsAtAppliedWidthUntilEnd() async throws {
+        let document = diffDocument(addedFile("README.md", lines: (0..<40).map { "Paragraph \($0): " + long }))
+        for mode in [DiffMode.unified, .sideBySide] {
+            let view = try await makeView(document, mode: mode)
+            let before = try XCTUnwrap(view.model)
+            let row = DiffRowPosition(file: 0, row: 2)
+            view.viewWillStartLiveResize()
+            for width in [600, 500, 400] {
+                view.frame.size.width = CGFloat(width)
+                view.layoutSubtreeIfNeeded()
+                let during = try XCTUnwrap(view.model)
+                XCTAssertEqual(during.viewportWidth, before.viewportWidth)
+                XCTAssertEqual(during.height(of: row), before.height(of: row))
+                // Painting and hit-testing both obtain their columns here.
+                XCTAssertEqual(during.columns(inWidth: CGFloat(width), file: 0), before.columns(inWidth: before.viewportWidth, file: 0))
+                XCTAssertNotNil(view.bitmap(scale: 1))
+            }
+            view.viewDidEndLiveResize()
+            let after = try XCTUnwrap(view.model)
+            let fresh = DiffLayout(document: document, metrics: after.metrics, mode: mode, viewportWidth: 400)
+            XCTAssertEqual(after.viewportWidth, 400, accuracy: 1)
+            XCTAssertEqual(after.height(of: row), fresh.height(of: row))
+            XCTAssertEqual(after.columns(inWidth: 400), fresh.columns(inWidth: 400))
+        }
+    }
+
+    func testLiveResizeUnwrappedColumnsFollowViewport() async throws {
+        for (path, wraps) in [("main.swift", true), ("README.md", false)] {
+            for mode in [DiffMode.unified, .sideBySide] {
+                let document = diffDocument(addedFile(path, lines: ["let count = 42"]))
+                let view = try await makeView(document, mode: mode, wraps: wraps,
+                                              frame: NSRect(x: 0, y: 0, width: 1400, height: 240))
+                view.viewWillStartLiveResize()
+                XCTAssertFalse(try XCTUnwrap(view.model).holdsViewportWidth)
+                for width: CGFloat in [800, 1600] {
+                    view.frame.size.width = width
+                    view.layoutSubtreeIfNeeded()
+                    let layout = try XCTUnwrap(view.model)
+                    let columns = layout.columns(inWidth: width, file: 0)
+                    XCTAssertEqual(columns.last?.maxX, width)
+                    if mode == .sideBySide {
+                        XCTAssertEqual(columns.last?.minX, width / 2)
+                    }
+                    XCTAssertNotNil(view.bitmap(scale: 1))
+                }
+                view.viewDidEndLiveResize()
+            }
+        }
+    }
+
+    func testLiveResizeMixedDiffHoldsOnlyWrappingFileColumns() async throws {
+        let document = diffDocument(addedFile("README.md", lines: [long]),
+                                    addedFile("main.swift", lines: ["let count = 42"]))
+        let view = try await makeView(document, mode: .sideBySide)
+        let before = try XCTUnwrap(view.model)
+        view.viewWillStartLiveResize()
+        for width: CGFloat in [400, 900] {
+            view.frame.size.width = width
+            view.layoutSubtreeIfNeeded()
+            let layout = try XCTUnwrap(view.model)
+            XCTAssertEqual(layout.columns(inWidth: width, file: 0),
+                           before.columns(inWidth: before.viewportWidth, file: 0))
+            XCTAssertEqual(layout.columns(inWidth: width, file: 1).last?.minX, width / 2)
+            XCTAssertEqual(layout.columns(inWidth: width, file: 1).last?.maxX, width)
+            let row = DiffRowPosition(file: 1, row: 2)
+            let point = CGPoint(x: width / 2 + layout.gutterWidth + layout.metrics.codePadding,
+                                y: layout.offset(of: row) + metrics.lineHeight / 2)
+            let selection = try XCTUnwrap(view.canvas.selection(from: point, to: point))
+            XCTAssertEqual(selection.side, .new)
+            XCTAssertEqual(selection.head.row, row)
+            XCTAssertEqual(selection.head.offset, 0)
+            XCTAssertNotNil(view.bitmap(scale: 1))
+        }
+        view.viewDidEndLiveResize()
+    }
+
+    func testLiveResizeBeforeViewportIsSizedDoesNotHoldUnboundedWidth() async throws {
+        let view = try await makeView(diffDocument(addedFile("README.md", lines: [long])),
+                                      frame: NSRect(x: 0, y: 0, width: 1, height: 240))
+        view.viewWillStartLiveResize()
+        XCTAssertFalse(try XCTUnwrap(view.model).holdsViewportWidth)
+        view.frame.size.width = 400
+        view.layoutSubtreeIfNeeded()
+        let layout = try XCTUnwrap(view.model)
+        XCTAssertEqual(layout.viewportWidth, 400, accuracy: 1)
+        XCTAssertEqual(layout.columns(inWidth: 400, file: 0).last?.maxX, 400)
+        view.viewDidEndLiveResize()
     }
 
     func testResizingPreservesScrollPositionBelowWrappedMarkdown() async throws {
