@@ -2229,10 +2229,10 @@ pub async fn on_ci_in_flight_supersedes_failure(
     //      new head independently of that attempt. Abandon the stale row
     //      and proceed with the supersede so the badge does not persist
     //      from a CI run that is no longer current.
-    // The attempt this call abandons as stale, if any. Its terminal row must
+    // The attempts this call abandons as stale, if any. Every terminal row must
     // reach the app on every exit below, or the app keeps treating it as
     // running and shows "ci failing" for a head that is no longer current.
-    let mut abandoned_stale: Option<CiRemediation> = None;
+    let mut abandoned_stale: Vec<CiRemediation> = Vec::new();
     match work_db.active_ci_remediation_for_work_item(&candidate.work_item_id) {
         Ok(Some(active)) => {
             // A queue-side failure lives on a merged-result CI surface, not
@@ -2257,9 +2257,10 @@ pub async fn on_ci_in_flight_supersedes_failure(
                 None => false, // can't compare — apply conservative guard
             };
             if stale {
-                // Case (c): abandon the old-head-SHA row so it no longer
-                // drives the "ci failing" badge on app restart, then fall
-                // through to the supersede path.
+                // Case (c): abandon every old-head-SHA non-queue row (not just
+                // the newest `LIMIT 1` row) so an older pending/running row
+                // cannot outlive `clear_ci_failure_signal_only` below and
+                // block merge-intent settlement once CI turns green.
                 tracing::info!(
                     work_item_id = %candidate.work_item_id,
                     pr_url = %candidate.pr_url,
@@ -2267,14 +2268,24 @@ pub async fn on_ci_in_flight_supersedes_failure(
                     stale_sha = %active.head_sha_at_trigger,
                     current_sha = ?current_head_sha,
                     "ci_watch: active remediation is for an old head SHA; \
-                     abandoning stale row and superseding with current InFlight run",
+                     abandoning stale rows and superseding with current InFlight run",
                 );
-                match work_db.mark_ci_remediation_abandoned_with_head(
-                    &active.id,
+                match work_db.abandon_stale_head_ci_remediations_for_work_item(
+                    &candidate.work_item_id,
                     "new_head_sha_inflight",
                     current_head_sha,
                 ) {
-                    Ok(row) => abandoned_stale = row,
+                    Ok(rows) => {
+                        for row in &rows {
+                            close_superseded_moot_revision(
+                                work_db,
+                                &candidate.work_item_id,
+                                row.revision_task_id.as_deref(),
+                                "superseded by a fresh commit; CI is re-running at the new head",
+                            );
+                        }
+                        abandoned_stale = rows;
+                    }
                     Err(err) => tracing::warn!(
                         work_item_id = %candidate.work_item_id,
                         attempt_id = %active.id,
@@ -2282,17 +2293,6 @@ pub async fn on_ci_in_flight_supersedes_failure(
                         "ci_watch: failed to abandon stale remediation on head-SHA change",
                     ),
                 }
-                // The abandoned attempt's revision (if it spawned one) is
-                // superseded the moment a fresh commit lands — nothing else
-                // closes a merely-superseded revision until the parent PR
-                // eventually merges, which is exactly the "N open rows piled
-                // up on one PR" bug.
-                close_superseded_moot_revision(
-                    work_db,
-                    &candidate.work_item_id,
-                    active.revision_task_id.as_deref(),
-                    "superseded by a fresh commit; CI is re-running at the new head",
-                );
                 // Fall through — treat as no active attempt.
             } else {
                 // Case (b): same head SHA → the fix is running; leave it.
@@ -2329,7 +2329,7 @@ pub async fn on_ci_in_flight_supersedes_failure(
                 ?err,
                 "ci_watch: failed to clear stale blocked: ci_failure on InFlight",
             );
-            if let Some(attempt) = &abandoned_stale {
+            for attempt in &abandoned_stale {
                 crate::remediation_push::publish_ci_attempt(work_db, publisher, attempt).await;
             }
             return false;
@@ -2353,7 +2353,7 @@ pub async fn on_ci_in_flight_supersedes_failure(
         if !signal_cleared {
             // Nothing was blocking the card, but the abandoned attempt still
             // has to be reported so the app stops counting it as running.
-            if let Some(attempt) = &abandoned_stale {
+            for attempt in &abandoned_stale {
                 crate::remediation_push::publish_ci_attempt(work_db, publisher, attempt).await;
             }
             return false;
@@ -2527,18 +2527,22 @@ pub async fn apply_retired_signal(
     if result.ci {
         let had_ci_attempt = result.ci_attempt.is_some();
         if let Some(succeeded) = result.ci_attempt {
-            publisher
-                .publish_frontend_event_on_product(
-                    &candidate.product_id,
-                    FrontendEvent::CiRemediationSucceeded {
-                        attempt: work_db.remediation_entry(succeeded.list_entry()),
-                        product_id: candidate.product_id.clone(),
-                        work_item_id: candidate.work_item_id.clone(),
-                        attempt_id: succeeded.id.clone(),
-                        pr_url: candidate.pr_url.clone(),
-                    },
-                )
-                .await;
+            if succeeded.status != "succeeded" {
+                crate::remediation_push::publish_ci_attempt(work_db, publisher, &succeeded).await;
+            } else {
+                publisher
+                    .publish_frontend_event_on_product(
+                        &candidate.product_id,
+                        FrontendEvent::CiRemediationSucceeded {
+                            attempt: work_db.remediation_entry(succeeded.list_entry()),
+                            product_id: candidate.product_id.clone(),
+                            work_item_id: candidate.work_item_id.clone(),
+                            attempt_id: succeeded.id.clone(),
+                            pr_url: candidate.pr_url.clone(),
+                        },
+                    )
+                    .await;
+            }
         } else {
             crate::remediation_push::publish_ci_failure_cleared(work_db, publisher, candidate).await;
         }

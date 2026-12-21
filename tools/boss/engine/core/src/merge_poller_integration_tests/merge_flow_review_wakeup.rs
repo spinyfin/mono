@@ -675,6 +675,7 @@ async fn review_skipped_wakes_waiting_merge_request_and_merges() {
         Some(RESOLVED),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         Some(APPROVED),
+        None,
     )
     .unwrap();
 

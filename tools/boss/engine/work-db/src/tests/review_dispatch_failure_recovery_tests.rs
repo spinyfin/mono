@@ -842,7 +842,7 @@ fn explicitly_requested_skipped_head_recovers_after_dispatch_failure() {
                     .build(),
             )
             .unwrap();
-        db.record_settled_review_skip(&execution.id, &root, Some("head"), outcome, None)
+        db.record_settled_review_skip(&execution.id, &root, Some("head"), outcome, None, None)
             .unwrap();
         db.request_pre_merge_review_batch_for_pool(input(&root), 16).unwrap();
         for generation in 2..=3 {

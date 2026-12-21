@@ -816,6 +816,7 @@ impl WorkerCompletionHandler {
         // to InReview with a sticky attention item for the human.
         // If the pr_review execution cannot be created (DB error), fall back
         // to the normal InReview path so the task is never left stuck.
+        let mut noop_skip_for_merge_intent: Option<(String, String, &'static str)> = None;
         let enqueued_reviewer = if !merged && matches!(target, WorkerPrCompletionTarget::InReview) {
             match &execution {
                 // A parked row atrophies: the run that was in flight when the
@@ -958,7 +959,7 @@ impl WorkerCompletionHandler {
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
-                            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                            skip_reason,
                             baseline.as_deref(),
                         ) {
                             tracing::warn!(
@@ -967,6 +968,9 @@ impl WorkerCompletionHandler {
                                 ?err,
                                 "failed to record skipped_noop verdict on chain root",
                             );
+                        }
+                        if let Some(head) = skip_head_sha {
+                            noop_skip_for_merge_intent = Some((cycle_root_id.clone(), head.to_string(), skip_reason));
                         }
                         false
                     } else if !merge_request_authorizes
@@ -991,7 +995,7 @@ impl WorkerCompletionHandler {
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
-                            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                            "cycle_cap",
                             None,
                         ) {
                             tracing::warn!(
@@ -1021,7 +1025,7 @@ impl WorkerCompletionHandler {
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
-                                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                                "cycle_cap",
                                 None,
                             ) {
                                 tracing::warn!(
@@ -1454,6 +1458,28 @@ impl WorkerCompletionHandler {
             .publish_work_item_changed(&product_id, &work_item_id, publish_reason)
             .await;
         if !merged && !binding_mismatch {
+            if let Some((cycle_root_id, skip_head, skip_reason)) = noop_skip_for_merge_intent.as_ref()
+                && self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG)
+                && let Err(err) = self.work_db.approve_merge_intent_after_trivial_review_fix_skip(
+                    cycle_root_id,
+                    &pr_url,
+                    skip_head,
+                    Some(*skip_reason),
+                    self.feature_flags
+                        .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
+                    self.feature_flags
+                        .is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
+                )
+            {
+                tracing::warn!(
+                    execution_id = %completion.execution.id,
+                    cycle_root_id,
+                    ?err,
+                    "pr_transition: failed to continue held merge request after trivial review-fix skip",
+                );
+            }
             self.publisher.request_pr_reconcile(&pr_url).await;
         }
         self.spawn_ci_repair_bandaid_fill(&completion.execution, &pr_url);

@@ -294,6 +294,7 @@ fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_re
             Some(HEAD_B),
             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
             Some("head-0"),
+            None,
         )
         .unwrap();
         let (_, proposal) = stage_clean_verdict_with_key(&db, &root, HEAD_A, "verdict-stale");

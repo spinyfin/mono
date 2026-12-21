@@ -11,9 +11,11 @@ enum WorkCardMergeStatusComponentScene {
         states: [
             "resolving-conflict", "ci-fix", "stopped-fix", "not-requested",
             "unreported-conflict", "bounce-human-handback", "bounce-automatic-fixes-changed",
-            "no-status",
+            "no-status", "fixture",
         ],
-        makeView: { context in AnyView(makeView(state: context.state ?? "resolving-conflict")) }
+        makeView: { context in
+            AnyView(try makeView(state: context.state ?? "resolving-conflict", fixtureFile: context.fixtureFile))
+        }
     )
 
     private static func makeTask(state: String) -> WorkTask {
@@ -132,9 +134,18 @@ enum WorkCardMergeStatusComponentScene {
         return task
     }
 
-    private static func makeView(state: String) -> some View {
+    private static func makeView(state: String, fixtureFile: String?) throws -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
-        let task = makeTask(state: state)
+        let task: WorkTask
+        if let fixtureFile {
+            let data = try Data(contentsOf: URL(fileURLWithPath: fixtureFile))
+            guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let parsed = model.engine.parseTask(payload)
+            else { throw NSError(domain: "MergeStatusFixture", code: 1) }
+            task = parsed
+        } else {
+            task = makeTask(state: state)
+        }
         let column: WorkBoardColumnKey = task.status == "done" ? .done : .review
         let snapshot = WorkCardSnapshot.build(
             task: task, context: WorkCardSnapshotContext(column: column, projectName: "Boss")

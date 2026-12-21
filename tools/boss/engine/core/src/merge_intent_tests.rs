@@ -126,6 +126,7 @@ fn direct(remediation: MergeIntentRemediation) -> Facts {
     Facts {
         remediation,
         head_accounted_for: true,
+        head_reapproved: false,
         can_remerge: true,
         keep_minor_review_fix: false,
     }
@@ -136,6 +137,7 @@ fn trunk(remediation: MergeIntentRemediation) -> Facts {
     Facts {
         remediation,
         head_accounted_for: true,
+        head_reapproved: false,
         can_remerge: false,
         keep_minor_review_fix: false,
     }
@@ -221,6 +223,7 @@ fn awaiting_delta_review_uses_repair_basis_for_a_later_accounted_head() {
             ..Default::default()
         },
         head_accounted_for: true,
+        head_reapproved: false,
         can_remerge: true,
         keep_minor_review_fix: false,
     };

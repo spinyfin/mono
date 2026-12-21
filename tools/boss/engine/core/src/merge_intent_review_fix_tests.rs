@@ -751,3 +751,581 @@ async fn disabling_flag_after_continuation_preserves_the_reviewed_request() {
         Some(MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
     );
 }
+
+#[tokio::test]
+async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch_continues_merge() {
+    const OLD_CI_TRIGGER: &str = "229e4dc5229e4dc5229e4dc5229e4dc5229e4dc5";
+    const APPROVED_5280: &str = "657155eb22069be989bf3ea2f0179d22ea7b6b0e";
+    const CONFLICT_5280: &str = "46e2235046e2235046e2235046e2235046e22350";
+    const TRIVIAL_5280: &str = "b48df3e20ca73b380bb60b0fc718e42865354b51";
+
+    for approve_at_completion in [false, true] {
+        let scene = ReviewFixScene::new();
+        let root_id = scene.candidate.work_item_id.clone();
+
+        // Reposition the fixture's approved baseline to mono#5280's approved SHA
+        // with a clean verdict recorded on that head.
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = ?2, last_reviewed_sha = ?2 WHERE id = ?1",
+                rusqlite::params![root_id, APPROVED_5280],
+            )
+            .unwrap();
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET approved_head_sha = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![root_id, APPROVED_5280],
+            )
+            .unwrap();
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE github_merge_intents SET head_sha = ?2 WHERE work_item_id = ?1",
+                rusqlite::params![root_id, APPROVED_5280],
+            )
+            .unwrap();
+        let initial_review = scene
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&root_id)
+                    .kind(ExecutionKind::PrReview)
+                    .status(crate::work::ExecutionStatus::Running)
+                    .pr_url(PR)
+                    .build(),
+            )
+            .unwrap();
+        scene
+            .db
+            .record_worker_pr_completion(
+                &initial_review.id,
+                PR,
+                Some(APPROVED_5280),
+                None,
+                crate::work::WorkerPrCompletionTarget::InReview,
+                Some(crate::work::ReviewVerdictInput {
+                    head_sha: Some(APPROVED_5280.to_owned()),
+                    findings_count: 0,
+                    revision_warranted: false,
+                    gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+                }),
+            )
+            .unwrap();
+
+        // Leave an older-head non-queue CI remediation row orphaned in `running`
+        // (with no live worker) to ensure settlement retires it cleanly.
+        let stale_ci = scene
+            .db
+            .insert_ci_remediation(
+                crate::work::CiRemediationInsertInput::builder()
+                    .product_id(&scene.candidate.product_id)
+                    .work_item_id(&root_id)
+                    .pr_url(PR)
+                    .pr_number(4330)
+                    .head_branch("feature")
+                    .head_sha_at_trigger(OLD_CI_TRIGGER)
+                    .attempt_kind("fix")
+                    .consumes_budget(1)
+                    .failed_checks(r#"[{"name":"checks","target_url":"https://buildkite.com/example/0"}]"#)
+                    .failure_kind("pr_branch_ci")
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE ci_remediations SET status = 'running' WHERE id = ?1",
+                [&stale_ci.id],
+            )
+            .unwrap();
+
+        // Revision #3: conflict resolution moves APPROVED_5280 -> CONFLICT_5280 and disarms auto-merge.
+        let conflict = scene
+            .db
+            .insert_conflict_resolution(
+                crate::work::ConflictResolutionInsertInput::builder()
+                    .product_id(&scene.candidate.product_id)
+                    .work_item_id(&root_id)
+                    .pr_url(PR)
+                    .pr_number(4330)
+                    .head_branch("feature")
+                    .base_branch("main")
+                    .head_sha_before(APPROVED_5280)
+                    .build(),
+            )
+            .unwrap()
+            .unwrap();
+        let conflict_rev = scene
+            .db
+            .create_revision(
+                CreateRevisionInput::builder()
+                    .parent_task_id(&root_id)
+                    .name("Resolve merge conflict")
+                    .description("Rebase onto main")
+                    .created_via(format!(
+                        "{}{}",
+                        boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+                        conflict.id
+                    ))
+                    .autostart(false)
+                    .build(),
+                &FakePrStateChecker::always(PrOpenState::Open),
+            )
+            .unwrap();
+        scene
+            .db
+            .set_conflict_resolution_revision_task_id(&conflict.id, &conflict_rev.id)
+            .unwrap();
+        let conflict_exec = scene
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&conflict_rev.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(crate::work::ExecutionStatus::Running)
+                    .pr_url(PR)
+                    .build(),
+            )
+            .unwrap();
+        scene
+            .db
+            .record_worker_pr_completion(
+                &conflict_exec.id,
+                PR,
+                Some(CONFLICT_5280),
+                None,
+                crate::work::WorkerPrCompletionTarget::InReview,
+                None,
+            )
+            .unwrap();
+        scene
+            .db
+            .mark_conflict_resolution_succeeded(&conflict.id, Some(CONFLICT_5280))
+            .unwrap();
+        scene.db.retire_github_merge_intent(&root_id, PR, "dequeued").unwrap();
+
+        // Pre-merge review attempt 1 on CONFLICT_5280 fails pre-start (lease DNS failure),
+        // then recovered attempt 2 completes with 1 finding and creates Revision #4.
+        let failed_review = scene
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&root_id)
+                    .kind(ExecutionKind::PrReview)
+                    .status(crate::work::ExecutionStatus::Abandoned)
+                    .pr_url(PR)
+                    .build(),
+            )
+            .unwrap();
+        assert_eq!(failed_review.status, crate::work::ExecutionStatus::Abandoned);
+
+        let recovered_review = scene
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&root_id)
+                    .kind(ExecutionKind::PrReview)
+                    .status(crate::work::ExecutionStatus::Running)
+                    .pr_url(PR)
+                    .build(),
+            )
+            .unwrap();
+        scene
+            .db
+            .record_worker_pr_completion(
+                &recovered_review.id,
+                PR,
+                Some(CONFLICT_5280),
+                None,
+                crate::work::WorkerPrCompletionTarget::InReview,
+                Some(crate::work::ReviewVerdictInput {
+                    head_sha: Some(CONFLICT_5280.to_owned()),
+                    findings_count: 1,
+                    revision_warranted: true,
+                    gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+                }),
+            )
+            .unwrap();
+        let fix_rev = scene.create_review_revision("prop_5280", "PR #4330 review: 1 finding(s)", "docs/guide.md", true);
+
+        let held = scene
+            .db
+            .active_merge_intent(&root_id, PR)
+            .unwrap()
+            .expect("merge intent held in waiting_for_review_fix");
+        assert_eq!(held.reason.as_deref(), Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX));
+        assert_eq!(held.approved_head_sha.as_deref(), Some(APPROVED_5280));
+
+        // Revision #4 pushes a 5-line trivial diff (`TRIVIAL_5280`) and completion's
+        // size gate records `skipped_noop` without moving `last_reviewed_sha` (which
+        // stays at `CONFLICT_5280`).
+        let fix_exec = scene
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&fix_rev.id)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(crate::work::ExecutionStatus::Running)
+                    .repo_remote_url("https://github.com/spinyfin/mono.git")
+                    .pr_url(PR)
+                    .build(),
+            )
+            .unwrap();
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'completed', pr_head_before = ?2, pr_head_after = ?3, finished_at = strftime('%s', 'now') WHERE id = ?1",
+                rusqlite::params![fix_exec.id, CONFLICT_5280, TRIVIAL_5280],
+            )
+            .unwrap();
+        scene
+            .db
+            .update_work_item(
+                &fix_rev.id,
+                WorkItemPatch {
+                    status: Some("in_review".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        scene
+            .db
+            .record_settled_review_skip(
+                &fix_exec.id,
+                &root_id,
+                Some(TRIVIAL_5280),
+                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                None,
+                Some("trivial_diff"),
+            )
+            .unwrap();
+        let _ = scene.db.complete_merge_disarm(&root_id, PR);
+        // Leave `last_reviewed_sha` at CONFLICT_5280 (just like `record_settled_review_skip` does)
+        // and leave a stale `merge_queue_state = 'queued'` presentation marker on `tasks`.
+        scene
+            .db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_head_sha = ?2, pr_mergeable_state = 'mergeable',
+                                  ci_required_state = 'success', last_reviewed_sha = ?3,
+                                  merge_queue_state = 'queued'
+                 WHERE id = ?1",
+                rusqlite::params![root_id, TRIVIAL_5280, CONFLICT_5280],
+            )
+            .unwrap();
+
+        scene
+            .db
+            .retire_settled_remediation_attempts_for_clean_head(&root_id, PR, TRIVIAL_5280)
+            .unwrap();
+        if approve_at_completion {
+            assert!(
+                scene
+                    .db
+                    .approve_merge_intent_after_trivial_review_fix_skip(
+                        &root_id,
+                        PR,
+                        TRIVIAL_5280,
+                        Some("trivial_diff"),
+                        true,
+                        true,
+                    )
+                    .unwrap()
+            );
+        }
+
+        // UnconfiguredReviewer panics/fails closed if assess_review_fix is called;
+        // trivial_diff noop skip must advance approved_head_sha to TRIVIAL_5280 and re-arm directly.
+        let settled = settle_with_options(
+            &scene.db,
+            &scene.candidate,
+            &scene.executor,
+            &UnconfiguredReviewer,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                settled,
+                Some(Settled::Remerged {
+                    ref head,
+                    automatic_merges: 1,
+                    ..
+                }) if head == TRIVIAL_5280
+            ),
+            "approve_at_completion={approve_at_completion}: got {settled:?}"
+        );
+        assert_eq!(scene.executor.merges(), vec![Some(TRIVIAL_5280.to_owned())]);
+
+        let active = scene.db.active_merge_intent(&root_id, PR).unwrap().unwrap();
+        assert_eq!(active.reason, None);
+        assert_eq!(active.approved_head_sha.as_deref(), Some(TRIVIAL_5280));
+        assert_eq!(active.decided_head_sha.as_deref(), Some(TRIVIAL_5280));
+        assert!(
+            active
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(MERGE_INTENT_CONTINUED_REVIEW_FIX_PREFIX),
+            "detail={:?}",
+            active.detail
+        );
+        assert_eq!(
+            scene.db.get_ci_remediation(&stale_ci.id).unwrap().unwrap().status,
+            "succeeded",
+            "orphaned older-head CI remediation row must be retired on clean head"
+        );
+    }
+}
+
+#[tokio::test]
+async fn full_review_fix_after_reviewed_conflict_repair_compares_against_post_repair_baseline() {
+    const CONFLICT_HEAD: &str = "46e2235046e2235046e2235046e2235046e22350";
+    const REVIEW_FIXED: &str = "b48df3e20ca73b380bb60b0fc718e42865354b51";
+
+    let scene = ReviewFixScene::new();
+    let root_id = scene.candidate.work_item_id.clone();
+
+    let conflict = scene
+        .db
+        .insert_conflict_resolution(
+            crate::work::ConflictResolutionInsertInput::builder()
+                .product_id(&scene.candidate.product_id)
+                .work_item_id(&root_id)
+                .pr_url(PR)
+                .pr_number(4330)
+                .head_branch("feature")
+                .base_branch("main")
+                .head_sha_before(APPROVED)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    scene
+        .db
+        .mark_conflict_resolution_succeeded(&conflict.id, Some(CONFLICT_HEAD))
+        .unwrap();
+
+    let review_exec = scene
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root_id)
+                .kind(ExecutionKind::PrReview)
+                .status(crate::work::ExecutionStatus::Running)
+                .pr_url(PR)
+                .build(),
+        )
+        .unwrap();
+    scene
+        .db
+        .record_worker_pr_completion(
+            &review_exec.id,
+            PR,
+            Some(CONFLICT_HEAD),
+            None,
+            crate::work::WorkerPrCompletionTarget::InReview,
+            Some(crate::work::ReviewVerdictInput {
+                head_sha: Some(CONFLICT_HEAD.to_owned()),
+                findings_count: 1,
+                revision_warranted: true,
+                gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+            }),
+        )
+        .unwrap();
+    let rev = scene.create_review_revision("prop_post_conflict", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_verdicts SET revision_task_id = ?2 WHERE execution_id = ?1",
+            rusqlite::params![review_exec.id, rev.id],
+        )
+        .unwrap();
+
+    // Non-trivial review fix pushes REVIEW_FIXED and passes a full AI review (`completed_clean`).
+    scene.finish_revision_and_green_pr(&rev.id, REVIEW_FIXED);
+    let clean_review = scene
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&root_id)
+                .kind(ExecutionKind::PrReview)
+                .status(crate::work::ExecutionStatus::Running)
+                .pr_url(PR)
+                .build(),
+        )
+        .unwrap();
+    scene
+        .db
+        .record_worker_pr_completion(
+            &clean_review.id,
+            PR,
+            Some(REVIEW_FIXED),
+            None,
+            crate::work::WorkerPrCompletionTarget::InReview,
+            Some(crate::work::ReviewVerdictInput {
+                head_sha: Some(REVIEW_FIXED.to_owned()),
+                findings_count: 0,
+                revision_warranted: false,
+                gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_CLEAN,
+            }),
+        )
+        .unwrap();
+
+    let reviewer =
+        RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Adjusted `src/a.rs` per the finding.".into())));
+    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        settled,
+        Some(Settled::Remerged {
+            ref head,
+            basis: RemergeBasis::ReviewFix,
+            ..
+        }) if head == REVIEW_FIXED
+    ));
+    let calls = reviewer.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].0, CONFLICT_HEAD,
+        "assess_review_fix must compare against the AI-reviewed post-conflict head rather than blaming the review fix for conflict-resolution files"
+    );
+    assert_eq!(calls[0].1, REVIEW_FIXED);
+}
+
+#[tokio::test]
+async fn in_review_revision_without_completed_execution_concludes_instead_of_hanging_in_hold() {
+    let scene = ReviewFixScene::new();
+    let rev = scene.create_review_revision("prop_abandoned", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    let exec = scene
+        .db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&rev.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(crate::work::ExecutionStatus::Abandoned)
+                .pr_url(PR)
+                .build(),
+        )
+        .unwrap();
+    assert_eq!(exec.status, crate::work::ExecutionStatus::Abandoned);
+    scene
+        .db
+        .update_work_item(
+            &rev.id,
+            WorkItemPatch {
+                status: Some("in_review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _ = scene.db.complete_merge_disarm(&scene.candidate.work_item_id, PR);
+    scene
+        .db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, pr_mergeable_state = 'mergeable',
+                              ci_required_state = 'success', last_reviewed_sha = ?2
+             WHERE id = ?1",
+            rusqlite::params![scene.candidate.work_item_id, FIXED_1],
+        )
+        .unwrap();
+
+    let held = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !scene.db.merge_intent_repair_pending(&held).unwrap(),
+        "an in_review revision with zero live executions must not wedge merge_intent_repair_pending forever"
+    );
+
+    let settled = settle_with_options(
+        &scene.db,
+        &scene.candidate,
+        &scene.executor,
+        &UnconfiguredReviewer,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(settled, Some(Settled::Ended(_))), "got {settled:?}");
+    assert!(scene.executor.merges().is_empty());
+    let ended = scene.on_card().unwrap();
+    assert_eq!(ended.status, MERGE_INTENT_NEEDS_REVIEW);
+}
+
+#[tokio::test]
+async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
+    let scene = ReviewFixScene::new();
+    scene.db.set_merge_intent_review_fix_settlement(false).unwrap();
+    let rev = scene.create_review_revision("prop_flag_off", "PR #4330 review: 1 finding(s)", "src/a.rs", true);
+    scene.finish_revision_and_green_pr(&rev.id, FIXED_1);
+    let fix_exec_id = scene
+        .db
+        .list_executions(Some(&rev.id))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == ExecutionKind::RevisionImplementation)
+        .unwrap()
+        .id;
+    scene
+        .db
+        .record_settled_review_skip(
+            &fix_exec_id,
+            &scene.candidate.work_item_id,
+            Some(FIXED_1),
+            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            None,
+            None,
+        )
+        .unwrap();
+
+    assert!(
+        !scene
+            .db
+            .approve_merge_intent_after_trivial_review_fix_skip(
+                &scene.candidate.work_item_id,
+                PR,
+                FIXED_1,
+                Some("trivial_diff"),
+                true,
+                true,
+            )
+            .unwrap(),
+        "flag off must disable trivial-skip auto-approval"
+    );
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Clarified wording.".into())));
+    let settled = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    assert!(matches!(settled, Some(Settled::Remerged { .. })));
+    assert_eq!(
+        reviewer.calls().len(),
+        1,
+        "flag off falls back to running assess_review_fix"
+    );
+}
+
+#[path = "merge_intent_review_fix_guard_tests.rs"]
+mod guard_tests;

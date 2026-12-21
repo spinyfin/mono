@@ -39,13 +39,18 @@ pub(super) fn record_skip(
     execution: &str,
     root: &str,
     head: Option<&str>,
-    outcome: &'static str,
+    reason: &'static str,
     clean_baseline: Option<&str>,
 ) -> anyhow::Result<()> {
-    if enabled {
-        db.record_settled_review_skip(execution, root, head, outcome, clean_baseline)
+    let outcome = if matches!(reason, "sha_unchanged" | "empty_diff" | "trivial_diff" | "pure_rebase") {
+        crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP
     } else {
-        db.record_skip_review_verdict(execution, root, head, outcome)
+        crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP
+    };
+    if enabled {
+        db.record_settled_review_skip(execution, root, head, outcome, clean_baseline, Some(reason))
+    } else {
+        db.record_skip_review_verdict_with_reason(execution, root, head, outcome, reason)
     }
 }
 

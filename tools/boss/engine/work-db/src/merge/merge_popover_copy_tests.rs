@@ -334,3 +334,76 @@ fn repair_review_copy_keeps_owner_responsibility() {
     );
     assert_eq!(status.action.as_deref(), Some(MERGE_POPOVER_ACTION_REQUEST_MERGE));
 }
+
+#[test]
+fn held_review_fix_when_decision_cannot_run_explains_why_and_assigns_owner_responsibility() {
+    let mut question_task = requested_card();
+    question_task.merge_intent = Some(
+        boss_protocol::MergeIntent::builder()
+            .id("request")
+            .work_item_id("card")
+            .pr_url(question_task.pr_url.as_deref().unwrap())
+            .status("active")
+            .requested_at("1")
+            .reason(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            .build(),
+    );
+    question_task.operator_question = Some(
+        boss_protocol::OperatorQuestionView::builder()
+            .id("q_1")
+            .text("Keep the new fallback?")
+            .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+            .explanation("Need a decision.")
+            .asked_at("1")
+            .execution_id("exec_1")
+            .build(),
+    );
+    let signals = crate::merge_blocking::MergeBlockingSignals {
+        engine_owns_conflicts: true,
+        ..Default::default()
+    };
+    question_task.merge_blocking_state = crate::merge_blocking::resolve(&question_task, Some(&signals)).map(Box::new);
+    let q_status = rendered_copy(&question_task, "Merge: needs attention", "Waiting on you.");
+    assert!(q_status.detail.contains("An open question on this card"));
+    assert!(q_status.detail.contains("Answer the question on the card"));
+    assert_eq!(q_status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
+    question_task.merge_blocking_state = crate::merge_blocking::resolve(
+        &question_task,
+        Some(&crate::merge_blocking::MergeBlockingSignals::default()),
+    )
+    .map(Box::new);
+    rendered_copy(&question_task, "Merge: needs attention", "Waiting on you.");
+
+    let mut blocked_task = requested_card();
+    blocked_task.status = TaskStatus::Blocked;
+    blocked_task.blocked_reason = Some("dependency_failed".into());
+    blocked_task.merge_intent = question_task.merge_intent.clone();
+    blocked_task.merge_blocking_state = crate::merge_blocking::resolve(&blocked_task, Some(&signals)).map(Box::new);
+    let b_status = rendered_copy(&blocked_task, "Merge: needs attention", "Waiting on you.");
+    assert!(b_status.detail.contains("This card is blocked"));
+    assert!(b_status.detail.contains("Resolve the issue on the card"));
+    assert_eq!(b_status.action.as_deref(), Some(MERGE_POPOVER_ACTION_OPEN_PULL_REQUEST));
+}
+
+#[test]
+fn review_fix_transient_hold_shows_the_reason_and_boss_responsibility() {
+    let mut task = requested_card();
+    task.merge_queue_state = None;
+    task.merge_intent = Some(boss_protocol::MergeIntent::builder()
+        .id("request").work_item_id(&task.id).pr_url(task.pr_url.as_deref().unwrap())
+        .status("active").requested_at("1").reason(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+        .detail("The review-fix merge request remains held while a card hold, unanswered decision, review, or repair is outstanding.")
+        .build());
+    task.merge_blocking_state =
+        crate::merge_blocking::resolve(&task, Some(&crate::merge_blocking::MergeBlockingSignals::default()))
+            .map(Box::new);
+    let status = rendered_copy(
+        &task,
+        "Merge: held for review fix",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("review, or repair is outstanding"));
+    assert!(status.detail.contains("Boss will check again"));
+    assert!(!status.detail.contains("checking whether"));
+    assert_eq!(status.next_actor.as_deref(), Some("boss"));
+}

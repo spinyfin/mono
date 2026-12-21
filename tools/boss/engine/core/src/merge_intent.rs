@@ -269,6 +269,9 @@ struct Facts {
     /// account for it. Semantic review compares the whole repaired patch with
     /// the original approval before submission.
     head_accounted_for: bool,
+    /// `current_head` was durably re-approved by an automatic delta review or
+    /// trivial review-fix skip (`delta_review_approved`).
+    head_reapproved: bool,
     /// The product merges through GitHub directly, so the engine can request
     /// the merge again. A Trunk product is resubmitted by its own standing
     /// submission; once that has ended there is nothing here to resubmit it.
@@ -358,7 +361,10 @@ fn decide(intent: &MergeIntent, current_head: Option<&str>, facts: Facts) -> Out
         });
     }
     let unchanged = approved == current;
-    let started = remediation.ci_fixes > 0 || remediation.conflict_resolutions > 0 || has_review_fix;
+    let started = remediation.ci_fixes > 0
+        || remediation.conflict_resolutions > 0
+        || has_review_fix
+        || (unchanged && facts.head_reapproved);
     let fixes = started && facts.head_accounted_for;
     // The request sticks when the PR is what was approved, or when only the
     // engine's own fixes changed it and semantic review can judge the
@@ -490,9 +496,13 @@ enum Settled {
 /// requires `pr_mergeable_state == mergeable`, so those cards wait.
 /// A queue-rejection badge can outlive its cause. Settle once the card
 /// would otherwise be Ready, preserving every CI, revision and AI-review gate.
-fn review_section_allows_settle(task: &Task) -> bool {
-    if task.merge_queue_state.as_deref() == Some("resolving_conflicts") {
-        // The standing request keeps the card in Merging while fixes run.
+fn review_section_allows_settle(task: &Task, strip_any_queue_marker: bool) -> bool {
+    if task.merge_queue_state.as_deref() == Some("resolving_conflicts")
+        || (strip_any_queue_marker && task.merge_queue_state.is_some())
+    {
+        // The standing request keeps the card in Merging while fixes run (and
+        // a stale lane marker on `tasks` before the live-submission check below
+        // would otherwise suppress `review_section` to `None`).
         // Apply the ordinary Ready gates without that presentation marker.
         let mut review = task.clone();
         review.merge_queue_state = None;
@@ -576,6 +586,21 @@ pub async fn settle_after_clean_probe_with_options(
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     options: SettleOptions,
 ) {
+    if matches!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+        Ok(Some(_))
+    ) && let Ok(Some(snapshot)) = db.get_pr_status_snapshot(&candidate.work_item_id)
+        && let Some(head) = snapshot.head_sha.as_deref()
+    {
+        match db.retire_settled_remediation_attempts_for_clean_head(&candidate.work_item_id, &candidate.pr_url, head) {
+            Ok(results) => {
+                for result in results {
+                    crate::ci_watch::apply_retired_signal(db, publisher, None, candidate, result).await;
+                }
+            }
+            Err(err) => tracing::warn!(?err, "merge intent: could not retire clean-head signals"),
+        }
+    }
     match settle_with_delta_options(db, candidate, executor, review, delta_review, options).await {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
@@ -655,6 +680,48 @@ pub async fn settle_after_clean_probe_with_options(
             tracing::warn!(?err, work_item_id = %candidate.work_item_id, "merge intent: could not settle the standing merge request")
         }
     }
+    maybe_schedule_review_fix_retry_wake(db, candidate);
+}
+
+static SCHEDULED_REVIEW_FIX_RETRIES: LazyLock<Mutex<HashSet<(std::path::PathBuf, String, String)>>> =
+    LazyLock::new(Default::default);
+
+fn maybe_schedule_review_fix_retry_wake(db: &WorkDb, candidate: &PendingMergeCheck) {
+    let Ok(Some(intent)) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url) else {
+        return;
+    };
+    if intent.reason.as_deref() != Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) {
+        return;
+    }
+    let Ok(Some(head)) = db
+        .get_pr_status_snapshot(&candidate.work_item_id)
+        .map(|snap| snap.and_then(|s| s.head_sha).filter(|sha| !sha.is_empty()))
+    else {
+        return;
+    };
+    let Ok(Some(delay_secs)) = db.merge_intent_review_retry_delay_secs(&intent.id, &head) else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let key = (db.path().to_owned(), intent.id, head);
+    {
+        let mut scheduled = SCHEDULED_REVIEW_FIX_RETRIES.lock().unwrap_or_else(|e| e.into_inner());
+        if !scheduled.insert(key.clone()) {
+            return;
+        }
+    }
+    let bus = db.event_bus().clone();
+    let pr_url = candidate.pr_url.clone();
+    handle.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        SCHEDULED_REVIEW_FIX_RETRIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        bus.publish(boss_event_bus::Event::PrReconcileRequested { pr_url });
+    });
 }
 
 #[cfg(test)]
@@ -793,7 +860,8 @@ async fn settle_with_delta_options(
         trunk.last_trunk_state.as_deref() == Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
             && trunk.pr_url == candidate.pr_url
     });
-    let allows_settle = review_section_allows_settle(&task)
+    let review_fix_settlement = db.merge_intent_review_fix_settlement_enabled().unwrap_or(true);
+    let allows_settle = review_section_allows_settle(&task, review_fix_settlement)
         || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
     let current_head = db
         .get_pr_status_snapshot(&candidate.work_item_id)?
@@ -840,6 +908,10 @@ async fn settle_with_delta_options(
         observe_wait(db, &candidate.work_item_id, "waiting_for_auto_merge_disarm");
         return Ok(None);
     }
+    let current_head = db
+        .get_pr_status_snapshot(&candidate.work_item_id)?
+        .and_then(|snapshot| snapshot.head_sha)
+        .filter(|sha| !sha.is_empty());
     if db
         .active_ci_remediation_for_work_item(&candidate.work_item_id)?
         .is_some()
@@ -955,6 +1027,39 @@ async fn settle_with_delta_options(
     if db.merge_intent_repair_pending(&intent)? {
         return Ok(None);
     }
+    if review_fix_settlement
+        && let Some(head) = current_head.as_deref()
+        && db.merge_intent_review_fix_skip_allowed(&intent, options.keep_minor_review_fix, options.delta_ai_review)
+        && matches!(
+            intent.reason.as_deref(),
+            Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX | MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+        )
+        && db.merge_intent_review_fix_head_accounted(&intent, head)?
+        && db.current_head_has_noop_review_skip(&candidate.work_item_id, head)?
+    {
+        let approved = db.approve_merge_intent_after_trivial_review_fix_skip(
+            &candidate.work_item_id,
+            &candidate.pr_url,
+            head,
+            None,
+            options.keep_minor_review_fix,
+            options.delta_ai_review,
+        )?;
+        let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+            return Ok(Some(Settled::ReviewProgress));
+        };
+        intent = refreshed;
+        if !approved
+            && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            && db.review_skip_reason(&candidate.work_item_id, head)?.is_some()
+        {
+            // A recorded skip was refused by a concrete hold. Keep the request
+            // active while the shared resolver displays the reason and next action.
+            return Ok(None);
+        }
+        // Missing historical evidence falls through to diff assessment. Delta
+        // review must also reconcile its batch even when shortcut approval refuses.
+    }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         if let Some(head) = current_head.as_deref() {
             let already_assessed =
@@ -1067,6 +1172,10 @@ async fn settle_with_delta_options(
                 db.merge_intent_repaired_head(&intent, head)?
                     || db.merge_intent_review_fix_head_accounted(&intent, head)?
             }
+            None => false,
+        },
+        head_reapproved: match current_head.as_deref() {
+            Some(head) => db.merge_intent_head_reapproved(&intent, head)?,
             None => false,
         },
         can_remerge: merges_directly(db, &candidate.product_id),

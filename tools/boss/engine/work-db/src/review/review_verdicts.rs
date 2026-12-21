@@ -443,12 +443,34 @@ impl WorkDb {
             head_sha,
             gate_outcome,
             SkipRecording::Legacy,
+            None,
+        )
+    }
+
+    /// Record the size gate's evidence even when skip settlement is disabled.
+    pub fn record_skip_review_verdict_with_reason(
+        &self,
+        execution_id: &str,
+        cycle_root_id: &str,
+        head_sha: Option<&str>,
+        gate_outcome: &'static str,
+        skip_reason: &str,
+    ) -> Result<()> {
+        self.record_review_skip(
+            execution_id,
+            cycle_root_id,
+            head_sha,
+            gate_outcome,
+            SkipRecording::Legacy,
+            Some(skip_reason),
         )
     }
 
     /// Settle a completion's skip and its superseded admission request in one
     /// transaction. Callers may supply a baseline only after verifying that
     /// the authored diff is unchanged; its clean verdict is checked here.
+    /// Size-gate evidence is saved in the same transaction, independently of
+    /// standing merge requests and their approval gates.
     pub fn record_settled_review_skip(
         &self,
         execution_id: &str,
@@ -456,6 +478,7 @@ impl WorkDb {
         head_sha: Option<&str>,
         gate_outcome: &'static str,
         clean_baseline: Option<&str>,
+        skip_reason: Option<&str>,
     ) -> Result<()> {
         self.record_review_skip(
             execution_id,
@@ -463,7 +486,20 @@ impl WorkDb {
             head_sha,
             gate_outcome,
             SkipRecording::Settled(clean_baseline),
+            skip_reason,
         )
+    }
+
+    /// Size-gate evidence for a skipped head, absent for verdicts from older engines.
+    pub fn review_skip_reason(&self, work_item_id: &str, head: &str) -> Result<Option<String>> {
+        self.connect()?
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [format!("review_fix_skip:{work_item_id}:{head}")],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     fn record_review_skip(
@@ -473,6 +509,7 @@ impl WorkDb {
         head_sha: Option<&str>,
         gate_outcome: &'static str,
         recording: SkipRecording<'_>,
+        skip_reason: Option<&str>,
     ) -> Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -497,6 +534,13 @@ impl WorkDb {
                 .optional()?
                 .flatten(),
         };
+        if let (Some(head), Some(reason)) = (resolved_head.as_deref(), skip_reason) {
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![format!("review_fix_skip:{cycle_root_id}:{head}"), reason],
+            )?;
+        }
         let exists: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM pr_review_verdicts

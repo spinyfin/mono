@@ -972,6 +972,7 @@ impl WorkerCompletionHandler {
         // series is the only path back to the board card. Best-effort: a
         // missed push only costs the card an unrelated refresh's worth of
         // latency (see `notify_review_guide_changed`), never correctness.
+        let mut guide_root_task_id: Option<String> = None;
         if let Some(attempt) = &attempt {
             self.finish_review_guide_wait(attempt, published);
             match self.work_db.root_task_id_for_review_guide_series(&attempt.series_id) {
@@ -987,6 +988,7 @@ impl WorkerCompletionHandler {
                         },
                     )
                     .await;
+                    guide_root_task_id = Some(root_task_id);
                 }
                 Ok(None) => tracing::warn!(
                     execution_id = %execution.id,
@@ -1043,6 +1045,14 @@ impl WorkerCompletionHandler {
         self.publisher
             .publish(&execution.id, &comparison_id, "completed", "review_guide_completed")
             .await;
+        if self
+            .feature_flags
+            .is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG)
+            && let Some(root_task_id) = guide_root_task_id.as_deref()
+            && let Ok(Some(intent)) = self.work_db.active_merge_intent_for_work_item(root_task_id)
+        {
+            self.publisher.request_pr_reconcile(&intent.pr_url).await;
+        }
 
         tracing::info!(
             execution_id = %execution.id,

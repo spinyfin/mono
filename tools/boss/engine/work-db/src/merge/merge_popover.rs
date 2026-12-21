@@ -30,7 +30,9 @@ fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(&'static str, &
         return None;
     }
     let detail = intent.detail.as_deref().map(str::trim).filter(|d| !d.is_empty())?;
-    if detail == crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL {
+    if detail == crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL
+        || detail.starts_with("The review-fix merge request remains held")
+    {
         return None;
     }
     if detail.contains("found issues") {
@@ -1058,6 +1060,27 @@ fn resolve_with_admission_and_note(
         return status(summary, detail, "attention", next);
     }
 
+    if let Some(blocking) = blocking.filter(|b| {
+        b.kind == "merge_blocked"
+            && matches!(
+                b.popover_title.as_deref(),
+                Some("Merge: held for review fix" | "Merge: needs attention")
+            )
+    }) && task.merge_intent.as_ref().is_some_and(|intent| {
+        intent.is_active()
+            && matches!(
+                intent.reason.as_deref(),
+                Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX | MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+            )
+    }) {
+        let boss = blocking.next_actor.as_deref() == Some(NEXT_ACTOR_BOSS);
+        return status(
+            blocking.popover_title.as_deref().unwrap(),
+            &with_action(&blocking.status_line, blocking.next_step.as_deref().unwrap_or_default()),
+            if boss { "progress" } else { "attention" },
+            if boss { MergeStep::Boss } else { ON_PULL_REQUEST },
+        );
+    }
     match task.ai_review_state.as_deref() {
         Some("reviewing" | "review_queued") if requested || ended_intent.is_some() || kind == Some("merge_paused") => {
             return status(
@@ -1164,7 +1187,11 @@ fn resolve_with_admission_and_note(
             "Merge: needs attention",
             &with_action(&blocking.status_line, action),
             "attention",
-            ASK_AGAIN,
+            if held_for_review_fix {
+                ON_PULL_REQUEST
+            } else {
+                ASK_AGAIN
+            },
         );
     }
     if let Some(intent) = ended_intent {

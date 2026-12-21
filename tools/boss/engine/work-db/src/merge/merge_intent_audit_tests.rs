@@ -582,6 +582,7 @@ async fn wait_satisfied_producers_publish_only_when_merge_intent_is_active() {
         Some("head-0"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         None,
+        None,
     )
     .unwrap();
     assert!(db.cancel_running_execution(&exec_without_intent.id).unwrap());
@@ -610,6 +611,7 @@ async fn wait_satisfied_producers_publish_only_when_merge_intent_is_active() {
         &task,
         Some("head-2"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
         None,
     )
     .unwrap();

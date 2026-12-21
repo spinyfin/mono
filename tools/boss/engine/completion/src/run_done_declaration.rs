@@ -1769,7 +1769,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            skip_reason,
             baseline.as_deref(),
         ) {
             tracing::warn!(
@@ -1783,6 +1783,24 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             release_pending_review_hold_unconditional(work_db, work_item_id);
         } else {
             release_pending_review_hold_with_verdict(work_db, work_item_id, &cycle_root_id);
+        }
+        if feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG)
+            && let Some(head) = skip_head_sha
+            && let Err(err) = work_db.approve_merge_intent_after_trivial_review_fix_skip(
+                &cycle_root_id,
+                pr_url,
+                head,
+                Some(skip_reason),
+                feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG),
+                feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
+            )
+        {
+            tracing::warn!(
+                execution_id = %execution.id,
+                cycle_root_id,
+                ?err,
+                "run_done post-effects: failed to continue held merge request after trivial review-fix skip",
+            );
         }
         return;
     }
@@ -1804,7 +1822,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            "cycle_cap",
             None,
         ) {
             tracing::warn!(
@@ -1834,7 +1852,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            "cycle_cap",
             None,
         ) {
             tracing::warn!(

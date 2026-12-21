@@ -2783,6 +2783,40 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
             Some(NEXT_ACTOR_HUMAN)
         );
     }
+    for conflict in [false, true] {
+        let db = test_db();
+        db.set_merge_conflict_engine_owned(true).unwrap();
+        let (product, id) = seed_review_chore(&db, "held repair");
+        db.record_merge_intent(&id, PR, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE merge_intents SET reason = 'waiting_for_review_fix',
+                 detail = 'The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.'
+                 WHERE work_item_id = ?1",
+                [&id],
+            )
+            .unwrap();
+        set_pr_fields(
+            &db,
+            &id,
+            if conflict { "success" } else { "fail" },
+            if conflict { "conflicting" } else { "mergeable" },
+        );
+        if !conflict {
+            insert_repair_attempt(&db, &product, &id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RUNNING);
+        }
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = ?2 WHERE id = ?1",
+                rusqlite::params![id, if conflict { "merge_conflict" } else { "ci_failure" }],
+            )
+            .unwrap();
+        let hand_backs = hand_backs(&get_chore(&db, &product, &id));
+        assert!(hand_backs.is_empty(), "conflict={conflict}: {hand_backs:?}");
+    }
 }
 
 #[test]
