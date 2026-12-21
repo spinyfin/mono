@@ -2,10 +2,10 @@ Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
 See fast-filesystem-startup.md for semantics and rollout.
 diff --git a/nativelink-store/src/filesystem_store_index.rs b/nativelink-store/src/filesystem_store_index.rs
 new file mode 100644
-index 0000000..e191594
+index 00000000..907146a0
 --- /dev/null
 +++ b/nativelink-store/src/filesystem_store_index.rs
-@@ -0,0 +1,843 @@
+@@ -0,0 +1,869 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -289,6 +289,8 @@ index 0000000..e191594
 +            digest_consumed: (0..digest_words).map(|_| AtomicU64::new(0)).collect(),
 +            string_records: self.string_records,
 +            string_consumed: (0..string_words).map(|_| AtomicU64::new(0)).collect(),
++            digest_finished: (0..digest_words).map(|_| AtomicU64::new(0)).collect(),
++            string_finished: (0..string_words).map(|_| AtomicU64::new(0)).collect(),
 +        }
 +    }
 +}
@@ -306,6 +308,10 @@ index 0000000..e191594
 +    digest_consumed: Vec<AtomicU64>,
 +    pub string_records: Vec<PersistedStringRecord>,
 +    string_consumed: Vec<AtomicU64>,
++    /// A claimed slot is finished once the batch that claimed it has inserted
++    /// (or discarded) its entry, whether or not the entry survived eviction.
++    digest_finished: Vec<AtomicU64>,
++    string_finished: Vec<AtomicU64>,
 +}
 +
 +impl PersistedSnapshot {
@@ -327,6 +333,26 @@ index 0000000..e191594
 +                (self.string_consumed[word].load(Ordering::Acquire) & bit) != 0
 +            }
 +        }
++    }
++
++    /// Records that the batch that claimed `slot` has finished with it.
++    pub(crate) fn mark_slot_finished(&self, slot: HydrationSlot) {
++        match slot {
++            HydrationSlot::Digest(idx) => {
++                self.digest_finished[idx / 64].fetch_or(1_u64 << (idx % 64), Ordering::AcqRel);
++            }
++            HydrationSlot::String(idx) => {
++                self.string_finished[idx / 64].fetch_or(1_u64 << (idx % 64), Ordering::AcqRel);
++            }
++        }
++    }
++
++    pub(crate) fn is_slot_finished(&self, slot: HydrationSlot) -> bool {
++        let (word, bit) = match slot {
++            HydrationSlot::Digest(idx) => (&self.digest_finished[idx / 64], idx % 64),
++            HydrationSlot::String(idx) => (&self.string_finished[idx / 64], idx % 64),
++        };
++        (word.load(Ordering::Acquire) & (1_u64 << bit)) != 0
 +    }
 +
 +    pub(crate) fn slot_for_key(&self, key: &StoreKey<'_>) -> Option<HydrationSlot> {
@@ -850,7 +876,7 @@ index 0000000..e191594
 +    StoreKey::Digest(DigestInfo::new(rec.packed_hash, rec.digest_size))
 +}
 diff --git a/nativelink-store/src/store_manager.rs b/nativelink-store/src/store_manager.rs
-index 180900b..a830595 100644
+index 180900be..a830595d 100644
 --- a/nativelink-store/src/store_manager.rs
 +++ b/nativelink-store/src/store_manager.rs
 @@ -12,23 +12,44 @@
@@ -916,7 +942,7 @@ index 180900b..a830595 100644
          let stores = {
              let lock = self.stores.read();
 diff --git a/nativelink-util/src/evicting_map.rs b/nativelink-util/src/evicting_map.rs
-index bb781e1..472c6d5 100644
+index bb781e1a..52324723 100644
 --- a/nativelink-util/src/evicting_map.rs
 +++ b/nativelink-util/src/evicting_map.rs
 @@ -44,6 +44,14 @@ pub struct SerializedLRU<K> {
@@ -934,7 +960,7 @@ index bb781e1..472c6d5 100644
  #[derive(Debug)]
  struct EvictionItem<T: LenEntry + Debug> {
      seconds_since_anchor: i32,
-@@ -913,6 +921,192 @@ where
+@@ -913,6 +921,210 @@ where
          (true, futures.collect::<Vec<_>>().await.into_iter().next())
      }
  
@@ -969,20 +995,38 @@ index bb781e1..472c6d5 100644
 +    /// Sorting and the bulk of the work run outside the map lock. Cold entries
 +    /// are demoted from newest to oldest in bounded chunks so `get`/`has`/
 +    /// `insert` are not blocked for a multi-million-entry sort.
-+    pub async fn reorder_by_seconds_since_anchor(&self) {
++    pub async fn reorder_by_seconds_since_anchor(&self)
++    where
++        K: 'static,
++    {
 +        const YIELD_EVERY: usize = 16_384;
 +        let snapshot: Vec<(K, i32)> = {
 +            let state = self.state.lock();
-+            state
-+                .lru
-+                .iter()
-+                .filter(|(_, item)| item.seconds_since_anchor < 0)
-+                .map(|(k, item)| (k.clone(), item.seconds_since_anchor))
-+                .collect()
++            // Reserve for the whole map up front: after a cold scan nearly
++            // every entry is cold, and growing the vector while holding the
++            // lock would add repeated reallocations to the walk.
++            let mut cold = Vec::with_capacity(state.lru.len());
++            cold.extend(
++                state
++                    .lru
++                    .iter()
++                    .filter(|(_, item)| item.seconds_since_anchor < 0)
++                    .map(|(k, item)| (k.clone(), item.seconds_since_anchor)),
++            );
++            cold
 +        };
 +        tokio::task::yield_now().await;
-+        let mut snapshot = snapshot;
-+        snapshot.sort_unstable_by_key(|(_, seconds)| *seconds);
++        // The sort is CPU-bound for millions of entries; keep it off the async
++        // worker threads.
++        let Ok(snapshot) = crate::spawn_blocking!("evicting_map_reorder_sort", move || {
++            let mut snapshot = snapshot;
++            snapshot.sort_unstable_by_key(|(_, seconds)| *seconds);
++            snapshot
++        })
++        .await
++        else {
++            return;
++        };
 +        tokio::task::yield_now().await;
 +        for chunk in snapshot.rchunks(YIELD_EVERY) {
 +            {
@@ -1128,7 +1172,7 @@ index bb781e1..472c6d5 100644
      /// Returns the replaced items if any.
      pub async fn insert_many<It>(&self, inserts: It) -> Vec<T>
 diff --git a/src/lib.rs b/src/lib.rs
-index a7cbdad..4208185 100644
+index a7cbdad4..42081850 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -209,6 +209,9 @@ pub async fn build_server(

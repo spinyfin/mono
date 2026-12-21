@@ -3,10 +3,10 @@ See fast-filesystem-startup.md for semantics and rollout.
 Apply after fast-filesystem-startup-store.patch.
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..8f5c6e6
+index 00000000..d634882d
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1304 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -18,7 +18,7 @@ index 0000000..8f5c6e6
 +
 +use bytes::Bytes;
 +use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
-+use nativelink_error::Error;
++use nativelink_error::{Code, Error};
 +use nativelink_macro::nativelink_test;
 +use nativelink_store::filesystem_store::{
 +    DIGEST_FOLDER_V2, FileEntryImpl, FilesystemStore, FilesystemStoreTestHooks,
@@ -486,6 +486,8 @@ index 0000000..8f5c6e6
 +    }
 +
 +    let hooks = FilesystemStoreTestHooks::default();
++    // Several small batches, so shutdown lands with hydration unfinished.
++    hooks.set_hydration_insert_chunk(2);
 +    hooks.hold_hydration_after_prepare();
 +    let store =
 +        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
@@ -495,11 +497,15 @@ index 0000000..8f5c6e6
 +    let persist_task = tokio::spawn(async move {
 +        persisting.persist_index_on_shutdown().await;
 +    });
-+    // Persist waits for the hydrator's in-flight claimed batch, so release
-+    // hydration first; it then reaches the post-freeze barrier.
++    sleep(Duration::from_millis(100)).await;
++    assert!(
++        !persist_task.is_finished(),
++        "persist must wait for the hydrator's in-flight claimed batch"
++    );
++    // Releasing hydration lets the batch finish; persist then reaches the
++    // post-freeze barrier.
 +    hooks.release_hydration_after_prepare();
 +    hooks.wait_until_persist_after_freeze_paused().await;
-+    drop(store.get_evicting_map().evict_to_capacity().await);
 +    hooks.release_persist_after_freeze();
 +    timeout(Duration::from_secs(10), persist_task)
 +        .await
@@ -975,6 +981,190 @@ index 0000000..8f5c6e6
 +    );
 +    hooks.release_hydration_after_prepare();
 +    store.wait_for_background_scan().await;
++    Ok(())
++}
++
++#[nativelink_test]
++async fn claimed_snapshot_key_evicted_after_insert_does_not_wait_for_other_batches()
++-> Result<(), Error> {
++    // One entry fits, so each two-key batch evicts one of its keys right after
++    // inserting it. A waiter on an evicted key must return when its own batch
++    // is done, even while a later batch is still in flight.
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c5-evict-content"),
++        temp_path: make_temp_path("c5-evict-temp"),
++        ..Default::default()
++    };
++    let keys: Vec<_> = (1_u8..=6).map(|id| digest_for(120 + id, 4)).collect();
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in &keys {
++            store
++                .update_oneshot(*digest, Bytes::from_static(b"slot"))
++                .await?;
++        }
++        store.persist_index_on_shutdown().await;
++    }
++    // Reopen with room for a single entry so each batch evicts on insert.
++    let spec = FilesystemSpec {
++        eviction_policy: Some(EvictionPolicy {
++            max_bytes: 4096,
++            ..Default::default()
++        }),
++        ..spec
++    };
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.set_hydration_insert_chunk(2);
++    hooks.hold_hydration_after_prepare();
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_hydration_after_prepare_paused().await;
++
++    // The two most recent keys form the first batch.
++    let first_batch = [keys[keys.len() - 1], keys[keys.len() - 2]];
++    let readers: Vec<_> = first_batch
++        .into_iter()
++        .map(|digest| {
++            let reading = store.clone();
++            tokio::spawn(async move { reading.get_part_unchunked(digest, 0, None).await })
++        })
++        .collect();
++    sleep(Duration::from_millis(50)).await;
++    assert!(
++        readers.iter().all(|reader| !reader.is_finished()),
++        "claimed snapshot keys must wait for the claiming batch"
++    );
++    hooks.pulse_hydration_after_prepare().await;
++    // The next batch is now claimed and held in flight.
++    hooks.wait_until_hydration_after_prepare_paused().await;
++    let mut missing = 0;
++    for reader in readers {
++        let result = timeout(Duration::from_secs(10), reader)
++            .await
++            .expect("waiter on a claimed slot waited for an unrelated in-flight batch")
++            .expect("read task panicked");
++        match result {
++            Ok(bytes) => assert_eq!(bytes, Bytes::from_static(b"slot")),
++            Err(err) => {
++                assert_eq!(err.code, Code::NotFound);
++                missing += 1;
++            }
++        }
++    }
++    assert!(
++        missing >= 1,
++        "the batch must have evicted a key right after inserting it"
++    );
++    hooks.release_hydration_after_prepare();
++    store.wait_for_background_scan().await;
++    Ok(())
++}
++
++#[nativelink_test]
++async fn paused_cold_scan_action_cache_read_of_absent_key_does_not_wait() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c1-ac-content"),
++        temp_path: make_temp_path("c1-ac-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for id in 61_u8..=64 {
++            store
++                .update_oneshot(digest_for(id, 4), Bytes::from_static(b"disk"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.hold_cold_scan_before_readdir();
++    hooks.set_cold_scan_readdir_chunk(2);
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    store.set_cold_scan_reads_miss(true);
++    hooks.wait_until_cold_scan_paused().await;
++
++    let err = timeout(
++        Duration::from_millis(500),
++        store.get_part_unchunked(digest_for(99, 4), 0, None),
++    )
++    .await
++    .expect("an action-cache read of an absent key waited for the cold scan")
++    .expect_err("an absent key cannot be read");
++    assert_eq!(err.code, Code::NotFound);
++
++    hooks.release_cold_scan();
++    store.wait_for_background_scan().await;
++    assert_eq!(
++        store.get_part_unchunked(digest_for(62, 4), 0, None).await?,
++        Bytes::from_static(b"disk"),
++        "once the scan is done the on-disk entry is readable"
++    );
++    Ok(())
++}
++
++#[nativelink_test]
++async fn cold_scan_keeps_file_published_by_concurrent_reupload_of_removed_key() -> Result<(), Error>
++{
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c3-live-content"),
++        temp_path: make_temp_path("c3-live-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    let keys = [
++        digest_for(71, 4),
++        digest_for(72, 4),
++        digest_for(73, 4),
++        digest_for(74, 4),
++    ];
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in keys {
++            store
++                .update_oneshot(digest, Bytes::from_static(b"old!"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.hold_cold_scan_before_readdir();
++    hooks.hold_emplace_after_rename();
++    hooks.set_cold_scan_readdir_chunk(16);
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_cold_scan_paused().await;
++
++    // Remove, then re-upload: the upload publishes its file and stops before
++    // its map insert, while the scan has not yet read the directory.
++    let target = keys[1];
++    assert!(Pin::new(store.as_ref()).remove(target.into()).await?);
++    let uploading = store.clone();
++    let upload_task = tokio::spawn(async move {
++        uploading
++            .update_oneshot(target, Bytes::from_static(b"new!"))
++            .await
++    });
++    hooks.wait_until_emplace_after_rename_paused().await;
++
++    // The scan now reads the published file and inserts it before the upload
++    // does.
++    hooks.release_cold_scan();
++    timeout(Duration::from_secs(10), store.wait_for_background_scan())
++        .await
++        .expect("cold scan did not finish");
++    hooks.release_emplace_after_rename();
++    timeout(Duration::from_secs(10), upload_task)
++        .await
++        .expect("upload hung")
++        .expect("upload task panicked")?;
++
++    assert_eq!(
++        store.get_part_unchunked(target, 0, None).await?,
++        Bytes::from_static(b"new!"),
++        "the scan must not retire the file a live re-upload just published"
++    );
 +    Ok(())
 +}
 +
