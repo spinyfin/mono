@@ -5,11 +5,11 @@ import XCTest
 
 @MainActor
 final class WorkSwitcherTests: XCTestCase {
-    private func withDefaults(_ body: (UserDefaults) -> Void) {
+    private func withDefaults(_ body: (UserDefaults) throws -> Void) rethrows {
         let name = "work-switcher-tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
-        body(defaults)
+        try body(defaults)
     }
 
     private func model(_ defaults: UserDefaults) -> ChatViewModel {
@@ -353,7 +353,7 @@ final class WorkSwitcherTests: XCTestCase {
     }
 
     func testNavigatorAndKanbanSidebarSwitchersAlignVertically() throws {
-        withDefaults { defaults in
+        try withDefaults { defaults in
             let alpha = product("Alpha")
             let task = WorkTask(
                 id: "t1", productID: alpha.id, projectID: nil, kind: "task",
@@ -427,63 +427,58 @@ final class WorkSwitcherTests: XCTestCase {
     }
 
     private func findSwitcherAccessibilityFrame<V: View>(in rootView: V) -> NSRect? {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
-            styleMask: [.titled], backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
-        window.contentView = host
-        defer { window.close() }
-        for _ in 0..<5 {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+            window.contentView = host
+            defer { window.close() }
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host) else {
+                return nil
+            }
+            return accessibilityFrame(of: node)
         }
-        return findAccessibilityElement(id: "work.recentSwitcher", in: host)?.accessibilityFrame()
     }
 
     private func findSwitcherTopInset<V: View>(in rootView: V) -> CGFloat? {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
-            styleMask: [.titled], backing: .buffered, defer: false
-        )
-        window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
-        window.contentView = host
-        defer { window.close() }
-        for _ in 0..<5 {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        AccessibilityTestHelpers.withAccessibilityTree {
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+            window.contentView = host
+            defer { window.close() }
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            guard let switcher = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: host),
+                  let switcherFrame = accessibilityFrame(of: switcher)
+            else { return nil }
+            let hostFrame = host.accessibilityFrame()
+            // AppKit screen coordinates have origin at bottom-left, so top inset is host.maxY - switcher.maxY.
+            return hostFrame.maxY - switcherFrame.maxY
         }
-        guard let switcher = findAccessibilityElement(id: "work.recentSwitcher", in: host) else { return nil }
-        let hostFrame = host.accessibilityFrame()
-        let switcherFrame = switcher.accessibilityFrame()
-        // AppKit screen coordinates have origin at bottom-left, so top inset is host.maxY - switcher.maxY.
-        return hostFrame.maxY - switcherFrame.maxY
     }
 
-    private func findAccessibilityElement(id: String, in root: AnyObject) -> NSAccessibilityElementProtocol? {
-        if let element = root as? NSAccessibilityElementProtocol,
-           let identifier = element.accessibilityIdentifier?(),
-           identifier == id {
-            return element
+    private func accessibilityFrame(of node: NSObject) -> NSRect? {
+        if let accessible = node as? any NSAccessibilityProtocol {
+            return accessible.accessibilityFrame()
         }
-        if let container = root as? NSAccessibilityElementProtocol,
-           let children = container.accessibilityChildren?() {
-            for child in children {
-                if let found = findAccessibilityElement(id: id, in: child as AnyObject) {
-                    return found
-                }
-            }
-        }
-        if let view = root as? NSView {
-            for subview in view.subviews {
-                if let found = findAccessibilityElement(id: id, in: subview) {
-                    return found
-                }
-            }
-        }
-        return nil
+        let selector = NSSelectorFromString("accessibilityFrame")
+        guard node.responds(to: selector) else { return nil }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> NSRect
+        let getter = unsafeBitCast(node.method(for: selector), to: Getter.self)
+        return getter(node, selector)
     }
 }
 
