@@ -2188,6 +2188,40 @@ async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
     assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn read_ci_job_log_keeps_deterministic_verdict_and_adds_other_commit_baseline() {
+    let citation = "//tools/boss/engine/app:app_test in https://buildkite.com/spinyfin/mono/builds/499#passed-job (branch=trunk, commit=main-base)";
+    let fx = BgCiFixture::with_behavior(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/bazel-build-test", "job-det")],
+        vec![bk_job("job-det", "bazel-build-test", "empiricist", 1)],
+        Arc::new(ReaderBehavior {
+            test_pass_evidence: Some(TestPassEvidence::other_commit_only(
+                "//tools/boss/engine/app:app_test",
+                citation.to_owned(),
+            )),
+            ..Default::default()
+        }),
+    );
+
+    let read_reply = fx
+        .send(json!({"type": "read_ci_job_log", "pr": "mono#42", "job": "bazel-build-test"}))
+        .await;
+    assert_eq!(read_reply["type"], "ci_job_log", "{read_reply}");
+    assert_eq!(
+        read_reply["log"]["classification"]["verdict"], "deterministic",
+        "{read_reply}"
+    );
+    let evidence = read_reply["log"]["classification"]["evidence"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        evidence.contains("Baseline context from a different commit:"),
+        "{evidence}"
+    );
+    assert!(evidence.contains(citation), "{evidence}");
+}
+
 mod worker_reads;
 
 const OWNER_CI_RERUN_EXPLANATION: &str = "\

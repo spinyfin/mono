@@ -287,6 +287,13 @@ pub(crate) async fn buildkite_pass_evidence(
         })
         .collect();
     for candidate in candidates.into_iter().take(MAX_HISTORY_LOGS) {
+        // Same-commit candidates sort first. Remaining recent-window logs are
+        // unused once every target already has other-commit baseline context.
+        if candidate.comparability == Comparability::RecentBuildWindow
+            && targets.iter().all(|t| per_target[t.as_str()].other_commit.is_some())
+        {
+            break;
+        }
         let history_reader = BuildkiteLogReader::with_binary(
             &reader.binary,
             &reader.pipeline_slug,
@@ -820,5 +827,48 @@ esac
         assert_eq!(verdict.kind(), "deterministic");
         assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
         assert!(!verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn later_recent_window_logs_are_not_fetched_once_other_commit_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = dir.path().join("fetched-logs");
+        let fetched_path = fetched.display();
+        let reader = write_fake_bk(
+            dir.path(),
+            &format!(
+                r##"#!/bin/sh
+case "$*" in
+  'api /pipelines/p/builds/100')
+    echo '{{"number":100,"commit":"pr-commit","branch":"pr","created_at":"2026-12-14T01:00:00Z","pipeline":{{"default_branch":"trunk"}},"web_url":"https://buildkite.com/org/p/builds/100","jobs":[{{"id":"current-job","type":"script","step_key":"branch-test","command":"run-tests.sh","state":"failed"}}]}}' ;;
+  'api /pipelines/p/builds?'*)
+    echo '[{{"number":99,"commit":"main-base","branch":"trunk","created_at":"2026-12-14T00:45:00Z","web_url":"https://buildkite.com/org/p/builds/99","jobs":[{{"id":"first-pass","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}}]}},{{"number":98,"commit":"main-older","branch":"trunk","created_at":"2026-12-14T00:30:00Z","web_url":"https://buildkite.com/org/p/builds/98","jobs":[{{"id":"later-fail","type":"script","step_key":"release-test","command":"run-tests.sh","state":"failed","retried":false}}]}},{{"number":97,"commit":"main-oldest","branch":"trunk","created_at":"2026-12-14T00:15:00Z","web_url":"https://buildkite.com/org/p/builds/97","jobs":[{{"id":"later-pass","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}}]}}]' ;;
+  'job log --pipeline p --build-number 99 first-pass')
+    printf '%s\n' '99 first-pass' >> '{fetched_path}'
+    echo '//pkg:test PASSED in 0.1s' ;;
+  'job log --pipeline p --build-number 98 later-fail')
+    printf '%s\n' '98 later-fail' >> '{fetched_path}'
+    echo 'FAIL: //pkg:test (Exit 1)' ;;
+  'job log --pipeline p --build-number 97 later-pass')
+    printf '%s\n' '97 later-pass' >> '{fetched_path}'
+    echo '//pkg:test PASSED in 0.2s' ;;
+  *) exit 1 ;;
+esac
+"##
+            ),
+        );
+        let evidence = reader
+            .test_pass_evidence("current-job", &["//pkg:test".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(evidence.same_commit.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("builds/99#first-pass"),
+            "{evidence:?}"
+        );
+        let fetched_logs = std::fs::read_to_string(&fetched).unwrap_or_default();
+        assert_eq!(fetched_logs.trim(), "99 first-pass", "{fetched_logs}");
     }
 }
