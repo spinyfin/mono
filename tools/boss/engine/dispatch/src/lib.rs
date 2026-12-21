@@ -18,4 +18,15 @@ use boss_conflict_diagnosis as conflict_diagnosis;
 use boss_dispatch_events as dispatch_events;
 use boss_host_execution::{cube as cube_commands, cube_op_budget};
 use boss_metrics as metrics;
-use boss_work_db as work;
+
+/// Production storage. Unit tests also re-export helpers from the small
+/// `work-db-test-support` crate so they share the production [`boss_work_db::WorkDb`]
+/// type. The compatibility `dispatch_test_support` library still aliases the
+/// legacy `work_db_test_support` variant.
+mod work {
+    pub use boss_work_db::*;
+    #[cfg(test)]
+    pub use boss_work_db_test_support as test_support;
+    #[cfg(test)]
+    pub use boss_work_db_test_support::FakePrStateChecker;
+}

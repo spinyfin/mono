@@ -1175,6 +1175,7 @@ dependencies = [
  "boss-protocol",
  "boss-task-scope",
  "boss-work-db",
+ "boss-work-db-test-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -1365,6 +1366,7 @@ dependencies = [
  "boss-execution-contracts",
  "boss-protocol",
  "boss-work-db",
+ "boss-work-db-test-support",
  "serde_json",
  "tracing",
 ]
@@ -1932,6 +1934,7 @@ dependencies = [
  "boss-review-guide",
  "boss-tmux",
  "boss-work-db",
+ "boss-work-db-test-support",
  "chrono",
  "git-utils",
  "libc",
@@ -2898,11 +2901,14 @@ name = "boss-work-db-test-support"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "boss-pr-review-sources",
  "boss-protocol",
  "boss-work-db",
  "boss-work-db-fixtures",
  "rusqlite",
  "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

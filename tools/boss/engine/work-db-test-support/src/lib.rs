@@ -18,12 +18,18 @@
 
 mod db_template;
 mod fixtures;
+pub mod log_capture;
 mod pr_state;
+mod review_guide;
 
 pub use db_template::open_db;
 pub use fixtures::{
-    TEST_REPO_REMOTE_URL, create_ready_chore_execution, create_test_chore, create_test_chore_manual,
-    create_test_product, create_test_product_named, create_test_product_with_repo, enable_autostart,
-    insert_host_capability,
+    TEST_REPO_REMOTE_URL, create_active_chore, create_product, create_ready_chore_execution, create_test_chore,
+    create_test_chore_manual, create_test_product, create_test_product_named, create_test_product_with_repo,
+    enable_autostart, force_execution_status_for_test, insert_host_capability,
 };
 pub use pr_state::FakePrStateChecker;
+pub use review_guide::{
+    add_guide_comment, review_guide_source_packet, seed_published_guide, seed_review_guide_series,
+    seed_review_guide_series_for_pr,
+};

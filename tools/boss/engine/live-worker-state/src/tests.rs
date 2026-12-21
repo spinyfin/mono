@@ -1042,7 +1042,7 @@ fn set_progress_fidelity_round_trips() {
 /// `replaced_run_id` field on the registration line itself.
 #[test]
 fn register_spawn_traces_a_displaced_entry() {
-    let buffer = boss_work_db::test_support::log_capture::install();
+    let buffer = boss_work_db_test_support::log_capture::install();
     let start = buffer.lock().len();
 
     let reg = LiveWorkerStateRegistry::new();

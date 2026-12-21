@@ -108,13 +108,16 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
                 }]
             }),
         };
-        db.submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &exec.id,
-            work_item_id: &chore.id,
-            kind: ProposalKind::ReviewReport,
-            payload_json: &serde_json::to_string(&payload).unwrap(),
-            idempotency_key: &format!("r1-report-{}", exec.id),
-        })
+        db.submit_worker_proposal_with_liveness(
+            SubmitWorkerProposalInput {
+                execution_id: &exec.id,
+                work_item_id: &chore.id,
+                kind: ProposalKind::ReviewReport,
+                payload_json: &serde_json::to_string(&payload).unwrap(),
+                idempotency_key: &format!("r1-report-{}", exec.id),
+            },
+            &|_| false,
+        )
         .unwrap()
         .unwrap();
     }
@@ -150,18 +153,21 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
         }),
     };
     let r1_prop = db
-        .submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &sup_exec,
-            work_item_id: &chore.id,
-            kind: ProposalKind::ReviewVerdict,
-            payload_json: &serde_json::to_string(&r1_verdict).unwrap(),
-            idempotency_key: "r1-verdict",
-        })
+        .submit_worker_proposal_with_liveness(
+            SubmitWorkerProposalInput {
+                execution_id: &sup_exec,
+                work_item_id: &chore.id,
+                kind: ProposalKind::ReviewVerdict,
+                payload_json: &serde_json::to_string(&r1_verdict).unwrap(),
+                idempotency_key: "r1-verdict",
+            },
+            &|_| false,
+        )
         .unwrap()
         .unwrap();
     let inputs = db.review_verdict_comparison(&r1_prop.proposal.id).unwrap();
     let revision_id = db
-        .apply_observed_review_verdict_proposal(
+        .apply_observed_review_verdict_proposal_reporting(
             &r1_prop.proposal.id,
             &FakePrStateChecker::always(PrOpenState::Open),
             ReviewVerdictObservation {
@@ -173,6 +179,7 @@ async fn solo_delta_batch_renders_delta_brief_with_prior_findings_and_light_tier
             },
         )
         .unwrap()
+        .remediation_id
         .expect("round 1 minted revision");
 
     // Now create round 2 as a one-member delta batch.

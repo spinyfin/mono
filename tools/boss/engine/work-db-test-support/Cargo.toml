@@ -6,8 +6,11 @@ workspace = "../../../.."
 
 [dependencies]
 anyhow = { workspace = true }
+boss-pr-review-sources = { path = "../pr-review-sources" }
 boss-protocol = { path = "../../protocol" }
 boss-work-db = { path = "../work-db" }
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

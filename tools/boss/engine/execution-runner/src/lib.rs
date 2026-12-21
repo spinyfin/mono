@@ -136,10 +136,22 @@ use boss_feature_flags as feature_flags;
 use boss_pane_summary as pane_summary;
 use boss_pr_review as pr_review;
 use boss_pr_template as pr_template;
-use boss_work_db as work;
-#[cfg(test)]
-use boss_work_db::test_support;
 use boss_work_db::{deferred_scope, work_dependencies};
+
+/// Production storage. Unit tests also re-export helpers from the small
+/// `work-db-test-support` crate so they share the production [`boss_work_db::WorkDb`]
+/// type. The compatibility `runner_test_support` library still aliases the
+/// legacy `work_db_test_support` variant.
+mod work {
+    pub use boss_work_db::*;
+    #[cfg(test)]
+    pub use boss_work_db_test_support as test_support;
+    #[cfg(test)]
+    pub use boss_work_db_test_support::FakePrStateChecker;
+}
+
+#[cfg(test)]
+use boss_work_db_test_support as test_support;
 
 #[cfg(test)]
 use boss_prose_vocabulary as prose_vocabulary;
