@@ -26,6 +26,13 @@ use super::support::{
     no_processes, seed_mono_repo, with_database_path,
 };
 
+fn record_timeout(store: &Store, id: &str, now: i64) {
+    store
+        .record_workspace_probe_backoff("mono", id, now, crate::app::lease_scan::probe_backoff_secs)
+        .unwrap();
+    assert!(store.record_workspace_probe_timeout("mono", id, now).unwrap());
+}
+
 /// Real-`jj` runner using Bazel's declared `BOSS_JJ_BIN` with per-fixture
 /// `JJ_CONFIG` and `CUBE_DATA_DIR` so `JjGate` never contends with parallel
 /// store-GC exclusivity tests.
@@ -262,14 +269,11 @@ fn real_jj_stale_idle_workspace_is_caught_up_in_place_and_becomes_leasable_fast(
 
     let now = current_epoch_s().unwrap();
     {
-        let mut store = pool.store();
+        let store = pool.store();
         store
             .set_workspace_last_activity("mono", "mono-agent-001", now - 7_200)
             .unwrap();
-        store
-            .record_workspace_probe_timeout("mono", "mono-agent-001", now - 10, 600, 3_600)
-            .unwrap()
-            .expect("backoff recorded");
+        record_timeout(&store, "mono-agent-001", now - 10);
     }
 
     // While `ws1` carries an active probe-timeout backoff record, a lease skips
@@ -303,7 +307,7 @@ fn real_jj_stale_idle_workspace_is_caught_up_in_place_and_becomes_leasable_fast(
     assert_eq!(report.failed, 0);
     assert!(
         pool.store()
-            .get_workspace_probe_backoff("mono", "mono-agent-001")
+            .get_workspace_probe_timeout("mono", "mono-agent-001")
             .unwrap()
             .is_none(),
         "successful catch-up must clear probe backoff"
@@ -496,9 +500,7 @@ fn scale_fixture_measures_catchup_and_makes_16800_op_stale_workspace_probe_fast(
         binary: newer_binary,
         ..runner.clone()
     };
-    store
-        .record_workspace_probe_timeout("mono", "mono-agent-001", now - 5, 600, 3_600)
-        .unwrap();
+    record_timeout(&store, "mono-agent-001", now - 5);
     let div_started = Instant::now();
     let div_report = run_pass(
         &newer_runner,
@@ -539,6 +541,8 @@ fn scale_fixture_measures_catchup_and_makes_16800_op_stale_workspace_probe_fast(
 #[test]
 fn lease_probe_timeout_records_backoff_wakes_background_catchup_and_clears_when_caught_up() {
     let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let now = current_epoch_s().unwrap();
+    let _clock = crate::app::util::pin_clock(now);
     SPAWN_REQUESTS.with(|r| r.borrow_mut().clear());
 
     let (tempdir, database_path) = with_database_path();
@@ -590,12 +594,21 @@ fn lease_probe_timeout_records_backoff_wakes_background_catchup_and_clears_when_
     assert_eq!(first.payload["workspace"]["workspace_id"], "mono-agent-002");
 
     let store = Store::open_at(&database_path).unwrap();
-    let backoff = store
-        .get_workspace_probe_backoff("mono", "mono-agent-001")
+    let timed_out_at = store
+        .get_workspace_probe_timeout("mono", "mono-agent-001")
         .unwrap()
         .expect("probe timeout must record backoff");
-    assert_eq!(backoff.timeout_count, 1);
-    assert!(backoff.backoff_until_epoch_s >= backoff.timed_out_at_epoch_s + 600);
+    let row = store
+        .list_workspaces_filtered(&crate::store::WorkspaceListFilter {
+            repo: Some("mono"),
+            workspace_id: Some("mono-agent-001"),
+            ..Default::default()
+        })
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.probe_failures, 1);
+    assert_eq!(timed_out_at, now);
+    assert_eq!(row.probe_backoff_until_epoch_s, Some(now + 300));
 
     let spawned = SPAWN_REQUESTS.with(|r| r.borrow().clone());
     assert_eq!(
@@ -645,7 +658,7 @@ fn lease_probe_timeout_records_backoff_wakes_background_catchup_and_clears_when_
     assert_eq!(report.cleared_probe_backoff, 1);
     assert!(
         store
-            .get_workspace_probe_backoff("mono", "mono-agent-001")
+            .get_workspace_probe_timeout("mono", "mono-agent-001")
             .unwrap()
             .is_none()
     );
@@ -707,9 +720,7 @@ fn catchup_pass_orders_urgent_then_stalest_staggers_between_workspaces_and_reser
     store
         .set_workspace_last_activity("mono", "mono-agent-003", now - 600)
         .unwrap();
-    store
-        .record_workspace_probe_timeout("mono", "mono-agent-003", now - 5, 600, 3_600)
-        .unwrap();
+    record_timeout(&store, "mono-agent-003", now - 5);
 
     // Also verify a failed repo-cleanup mark is never clobbered by catch-up.
     let ws4 = workspace_root.join("mono-agent-004");
@@ -807,13 +818,11 @@ fn detached_periodic_catchup_binary_runs_at_low_priority_and_does_not_delay_leas
     let ws1 = pool.add_pool_workspace("mono-agent-001");
     let now = current_epoch_s().unwrap();
     {
-        let mut store = pool.store();
+        let store = pool.store();
         store
             .set_workspace_last_activity("mono", "mono-agent-001", now - 7_200)
             .unwrap();
-        store
-            .record_workspace_probe_timeout("mono", "mono-agent-001", now - 5, 600, 3_600)
-            .unwrap();
+        record_timeout(&store, "mono-agent-001", now - 5);
         store.set_pool_metadata_i(IDLE_CATCHUP_LAST_AT_KEY, 0).unwrap();
         store.set_pool_metadata_i(IDLE_CATCHUP_SPAWNED_AT_KEY, 0).unwrap();
     }
@@ -966,7 +975,7 @@ fn process_niceness(pid: u32) -> Option<i32> {
 }
 
 #[test]
-fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
+fn runtime_off_switches_disable_catchup_and_urgent_markers_via_config_and_env() {
     let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     SPAWN_REQUESTS.with(|r| r.borrow_mut().clear());
 
@@ -1030,9 +1039,37 @@ fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
     assert!(!config::load_config().unwrap().pool.catchup_idle_workspaces());
 
     let store = Store::open_at(&database_path).unwrap();
+    let abandoned_at = now - 1_801;
+    assert!(
+        store
+            .begin_catchup_reservation("mono", "mono-agent-001", abandoned_at, 0)
+            .unwrap()
+    );
+    assert!(
+        store
+            .begin_catchup_reservation("mono", "mono-agent-002", abandoned_at, 0)
+            .unwrap()
+    );
+    let lock_path = crate::app::util::repo_lock_path("mono", Some(&database_path))
+        .unwrap()
+        .with_extension("mono-agent-002.catchup.lock");
+    let live_worker = crate::lock::RepoLock::acquire(&lock_path).unwrap();
     assert!(
         !maybe_trigger(&store, Some(&database_path), now).unwrap(),
         "config off switch must suppress periodic-catchup trigger"
+    );
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-001").unwrap(),
+        None
+    );
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-002").unwrap(),
+        Some(CleanupStatus::Catchup)
+    );
+    assert!(
+        store
+            .begin_catchup_reservation("mono", "mono-agent-001", now, 0)
+            .unwrap()
     );
     let report = run_pass(
         &FakeRunner::failing_every_command(),
@@ -1044,9 +1081,34 @@ fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
     .unwrap();
     assert!(report.disabled);
     assert_eq!(report.caught_up, 0);
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-001").unwrap(),
+        Some(CleanupStatus::Catchup),
+        "fresh reservations survive"
+    );
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-002").unwrap(),
+        Some(CleanupStatus::Catchup),
+        "live workers retain old reservations"
+    );
+    drop(live_worker);
+    run_pass(
+        &FakeRunner::failing_every_command(),
+        &no_processes(),
+        &store,
+        Some(&database_path),
+        &CatchupOptions::builder().build(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.get_workspace_cleanup_status("mono", "mono-agent-002").unwrap(),
+        None,
+        "disabled pass releases an abandoned reservation"
+    );
+    store.finish_catchup_reservation("mono", "mono-agent-001", now).unwrap();
 
     // With `catchup-idle-workspaces = false`, a timed-out lease probe must NOT
-    // record probe backoff (and any pre-existing backoff is ignored).
+    // record an urgent marker; the existing lease backoff remains enabled.
     let slow_runner = lease_runner_for(&ws2, "head002").preceded_by(vec![
         ExpectedCommand::ok(ws1.clone(), "jj", &["status", "--no-pager"], jj_status_clean())
             .taking(Duration::from_secs(30)),
@@ -1069,10 +1131,10 @@ fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
     slow_runner.assert_exhausted();
     assert!(
         store
-            .get_workspace_probe_backoff("mono", "mono-agent-001")
+            .get_workspace_probe_timeout("mono", "mono-agent-001")
             .unwrap()
             .is_none(),
-        "probe backoff must not be recorded when catch-up is switched off"
+        "urgent marker must not be recorded when catch-up is switched off"
     );
     assert!(SPAWN_REQUESTS.with(|r| r.borrow().is_empty()));
 
@@ -1086,7 +1148,7 @@ fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
 
     // 3. `CUBE_POOL_CATCHUP_IDLE_WORKSPACES=1` with
     // `CUBE_POOL_PROBE_TIMEOUT_BACKOFF=0` keeps routine catch-up enabled while
-    // disabling lease-time backoff.
+    // disabling urgent markers.
     // SAFETY: serialized under ENV_MUTEX.
     unsafe {
         std::env::set_var("CUBE_POOL_CATCHUP_IDLE_WORKSPACES", "1");
@@ -1097,7 +1159,7 @@ fn runtime_off_switches_disable_catchup_and_probe_backoff_via_config_and_env() {
     assert!(!loaded.pool.probe_timeout_backoff());
     assert!(
         maybe_trigger(&store, Some(&database_path), now).unwrap(),
-        "routine catch-up remains active when only probe backoff is switched off"
+        "routine catch-up remains active when only urgent signalling is switched off"
     );
 }
 
@@ -1256,9 +1318,7 @@ fn failed_catchup_is_not_retried_until_backoff_elapses_while_other_candidates_pr
     store
         .set_workspace_last_activity("mono", "mono-agent-002", now - 7_200)
         .unwrap();
-    store
-        .record_workspace_probe_timeout("mono", "mono-agent-001", now - 5, 600, 3_600)
-        .unwrap();
+    record_timeout(&store, "mono-agent-001", now - 5);
 
     let first = FakeRunner::new(vec![
         ExpectedCommand::failing(ws1.clone(), "jj", &["status", "--no-pager"], "catch-up boom"),
@@ -1333,9 +1393,7 @@ fn lease_prefer_probes_a_backed_off_workspace() {
                 ],
             )
             .unwrap();
-        store
-            .record_workspace_probe_timeout("mono", "mono-agent-001", current_epoch_s().unwrap(), 600, 3_600)
-            .unwrap();
+        record_timeout(&store, "mono-agent-001", current_epoch_s().unwrap());
     }
 
     let runner = lease_runner_for(&ws1, "head001");
@@ -1360,7 +1418,7 @@ fn lease_prefer_probes_a_backed_off_workspace() {
     let store = Store::open_at(&database_path).unwrap();
     assert!(
         store
-            .get_workspace_probe_backoff("mono", "mono-agent-001")
+            .get_workspace_probe_timeout("mono", "mono-agent-001")
             .unwrap()
             .is_none(),
         "successful prefer probe must clear backoff"
@@ -1417,7 +1475,7 @@ fn clipped_scan_probe_timeout_does_not_record_backoff() {
     let store = Store::open_at(&database_path).unwrap();
     assert!(
         store
-            .get_workspace_probe_backoff("mono", "mono-agent-002")
+            .get_workspace_probe_timeout("mono", "mono-agent-002")
             .unwrap()
             .is_none(),
         "a probe clipped by the scan deadline must not record backoff"
@@ -1484,7 +1542,7 @@ fn full_budget_stale_recovery_deadline_records_probe_backoff() {
     let store = Store::open_at(&database_path).unwrap();
     assert!(
         store
-            .get_workspace_probe_backoff("mono", "mono-agent-001")
+            .get_workspace_probe_timeout("mono", "mono-agent-001")
             .unwrap()
             .is_some(),
         "CommandTimedOut after a full-budget stale recovery must record backoff"

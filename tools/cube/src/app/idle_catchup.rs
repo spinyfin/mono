@@ -13,8 +13,8 @@
 //! This module moves that catch-up off the lease path into a detached,
 //! low-priority background pass (`cube periodic-catchup`):
 //!
-//! - **Never on the lease hot path**: leases only read two SQLite metadata rows
-//!   and spawn the detached worker when due; a workspace that times out a
+//! - **Never on the lease hot path**: leases inspect SQLite metadata, release
+//!   abandoned reservations, and spawn the detached worker when due; a workspace that times out a
 //!   pre-lease probe is placed into temporary probe backoff and wakes an urgent
 //!   background catch-up immediately.
 //! - **Never deletes or recreates the workspace**: catch-up runs `jj status`
@@ -23,8 +23,8 @@
 //!   the checkout and its warm Bazel output base.
 //! - **Staggered and low priority**: the detached worker lowers its Unix `nice`
 //!   level (`+10`) and macOS disk I/O policy (`IOPOL_UTILITY`), processes
-//!   probe-backed-off workspaces first (in lease scan order) followed by the
-//!   stalest idle workspaces, skips stores whose single operation head has not
+//!   probe-timed-out workspaces first (in repository and workspace id order),
+//!   then the stalest idle workspaces, skips stores whose single operation head has not
 //!   moved, and pauses between workspaces.
 //! - **Lease-safe reservation**: each workspace is reserved under the
 //!   registry's `cleanup_status = 'catchup'` mark (disjoint from repo
@@ -38,6 +38,7 @@
 //!   still probed by the lease scan's rotating revalidation window; catch-up
 //!   does not try to make those probes cheaper.
 
+use std::collections::HashSet;
 use std::path::Path;
 #[cfg(not(test))]
 use std::process::Command;
@@ -49,7 +50,7 @@ use workspace_procs::WorkspaceProcessTable;
 use crate::command_runner::{CommandRunner, JjGate, RealCommandRunner};
 use crate::lock::{RepoLock, workspace_repo_dir};
 use crate::metadata::WorkspaceHealth;
-use crate::store::Store;
+use crate::store::{CleanupStatus, Store};
 use crate::{audit, config};
 
 use crate::app::errors::{CubeError, Result, RunResult};
@@ -71,15 +72,10 @@ pub(super) const CATCHUP_URGENT_RETRY_SECS: i64 = 60;
 /// Per-command wall-clock bound for `jj status` and `jj workspace update-stale`
 /// during background catch-up.
 ///
-/// Ten minutes is ~25x an *estimate* of a 92.9k-op walk on `mono` (~24s at the
-/// ~3,900–4,200 ops/s rate implied by op-log size and typical `jj op log`
-/// times). That figure is not a wall-clock measurement of a real stale
-/// workspace: the scale fixture's 16,800-op linear catch-up completed in
-/// ~11ms, while the same workspace after `jj op abandon` (diverged / rewritten
-/// ops) took ~1.6s. Probe timeouts are therefore driven more by diverged or
-/// abandoned operations than by linear distance behind head. The bound is
-/// sized so `jj workspace update-stale` plus a retry can finish on a large
-/// store.
+/// Ten minutes is a conservative operational bound, not a measured live-pool
+/// margin. Calibrate it from `workspace.idle_catchup` audit durations, including
+/// stale recovery and urgent attempts; synthetic op-log throughput does not
+/// establish a bound for real stale working copies.
 pub(super) const DEFAULT_CATCHUP_CMD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Age after which a `catchup` reservation left behind by a killed catch-up
@@ -195,6 +191,7 @@ pub(super) fn maybe_trigger_with_spawner(
     now_epoch_s: i64,
     spawn_catchup: &dyn Fn(Option<&Path>) -> std::io::Result<()>,
 ) -> Result<bool> {
+    clear_expired_reservations(store, database_path, now_epoch_s)?;
     let pool_config = config::load_config().unwrap_or_default().pool;
     if !pool_config.catchup_idle_workspaces() {
         return Ok(false);
@@ -236,6 +233,35 @@ pub(super) fn maybe_trigger_with_spawner(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Release abandoned reservations without running jj, including when catch-up
+/// is disabled. A live worker retains its mark even beyond the stale age.
+fn clear_expired_reservations(store: &Store, database_path: Option<&Path>, now_epoch_s: i64) -> Result<()> {
+    let stale_before = now_epoch_s.saturating_sub(CATCHUP_RESERVATION_STALE_SECS);
+    for mark in store.list_workspace_cleanup_states(None)? {
+        if mark.status != Some(CleanupStatus::Catchup) {
+            continue;
+        }
+        let Some(started) = mark.started_at_epoch_s.filter(|started| *started <= stale_before) else {
+            continue;
+        };
+        let lock_path =
+            repo_lock_path(&mark.repo, database_path)?.with_extension(format!("{}.catchup.lock", mark.workspace_id));
+        let Some(_lock) = RepoLock::try_acquire(&lock_path)? else {
+            continue;
+        };
+        if store.finish_catchup_reservation(&mark.repo, &mark.workspace_id, started)? {
+            audit!(
+                database_path,
+                "workspace.catchup_reservation_expired",
+                repo = mark.repo,
+                workspace_id = mark.workspace_id,
+                started_at_epoch_s = started
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Lower CPU scheduling and disk I/O priority for the detached `periodic-catchup`
@@ -301,6 +327,7 @@ pub(super) fn run_pass(
     database_path: Option<&Path>,
     options: &CatchupOptions,
 ) -> Result<CatchupReport> {
+    clear_expired_reservations(store, database_path, current_epoch_s()?)?;
     let pool_config = config::load_config().unwrap_or_default().pool;
     if !pool_config.catchup_idle_workspaces() {
         return Ok(CatchupReport {
@@ -321,36 +348,47 @@ pub(super) fn run_pass(
     let start_epoch_s = current_epoch_s()?;
     let cutoff = start_epoch_s.saturating_sub(options.min_idle_secs);
 
-    let stale_before = start_epoch_s.saturating_sub(CATCHUP_RESERVATION_STALE_SECS);
-    let mut candidates: Vec<_> = store
-        .list_idle_catchup_candidates(options.repo.as_deref(), start_epoch_s, stale_before)?
-        .into_iter()
-        .filter(|c| c.is_urgent() || c.is_idle_past(cutoff))
-        .collect();
-
-    // Urgent probe-timed-out workspaces first (in `repo, workspace_id` lease
-    // scan order so the front of the lease queue unblocks first), then routine
-    // idle workspaces ordered stalest-first.
-    candidates.sort_by(|a, b| {
-        b.is_urgent()
-            .cmp(&a.is_urgent())
-            .then_with(|| {
-                if a.is_urgent() {
-                    std::cmp::Ordering::Equal
-                } else {
-                    a.last_fresh_epoch_s()
-                        .unwrap_or(0)
-                        .cmp(&b.last_fresh_epoch_s().unwrap_or(0))
-                }
-            })
-            .then_with(|| a.repo.cmp(&b.repo))
-            .then_with(|| a.workspace_id.cmp(&b.workspace_id))
-    });
-
     let mut report = CatchupReport::default();
-    let mut jj_runs = 0usize;
+    let mut attempted = HashSet::new();
+    let mut stagger_due = false;
 
-    for candidate in candidates {
+    loop {
+        // Sleep before selecting again so a timeout during the stagger is urgent.
+        if std::mem::take(&mut stagger_due) && !options.stagger.is_zero() {
+            std::thread::sleep(options.stagger);
+        }
+        let step_now = current_epoch_s().unwrap_or(start_epoch_s);
+        let stale_before = step_now.saturating_sub(CATCHUP_RESERVATION_STALE_SECS);
+        let mut candidates: Vec<_> = store
+            .list_idle_catchup_candidates(options.repo.as_deref(), step_now, stale_before)?
+            .into_iter()
+            .filter(|c| !attempted.contains(&(c.repo.clone(), c.workspace_id.clone())))
+            .filter(|c| c.is_urgent() || c.is_idle_past(cutoff))
+            .collect();
+
+        // Refresh between workspaces so new probe timeouts precede the routine
+        // backlog. Urgent workspaces use repository and workspace id order;
+        // routine workspaces are ordered stalest-first.
+        candidates.sort_by(|a, b| {
+            b.is_urgent()
+                .cmp(&a.is_urgent())
+                .then_with(|| {
+                    if a.is_urgent() {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        a.last_fresh_epoch_s()
+                            .unwrap_or(0)
+                            .cmp(&b.last_fresh_epoch_s().unwrap_or(0))
+                    }
+                })
+                .then_with(|| a.repo.cmp(&b.repo))
+                .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+        });
+
+        let Some(candidate) = candidates.into_iter().next() else {
+            break;
+        };
+        attempted.insert((candidate.repo.clone(), candidate.workspace_id.clone()));
         if !candidate.workspace_path.is_dir() {
             report.skipped += 1;
             continue;
@@ -373,11 +411,6 @@ pub(super) fn run_pass(
                 store.touch_workspace_catchup_timestamp(&candidate.repo, &candidate.workspace_id, now, &current_head);
             report.unchanged_op_head += 1;
             continue;
-        }
-
-        // Stagger op-store walks outside any workspace reservation or repo lock.
-        if jj_runs > 0 && !options.stagger.is_zero() {
-            std::thread::sleep(options.stagger);
         }
 
         let Ok(repo_lock_file) = repo_lock_path(&candidate.repo, database_path) else {
@@ -436,7 +469,7 @@ pub(super) fn run_pass(
             continue;
         }
 
-        jj_runs += 1;
+        stagger_due = true;
         let ws_started = Instant::now();
         let outcome = catchup_working_copy(
             runner,
@@ -472,7 +505,7 @@ pub(super) fn run_pass(
                     if recovered_kind.is_some() {
                         report.stale_recovered += 1;
                     }
-                    if candidate.is_urgent() {
+                    if candidate.probe_backoff_until_epoch_s.is_some() {
                         report.cleared_probe_backoff += 1;
                     }
                     audit!(
@@ -483,7 +516,8 @@ pub(super) fn run_pass(
                         outcome = "caught_up",
                         health = health.as_str(),
                         stale_recovery = recovered_kind,
-                        cleared_probe_backoff = candidate.is_urgent(),
+                        urgent = candidate.is_urgent(),
+                        cleared_probe_backoff = candidate.probe_backoff_until_epoch_s.is_some(),
                         duration_ms = duration_ms,
                         op_head = head_after.as_deref(),
                     );
@@ -519,7 +553,8 @@ pub(super) fn run_pass(
                     repo = candidate.repo,
                     workspace_id = candidate.workspace_id,
                     outcome = "failed",
-                    had_probe_backoff = candidate.is_urgent(),
+                    urgent = candidate.is_urgent(),
+                    had_probe_backoff = candidate.probe_backoff_until_epoch_s.is_some(),
                     duration_ms = duration_ms,
                     error = err_str,
                     catchup_retry_after_epoch_s = retry.map(|r| r.retry_after_epoch_s),
