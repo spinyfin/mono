@@ -841,7 +841,7 @@ final class WorkSwitcherTests: XCTestCase {
 
             let choices = WorkSwitcherMenu.choices(for: model)
             let index = choices.firstIndex(of: .projectNotifications) ?? 0
-            func key(_ characters: String, code: UInt16) {
+            @MainActor func key(_ characters: String, code: UInt16) {
                 let event = NSEvent.keyEvent(
                     with: .keyDown, location: .zero, modifierFlags: [],
                     timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -922,6 +922,7 @@ final class WorkSwitcherTests: XCTestCase {
     }
 }
 
+@MainActor
 private final class TitlebarHostFixture {
     let window: NSWindow
     let split: NSSplitView
