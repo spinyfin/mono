@@ -1664,6 +1664,9 @@ impl ServerState {
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
         )?;
+        work_db.set_merge_request_current_head_review(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG),
+        )?;
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
         )?;

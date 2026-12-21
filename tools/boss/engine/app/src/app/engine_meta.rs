@@ -540,6 +540,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG
                 && let Err(err) = server_state.work_db.set_merge_intent_end_reconciliation(enabled)
             {
@@ -954,6 +960,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

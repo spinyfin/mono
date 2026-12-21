@@ -141,6 +141,10 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
     // Check the newest batch first so rows that already need readmission
     // short-circuit; CASE skips materializing the active-intent set when no
     // merge requests are active.
+    let authorizes_skip_head =
+        super::merge_request_review_policy::authorizes_head_review_sql(cycle_root_expr, Some("skip_head.pr_head_sha"));
+    let authorizes_requested_head =
+        super::merge_request_review_policy::authorizes_head_review_sql("requested.id", Some("requested.pr_head_sha"));
     format!(
         "(EXISTS (
             SELECT 1 FROM pr_review_batches newest
@@ -158,6 +162,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                   AND skip.head_sha = skip_head.pr_head_sha
                   AND skip.gate_outcome IN ({skips})
                   AND NOT (newest.explicit = 1 AND newest.target_sha = skip.head_sha)
+                  AND NOT ({authorizes_skip_head} AND skip.gate_outcome = '{skipped_cycle_cap}')
             ))
             AND (
                 (
@@ -180,13 +185,31 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                     )
                 )
             )
-        ) OR (CASE WHEN {standing_request_readmission}
+        ) OR (CASE WHEN ({standing_request_readmission} OR {merge_request_review_enabled})
               AND EXISTS (SELECT 1 FROM merge_intents WHERE status = 'active')
           THEN {cycle_root_expr} IN (
             SELECT intent.work_item_id FROM merge_intents intent
             CROSS JOIN tasks requested ON requested.id = intent.work_item_id
             WHERE intent.status = 'active' AND +requested.pr_url = intent.pr_url
               AND NULLIF(TRIM(requested.pr_head_sha), '') IS NOT NULL
+              AND (
+                  (
+                      {standing_request_readmission}
+                      AND (NOT {merge_request_review_enabled}
+                           OR {authorizes_requested_head}
+                           OR NOT (COALESCE(intent.reason, '') = 'waiting_for_checks'
+                                   AND COALESCE(intent.approved_head_sha, '') = requested.pr_head_sha))
+                  )
+                  OR (
+                      {authorizes_requested_head}
+                      AND EXISTS (
+                          SELECT 1 FROM pr_review_verdicts capped
+                          WHERE capped.work_item_id = requested.id
+                            AND capped.head_sha = requested.pr_head_sha
+                            AND capped.gate_outcome = '{skipped_cycle_cap}'
+                      )
+                  )
+              )
               AND (EXISTS (SELECT 1 FROM pr_review_batches prior
                       WHERE prior.cycle_root_id = requested.id AND prior.phase = 'pre_merge'
                         AND prior.pr_url = requested.pr_url)
@@ -197,12 +220,15 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
                     AND current.pr_url = requested.pr_url AND current.target_sha = requested.pr_head_sha)
               AND NOT EXISTS (SELECT 1 FROM pr_review_verdicts current
                   WHERE current.work_item_id = requested.id AND current.head_sha = requested.pr_head_sha
-                    AND current.gate_outcome != '{stale_head}')
+                    AND current.gate_outcome != '{stale_head}'
+                    AND NOT ({authorizes_requested_head} AND current.gate_outcome = '{skipped_cycle_cap}'))
         ) ELSE 0 END))",
         cap = MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS,
         stale_head = crate::review_verdicts::REVIEW_GATE_OUTCOME_STALE_HEAD,
+        skipped_cycle_cap = crate::review_verdicts::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         skips = crate::review_verdicts::skipped_gate_outcomes_sql(),
         skip_enabled = crate::review_skip_policy::ENABLED_SQL,
         standing_request_readmission = super::merge_review_admission_policy::ENABLED_SQL,
+        merge_request_review_enabled = super::merge_request_review_policy::ENABLED_SQL,
     )
 }

@@ -1939,6 +1939,30 @@ async fn skipped_ai_review_defers_to_the_semantic_review_decision() {
         verdict: boss_engine_merge_intent_review::Decision::NeedsReview("src/feature.rs: changes enrollment".into()),
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
+    // Default ON (`merge_request_current_head_review`): an active merge request
+    // authorises a current-head AI review despite `skipped_cycle_cap`, so
+    // settlement waits for that review instead of proceeding unreviewed.
+    assert!(
+        f.db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .iter()
+            .any(|c| c.task_id == *id)
+    );
+    assert_eq!(f.task().ai_review_state.as_deref(), Some("not_reviewed"));
+    assert_eq!(
+        f.task()
+            .merge_popover_status
+            .as_ref()
+            .and_then(|s| s.next_actor.as_deref()),
+        Some("boss")
+    );
+    settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
+    assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(f.github.merges().is_empty());
+
+    // Kill switch OFF restores the previous semantic-review fallback when the
+    // review-cycle cap skipped the head.
+    f.db.set_merge_request_current_head_review(false).unwrap();
     settle(&f.db, &f.candidate, &f.github, &review).await.unwrap();
     assert_eq!(review.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(f.github.merges().is_empty());

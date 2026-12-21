@@ -614,6 +614,30 @@ impl WorkDb {
             .map_err(Into::into)
     }
 
+    /// True when completion already recorded a no-op skip (`skipped_noop` or
+    /// `skipped_noop_clean`, excluding `skipped_cycle_cap`) for `target_sha` on
+    /// `work_item_id`. Used when an active merge request authorises reviewing a
+    /// head that previously hit the review-cycle cap while still honouring
+    /// verified no-op skips.
+    pub fn noop_skip_recorded_at_head_in_tx(
+        tx: &rusqlite::Connection,
+        work_item_id: &str,
+        target_sha: &str,
+    ) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM pr_review_verdicts
+                WHERE work_item_id = ?1
+                  AND head_sha = ?2
+                  AND gate_outcome IN ('{noop}', '{noop_clean}')
+            )",
+            noop = REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            noop_clean = REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
+        );
+        tx.query_row(&sql, params![work_item_id, target_sha], |row| row.get(0))
+            .map_err(Into::into)
+    }
+
     /// The review verdict recorded for a specific execution, if any. Used by
     /// tests and by the two amend paths' callers to confirm the row they
     /// expect exists before/after an amend.

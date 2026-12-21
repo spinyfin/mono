@@ -796,6 +796,7 @@ impl WorkerCompletionHandler {
             && execution.kind == ExecutionKind::RevisionImplementation
             && !super::run_done_declaration::review_skipped_before_hold(
                 &self.work_db,
+                &self.feature_flags,
                 &execution.work_item_id,
                 self.max_review_cycles,
             )
@@ -888,13 +889,23 @@ impl WorkerCompletionHandler {
                     // a rebase that contributes none). It is a no-op for any
                     // producer that isn't a conflict-resolution / CI-fix push.
                     let pure_rebase_gate = self.check_pure_rebase_skip(&pr_url, producing, &cycle_root_id).await;
-                    let skip_baseline = super::single_review_pass::delivery_baseline(
+                    let post_head_hint = pure_rebase_gate.post_head.as_deref().or(pr_head_after.as_deref());
+                    let skip_baseline = if super::run_done_declaration::merge_request_authorizes_review(
                         &self.work_db,
                         &self.feature_flags,
-                        producing,
                         &cycle_root_id,
-                        last_reviewed_sha,
-                    );
+                        post_head_hint,
+                    ) {
+                        last_reviewed_sha
+                    } else {
+                        super::single_review_pass::delivery_baseline(
+                            &self.work_db,
+                            &self.feature_flags,
+                            producing,
+                            &cycle_root_id,
+                            last_reviewed_sha,
+                        )
+                    };
                     let noop_skip = match pure_rebase_gate.skip_reason {
                         Some(reason) => super::finalize_passes::NoopSkipOutcome {
                             reason: Some(reason),
@@ -912,6 +923,12 @@ impl WorkerCompletionHandler {
                         }
                     };
                     let skip_head_sha = noop_skip.head_sha.as_deref().or(pr_head_after.as_deref());
+                    let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
+                        &self.work_db,
+                        &self.feature_flags,
+                        &cycle_root_id,
+                        skip_head_sha,
+                    );
 
                     if let Some(skip_reason) = noop_skip.reason {
                         let settle = self.feature_flags.is_enabled("review_skip_settlement");
@@ -952,12 +969,14 @@ impl WorkerCompletionHandler {
                             );
                         }
                         false
-                    } else if super::single_review_pass::exempts_execution(
-                        &self.work_db,
-                        &self.feature_flags,
-                        producing,
-                        &cycle_root_id,
-                    ) {
+                    } else if !merge_request_authorizes
+                        && super::single_review_pass::exempts_execution(
+                            &self.work_db,
+                            &self.feature_flags,
+                            producing,
+                            &cycle_root_id,
+                        )
+                    {
                         // A cycle limit of one for this family: recorded like
                         // the cap, without the unresolved-findings attention.
                         tracing::info!(
@@ -985,7 +1004,7 @@ impl WorkerCompletionHandler {
                         false
                     } else {
                         // Cycle bound check.
-                        let cycle_bound_reached = (review_cycle as usize) >= max_cycles;
+                        let cycle_bound_reached = !merge_request_authorizes && (review_cycle as usize) >= max_cycles;
 
                         if cycle_bound_reached {
                             tracing::info!(
