@@ -59,6 +59,7 @@ members = [
   "tools/boss/engine/event-bus",
   "tools/boss/engine/live-worker-state",
   "tools/boss/engine/log-rotation",
+  "tools/boss/engine/merge-click-history",
   "tools/boss/engine/merge-intent-review",
   "tools/boss/engine/merge-poller",
   "tools/boss/engine/single-flight",

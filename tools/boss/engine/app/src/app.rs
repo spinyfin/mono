@@ -150,6 +150,7 @@ mod launch_environment;
 mod live_status;
 mod live_worker_board_projection;
 mod live_worker_broadcast;
+mod merge_click_history;
 mod metrics;
 #[cfg(test)]
 mod mod_order_test;

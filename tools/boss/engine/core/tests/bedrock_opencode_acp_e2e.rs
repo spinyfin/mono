@@ -17,7 +17,8 @@
 //! from a `0600` file, and points opencode at `OPENCODE_BOSS_GUARDS`.
 
 use std::fs;
-use std::sync::{Mutex, MutexGuard};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
 use boss_client::BossClient;
@@ -37,10 +38,15 @@ use boss_usage_report::{PricedTokens, UsdEstimator};
 mod common;
 use common::{TestEngine, TestEngineOptions};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.blocking_lock()
+}
+
+#[cfg(target_os = "macos")]
+async fn lock_env_async() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().await
 }
 
 fn trial_treatment_buckets() -> u8 {
@@ -827,7 +833,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn spawn_plan_exports_token_from_file_and_points_at_guards() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::Brief);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());
@@ -881,7 +887,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn packaged_opencode_delivers_brief_reports_usage_and_survives_takeover() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::Brief);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());
@@ -957,7 +963,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn packaged_opencode_cancels_a_held_turn() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::Cancel);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());
@@ -1012,7 +1018,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn packaged_opencode_records_max_tokens_then_continues() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::MaxTokens);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());
@@ -1059,7 +1065,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn packaged_opencode_absorbs_a_429_storm_then_delivers() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::ThrottleStorm);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());
@@ -1098,7 +1104,7 @@ mod packaged_acp {
 
     #[tokio::test]
     async fn packaged_opencode_maps_expired_token_to_an_error() -> Result<()> {
-        let _env = lock_env();
+        let _env = lock_env_async().await;
         let mock = MockPeer::start(Scenario::Expired);
         let host_home = tempfile::tempdir()?;
         let _home = home_override(host_home.path());

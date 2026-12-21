@@ -892,6 +892,7 @@ dependencies = [
  "boss-engine-handoff",
  "boss-engine-live-status-runtime",
  "boss-engine-live-worker-state",
+ "boss-engine-merge-click-history",
  "boss-engine-merge-poller",
  "boss-engine-offsite-backup",
  "boss-engine-pr-diff",
@@ -1374,6 +1375,18 @@ dependencies = [
  "bon",
  "boss-engine-utils",
  "boss-log-files",
+ "tempfile",
+]
+
+[[package]]
+name = "boss-engine-merge-click-history"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "boss-pr-reference",
+ "boss-protocol",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

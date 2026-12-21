@@ -208,6 +208,9 @@ async fn dispatch_attributed(mut ctx: Dispatch, request: FrontendRequest, bulk_r
         r @ FrontendRequest::GetGatekeeperPrFile { .. } => on_heap(|| gatekeeper::handle(ctx, r)),
         r @ FrontendRequest::GetHost { .. } => on_heap(|| hosts::handle_get_host(ctx, r)),
         r @ FrontendRequest::GetIdea { .. } => on_heap(|| ideas::handle_get_idea(ctx, r)),
+        r @ FrontendRequest::GetMergeClickHistory { .. } => {
+            on_heap(|| merge_click_history::handle_get_merge_click_history(ctx, r))
+        }
         r @ FrontendRequest::GetOffsiteBackup => on_heap(|| engine_meta::handle_get_offsite_backup(ctx, r)),
         r @ FrontendRequest::GetPrBody { .. } => on_heap(|| pr_status::handle_get_pr_body(ctx, r)),
         r @ FrontendRequest::GetPrChecks { .. } => on_heap(|| pr_status::handle_get_pr_checks(ctx, r)),

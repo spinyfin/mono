@@ -214,6 +214,7 @@ extension ChatViewModel {
                 guard let current = self.workTask(withID: reviewed.id), current.isMergeWhenReadyEligible,
                       current.prURL == reviewed.prURL, current.mergeIntent == reviewed.mergeIntent,
                       current.mergePopoverStatus == reviewed.mergePopoverStatus else {
+                    MergeRequestDiagnostics.record("click_dropped", body: ["work_item_id": reviewed.id, "reason": "review_changed"])
                     self.workErrorMessage = "The pull request or its review changed while the details were open. Reopen the merge details before accepting the fix."
                     return
                 }

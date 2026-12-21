@@ -6,6 +6,7 @@ private let mergeRequestLog = Logger(subsystem: "dev.spinyfin.bossmacapp", categ
 struct MergeRequestBaseline {
     let prURL: String?
     let intentID: String?
+    var requestID: String? = nil
     var startedAt: ContinuousClock.Instant = .now
 }
 
@@ -15,6 +16,7 @@ enum MergeRequestDiagnostics {
         let detail = String(data: encoded, encoding: .utf8) ?? "{}"
         mergeRequestLog.info("merge \(event, privacy: .public): request=\(requestID, privacy: .public) \(detail, privacy: .public)")
         IpcLog.shared.log(requestId: requestID, direction: direction, kind: "merge_\(event)", body: body)
+        MergeClickLedger.shared.observe(event, requestID: requestID, body: body)
     }
 }
 
@@ -26,6 +28,7 @@ extension ChatViewModel {
     }
 
     func failOutstandingMergeRequests(message: String) {
+        MergeClickLedger.shared.connectionLost(message: message)
         navigator.pendingReadyMerge = nil
         var affected = mergingWhenReadyIDs.union(queuedMergeRevisionConfirmations.map(\.workItemID))
         if let pending = pendingMergeRevisionConfirmation { affected.insert(pending.workItemID) }
@@ -79,6 +82,7 @@ extension ChatViewModel {
 
     func expireMergeRequest(for taskID: String, startedAt: ContinuousClock.Instant) {
         guard mergingWhenReadyIDs.contains(taskID), mergeRequestStartedAt[taskID] == startedAt else { return }
+        MergeRequestDiagnostics.record("timed_out", requestID: mergeRequestIDsByTaskID[taskID] ?? "", body: ["work_item_id": taskID])
         cancelNavigatorReadyMerge(for: taskID)
         mergingWhenReadyIDs.remove(taskID)
         mergeRequestStartedAt.removeValue(forKey: taskID)
@@ -113,7 +117,7 @@ extension ChatViewModel {
         let freshIntent = intentID.map { !$0.isEmpty && $0 != baseline.intentID } ?? false
         // Merged cards may no longer carry a standing intent at all.
         guard freshIntent || task.status == "done" else { return }
-        MergeRequestDiagnostics.record("settled_from_intent", requestID: mergeRequestIDsByTaskID[task.id] ?? "",
+        MergeRequestDiagnostics.record("settled_from_intent", requestID: baseline.requestID ?? "",
                                        body: ["work_item_id": task.id, "intent_id": intentID ?? "merged"])
         let originatedInViewerWindow = mergeViewerPresentationIDsByTaskID[task.id] == reviewGuideViewerPresentationID
         recordMergeAcknowledgement(for: task.id)
