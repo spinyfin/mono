@@ -88,6 +88,8 @@ pub enum RecoveryReason {
     UnansweredDeclaration,
     BindingRepair,
     PrDiscovered,
+    /// An applied `run_done` outcome that is not a successful delivery.
+    NonDeliveryDeclaration,
 }
 
 impl RecoveryReason {
@@ -103,6 +105,7 @@ impl RecoveryReason {
             Self::UnansweredDeclaration => "unanswered_declaration",
             Self::BindingRepair => "binding_repair",
             Self::PrDiscovered => "pr_discovered",
+            Self::NonDeliveryDeclaration => "non_delivery_declaration",
         }
     }
 }
@@ -129,7 +132,7 @@ impl RecoveryOutcome {
 pub(crate) enum CompletionAuthority {
     /// `pr_inference_recovery_only` is off: retain the previous decisions.
     LegacyInference,
-    /// An applied `run_done` declaration authorizes it.
+    /// An applied `run_done` outcome that may carry a PR transition.
     WorkerDeclaration,
     /// Inference is acting as an exceptional, attributed recovery.
     Recovery {
@@ -285,12 +288,30 @@ impl WorkerCompletionHandler {
         self.feature_flags.worker_terminal_policy().inference_recovery_only
     }
 
-    fn has_run_done_declaration(&self, execution_id: &str) -> bool {
-        // Any applied `run_done` outcome is an explicit declaration that the
-        // worker finished the run. Delivery may be reclassified afterwards
-        // (for example a revision that declared no-changes-needed but pushed
-        // a new head), but the declaration itself is the authority.
-        matches!(self.work_db.execution_run_done_outcome(execution_id), Ok(Some(_)))
+    fn run_done_outcome(&self, execution_id: &str) -> Option<boss_protocol::RunDoneOutcome> {
+        self.work_db.execution_run_done_outcome(execution_id).ok().flatten()
+    }
+
+    /// Outcomes that may authorize a PR-backed terminal transition.
+    ///
+    /// `delivered` always may. A revision that declared `no-changes-needed`
+    /// may still be reclassified onto a new published head (the contribution
+    /// gate keeps that path). Blocked, waiting-prerequisites, and a primary
+    /// no-changes-needed are answers that the run is not a successful
+    /// delivery, so they must not skip holds and liveness.
+    fn declaration_authorizes_pr_transition(
+        execution: &crate::work::WorkExecution,
+        outcome: boss_protocol::RunDoneOutcome,
+    ) -> bool {
+        match outcome {
+            boss_protocol::RunDoneOutcome::Delivered => true,
+            boss_protocol::RunDoneOutcome::NoChangesNeeded
+                if execution.kind == ExecutionKind::RevisionImplementation =>
+            {
+                true
+            }
+            _ => false,
+        }
     }
 
     fn recovery_liveness(&self, execution_id: &str) -> RecoveryWorkerLiveness {
@@ -309,8 +330,11 @@ impl WorkerCompletionHandler {
         if !self.inference_recovery_only() {
             return Ok(CompletionAuthority::LegacyInference);
         }
-        if self.has_run_done_declaration(&execution.id) {
-            return Ok(CompletionAuthority::WorkerDeclaration);
+        if let Some(outcome) = self.run_done_outcome(&execution.id) {
+            if Self::declaration_authorizes_pr_transition(execution, outcome) {
+                return Ok(CompletionAuthority::WorkerDeclaration);
+            }
+            return Err(RecoveryReason::NonDeliveryDeclaration);
         }
         // Even a dead worker's outstanding operator/worker signals protect
         // its row. These are the same checks the undeclared-close backstop

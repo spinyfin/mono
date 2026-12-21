@@ -409,6 +409,78 @@ async fn explicit_declaration_authorizes_an_active_worker() {
 }
 
 #[tokio::test]
+async fn non_delivered_declaration_does_not_finalize_a_captured_pr_as_delivery() {
+    for at_stop in [true, false] {
+        for blocked in [true, false] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+            if blocked {
+                declare_blocked(&db, &execution_id);
+            } else {
+                declare_no_changes_needed(&db, &execution_id);
+            }
+            let states = active_states(&execution_id);
+            let detector = StubPrDetector::ok(None);
+            let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), detector.clone());
+            let verifier = StubBranchVerifier::ok(&expected_branch_name(
+                &execution_id,
+                &BranchNaming::BossExecPrefix,
+                None,
+            ));
+            let staged = Arc::new(crate::pr_url_capture::StagedPrUrlCache::new());
+            staged.record_command_observation(&execution_id, PR, true);
+            let handler = handler
+                .with_feature_flags(recovery_flags(workspace.path()))
+                .with_live_worker_states(states.clone())
+                .with_recovery_liveness(registry_liveness(&states))
+                .with_branch_verifier(verifier)
+                .with_staged_pr_urls(staged)
+                .with_max_review_cycles(0);
+            handler.verify_staged_pr_url_after_capture(&execution_id, false).await;
+
+            let outcome = if at_stop {
+                handler.on_stop(&execution_id).await
+            } else {
+                handler.recheck_for_pr(&execution_id).await
+            };
+
+            assert!(
+                !matches!(
+                    outcome,
+                    StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. }
+                ),
+                "stop={at_stop} blocked={blocked}: a non-delivered declaration must not complete \
+                 as a successful delivery; got {outcome:?}",
+            );
+            match db.get_work_item(&chore_id).unwrap() {
+                WorkItem::Chore(task) => {
+                    assert_ne!(
+                        task.status,
+                        TaskStatus::InReview,
+                        "stop={at_stop} blocked={blocked}: inferred InReview would treat a \
+                         non-delivery as delivered"
+                    );
+                }
+                other => panic!("expected chore, got {other:?}"),
+            }
+            if blocked || !at_stop {
+                assert!(
+                    db.get_execution(&execution_id).unwrap().status.is_live(),
+                    "stop={at_stop} blocked={blocked}: the run must stay live for its own \
+                     declaration finalizer; got {outcome:?}",
+                );
+                assert!(
+                    matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+                    "stop={at_stop} blocked={blocked}: expected the declaration backstop, got {outcome:?}",
+                );
+                assert!(pane.calls.lock().await.is_empty());
+            }
+            assert_eq!(detector.call_count(), 0, "captured evidence must bypass cold lookup");
+        }
+    }
+}
+
+#[tokio::test]
 async fn captured_and_durable_urls_share_recovery_authority_at_stop_and_recheck() {
     for at_stop in [true, false] {
         for proposed in [true, false] {

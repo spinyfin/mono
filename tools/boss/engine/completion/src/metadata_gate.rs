@@ -641,13 +641,21 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Whether a purely evidence-based finalize (a captured/verified PR URL,
-    /// with no run_done declaration behind it) may carry the decision for a
-    /// non-revision ("primary") execution right now.
+    /// Whether a purely evidence-based finalize (a captured/verified PR URL)
+    /// may carry the decision for a non-revision ("primary") execution right
+    /// now.
     ///
-    /// With recovery-only enforcement on, returns true so validated PR
-    /// evidence reaches the shared final-transition authority decision and
-    /// its recovery accounting. With it off, retains the legacy early gate.
+    /// A URL proves the PR exists, never that the worker declared a
+    /// successful delivery. `recheck_for_pr` and `on_stop_inner`'s
+    /// staged-URL / proposal arms both call this before finalizing a
+    /// primary execution off captured evidence.
+    ///
+    /// With recovery-only enforcement on, an undeclared run falls through
+    /// to the shared final-transition authority gate (confirmed-dead
+    /// recovery and its accounting). A stamped outcome other than
+    /// `delivered` still returns false, so those declarations stay with
+    /// [`Self::await_run_done_declaration`] rather than completing as a
+    /// successful delivery. With it off, retains the legacy early gate.
     ///
     /// Shares the exact `worker_proposals` + `run_done_proposals_seam` gate
     /// [`Self::evaluate_satisfied_deliverable_on_stop`]'s health-alone arm
@@ -655,23 +663,24 @@ impl WorkerCompletionHandler {
     /// full rationale): with the seam off, every declaration read is a
     /// no-op and this always returns `true` — the legacy inference-only
     /// behaviour. With the seam on, only a `delivered` declaration may
-    /// carry a primary execution's staged-URL finalize; `recheck_for_pr`
-    /// and `on_stop_inner`'s staged-URL arms both call this before
-    /// finalizing a primary execution purely off a captured PR URL — a URL
-    /// proves the PR exists, never that the worker declared the run over.
+    /// carry a primary execution's staged-URL finalize.
     pub(super) fn primary_staged_url_may_finalize(&self, execution_id: &str) -> bool {
-        // Under recovery-only enforcement, defer this decision to the
-        // shared final-transition authority gate, including its accounting
-        // and confirmed-dead recovery. Retain this early gate on rollback.
-        if self.feature_flags.worker_terminal_policy().inference_recovery_only {
-            return true;
-        }
+        let recovery_only = self.feature_flags.worker_terminal_policy().inference_recovery_only;
         let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
-        if !declaration_required {
-            return true;
-        }
         match self.work_db.execution_run_done_outcome(execution_id) {
-            Ok(outcome) => outcome == Some(boss_protocol::RunDoneOutcome::Delivered),
+            Ok(outcome) => {
+                if recovery_only {
+                    // Undeclared evidence reaches the shared authority gate.
+                    // A non-delivery stamp must not: Blocked / no-changes-needed
+                    // / waiting-prerequisites are answers that the run is not a
+                    // successful delivery.
+                    return outcome == Some(boss_protocol::RunDoneOutcome::Delivered) || outcome.is_none();
+                }
+                if !declaration_required {
+                    return true;
+                }
+                outcome == Some(boss_protocol::RunDoneOutcome::Delivered)
+            }
             Err(err) => {
                 // Fails OPEN, matching every other proposals-first read in
                 // this subsystem (see `evaluate_satisfied_deliverable_on_stop`):

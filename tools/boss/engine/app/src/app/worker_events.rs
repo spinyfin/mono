@@ -1126,7 +1126,21 @@ async fn dispatch_live_worker_state_outcome(
                             &candidates,
                             finalization_armed,
                         );
-                        if let Some(pr_url) = candidates.first() {
+                        // Count a recovery-only discovery attempt only when this
+                        // observation newly binds a URL. Re-observations,
+                        // unarmed repeats, and flag-off runs are not recovery
+                        // attempts, so they must not increment
+                        // `completion_recovery.hook.pr_discovered.attempted`.
+                        if server_state
+                            .feature_flags
+                            .worker_terminal_policy()
+                            .inference_recovery_only
+                            && matches!(
+                                outcome,
+                                boss_engine_completion::pr_url_capture::RecordCommandObservationOutcome::Bound
+                            )
+                            && let Some(pr_url) = candidates.first()
+                        {
                             boss_engine_completion::recovery::record_discovery(
                                 &server_state.metrics,
                                 boss_engine_completion::recovery::RecoverySource::Hook,

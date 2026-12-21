@@ -610,6 +610,63 @@ async fn gh_pr_view_output_does_not_announce_a_head() {
     );
 }
 
+/// Hook recovery discovery counts a new URL bind under recovery-only, not
+/// every later observation of the same URL.
+#[tokio::test]
+async fn hook_discovery_counts_a_new_bind_only_when_recovery_only_is_on() {
+    const METRIC: &str = "completion_recovery.hook.pr_discovered.attempted";
+    let create = |run_id: String| {
+        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": "cube pr create --branch b --title t --body-file f" }),
+                tool_response: serde_json::json!({ "stdout": format!("{SOURCE_CAPTURE_PR_URL}\n") }),
+            },
+            Some(run_id),
+            None,
+        )
+    };
+    let view = |run_id: String| {
+        boss_engine_runtime::events_socket::IncomingHookEvent::for_test(
+            WorkerEvent::PostToolUse {
+                session_id: "claude-sess-1".into(),
+                tool_name: "Bash".into(),
+                tool_input: serde_json::json!({ "command": "gh pr view 25" }),
+                tool_response: serde_json::json!({ "stdout": format!("{SOURCE_CAPTURE_PR_URL}\n") }),
+            },
+            Some(run_id),
+            None,
+        )
+    };
+
+    let (server_state, _dir) = test_server_state();
+    let (execution_id, _) = spawned_source_capture_worker(&server_state);
+    dispatch_worker_event_fanout(&server_state, &create(execution_id.clone())).await;
+    assert_eq!(server_state.metrics.counter_value(METRIC), Some(1));
+
+    dispatch_worker_event_fanout(&server_state, &view(execution_id.clone())).await;
+    dispatch_worker_event_fanout(&server_state, &create(execution_id)).await;
+    assert_eq!(
+        server_state.metrics.counter_value(METRIC),
+        Some(1),
+        "re-observations must not increment the recovery attempted counter"
+    );
+
+    let (off_state, _off_dir) = test_server_state();
+    off_state
+        .feature_flags
+        .set("pr_inference_recovery_only", false)
+        .unwrap();
+    let (off_execution_id, _) = spawned_source_capture_worker(&off_state);
+    dispatch_worker_event_fanout(&off_state, &create(off_execution_id)).await;
+    assert_eq!(
+        off_state.metrics.counter_value(METRIC),
+        None,
+        "flag-off runs must not count hook discovery as recovery attempts"
+    );
+}
+
 pub(crate) use super::test_api::test_credentials;
 
 impl ServerState {

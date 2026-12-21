@@ -425,11 +425,17 @@ only; it never completes a run.
 Recovery outcomes are counted as
 `completion_recovery.<source>.<reason>.<outcome>` with `attempted`,
 `deferred` and `completed` outcomes. Sources are `hook`, `cold_lookup`,
-`poller`, `late_sweep`, `abandoned_branch`, `binding_repair` and
-`undeclared_backstop`; reasons include `worker_gone`, `worker_active`,
+`bound_pr`, `proposal`, `poller`, `late_sweep`, `abandoned_branch`,
+`binding_repair` and `undeclared_backstop`. Finalize-source mapping:
+`stop_staged` and `stop_driver_fallback` are `hook`; `stop` (the
+branch-keyed Stop lookup) is `cold_lookup`; `stop_proposal` is
+`proposal`; other `stop*` sources and `metadata_only_fix` are
+`bound_pr`; `pr_recheck*` (including `pr_recheck_proposal`) is
+`poller`; `pr_recheck_late` is `late_sweep`; `run_undeclared_pr` is
+`undeclared_backstop`. Reasons include `worker_gone`, `worker_active`,
 `worker_liveness_unknown`, `worker_wait`, `operator_hold`, `tool_in_flight`,
-`live_descendants`, `unanswered_declaration`, `binding_repair` and
-`pr_discovered`.
+`live_descendants`, `unanswered_declaration`, `non_delivery_declaration`,
+`binding_repair` and `pr_discovered`.
 
 For rollback, `bossctl flags set pr_inference_recovery_only false` restores
 the previous PR-state inference decisions while retaining association,
