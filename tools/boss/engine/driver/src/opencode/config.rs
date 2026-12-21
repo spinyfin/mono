@@ -30,20 +30,25 @@ pub(super) fn loopback_bedrock_endpoint(value: Option<&str>) -> Option<String> {
     }
 }
 
-fn test_endpoint() -> Option<String> {
+pub(super) fn default_endpoint_override() -> Option<String> {
     if let Some(inputs) = crate::test_support::bedrock::inputs() {
-        return loopback_bedrock_endpoint(inputs.endpoint.as_deref());
+        return inputs.endpoint;
     }
-    loopback_bedrock_endpoint(std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok().as_deref())
+    std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok()
 }
 
+#[cfg(test)]
 pub fn render(home: &Path) -> Value {
+    render_with_endpoint(home, default_endpoint_override().as_deref())
+}
+
+pub fn render_with_endpoint(home: &Path, endpoint_override: Option<&str>) -> Value {
     let mut options = serde_json::Map::new();
     options.insert(
         "region".to_owned(),
         json!(crate::bedrock_credentials::BEDROCK_AWS_REGION),
     );
-    if let Some(endpoint) = test_endpoint() {
+    if let Some(endpoint) = loopback_bedrock_endpoint(endpoint_override) {
         options.insert("endpoint".to_owned(), json!(endpoint));
     }
     json!({
@@ -66,12 +71,29 @@ pub fn telemetry_home(home: &Path) -> std::path::PathBuf {
 }
 
 pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
-    let mut env = crate::scoped_home::HostToolPaths::resolve()?.env_directives();
+    let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
+    Ok(environment_with(home, &host_tools, &[]))
+}
+
+pub(crate) fn environment_with(
+    home: &Path,
+    host_tools: &crate::scoped_home::HostToolPaths,
+    extra_inherited_keys: &[String],
+) -> Vec<EnvDirective> {
+    let mut env = host_tools.env_directives();
     // Never inherit another provider, endpoint, profile, or plugin override.
-    env.extend(std::env::vars_os().filter_map(|(key, _)| {
-        let key = key.to_str()?;
-        (key.starts_with("AWS_") || key.starts_with("OPENCODE_")).then(|| EnvDirective::Unset(key.to_owned()))
-    }));
+    let mut unset_keys: std::collections::BTreeSet<String> = std::env::vars_os()
+        .filter_map(|(key, _)| {
+            let key = key.to_str()?;
+            (key.starts_with("AWS_") || key.starts_with("OPENCODE_")).then(|| key.to_owned())
+        })
+        .collect();
+    for key in extra_inherited_keys {
+        if key.starts_with("AWS_") || key.starts_with("OPENCODE_") {
+            unset_keys.insert(key.clone());
+        }
+    }
+    env.extend(unset_keys.into_iter().map(EnvDirective::Unset));
     for (key, path) in [
         ("HOME", home.join("home")),
         ("XDG_CONFIG_HOME", home.join("xdg/config")),
@@ -107,16 +129,21 @@ pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
         crate::bedrock_credentials::AWS_BEARER_TOKEN_BEDROCK_ENV.to_owned(),
         home.join("bedrock-token"),
     ));
-    Ok(env)
+    env
 }
 
+#[cfg(test)]
 pub fn permissions(input: &PermissionInput) -> anyhow::Result<PermissionArtifacts> {
+    let home = super::home::home_for_run(&input.run_id)?;
+    permissions_in(&home, input)
+}
+
+pub(crate) fn permissions_in(home: &Path, input: &PermissionInput) -> anyhow::Result<PermissionArtifacts> {
     ensure!(!input.is_remote, "opencode Bedrock requires a local worker host");
     ensure!(
         input.worker_kind == WorkerKind::Standard,
         "opencode Bedrock supports standard coding workers only"
     );
-    let home = super::home::home_for_run(&input.run_id)?;
     let interception = ToolUseInterceptionConfig::from_permission_input(input);
     let path_guard = input
         .path_guard_script

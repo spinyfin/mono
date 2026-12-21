@@ -19,7 +19,7 @@ mod progress;
 mod tests;
 mod transcript;
 
-pub use home::OpencodeRuntimeState;
+pub use home::{OpencodeProvisionOptions, OpencodeRuntimeState};
 
 static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     name: boss_protocol::DRIVER_SLUG_BEDROCK,
@@ -50,7 +50,10 @@ static DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     },
 };
 
-pub struct OpencodeBedrockDriver;
+#[derive(Default, Clone)]
+pub struct OpencodeBedrockDriver {
+    options: Option<OpencodeProvisionOptions>,
+}
 
 pub(crate) fn resolve_runtime() -> Option<PathBuf> {
     let runtime = boss_engine_worker_bin::resolve_opencode_from_process()?;
@@ -59,7 +62,7 @@ pub(crate) fn resolve_runtime() -> Option<PathBuf> {
 }
 
 fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
-    let runtime = OpencodeBedrockDriver
+    let runtime = OpencodeBedrockDriver::default()
         .local_binary_lookup()
         .host_path(|_| None)
         .context("packaged opencode 1.19.6 is unavailable")?;
@@ -73,6 +76,27 @@ fn binaries() -> anyhow::Result<(PathBuf, PathBuf)> {
 }
 
 impl OpencodeBedrockDriver {
+    pub const fn new() -> Self {
+        Self { options: None }
+    }
+
+    /// Construct a driver bound to explicit provisioning paths rather than
+    /// ambient process environment variables.
+    pub fn with_provision_options(options: OpencodeProvisionOptions) -> Self {
+        Self { options: Some(options) }
+    }
+
+    fn home_for_run(&self, run_id: &str) -> anyhow::Result<PathBuf> {
+        match &self.options {
+            Some(opts) => home::home_for_run_in(&opts.homes_root, run_id),
+            None => home::home_for_run(run_id),
+        }
+    }
+
+    fn socket_path(&self, home: &Path) -> PathBuf {
+        home::socket_path_in(self.options.as_ref().map(|opts| opts.homes_root.as_path()), home)
+    }
+
     fn spawn(&self, request: SpawnRequest<'_>) -> anyhow::Result<SpawnPlan> {
         ensure!(
             DESCRIPTOR.model_menu.accepts_model(request.model),
@@ -83,7 +107,7 @@ impl OpencodeBedrockDriver {
             "opencode Bedrock does not expose a qualified effort knob"
         );
         let run = request.run_id.context("opencode requires a run id")?;
-        let home = home::home_for_run(run)?;
+        let home = self.home_for_run(run)?;
         ensure!(
             home.join("guards.json").is_file(),
             "opencode guards have not been provisioned"
@@ -93,13 +117,20 @@ impl OpencodeBedrockDriver {
             "opencode token has not been provisioned"
         );
         let (runtime, host) = binaries()?;
+        let env = match &self.options {
+            Some(opts) => {
+                let host_tools = crate::scoped_home::HostToolPaths::from_isolated_home(&opts.host_home);
+                config::environment_with(&home, &host_tools, &opts.inherited_env_keys)
+            }
+            None => config::environment(&home)?,
+        };
         let quote = |p: &Path| boss_ssh_transport::shell_quote(&p.display().to_string());
         Ok(SpawnPlan {
-            env: config::environment(&home)?,
+            env,
             command: format!(
                 "exec {} --socket {} --journal {} -- {} acp\n",
                 quote(&host),
-                quote(&home::socket_path(&home)),
+                quote(&self.socket_path(&home)),
                 quote(&home.join("sessions/acp-journal.jsonl")),
                 quote(&runtime)
             ),
@@ -160,7 +191,11 @@ impl AgentDriver for OpencodeBedrockDriver {
         _: &str,
         run_id: &str,
     ) -> anyhow::Result<Option<DriverRuntimeState>> {
-        Ok(Some(home::provision(workspace, run_id)?.to_driver_runtime_state()))
+        let state = match &self.options {
+            Some(opts) => home::provision_with(workspace, run_id, opts)?,
+            None => home::provision(workspace, run_id)?,
+        };
+        Ok(Some(state.to_driver_runtime_state()))
     }
     async fn teardown_workspace(
         &self,
@@ -169,15 +204,19 @@ impl AgentDriver for OpencodeBedrockDriver {
         state: Option<&DriverRuntimeState>,
     ) -> anyhow::Result<()> {
         if let Some(state) = state {
-            home::teardown(&OpencodeRuntimeState::from_driver_runtime_state(state)?)?;
+            home::teardown_with(
+                &OpencodeRuntimeState::from_driver_runtime_state(state)?,
+                self.options.as_ref(),
+            )?;
         }
         Ok(())
     }
     async fn write_permission_config(&self, input: &PermissionInput, _: &Path) -> anyhow::Result<PermissionArtifacts> {
-        config::permissions(input)
+        let home = self.home_for_run(&input.run_id)?;
+        config::permissions_in(&home, input)
     }
     fn agent_rules_destination(&self, workspace: &Path, run: &str) -> PathBuf {
-        home::home_for_run(run)
+        self.home_for_run(run)
             .unwrap_or_else(|_| workspace.join(".opencode"))
             .join("AGENTS.md")
     }
@@ -198,7 +237,8 @@ impl AgentDriver for OpencodeBedrockDriver {
     }
     fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
         ProgressIngress::AgentJsonlFile(AgentJsonlFileIngress {
-            directory: home::home_for_run(&config.run_id)
+            directory: self
+                .home_for_run(&config.run_id)
                 .expect("validated run id")
                 .join("sessions"),
             filename_prefix: "acp-journal".into(),
@@ -208,7 +248,7 @@ impl AgentDriver for OpencodeBedrockDriver {
     }
     fn progress_file_binding(&self, run: &str) -> Option<Arc<dyn ProgressFileBinding>> {
         Some(Arc::new(progress::JournalBinding {
-            journal: home::home_for_run(run).ok()?.join("sessions/acp-journal.jsonl"),
+            journal: self.home_for_run(run).ok()?.join("sessions/acp-journal.jsonl"),
         }))
     }
     fn progress_session(&self, config: &ProgressSessionConfig) -> Option<Box<dyn ProgressSessionNormalizer>> {
@@ -241,11 +281,16 @@ impl AgentDriver for OpencodeBedrockDriver {
         Some(Box::new(transcript::OpencodeTranscriptSession::default()))
     }
     fn transcript_containment_root(&self, run: &str) -> anyhow::Result<Option<PathBuf>> {
-        crate::transcript_store::durable_transcript_containment_root(
-            &home::home_for_run(run)?.join("sessions"),
-            "bedrock",
-            run,
-        )
+        let link = self.home_for_run(run)?.join("sessions");
+        match &self.options {
+            Some(opts) => crate::transcript_store::durable_transcript_containment_root_in(
+                &link,
+                &opts.transcripts_root,
+                "bedrock",
+                run,
+            ),
+            None => crate::transcript_store::durable_transcript_containment_root(&link, "bedrock", run),
+        }
     }
     fn normalize_transcript_entry(&self, raw: Value) -> Value {
         transcript::OpencodeTranscriptSession::default().normalize_transcript_entry(raw)
@@ -397,7 +442,7 @@ mod provider_limit_tests {
 
     #[test]
     fn extracts_rate_limit_for_bedrock_429_and_throttling_errors() {
-        let driver = OpencodeBedrockDriver;
+        let driver = OpencodeBedrockDriver::default();
         for sample in [
             "AI_RetryError: ThrottlingException: Too many requests, please wait before trying again.",
             r#"{"status":429,"message":"slow down"}"#,
@@ -413,7 +458,7 @@ mod provider_limit_tests {
 
     #[test]
     fn ignores_permanent_auth_503_and_incidental_429_digits() {
-        let driver = OpencodeBedrockDriver;
+        let driver = OpencodeBedrockDriver::default();
         for sample in [
             "ExpiredTokenException while request hit status 429",
             "AccessDeniedException: ThrottlingException",

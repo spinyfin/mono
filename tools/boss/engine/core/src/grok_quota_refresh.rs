@@ -111,7 +111,10 @@ impl DriverCredentialProbe for KiroCredentialProbe {
     }
 }
 
-struct BedrockCredentialProbe;
+#[derive(Default)]
+struct BedrockCredentialProbe {
+    token_file: Option<std::path::PathBuf>,
+}
 
 #[async_trait]
 impl DriverCredentialProbe for BedrockCredentialProbe {
@@ -120,8 +123,13 @@ impl DriverCredentialProbe for BedrockCredentialProbe {
     }
 
     async fn probe_credentials(&self) -> bool {
+        let token_file = self.token_file.clone();
         matches!(
-            tokio::task::spawn_blocking(boss_engine_driver::bedrock_credentials::probe_bedrock_credentials).await,
+            tokio::task::spawn_blocking(move || match token_file {
+                Some(path) => boss_engine_driver::bedrock_credentials::probe_bedrock_credentials_at(&path),
+                None => boss_engine_driver::bedrock_credentials::probe_bedrock_credentials(),
+            })
+            .await,
             Ok(Ok(()))
         )
     }
@@ -134,7 +142,18 @@ pub fn production_credential_probes() -> CredentialProbeSet {
     vec![
         Arc::new(AgyCredentialProbe),
         Arc::new(KiroCredentialProbe),
-        Arc::new(BedrockCredentialProbe),
+        Arc::new(BedrockCredentialProbe::default()),
+    ]
+}
+
+#[cfg(test)]
+fn credential_probes_with_bedrock_token_file(token_file: std::path::PathBuf) -> CredentialProbeSet {
+    vec![
+        Arc::new(AgyCredentialProbe),
+        Arc::new(KiroCredentialProbe),
+        Arc::new(BedrockCredentialProbe {
+            token_file: Some(token_file),
+        }),
     ]
 }
 
@@ -184,27 +203,8 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_bedrock_credential_hold_clears_once_token_file_is_populated() {
-        struct TokenFileEnvGuard(Option<std::ffi::OsString>);
-        impl Drop for TokenFileEnvGuard {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(prev) => unsafe {
-                        std::env::set_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV, prev);
-                    },
-                    None => unsafe {
-                        std::env::remove_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV);
-                    },
-                }
-            }
-        }
-
         let tmp = tempfile::tempdir().unwrap();
         let token_file = tmp.path().join("bedrock-bearer-token");
-        let _guard = TokenFileEnvGuard(std::env::var_os(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV));
-        // SAFETY: isolated test process; env guard restores previous state on drop.
-        unsafe {
-            std::env::set_var(boss_engine_driver::BOSS_BEDROCK_TOKEN_FILE_ENV, &token_file);
-        }
 
         let db = crate::work::WorkDb::open(tmp.path().join("work.db")).unwrap();
         let product = crate::test_support::create_test_product(&db);
@@ -224,7 +224,7 @@ mod tests {
         let generation = hold.generation.clone();
 
         let quota = boss_engine_driver_quota::QuotaCache::new(Vec::new())
-            .with_credential_probes(production_credential_probes());
+            .with_credential_probes(credential_probes_with_bedrock_token_file(token_file.clone()));
         assert!(
             !quota
                 .cached_snapshot()

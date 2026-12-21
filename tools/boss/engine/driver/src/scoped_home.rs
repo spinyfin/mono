@@ -96,13 +96,13 @@ fn provision_jj_user_config(source: &Path, jj_dir: &Path) -> anyhow::Result<()> 
     require_delegate(source, &jj_dir.join("config.toml"), "jj user configuration")
 }
 
-fn provision_jj_repo_config(jj_dir: &Path) -> anyhow::Result<()> {
-    let Some(source) = resolve_jj_repo_config_dir() else {
+fn provision_jj_repo_config_from(source: Option<&Path>, jj_dir: &Path) -> anyhow::Result<()> {
+    let Some(source) = source else {
         return Ok(());
     };
-    fs::create_dir_all(&source)
+    fs::create_dir_all(source)
         .with_context(|| format!("creating jj repository configuration directory {}", source.display()))?;
-    require_delegate(&source, &jj_dir.join("repos"), "jj repository configuration")
+    require_delegate(source, &jj_dir.join("repos"), "jj repository configuration")
 }
 
 impl HostToolPaths {
@@ -140,6 +140,62 @@ impl HostToolPaths {
             .build())
     }
 
+    /// Resolve host tool delegates against an explicit isolated `home` directory
+    /// without reading or mutating the process environment (`HOME`, `XDG_*`, etc.).
+    pub(crate) fn from_isolated_home(home: &Path) -> Self {
+        let legacy_jj = home.join(".jjconfig.toml");
+        let xdg_jj = home.join(JJ_XDG_CONFIG_LEAF).join("config.toml");
+        let macos_jj = home.join(JJ_MACOS_LEGACY_CONFIG_LEAF);
+        let jj_config = if legacy_jj.is_file() {
+            Some(legacy_jj)
+        } else if xdg_jj.is_file() {
+            Some(xdg_jj)
+        } else if cfg!(target_os = "macos") && macos_jj.is_file() {
+            Some(macos_jj)
+        } else {
+            None
+        };
+        let git_config = home.join(".gitconfig");
+        let ssh_dir = home.join(".ssh");
+        let keychain = home.join(LOGIN_KEYCHAIN_LEAF);
+        let xdg_cache_home = home.join(".cache");
+        let repobin_cache_dir = xdg_cache_home.join("repobin");
+        let bazelisk_home = if cfg!(target_os = "macos") {
+            home.join("Library/Caches/bazelisk")
+        } else {
+            xdg_cache_home.join("bazelisk")
+        };
+        let bazel_output_root =
+            bazel_support::cache_root(None, home.to_str(), xdg_cache_home.to_str(), cfg!(target_os = "macos"))
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        home.join("Library/Caches/bazel")
+                    } else {
+                        xdg_cache_home.join("bazel")
+                    }
+                });
+        Self::builder()
+            .gh_config_dir(home.join(GH_DEFAULT_CONFIG_LEAF))
+            .cube_data_dir(home.join(CUBE_DEFAULT_DATA_LEAF))
+            .cube_config_dir(home.join(CUBE_DEFAULT_CONFIG_LEAF))
+            .maybe_login_keychain(keychain.exists().then_some(keychain))
+            .bazelrc(home.join(".bazelrc"))
+            .maybe_buildkite_cli_config(buildkite_cli_delegate_enabled().then(|| home.join(BUILDKITE_CLI_CONFIG_LEAF)))
+            .vcs(HostVcsPaths {
+                jj_config,
+                git_config_global: git_config.is_file().then_some(git_config),
+                ssh_dir: ssh_dir.is_dir().then_some(ssh_dir),
+            })
+            .caches(HostCachePaths {
+                xdg_cache_home,
+                repobin_cache_dir,
+                bazelisk_home,
+                bazel_output_root,
+                bazel_disk_cache: home.join(BAZEL_DISK_CACHE_LEAF),
+            })
+            .build()
+    }
+
     /// The `bk` link for a driver that redirects `XDG_CONFIG_HOME`: `bk` then
     /// looks there and no longer under HOME. Does nothing when the kill switch
     /// is off.
@@ -161,6 +217,14 @@ impl HostToolPaths {
     /// a symlink of the keychain *file*; this helper never opens the file or
     /// talks to a keychain API.
     pub(crate) fn provision_into(&self, process_home: &Path) -> anyhow::Result<()> {
+        self.provision_into_with_repo_config(process_home, resolve_jj_repo_config_dir().as_deref())
+    }
+
+    pub(crate) fn provision_into_with_repo_config(
+        &self,
+        process_home: &Path,
+        jj_repo_config_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
         crate::runtime_location::outside_checkout_below_home(process_home)?;
         for cache in [
             &self.caches.xdg_cache_home,
@@ -211,7 +275,7 @@ impl HostToolPaths {
         // this delegate a scoped HOME reads an empty repository configuration,
         // and the first jj to touch a store would move its configuration into
         // a per-run home that is later deleted. Older jj ignores the directory.
-        provision_jj_repo_config(&process_home.join(JJ_XDG_CONFIG_LEAF))?;
+        provision_jj_repo_config_from(jj_repo_config_dir, &process_home.join(JJ_XDG_CONFIG_LEAF))?;
         if let Some(source) = &self.vcs.git_config_global {
             require_delegate(source, &process_home.join(".gitconfig"), "git user configuration")?;
         }
@@ -262,12 +326,20 @@ impl HostToolPaths {
     /// `JJ_CONFIG`, so delegates under `$HOME/.config/jj` alone are invisible
     /// to tool shells.
     pub(crate) fn provision_jj_xdg_config_into(&self, xdg_config_home: &Path) -> anyhow::Result<()> {
+        self.provision_jj_xdg_config_into_with_repo_config(xdg_config_home, resolve_jj_repo_config_dir().as_deref())
+    }
+
+    pub(crate) fn provision_jj_xdg_config_into_with_repo_config(
+        &self,
+        xdg_config_home: &Path,
+        jj_repo_config_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
         crate::runtime_location::outside_checkout_below_home(xdg_config_home)?;
         let jj_dir = xdg_config_home.join("jj");
         if let Some(source) = &self.vcs.jj_config {
             provision_jj_user_config(source, &jj_dir)?;
         }
-        provision_jj_repo_config(&jj_dir)?;
+        provision_jj_repo_config_from(jj_repo_config_dir, &jj_dir)?;
         Ok(())
     }
 

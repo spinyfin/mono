@@ -126,6 +126,10 @@ pub struct DriverRegistry {
     /// Entries here are intentionally excluded from `get`, `require`, `slugs`,
     /// and dispatch eligibility, and must be removed once registered in `drivers`.
     guard_only_drivers: HashMap<&'static str, Arc<dyn AgentDriver>>,
+    /// Optional per-registry `bedrock_opencode_acp` override so isolated tests
+    /// and explicit flag-flip probes never depend on or mutate the process-wide
+    /// atomic switch.
+    bedrock_opencode_acp: Option<bool>,
 }
 
 impl Default for DriverRegistry {
@@ -133,7 +137,7 @@ impl Default for DriverRegistry {
         let mut drivers: HashMap<&'static str, Arc<dyn AgentDriver>> = HashMap::new();
         drivers.insert("claude", Arc::new(ClaudeDriver));
         drivers.insert("codex", Arc::new(CodexDriver::default()));
-        drivers.insert("bedrock", Arc::new(crate::OpencodeBedrockDriver));
+        drivers.insert("bedrock", Arc::new(crate::OpencodeBedrockDriver::default()));
         drivers.insert("grok", Arc::new(GrokDriver::default()));
         drivers.insert("agy", Arc::new(AgyDriver::default()));
         drivers.insert(
@@ -156,6 +160,7 @@ impl Default for DriverRegistry {
             drivers,
             alternate_harnesses: HashMap::new(),
             guard_only_drivers,
+            bedrock_opencode_acp: None,
         }
         .with_alternate_harness("bedrock", Arc::new(CodexDriver::new(crate::CodexProvider::Bedrock)))
     }
@@ -390,12 +395,21 @@ impl DriverRegistry {
         }
     }
 
+    /// Pin this registry's active `"bedrock"` harness selection (`true` for
+    /// OpenCode ACP, `false` for Codex fallback) without consulting or mutating
+    /// the process-wide switch.
+    pub fn with_bedrock_opencode_acp(mut self, enabled: bool) -> Self {
+        self.bedrock_opencode_acp = Some(enabled);
+        self
+    }
+
     /// Return the driver for `slug`, or `None` if the slug is unrecognised.
     pub fn get(&self, slug: &str) -> Option<&Arc<dyn AgentDriver>> {
         let driver = self.drivers.get(slug)?;
+        let opencode_enabled = self.bedrock_opencode_acp.unwrap_or_else(bedrock_opencode_acp_enabled);
         if slug == boss_protocol::DRIVER_SLUG_BEDROCK
             && driver.descriptor().uses_harness(crate::HARNESS_OPENCODE)
-            && !bedrock_opencode_acp_enabled()
+            && !opencode_enabled
         {
             return self.alternate_harnesses.get(slug)?.get(crate::HARNESS_CODEX);
         }

@@ -12,7 +12,7 @@ use fixture::*;
 #[tokio::test]
 async fn spawn_plan_exports_token_from_file_and_points_at_guards() -> Result<()> {
     let fixture = provision_for(Scenario::Brief).await?;
-    let plan = OpencodeBedrockDriver.spawn_invocation(
+    let plan = OpencodeBedrockDriver::default().spawn_invocation(
         SpawnRequest::builder()
             .model(MODEL)
             .non_opus_auto_mode(false)
@@ -139,14 +139,20 @@ async fn packaged_opencode_cancels_a_held_turn() -> Result<()> {
         mock.request_count()? >= 1,
         "mock never received the held ConverseStream request"
     );
-    session
+    let cancel_sent = session
         .controller
         .cancel_active_turn()
         .await
         .map_err(|err| anyhow!("cancel: {err}"))?;
     let outcome = tokio::time::timeout(Duration::from_secs(20), handle.wait_completed())
         .await
-        .context("cancel must complete while the mock still holds the response")?
+        .with_context(|| {
+            let journal = fs::read_to_string(&session.journal).unwrap_or_default();
+            format!(
+                "cancel must complete while the mock still holds the response (cancel_sent={cancel_sent}, status={:?})\njournal:\n{journal}",
+                session.controller.status(),
+            )
+        })?
         .map_err(|err| anyhow!("cancelled turn: {err}"))?;
     assert!(
         !mock.responded()?,
@@ -250,7 +256,7 @@ async fn packaged_opencode_maps_expired_token_to_an_error() -> Result<()> {
     let message = error.to_string();
     assert!(message.contains("ExpiredTokenException"), "{message}");
     assert_eq!(
-        OpencodeBedrockDriver.classify_error(&message),
+        OpencodeBedrockDriver::default().classify_error(&message),
         WorkerErrorClass::Permanent
     );
     fixture.mock.assert_valid()?;

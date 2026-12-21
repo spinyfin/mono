@@ -21,6 +21,7 @@ fn registry() -> DriverRegistry {
         drivers: HashMap::new(),
         alternate_harnesses: HashMap::new(),
         guard_only_drivers: HashMap::new(),
+        bedrock_opencode_acp: None,
     }
 }
 

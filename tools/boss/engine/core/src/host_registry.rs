@@ -75,6 +75,17 @@ pub fn refresh_local_driver_slug(db: &WorkDb, slug: &str) -> Result<bool> {
     Ok(available)
 }
 
+/// Re-probe `"bedrock"` against an explicit `opencode_acp_enabled` setting so
+/// `spawn_blocking` callers do not depend on thread-local test overrides or
+/// race on the process-wide atomic switch.
+pub fn refresh_local_bedrock_capability(db: &WorkDb, opencode_acp_enabled: bool) -> Result<bool> {
+    let registry = crate::driver::DriverRegistry::default().with_bedrock_opencode_acp(opencode_acp_enabled);
+    let available =
+        crate::host_capability_probe::local_driver_slug_available_in(&registry, boss_protocol::DRIVER_SLUG_BEDROCK);
+    apply_local_driver_slug_capability(db, boss_protocol::DRIVER_SLUG_BEDROCK, available)?;
+    Ok(available)
+}
+
 fn apply_local_driver_slug_capability(db: &WorkDb, slug: &str, available: bool) -> Result<()> {
     let tag = crate::host_capability_probe::driver_capability(slug);
     let probed = crate::host_capability_probe::DRIVERS_PROBED_CAPABILITY;

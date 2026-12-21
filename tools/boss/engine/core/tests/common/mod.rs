@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use boss_client::wait_for_socket;
-use boss_engine::app::{ServeOverrides, serve_with_merge_probe, serve_with_overrides};
+use boss_engine::app::{ServeOverrides, serve_with_overrides};
 use boss_engine::config::{RuntimeConfig, WorkConfig};
 use boss_engine::engine_control::ControlTokenFile;
 use boss_engine::merge_poller::MergeProbe;
@@ -57,6 +57,16 @@ pub struct TestEngineOptions {
     /// overrides). When `Some`, supersedes `merge_probe` unless `merge_probe`
     /// on the bundle is `None`.
     pub serve_overrides: Option<ServeOverrides>,
+    /// Deterministic `auto` capabilities seeded on `"local"` at engine startup
+    /// instead of probing the ambient host environment (`uname`, `gh auth status`,
+    /// and interactive login shells). Defaults to `["driver=claude"]`.
+    pub local_capabilities: Option<Vec<String>>,
+}
+
+struct TestEngineProcess {
+    local_capabilities: Vec<String>,
+    temp: tempfile::TempDir,
+    join: tokio::task::JoinHandle<Result<()>>,
 }
 
 /// An in-process engine bound to a temp socket, torn down on drop.
@@ -67,8 +77,11 @@ pub struct TestEngine {
     pub db_path: PathBuf,
     /// Control-token path, present only when `with_control_token` was set.
     pub token_path: Option<PathBuf>,
-    _temp: tempfile::TempDir,
-    join: tokio::task::JoinHandle<Result<()>>,
+    process: TestEngineProcess,
+}
+
+fn default_test_local_capabilities() -> Vec<String> {
+    vec!["driver=claude".to_owned()]
 }
 
 impl TestEngine {
@@ -98,6 +111,13 @@ impl TestEngine {
         if overrides.merge_probe.is_none() {
             overrides.merge_probe = opts.merge_probe;
         }
+        let local_capabilities = overrides
+            .local_capabilities
+            .take()
+            .or(opts.local_capabilities)
+            .unwrap_or_else(default_test_local_capabilities);
+        overrides.local_capabilities = Some(local_capabilities.clone());
+        overrides.skip_cli_admission_probes = true;
         let join = tokio::spawn(async move {
             serve_with_overrides(cfg, socket_for_serve, None, None, token_for_serve, None, overrides).await
         });
@@ -110,8 +130,11 @@ impl TestEngine {
             socket_path,
             db_path,
             token_path,
-            _temp: temp,
-            join,
+            process: TestEngineProcess {
+                local_capabilities,
+                temp,
+                join,
+            },
         })
     }
 
@@ -130,14 +153,19 @@ impl TestEngine {
     /// probe and fresh in-memory state. Existing client connections are closed.
     pub async fn restart(&mut self) -> Result<()> {
         assert_ne!(self.db_path, PathBuf::from(":memory:"));
-        self.join.abort();
-        let _ = (&mut self.join).await;
+        self.process.join.abort();
+        let _ = (&mut self.process.join).await;
         std::fs::remove_file(&self.socket_path)?;
-        let config = Self::runtime_config(self._temp.path(), self.db_path.clone());
+        let config = Self::runtime_config(self.process.temp.path(), self.db_path.clone());
         let socket = self.socket_path.clone();
         let token = self.token_path.clone();
-        self.join =
-            tokio::spawn(async move { serve_with_merge_probe(config, socket, None, None, token, None, None).await });
+        let overrides = ServeOverrides {
+            local_capabilities: Some(self.process.local_capabilities.clone()),
+            skip_cli_admission_probes: true,
+            ..Default::default()
+        };
+        self.process.join =
+            tokio::spawn(async move { serve_with_overrides(config, socket, None, None, token, None, overrides).await });
         if !wait_for_socket(self.socket_str(), STARTUP_TIMEOUT).await {
             return Err(anyhow!("engine did not restart"));
         }
@@ -172,6 +200,6 @@ impl TestEngine {
 
 impl Drop for TestEngine {
     fn drop(&mut self) {
-        self.join.abort();
+        self.process.join.abort();
     }
 }

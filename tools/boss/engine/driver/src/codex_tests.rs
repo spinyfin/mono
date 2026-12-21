@@ -952,19 +952,19 @@ fn bedrock_post_reclaim_ephemeral_transcript_path_rewrites_to_durable_store() {
     fs::create_dir_all(&workspace).unwrap();
     let _homes = crate::test_support::codex_homes_override(&homes);
     let _transcripts = crate::test_support::transcript_store_override(&transcripts);
-    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_file = tmp.path().join("bedrock-bearer-token");
     fs::write(&token_file, "test-bedrock-token\n").unwrap();
-    let _token_env = BedrockTokenFileGuard::set(&token_file);
 
     let run_id = "run-bedrock-reclaim";
     let state = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(CodexDriver::new(CodexProvider::Bedrock).provision_workspace(&workspace, "hello prompt", run_id))
+        .block_on(
+            CodexDriver::new(CodexProvider::Bedrock)
+                .with_bedrock_token_file(token_file)
+                .provision_workspace(&workspace, "hello prompt", run_id),
+        )
         .expect("provision")
         .expect("runtime state");
 
@@ -2183,26 +2183,6 @@ fn bedrock_spawn_exports_region_and_token_from_file() {
     );
 }
 
-struct BedrockTokenFileGuard(Option<std::ffi::OsString>);
-
-impl BedrockTokenFileGuard {
-    fn set(path: &Path) -> Self {
-        let prev = std::env::var_os(BOSS_BEDROCK_TOKEN_FILE_ENV);
-        // SAFETY: callers hold BEDROCK_TOKEN_ENV_TEST_LOCK.
-        unsafe { std::env::set_var(BOSS_BEDROCK_TOKEN_FILE_ENV, path) };
-        Self(prev)
-    }
-}
-
-impl Drop for BedrockTokenFileGuard {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(prev) => unsafe { std::env::set_var(BOSS_BEDROCK_TOKEN_FILE_ENV, prev) },
-            None => unsafe { std::env::remove_var(BOSS_BEDROCK_TOKEN_FILE_ENV) },
-        }
-    }
-}
-
 #[test]
 fn bedrock_provision_writes_trimmed_token_file_and_skips_chatgpt_auth() {
     let tmp = TempDir::new().unwrap();
@@ -2211,20 +2191,16 @@ fn bedrock_provision_writes_trimmed_token_file_and_skips_chatgpt_auth() {
     fs::create_dir_all(&workspace).unwrap();
     let _homes = crate::test_support::codex_homes_override(&homes);
     let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
-    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_store = tmp.path().join("bedrock-bearer-token");
     let token = "test-bedrock-token";
     fs::write(&token_store, format!("  {token}\n\r\n")).unwrap();
-    let _token_env = BedrockTokenFileGuard::set(&token_store);
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let driver = CodexDriver::new(CodexProvider::Bedrock);
+            let driver = CodexDriver::new(CodexProvider::Bedrock).with_bedrock_token_file(token_store);
             let state = driver
                 .provision_workspace(&workspace, "hello prompt", "run-bedrock-prov")
                 .await
@@ -2272,18 +2248,14 @@ fn bedrock_provision_fails_closed_without_a_token_or_when_whitespace_only() {
     fs::create_dir_all(&workspace).unwrap();
     let _homes = crate::test_support::codex_homes_override(&homes);
     let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
-    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_store = tmp.path().join("bedrock-bearer-token");
-    let _token_env = BedrockTokenFileGuard::set(&token_store);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = CodexDriver::new(CodexProvider::Bedrock);
+        let driver = CodexDriver::new(CodexProvider::Bedrock).with_bedrock_token_file(token_store.clone());
         let err = driver
             .provision_workspace(&workspace, "hello prompt", "run-bedrock-missing")
             .await
@@ -2313,18 +2285,14 @@ fn bedrock_provision_reads_token_fresh_on_save_replace_and_clear() {
     fs::create_dir_all(&workspace).unwrap();
     let _homes = crate::test_support::codex_homes_override(&homes);
     let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
-    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_store = tmp.path().join("bedrock-bearer-token");
-    let _token_env = BedrockTokenFileGuard::set(&token_store);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = CodexDriver::new(CodexProvider::Bedrock);
+        let driver = CodexDriver::new(CodexProvider::Bedrock).with_bedrock_token_file(token_store.clone());
 
         // Save initial token.
         fs::write(&token_store, "token-v1\n").unwrap();
@@ -2373,12 +2341,8 @@ fn bedrock_reprovision_enforces_0600_mode_and_replaces_symlinks() {
     fs::create_dir_all(&workspace).unwrap();
     let _homes = crate::test_support::codex_homes_override(&homes);
     let _transcripts = crate::test_support::transcript_store_override(&tmp.path().join("transcripts"));
-    let _token_lock = BEDROCK_TOKEN_ENV_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let token_store = tmp.path().join("bedrock-bearer-token");
     fs::write(&token_store, "fresh-secret\n").unwrap();
-    let _token_env = BedrockTokenFileGuard::set(&token_store);
 
     let run_id = "run-bedrock-reprovision";
     let codex_home = codex_home_for_run(run_id).unwrap();
@@ -2394,7 +2358,7 @@ fn bedrock_reprovision_enforces_0600_mode_and_replaces_symlinks() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let driver = CodexDriver::new(CodexProvider::Bedrock);
+        let driver = CodexDriver::new(CodexProvider::Bedrock).with_bedrock_token_file(token_store);
         driver.provision_workspace(&workspace, "p1", run_id).await.unwrap();
         assert_eq!(fs::read_to_string(&token_path).unwrap(), "fresh-secret");
         assert_eq!(fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);

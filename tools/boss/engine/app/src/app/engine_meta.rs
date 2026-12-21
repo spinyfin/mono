@@ -335,12 +335,13 @@ pub(super) async fn handle_set_experiment_state(ctx: Dispatch, req: FrontendRequ
 
 async fn refresh_local_bedrock_capability(
     server_state: &Arc<ServerState>,
+    enabled: bool,
     sink: &Arc<SessionSink>,
     request_id: &str,
 ) -> bool {
     let db = server_state.work_db.clone();
     match tokio::task::spawn_blocking(move || {
-        boss_engine_runtime::host_registry::refresh_local_driver_slug(&db, boss_protocol::DRIVER_SLUG_BEDROCK)
+        boss_engine_runtime::host_registry::refresh_local_bedrock_capability(&db, enabled)
     })
     .await
     {
@@ -384,7 +385,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                     send_work_error(&sink, &request_id, &err);
                     return;
                 }
-                if !refresh_local_bedrock_capability(&server_state, &sink, &request_id).await {
+                if !refresh_local_bedrock_capability(&server_state, enabled, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();
@@ -814,7 +815,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                     send_work_error(&sink, &request_id, &err);
                     return;
                 }
-                if !refresh_local_bedrock_capability(&server_state, &sink, &request_id).await {
+                if !refresh_local_bedrock_capability(&server_state, enabled, &sink, &request_id).await {
                     return;
                 }
                 server_state.execution_coordinator.kick();

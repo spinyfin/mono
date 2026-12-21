@@ -378,6 +378,14 @@ pub struct ServeOverrides {
     pub ci_log_reader_factory: Option<boss_engine_merge_poller::ci_watch::SharedCiLogReaderFactory>,
     /// Optional per-poller PR diff summary fetcher override for isolated-engine tests.
     pub pr_diff_fetcher: Option<boss_engine_merge_poller::ci_watch::PrDiffSummaryFetcher>,
+    /// Deterministic `auto` host capabilities for `"local"` in isolated-engine
+    /// tests, replacing the background ambient `discover_local_capabilities`
+    /// shell/network probe when `Some`.
+    pub local_capabilities: Option<Vec<String>>,
+    /// Skip background ambient `observe_cli_admission` probes in isolated-engine
+    /// tests so host CLI installations cannot race in-process `WorkDb` assertions.
+    #[builder(default)]
+    pub skip_cli_admission_probes: bool,
 }
 
 /// Bound on the whole local-capability probe (`gh auth status` plus per-driver
@@ -624,6 +632,8 @@ async fn serve_scoped(
     // The app cannot connect until this phase ends, so every step here is
     // directly on the "no data after an update" path.
     let mut pre_bind = boss_engine_runtime::startup_timing::StartupTimeline::begin("pre_bind");
+    let local_capabilities_override = overrides.local_capabilities;
+    let skip_cli_admission_probes = overrides.skip_cli_admission_probes;
     let server_state = ServerState::new_arc_with_credentials(
         cfg.clone(),
         app_pid,
@@ -637,13 +647,15 @@ async fn serve_scoped(
         },
         credentials,
     )?;
-    let admission_state = server_state.clone();
-    boss_task_scope::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            super::conditions::observe_cli_admission(&admission_state).await;
-        }
-    });
+    if !skip_cli_admission_probes {
+        let admission_state = server_state.clone();
+        boss_task_scope::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                super::conditions::observe_cli_admission(&admission_state).await;
+            }
+        });
+    }
 
     pre_bind.mark("server_state");
     super::panic_hook::install(&server_state);
@@ -679,7 +691,20 @@ async fn serve_scoped(
             "startup: failed to clear the local host's stale auto capabilities before re-probing",
         );
     }
-    {
+    if let Some(capabilities) = local_capabilities_override {
+        if let Err(err) = server_state
+            .work_db
+            .replace_auto_host_capabilities("local", &capabilities)
+        {
+            tracing::error!(
+                error = %format!("{err:#}"),
+                "startup: failed to seed overridden local host auto capabilities",
+            );
+        }
+        server_state
+            .execution_coordinator
+            .set_local_capability_discovery_pending(false);
+    } else {
         let state = server_state.clone();
         boss_task_scope::spawn(async move {
             // Drop covers return and panic-unwind only. The timeout below
@@ -687,7 +712,9 @@ async fn serve_scoped(
             // a blocking discovery that outlives it is harmless because its
             // closure is pure.
             let _pending_guard = CapabilityDiscoveryPendingGuard::new(state.execution_coordinator.clone());
-            super::conditions::observe_cli_admission(&state).await;
+            if !skip_cli_admission_probes {
+                super::conditions::observe_cli_admission(&state).await;
+            }
             let started = std::time::Instant::now();
             // Discovery itself is pure. Keeping the database write outside
             // `spawn_blocking` means a timed-out JoinHandle cannot later

@@ -548,7 +548,7 @@ fn seed_live_bedrock(db: &WorkDb, product_id: &str, n: usize) -> Vec<String> {
 }
 
 fn bedrock_429_signal(observed: i64) -> boss_engine_driver::ProviderLimitSignal {
-    OpencodeBedrockDriver
+    OpencodeBedrockDriver::default()
         .extract_provider_limit(
             "AI_RetryError: ThrottlingException: Too many requests, please wait before trying again.",
             observed,
