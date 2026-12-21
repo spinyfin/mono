@@ -10,7 +10,7 @@ use crate::metadata::{ChangeRecord, RepoRecord, WorkspaceCandidate, WorkspaceHea
 use crate::paths::database_path;
 
 mod catchup;
-pub use catchup::{IdleCatchupCandidate, WorkspaceCatchupRetry, WorkspaceProbeBackoff};
+pub use catchup::{IdleCatchupCandidate, WorkspaceCatchupRetry};
 
 pub struct Store {
     connection: Connection,
@@ -490,7 +490,6 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL,
                     last_activity_at_epoch_s = ?5,
@@ -598,8 +597,7 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_failures = 0,
                     probe_timed_out_at_epoch_s = NULL,
-                    probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0
+                    probe_backoff_until_epoch_s = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?4
                 "#,
                 params![repo, workspace_id, health.as_str(), WorkspaceState::Free.as_str(),],
@@ -800,7 +798,6 @@ impl Store {
                     probe_failures = 0,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?3
@@ -887,7 +884,6 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL,
                     last_activity_at_epoch_s = ?5,
@@ -1090,7 +1086,6 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     probe_failures = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL,
@@ -1170,7 +1165,6 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     probe_failures = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL,
@@ -1238,7 +1232,6 @@ impl Store {
                     probe_failed_since_epoch_s = NULL,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     last_release_reason = 'quarantine-cleared',
                     probe_failures = 0
                 WHERE repo = ?1
@@ -1629,7 +1622,6 @@ impl Store {
                     last_release_reason = 'expired',
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     probe_failures = 0,
                     last_catchup_at_epoch_s = NULL,
                     last_catchup_op_head = NULL,
@@ -1747,7 +1739,6 @@ impl Store {
                     last_cleaned_at_epoch_s INTEGER,
                     probe_timed_out_at_epoch_s INTEGER,
                     probe_backoff_until_epoch_s INTEGER,
-                    probe_timeout_count INTEGER NOT NULL DEFAULT 0,
                     last_catchup_at_epoch_s INTEGER,
                     last_catchup_op_head TEXT,
                     catchup_retry_after_epoch_s INTEGER,
@@ -1846,10 +1837,6 @@ impl Store {
         try_add_column(
             &self.connection,
             "ALTER TABLE workspaces ADD COLUMN probe_backoff_until_epoch_s INTEGER",
-        )?;
-        try_add_column(
-            &self.connection,
-            "ALTER TABLE workspaces ADD COLUMN probe_timeout_count INTEGER NOT NULL DEFAULT 0",
         )?;
         try_add_column(
             &self.connection,

@@ -12,6 +12,7 @@ mod gc_tests;
 mod gh_pr_tests;
 mod goto_tests;
 mod health_recovery_tests;
+mod idle_catchup_regression_tests;
 mod idle_catchup_tests;
 mod jj_registrations_tests;
 mod jj_tests;

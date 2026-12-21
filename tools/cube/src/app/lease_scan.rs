@@ -23,8 +23,8 @@
 //!   dirty-revalidation and lease-reclaim cursors.
 
 use crate::app::errors::Result;
+use crate::audit;
 use crate::store::Store;
-use crate::{audit, config};
 use std::path::Path;
 
 use std::time::{Duration, Instant};
@@ -141,50 +141,40 @@ pub(super) fn advance_free_cursor(cursor: i64, probed: usize) -> i64 {
     cursor.saturating_add(probed as i64)
 }
 
-/// Gates for [`maybe_record_probe_timeout`]: backoff must be on, the probe
-/// must have had the full 3-second lease health probe budget, and the initial
-/// backoff duration comes from pool config.
-pub(super) struct ProbeBackoffGate {
+/// Gates for the urgent marker: catch-up signalling must be on and the probe
+/// must have had the full 3-second lease health probe budget.
+pub(super) struct ProbeTimeoutGate {
     pub(super) enabled: bool,
     pub(super) granted_full_budget: bool,
-    pub(super) initial_secs: i64,
 }
 
-/// Record probe-timeout backoff only when the probe was granted the full
+/// Record an urgent catch-up marker only when the probe was granted the full
 /// 3-second lease health probe budget. A probe clipped by the scan deadline is a
 /// skip, not evidence the workspace is slow. `CommandTimedOut` is the
 /// workspace using its own budget; `DeadlineExceeded` is the scan/probe
 /// deadline firing without a timed-out subprocess.
 pub(super) fn maybe_record_probe_timeout(
-    store: &mut Store,
+    store: &Store,
     database_path: Option<&Path>,
     repo: &str,
     workspace_id: &str,
     now_epoch_s: i64,
-    gate: ProbeBackoffGate,
+    gate: ProbeTimeoutGate,
     error: &CubeError,
 ) -> Result<bool> {
     let budget_exhausted = matches!(error, CubeError::CommandTimedOut { .. });
     if !gate.enabled || !gate.granted_full_budget || !budget_exhausted {
         return Ok(false);
     }
-    let Some(backoff) = store.record_workspace_probe_timeout(
-        repo,
-        workspace_id,
-        now_epoch_s,
-        gate.initial_secs,
-        config::MAX_PROBE_BACKOFF_SECS,
-    )?
-    else {
+    if !store.record_workspace_probe_timeout(repo, workspace_id, now_epoch_s)? {
         return Ok(false);
-    };
+    }
     audit!(
         database_path,
-        "workspace.probe_backoff_recorded",
+        "workspace.probe_timeout_recorded",
         repo = repo,
         workspace_id = workspace_id,
-        backoff_until_epoch_s = backoff.backoff_until_epoch_s,
-        timeout_count = backoff.timeout_count,
+        timed_out_at_epoch_s = now_epoch_s,
     );
     Ok(true)
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use rusqlite::{OptionalExtension, params};
@@ -7,16 +6,6 @@ use crate::app::CubeError;
 use crate::metadata::{WorkspaceHealth, WorkspaceState};
 
 use super::{CleanupStatus, Store};
-
-/// Recorded probe-timeout backoff on a free workspace whose pre-lease
-/// `jj status` timed out. Cleared as soon as background catch-up brings the
-/// working copy current (or on claim/release).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct WorkspaceProbeBackoff {
-    pub timed_out_at_epoch_s: i64,
-    pub backoff_until_epoch_s: i64,
-    pub timeout_count: i64,
-}
 
 /// Recorded fail-backoff after a background catch-up attempt errored.
 /// Cleared on the next successful catch-up.
@@ -36,14 +25,15 @@ pub struct IdleCatchupCandidate {
     pub last_activity_at_epoch_s: Option<i64>,
     pub last_catchup_at_epoch_s: Option<i64>,
     pub last_catchup_op_head: Option<String>,
-    pub probe_backoff: Option<WorkspaceProbeBackoff>,
+    pub probe_timed_out_at_epoch_s: Option<i64>,
+    pub probe_backoff_until_epoch_s: Option<i64>,
 }
 
 impl IdleCatchupCandidate {
     /// True when this workspace timed out a pre-lease probe and is waiting on
-    /// background catch-up to lift its backoff.
+    /// background catch-up to refresh its working copy.
     pub fn is_urgent(&self) -> bool {
-        self.probe_backoff.is_some()
+        self.probe_timed_out_at_epoch_s.is_some()
     }
 
     /// Most recent timestamp at which this workspace was either active on a
@@ -66,77 +56,25 @@ impl IdleCatchupCandidate {
 }
 
 impl Store {
-    /// Record that a pre-lease health probe timed out on a free workspace and
-    /// apply exponential backoff (`initial_backoff_secs * 2^(streak-1)`, capped
-    /// at `max_backoff_secs`) so subsequent leases skip it until background
-    /// catch-up refreshes its working copy.
-    ///
-    /// Only applies to effective-free rows (`state = 'free'` and health `NULL`
-    /// or `'clean'`), which is the exact set background catch-up services.
+    /// Mark a full-budget pre-lease timeout for urgent background catch-up.
+    /// Lease probe backoff owns the retry schedule; this marker never changes it.
+    /// Only effective-free workspaces can be caught up in place.
     pub fn record_workspace_probe_timeout(
-        &mut self,
+        &self,
         repo: &str,
         workspace_id: &str,
         now_epoch_s: i64,
-        initial_backoff_secs: i64,
-        max_backoff_secs: i64,
-    ) -> Result<Option<WorkspaceProbeBackoff>, CubeError> {
-        let transaction = self.connection.transaction().map_err(CubeError::Storage)?;
-        let current: Option<(i64, Option<i64>)> = transaction
-            .query_row(
-                r#"
-                SELECT probe_timeout_count, probe_backoff_until_epoch_s
-                FROM workspaces
-                WHERE repo = ?1
-                  AND workspace_id = ?2
-                  AND state = ?3
-                  AND (health_status IS NULL OR health_status = 'clean')
-                "#,
-                params![repo, workspace_id, WorkspaceState::Free.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(CubeError::Storage)?;
-
-        let Some((current_count, current_until)) = current else {
-            transaction.rollback().map_err(CubeError::Storage)?;
-            return Ok(None);
-        };
-
-        let next_count = current_count.max(0).saturating_add(1);
-        let shift = (next_count - 1).clamp(0, 16) as u32;
-        let base = initial_backoff_secs.max(1);
-        let cap = max_backoff_secs.max(base);
-        let backoff_secs = base.saturating_mul(1_i64 << shift).min(cap);
-        let backoff_until_epoch_s = now_epoch_s.saturating_add(backoff_secs).max(current_until.unwrap_or(0));
-
-        transaction
+    ) -> Result<bool, CubeError> {
+        let updated = self
+            .connection
             .execute(
-                r#"
-                UPDATE workspaces
-                SET
-                    probe_timed_out_at_epoch_s = ?3,
-                    probe_backoff_until_epoch_s = MAX(COALESCE(probe_backoff_until_epoch_s, 0), ?4),
-                    probe_timeout_count = ?5
-                WHERE repo = ?1 AND workspace_id = ?2 AND state = ?6
-                "#,
-                params![
-                    repo,
-                    workspace_id,
-                    now_epoch_s,
-                    backoff_until_epoch_s,
-                    next_count,
-                    WorkspaceState::Free.as_str(),
-                ],
+                "UPDATE workspaces SET probe_timed_out_at_epoch_s = ?3
+             WHERE repo = ?1 AND workspace_id = ?2 AND state = 'free'
+               AND (health_status IS NULL OR health_status = 'clean')",
+                params![repo, workspace_id, now_epoch_s],
             )
             .map_err(CubeError::Storage)?;
-        transaction.commit().map_err(CubeError::Storage)?;
-
-        Ok(Some(WorkspaceProbeBackoff {
-            timed_out_at_epoch_s: now_epoch_s,
-            backoff_until_epoch_s,
-            timeout_count: next_count,
-        }))
+        Ok(updated > 0)
     }
 
     /// Clear any recorded probe-timeout backoff on `(repo, workspace_id)`.
@@ -149,14 +87,12 @@ impl Store {
                 SET
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     probe_failures = 0
                 WHERE repo = ?1
                   AND workspace_id = ?2
                   AND (
                       probe_timed_out_at_epoch_s IS NOT NULL
                       OR probe_backoff_until_epoch_s IS NOT NULL
-                      OR probe_timeout_count != 0
                       OR probe_failures != 0
                   )
                 "#,
@@ -166,73 +102,17 @@ impl Store {
         Ok(updated > 0)
     }
 
-    /// Current probe-timeout backoff record for `(repo, workspace_id)`, if any.
-    pub fn get_workspace_probe_backoff(
-        &self,
-        repo: &str,
-        workspace_id: &str,
-    ) -> Result<Option<WorkspaceProbeBackoff>, CubeError> {
-        let row: Option<(Option<i64>, Option<i64>, i64)> = self
-            .connection
+    /// Latest full-budget timeout awaiting catch-up, independent of lease backoff.
+    pub fn get_workspace_probe_timeout(&self, repo: &str, workspace_id: &str) -> Result<Option<i64>, CubeError> {
+        self.connection
             .query_row(
-                r#"
-                SELECT probe_timed_out_at_epoch_s, probe_backoff_until_epoch_s, probe_timeout_count
-                FROM workspaces
-                WHERE repo = ?1 AND workspace_id = ?2
-                "#,
+                "SELECT probe_timed_out_at_epoch_s FROM workspaces WHERE repo = ?1 AND workspace_id = ?2",
                 params![repo, workspace_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.get::<_, Option<i64>>(0),
             )
             .optional()
-            .map_err(CubeError::Storage)?;
-        Ok(row.and_then(|(timed_out, until, count)| match (timed_out, until) {
-            (Some(timed_out_at_epoch_s), Some(backoff_until_epoch_s)) => Some(WorkspaceProbeBackoff {
-                timed_out_at_epoch_s,
-                backoff_until_epoch_s,
-                timeout_count: count,
-            }),
-            _ => None,
-        }))
-    }
-
-    /// Unexpired probe-timeout backoffs for free workspaces in `repo` as of
-    /// `now_epoch_s`, keyed by `workspace_id`.
-    pub fn active_probe_backoffs(
-        &self,
-        repo: &str,
-        now_epoch_s: i64,
-    ) -> Result<HashMap<String, WorkspaceProbeBackoff>, CubeError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                r#"
-                SELECT
-                    workspace_id,
-                    probe_timed_out_at_epoch_s,
-                    probe_backoff_until_epoch_s,
-                    probe_timeout_count
-                FROM workspaces
-                WHERE repo = ?1
-                  AND state = ?2
-                  AND probe_timed_out_at_epoch_s IS NOT NULL
-                  AND probe_backoff_until_epoch_s IS NOT NULL
-                  AND probe_backoff_until_epoch_s > ?3
-                "#,
-            )
-            .map_err(CubeError::Storage)?;
-        let rows = statement
-            .query_map(params![repo, WorkspaceState::Free.as_str(), now_epoch_s], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    WorkspaceProbeBackoff {
-                        timed_out_at_epoch_s: row.get(1)?,
-                        backoff_until_epoch_s: row.get(2)?,
-                        timeout_count: row.get(3)?,
-                    },
-                ))
-            })
-            .map_err(CubeError::Storage)?;
-        rows.collect::<Result<HashMap<_, _>, _>>().map_err(CubeError::Storage)
+            .map(Option::flatten)
+            .map_err(CubeError::Storage)
     }
 
     /// Newest `probe_timed_out_at_epoch_s` across effective-free workspaces
@@ -347,8 +227,7 @@ impl Store {
                     last_catchup_at_epoch_s,
                     last_catchup_op_head,
                     probe_timed_out_at_epoch_s,
-                    probe_backoff_until_epoch_s,
-                    probe_timeout_count
+                    probe_backoff_until_epoch_s
                 FROM workspaces
                 WHERE (?1 IS NULL OR repo = ?1)
                   AND state = ?2
@@ -377,17 +256,6 @@ impl Store {
                     stale_before_epoch_s,
                 ],
                 |row| {
-                    let timed_out: Option<i64> = row.get(6)?;
-                    let backoff_until: Option<i64> = row.get(7)?;
-                    let timeout_count: i64 = row.get(8)?;
-                    let probe_backoff = match (timed_out, backoff_until) {
-                        (Some(timed_out_at_epoch_s), Some(backoff_until_epoch_s)) => Some(WorkspaceProbeBackoff {
-                            timed_out_at_epoch_s,
-                            backoff_until_epoch_s,
-                            timeout_count,
-                        }),
-                        _ => None,
-                    };
                     Ok(IdleCatchupCandidate::builder()
                         .repo(row.get::<_, String>(0)?)
                         .workspace_id(row.get::<_, String>(1)?)
@@ -395,7 +263,8 @@ impl Store {
                         .maybe_last_activity_at_epoch_s(row.get(3)?)
                         .maybe_last_catchup_at_epoch_s(row.get(4)?)
                         .maybe_last_catchup_op_head(row.get::<_, Option<String>>(5)?)
-                        .maybe_probe_backoff(probe_backoff)
+                        .maybe_probe_timed_out_at_epoch_s(row.get(6)?)
+                        .maybe_probe_backoff_until_epoch_s(row.get(7)?)
                         .build())
                 },
             )
@@ -504,8 +373,8 @@ impl Store {
                     END,
                     probe_timed_out_at_epoch_s = NULL,
                     probe_backoff_until_epoch_s = NULL,
-                    probe_timeout_count = 0,
                     probe_failures = 0,
+                    probe_failed_since_epoch_s = NULL,
                     catchup_retry_after_epoch_s = NULL,
                     catchup_fail_count = 0,
                     last_catchup_at_epoch_s = ?4,
@@ -796,7 +665,7 @@ mod tests {
         seed_two_workspaces(&tempdir, &mut store);
 
         store
-            .record_workspace_probe_timeout("mono", "mono-agent-001", 50, 60, 3_600)
+            .record_workspace_probe_timeout("mono", "mono-agent-001", 50)
             .expect("urgent");
         let retry = store
             .record_workspace_catchup_failed("mono", "mono-agent-001", 100, 60, 1_800)

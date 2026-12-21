@@ -12,7 +12,7 @@ use crate::command_runner::{CommandInvocation, CommandRunner, JjGate};
 use crate::lock::RepoLock;
 use crate::metadata::{WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::setup::StepStatus;
-use crate::store::{EffectiveState, Store, WorkspaceListFilter};
+use crate::store::{CleanupStatus, EffectiveState, Store, WorkspaceListFilter};
 use crate::{audit, config};
 
 use crate::app::bazel_output_base::{
@@ -37,7 +37,7 @@ use crate::app::lease_reclaim::{
     report_provisioning,
 };
 use crate::app::lease_scan::{
-    ProbeBackoffGate, advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline,
+    ProbeTimeoutGate, advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline,
     maybe_record_probe_timeout, order_effective_free, probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
     scan_should_truncate,
 };
@@ -718,9 +718,8 @@ pub(super) fn run_workspace_with_process_table(
                 ordered_eligible_free.iter().map(|w| w.workspace_id.as_str()).collect();
             // Scan order includes currently backed-off free workspaces so the
             // loop can count them as `probe_backoff` skips. They are not
-            // probed unless `--prefer` names them. Eligible-only MRU order
-            // would hide those skips (main's pre-filter) and break catch-up's
-            // health_scan accounting.
+            // probed unless `--prefer` names them, keeping backed-off skips
+            // visible in health_scan accounting.
             let effective_free_refs: Vec<&WorkspaceRecord> = effective_free.iter().collect();
             let ordered_scan_free: Vec<&WorkspaceRecord> = if mru_ordering_enabled {
                 order_effective_free(&effective_free_refs, free_cursor)
@@ -815,6 +814,23 @@ pub(super) fn run_workspace_with_process_table(
             };
 
             let mut health_checks: Vec<serde_json::Value> = Vec::new();
+            let preferred_workspace_skipped = if let Some(id) = prefer.as_deref()
+                && !exclude.iter().any(|excluded| excluded == id)
+                && store.get_workspace_cleanup_status(&repo, id)? == Some(CleanupStatus::Catchup)
+            {
+                let detail = json!({"workspace_id": id, "reason": "catchup_in_progress"});
+                health_checks.push(json!({"workspace_id": id, "skipped": true, "reason": "catchup_in_progress"}));
+                audit!(
+                    database_path,
+                    "workspace.preferred_skipped",
+                    repo = repo,
+                    workspace_id = id,
+                    reason = "catchup_in_progress"
+                );
+                Some(detail)
+            } else {
+                None
+            };
             // Live probes actually performed, and how the scan ended.
             let mut probes = 0usize;
             let mut effective_free_probed = 0usize;
@@ -836,37 +852,26 @@ pub(super) fn run_workspace_with_process_table(
             // `reclaim_unhealthy_workspace_for_lease`) does not pay for a
             // second `jj status` to learn the same thing.
             let mut scan_probes: ScanProbes = ScanProbes::new();
-            let pool_config = config::load_config().unwrap_or_default().pool;
-            let backoff_enabled = pool_config.probe_timeout_backoff();
-            let initial_backoff_secs = pool_config.probe_backoff_initial_secs();
-            let active_backoffs = if backoff_enabled {
-                store.active_probe_backoffs(&repo, leased_at_epoch_s)?
-            } else {
-                std::collections::HashMap::new()
-            };
+            let urgent_catchup_enabled = pool_config.probe_timeout_backoff();
             let mut probe_backoff_skips = 0usize;
             let mut recorded_probe_timeout = false;
             let prefer_id = prefer.as_deref();
-            let backoff_gate = |granted_full_budget: bool| ProbeBackoffGate {
-                enabled: backoff_enabled,
+            let timeout_gate = |granted_full_budget: bool| ProbeTimeoutGate {
+                enabled: urgent_catchup_enabled,
                 granted_full_budget,
-                initial_secs: initial_backoff_secs,
             };
 
             for ws in &ordered {
                 let ws_id = &ws.workspace_id;
-                let timeout_backoff = active_backoffs.get(ws_id.as_str());
                 let lease_backoff = probe_backoff_enabled && is_probe_backed_off(ws, leased_at_epoch_s);
-                if prefer_id != Some(ws_id.as_str()) && (timeout_backoff.is_some() || lease_backoff) {
+                if prefer_id != Some(ws_id.as_str()) && lease_backoff {
                     probe_backoff_skips += 1;
                     health_checks.push(json!({
                         "workspace_id": ws_id,
                         "skipped": true,
                         "reason": "probe_backoff",
-                        "backoff_until_epoch_s": timeout_backoff
-                            .map(|backoff| backoff.backoff_until_epoch_s)
-                            .or(ws.probe_backoff_until_epoch_s),
-                        "timeout_count": timeout_backoff.map(|backoff| backoff.timeout_count),
+                        "backoff_until_epoch_s": ws.probe_backoff_until_epoch_s,
+                        "probe_failures": ws.probe_failures,
                     }));
                     continue;
                 }
@@ -963,12 +968,12 @@ pub(super) fn run_workspace_with_process_table(
                             break;
                         }
                         if maybe_record_probe_timeout(
-                            &mut store,
+                            &store,
                             database_path,
                             &repo,
                             ws_id,
                             current_epoch_s().unwrap_or(leased_at_epoch_s),
-                            backoff_gate(!scan_deadline_clamped),
+                            timeout_gate(!scan_deadline_clamped),
                             &e,
                         )? {
                             recorded_probe_timeout = true;
@@ -1165,12 +1170,12 @@ pub(super) fn run_workspace_with_process_table(
                                             break;
                                         }
                                         if maybe_record_probe_timeout(
-                                            &mut store,
+                                            &store,
                                             database_path,
                                             &repo,
                                             ws_id,
                                             current_epoch_s().unwrap_or(leased_at_epoch_s),
-                                            backoff_gate(!scan_deadline_clamped),
+                                            timeout_gate(!scan_deadline_clamped),
                                             &e,
                                         )? {
                                             recorded_probe_timeout = true;
@@ -1213,12 +1218,12 @@ pub(super) fn run_workspace_with_process_table(
                                     break;
                                 }
                                 if maybe_record_probe_timeout(
-                                    &mut store,
+                                    &store,
                                     database_path,
                                     &repo,
                                     ws_id,
                                     current_epoch_s().unwrap_or(leased_at_epoch_s),
-                                    backoff_gate(!scan_deadline_clamped),
+                                    timeout_gate(!scan_deadline_clamped),
                                     &e,
                                 )? {
                                     recorded_probe_timeout = true;
@@ -1834,6 +1839,7 @@ pub(super) fn run_workspace_with_process_table(
                 "workspace": workspace,
                 "setup": setup_report,
                 "health_check": health_checks,
+                "preferred_workspace_skipped": preferred_workspace_skipped,
                 "health_scan": scan_summary,
                 // Present only when the scan found nothing usable and the
                 // lease tried to reclaim a cached-unhealthy workspace.

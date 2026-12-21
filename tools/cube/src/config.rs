@@ -286,17 +286,6 @@ pub const DEFAULT_CATCHUP_MIN_IDLE_SECS: u64 = 30 * 60;
 /// catch-up pass so op-store reads stay staggered rather than bursting.
 pub const DEFAULT_CATCHUP_STAGGER_MS: u64 = 500;
 
-/// Initial backoff, in seconds, applied to a free workspace whose pre-lease
-/// `jj status` probe timed out. Consecutive timeouts double up to
-/// [`MAX_PROBE_BACKOFF_SECS`]; a successful background catch-up clears the
-/// backoff immediately.
-pub const DEFAULT_PROBE_BACKOFF_INITIAL_SECS: u64 = 10 * 60;
-
-/// Upper bound, in seconds, on per-workspace probe-timeout backoff so a
-/// workspace eventually re-enters eligibility even if background catch-up
-/// cannot run.
-pub const MAX_PROBE_BACKOFF_SECS: i64 = 60 * 60;
-
 /// Directory names, relative to a workspace root, treated as regenerable
 /// build output and reclaimed by compaction.
 ///
@@ -446,11 +435,10 @@ pub struct PoolConfig {
     /// unless set to `false`; `CUBE_POOL_CATCHUP_IDLE_WORKSPACES` overrides it.
     #[serde(rename = "catchup-idle-workspaces")]
     pub catchup_idle_workspaces: Option<bool>,
-    /// Kill switch for skipping free workspaces that recently timed out a
-    /// pre-lease health probe until background catch-up brings them current.
-    /// Defaults to [`Self::catchup_idle_workspaces`] so turning catch-up off
-    /// disables both together unless explicitly overridden via
-    /// `probe-timeout-backoff` or `CUBE_POOL_PROBE_TIMEOUT_BACKOFF`.
+    /// Kill switch for marking full-budget probe timeouts for urgent catch-up.
+    /// Follows catch-up unless explicitly overridden. The historical config
+    /// name is retained for compatibility; lease-probe-backoff alone controls
+    /// the backoff schedule and whether leases skip backed-off workspaces.
     #[serde(rename = "probe-timeout-backoff")]
     pub probe_timeout_backoff: Option<bool>,
     /// Routine cadence, in seconds, for background idle-workspace catch-up.
@@ -463,9 +451,6 @@ pub struct PoolConfig {
     /// Pause, in milliseconds, between workspaces in a background catch-up pass.
     #[serde(rename = "catchup-stagger-ms")]
     pub catchup_stagger_ms: Option<u64>,
-    /// Initial backoff duration, in seconds, after a pre-lease probe timeout.
-    #[serde(rename = "probe-backoff-initial-secs")]
-    pub probe_backoff_initial_secs: Option<u64>,
 }
 
 impl PoolConfig {
@@ -627,8 +612,8 @@ impl PoolConfig {
         from_env.or(self.catchup_idle_workspaces).unwrap_or(true)
     }
 
-    /// Whether pre-lease health scans record and honour backoff on free
-    /// workspaces whose `jj status` probe timed out. Follows
+    /// Whether pre-lease health scans mark full-budget timeouts for urgent
+    /// background catch-up. Does not control lease backoff. Follows
     /// [`Self::catchup_idle_workspaces`] unless explicitly set via
     /// `CUBE_POOL_PROBE_TIMEOUT_BACKOFF` or `[pool] probe-timeout-backoff`.
     pub fn probe_timeout_backoff(&self) -> bool {
@@ -663,15 +648,6 @@ impl PoolConfig {
             .or(self.catchup_stagger_ms)
             .unwrap_or(DEFAULT_CATCHUP_STAGGER_MS);
         std::time::Duration::from_millis(ms)
-    }
-
-    /// Initial backoff duration, in seconds, after a pre-lease probe timeout.
-    pub fn probe_backoff_initial_secs(&self) -> i64 {
-        let secs = env_u64("CUBE_POOL_PROBE_BACKOFF_INITIAL_SECS")
-            .or(self.probe_backoff_initial_secs)
-            .unwrap_or(DEFAULT_PROBE_BACKOFF_INITIAL_SECS)
-            .max(1);
-        (secs.min(MAX_PROBE_BACKOFF_SECS as u64)) as i64
     }
 
     /// The free-workspace high-water mark for `repo`: its own override, else
@@ -974,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_catchup_and_probe_backoff_switches_couple_cleanly() {
+    fn idle_catchup_and_urgent_marker_switches_couple_cleanly() {
         let _env = crate::app::tests::support::ENV_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -993,16 +969,12 @@ mod tests {
             defaults.pool.catchup_stagger(),
             std::time::Duration::from_millis(DEFAULT_CATCHUP_STAGGER_MS)
         );
-        assert_eq!(
-            defaults.pool.probe_backoff_initial_secs(),
-            DEFAULT_PROBE_BACKOFF_INITIAL_SECS as i64
-        );
 
         let catchup_off: CubeConfig = toml::from_str("[pool]\ncatchup-idle-workspaces = false\n").expect("parse");
         assert!(!catchup_off.pool.catchup_idle_workspaces());
         assert!(
             !catchup_off.pool.probe_timeout_backoff(),
-            "disabling idle catch-up must also disable probe backoff unless explicitly overridden"
+            "disabling idle catch-up must also disable urgent markers unless explicitly overridden"
         );
 
         let backoff_only_off: CubeConfig =
