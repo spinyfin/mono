@@ -765,7 +765,7 @@ impl WorkDb {
     /// PR is still open (unmerged), so a startup sweep can backfill the
     /// branch without waiting for the next PR event.
     ///
-    /// Two candidate shapes are returned:
+    /// Up to three candidate shapes are returned:
     ///
     /// - **Project-design tasks** (`kind='design'`, `project_id IS NOT NULL`):
     ///   the associated project's `design_doc_branch` is `NULL`. The caller
@@ -782,9 +782,20 @@ impl WorkDb {
     ///   dispatcher routes to the per-task detector rather than the project
     ///   one.
     ///
+    /// - **Doc-only PRs** (`include_doc_only = true`): a pointer-less task
+    ///   whose current PR's selected review-guide comparison is classified
+    ///   doc-only. The classification is already stored, so this prefilter
+    ///   needs no GitHub call; the per-task detector then attaches the changed
+    ///   doc, which gives an already-open doc-only PR its doc link without a
+    ///   new push. Rows the per-task arm above already returns are not
+    ///   repeated.
+    ///
     /// Only tasks with a non-null `pr_url` and `deleted_at IS NULL` are
     /// returned; tasks without a PR cannot be scanned.
-    pub fn list_in_review_tasks_for_doc_branch_backfill(&self) -> Result<Vec<DocBranchBackfillCandidate>> {
+    pub fn list_in_review_tasks_for_doc_branch_backfill(
+        &self,
+        include_doc_only: bool,
+    ) -> Result<Vec<DocBranchBackfillCandidate>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             // Project-level design-doc pointer (separate from per-task
@@ -812,9 +823,29 @@ impl WorkDb {
                AND t.pr_url IS NOT NULL
                AND t.deleted_at IS NULL
                AND (t.doc_path IS NOT NULL OR t.kind IN ('design', 'investigation'))
-               AND t.doc_branch IS NULL",
+               AND t.doc_branch IS NULL
+             UNION ALL
+             -- Pointer-less doc-only PRs (see the doc comment). The stored
+             -- review-guide classification is the prefilter; the series must
+             -- be the one for the task's current PR.
+             SELECT t.id, t.product_id, NULL, t.pr_url
+             FROM tasks t
+             WHERE ?1
+               AND t.status = 'in_review'
+               AND t.pr_url IS NOT NULL
+               AND t.deleted_at IS NULL
+               AND t.doc_path IS NULL
+               AND NOT (t.kind IN ('design', 'investigation') AND t.doc_branch IS NULL)
+               AND EXISTS (
+                   SELECT 1
+                   FROM pr_review_guide_source_series s
+                   JOIN pr_review_guide_source_comparisons c ON c.id = s.selected_comparison_id
+                   WHERE s.root_task_id = t.id
+                     AND s.canonical_pr_url = t.pr_url
+                     AND c.doc_only = 1
+               )",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![include_doc_only], |row| {
             Ok(DocBranchBackfillCandidate {
                 task_id: row.get(0)?,
                 product_id: row.get(1)?,

@@ -1665,6 +1665,7 @@ impl ServerState {
             }
         }
         work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
+        work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),

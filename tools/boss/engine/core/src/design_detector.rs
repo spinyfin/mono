@@ -33,14 +33,48 @@ use crate::work::WorkDb;
 use boss_protocol::SetProjectDesignDocInput;
 
 /// Metadata extracted from `gh pr view --json files,headRefName,baseRefName`.
+#[derive(Default)]
 pub(crate) struct PrScanResult {
     /// The single design-doc path found in the PR, or `None` if zero
     /// or multiple design docs were present.
     pub(crate) doc_path: Option<String>,
+    /// The primary changed document when the PR is doc-only: every changed
+    /// file is documentation per [`boss_work_db::is_doc_only_path`], the same
+    /// classification that skips the automatic review guide. `None` for any
+    /// PR that also changes a non-document file. See [`doc_only_primary_path`]
+    /// for how one file is chosen when several changed. A per-task consumer
+    /// uses it only when [`Self::doc_path`] found nothing and the
+    /// `doc_link_doc_only_prs` flag is on; see [`Self::task_doc_path`].
+    pub(crate) doc_only_path: Option<String>,
     /// Head branch name (e.g. `boss/exec_18b07a506d2518d0_1b`).
     pub(crate) head_ref_name: Option<String>,
     /// Base branch name (e.g. `main`).
     pub(crate) base_ref_name: Option<String>,
+}
+
+impl PrScanResult {
+    /// The doc to attach to a work item's own pointer: the doc matched by
+    /// path convention, else (when `doc_only_enabled`) the primary changed
+    /// document of a doc-only PR. A mixed code + doc PR never takes the
+    /// second branch because `doc_only_path` is `None` for it.
+    pub(crate) fn task_doc_path(&self, doc_only_enabled: bool) -> Option<String> {
+        self.doc_path
+            .clone()
+            .or_else(|| doc_only_enabled.then(|| self.doc_only_path.clone()).flatten())
+    }
+}
+
+/// Whether the doc-only doc-link rule is on. The flag is mirrored into the
+/// database so the detector, which only holds a [`WorkDb`], can read it;
+/// the rule defaults on when the mirror cannot be read.
+fn doc_only_link_enabled(work_db: &WorkDb) -> bool {
+    work_db.doc_link_doc_only_prs_enabled().unwrap_or_else(|err| {
+        tracing::warn!(
+            ?err,
+            "doc detector: failed to read doc_link_doc_only_prs; assuming enabled"
+        );
+        true
+    })
 }
 
 /// Fired by `completion::finalize_pr_transition` (target = `InReview`)
@@ -352,7 +386,9 @@ pub async fn on_design_pr_merged(
 /// `docs/investigations/*.md`, or `docs/postmortems/*.md` and populates
 /// the task's own `doc_*` columns (or, when already set, updates
 /// `doc_branch` to the PR **head** branch so the in-app viewer can fetch
-/// the doc while the PR is open).
+/// the doc while the PR is open). When the PR changes only documentation
+/// and no such conventional doc is found, the PR's primary changed document
+/// is attached instead (see [`PrScanResult::doc_only_path`]).
 pub async fn on_task_doc_pr_detected(work_db: &WorkDb, task_id: &str, product_id: &str, pr_url: &str) {
     let scan = match scan_pr_for_task_doc(task_id, pr_url).await {
         Some(s) => s,
@@ -362,7 +398,7 @@ pub async fn on_task_doc_pr_detected(work_db: &WorkDb, task_id: &str, product_id
 }
 
 pub(crate) fn apply_task_doc_scan(work_db: &WorkDb, task_id: &str, product_id: &str, pr_url: &str, scan: PrScanResult) {
-    let Some(path) = scan.doc_path else {
+    let Some(path) = scan.task_doc_path(doc_only_link_enabled(work_db)) else {
         // doc_path could not be determined. The underlying WARN is
         // trace-only, so append an operator-visible note to the task's
         // description (same mechanism as the `[engine-reconcile]` audit
@@ -521,7 +557,7 @@ pub async fn on_task_doc_pr_merged(
         Some(s) => s,
         None => return,
     };
-    let Some(path) = scan.doc_path else {
+    let Some(path) = scan.task_doc_path(doc_only_link_enabled(work_db)) else {
         return;
     };
     let repo_remote_url = resolve_product_repo(work_db, task_id, product_id);
@@ -732,9 +768,67 @@ pub(crate) fn parse_pr_scan_matching(
 
     PrScanResult {
         doc_path,
+        doc_only_path: doc_only_primary_path(root, &matcher),
         head_ref_name,
         base_ref_name,
     }
+}
+
+/// `gh pr view --json files` returns at most this many files; a list that
+/// long may be truncated, so it cannot prove the PR is doc-only.
+const GH_PR_FILES_LIMIT: usize = 100;
+
+/// The primary changed document of a doc-only PR, or `None` when the PR is
+/// not doc-only. A PR is doc-only when it changed files and every one is a
+/// document per [`boss_work_db::is_doc_only_path`] — the review guide's
+/// classification — and the file list is known to be complete. This is the
+/// only gate: the task's kind, its title, and the doc's directory are never
+/// consulted.
+///
+/// A work item's doc link holds one document, so when several documents
+/// changed one is chosen by a fixed rule:
+/// 1. documents under a conventional location (`matcher`: designs,
+///    investigations, postmortems) are preferred over other documents;
+/// 2. among the candidates, a newly added document wins over a modified one;
+/// 3. then the document with the most changed lines (additions + deletions);
+/// 4. then the lexicographically first path, so the choice is deterministic.
+fn doc_only_primary_path(root: &serde_json::Value, matcher: impl Fn(&str) -> bool) -> Option<String> {
+    struct Changed<'a> {
+        path: &'a str,
+        added: bool,
+        churn: u64,
+    }
+    let files = root.get("files")?.as_array()?;
+    if files.is_empty() || files.len() >= GH_PR_FILES_LIMIT {
+        return None;
+    }
+    let mut changed = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.get("path")?.as_str()?;
+        if !boss_work_db::is_doc_only_path(path) {
+            return None;
+        }
+        let lines = |key: &str| file.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        changed.push(Changed {
+            path,
+            added: file.get("changeType").and_then(|ct| ct.as_str()) == Some("ADDED"),
+            churn: lines("additions") + lines("deletions"),
+        });
+    }
+    let conventional: Vec<&Changed> = changed.iter().filter(|c| matcher(c.path)).collect();
+    let pool: Vec<&Changed> = if conventional.is_empty() {
+        changed.iter().collect()
+    } else {
+        conventional
+    };
+    pool.into_iter()
+        .min_by(|a, b| {
+            b.added
+                .cmp(&a.added)
+                .then(b.churn.cmp(&a.churn))
+                .then(a.path.cmp(b.path))
+        })
+        .map(|c| c.path.to_owned())
 }
 
 /// Return `true` when `path` is a direct-child markdown file of any
@@ -1184,5 +1278,223 @@ mod tests {
         });
         let scan = parse_pr_scan(&root);
         assert_eq!(scan.doc_path, None);
+    }
+
+    /// `files` entries shaped like `gh pr view --json files`, with the line
+    /// counts and change type the primary-doc rule reads.
+    fn changed_files_json(files: &[(&str, &str, u64, u64)]) -> serde_json::Value {
+        serde_json::json!({
+            "files": files
+                .iter()
+                .map(|(path, change_type, additions, deletions)| serde_json::json!({
+                    "path": path,
+                    "changeType": change_type,
+                    "additions": additions,
+                    "deletions": deletions,
+                }))
+                .collect::<Vec<_>>(),
+            "headRefName": "boss/exec_docs_1",
+            "baseRefName": "main",
+        })
+    }
+
+    fn scan_task_doc(root: &serde_json::Value) -> PrScanResult {
+        parse_pr_scan_matching(root, is_per_task_doc_path, "label")
+    }
+
+    #[test]
+    fn doc_only_pr_with_one_conventional_doc_links_it_directly() {
+        // The shape of the reported card: one design doc and nothing else.
+        let root = changed_files_json(&[(
+            "tools/boss/docs/designs/human-attention-getting-the-operator-s-attention-well.md",
+            "ADDED",
+            120,
+            0,
+        )]);
+        let scan = scan_task_doc(&root);
+        let expected = "tools/boss/docs/designs/human-attention-getting-the-operator-s-attention-well.md";
+        assert_eq!(scan.doc_path.as_deref(), Some(expected));
+        assert_eq!(scan.task_doc_path(true).as_deref(), Some(expected));
+        assert_eq!(scan.task_doc_path(false).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn doc_only_pr_with_an_unconventional_doc_links_it_only_when_enabled() {
+        let root = changed_files_json(&[("tools/boss/docs/operator-notes.md", "MODIFIED", 4, 1)]);
+        let scan = scan_task_doc(&root);
+        assert_eq!(scan.doc_path, None, "the path convention alone does not match");
+        assert_eq!(
+            scan.task_doc_path(true).as_deref(),
+            Some("tools/boss/docs/operator-notes.md")
+        );
+        assert_eq!(
+            scan.task_doc_path(false),
+            None,
+            "kill switch restores the old behaviour"
+        );
+    }
+
+    #[test]
+    fn doc_only_pr_with_several_docs_picks_the_primary_by_the_stated_rule() {
+        // No conventional doc: an added document beats a larger modified one.
+        let root = changed_files_json(&[
+            ("README.md", "MODIFIED", 90, 10),
+            ("tools/boss/docs/new-topic.md", "ADDED", 5, 0),
+        ]);
+        assert_eq!(
+            scan_task_doc(&root).task_doc_path(true).as_deref(),
+            Some("tools/boss/docs/new-topic.md")
+        );
+
+        // Both modified: the one with more changed lines wins.
+        let root = changed_files_json(&[("docs/a.md", "MODIFIED", 2, 1), ("docs/b.md", "MODIFIED", 30, 4)]);
+        assert_eq!(scan_task_doc(&root).task_doc_path(true).as_deref(), Some("docs/b.md"));
+
+        // Equal size: the lexicographically first path, deterministically.
+        let root = changed_files_json(&[("docs/z.md", "MODIFIED", 3, 3), ("docs/m.md", "MODIFIED", 3, 3)]);
+        assert_eq!(scan_task_doc(&root).task_doc_path(true).as_deref(), Some("docs/m.md"));
+
+        // A conventional doc is preferred over a bigger, newer plain doc.
+        let root = changed_files_json(&[
+            ("tools/boss/docs/designs/feature.md", "MODIFIED", 1, 1),
+            ("docs/overview.md", "ADDED", 500, 0),
+        ]);
+        assert_eq!(
+            scan_task_doc(&root).task_doc_path(true).as_deref(),
+            Some("tools/boss/docs/designs/feature.md")
+        );
+    }
+
+    #[test]
+    fn mixed_code_and_doc_pr_gets_no_doc_only_link() {
+        let root = changed_files_json(&[
+            ("tools/boss/docs/operator-notes.md", "MODIFIED", 4, 1),
+            ("tools/boss/engine/core/src/lib.rs", "MODIFIED", 10, 2),
+        ]);
+        let scan = scan_task_doc(&root);
+        assert_eq!(scan.doc_only_path, None);
+        assert_eq!(scan.task_doc_path(true), None);
+    }
+
+    #[test]
+    fn mixed_pr_still_links_its_conventional_design_doc() {
+        // The pre-existing behaviour for code + one design doc is unchanged.
+        let root = changed_files_json(&[
+            ("tools/boss/docs/designs/feature.md", "ADDED", 80, 0),
+            ("tools/boss/engine/core/src/lib.rs", "MODIFIED", 10, 2),
+        ]);
+        let scan = scan_task_doc(&root);
+        assert_eq!(scan.doc_only_path, None);
+        assert_eq!(
+            scan.task_doc_path(false).as_deref(),
+            Some("tools/boss/docs/designs/feature.md")
+        );
+    }
+
+    #[test]
+    fn unknown_or_truncated_file_lists_never_count_as_doc_only() {
+        assert_eq!(scan_task_doc(&serde_json::json!({})).doc_only_path, None);
+        assert_eq!(scan_task_doc(&serde_json::json!({ "files": [] })).doc_only_path, None);
+        let many: Vec<_> = (0..GH_PR_FILES_LIMIT).map(|i| format!("docs/n{i}.md")).collect();
+        let refs: Vec<_> = many.iter().map(|p| (p.as_str(), "ADDED", 1, 0)).collect();
+        assert_eq!(scan_task_doc(&changed_files_json(&refs)).doc_only_path, None);
+    }
+
+    mod stored_pointer {
+        use boss_protocol::{CreateChoreInput, CreateProjectInput, CreateTaskInput, ProjectDesignDocState, WorkItem};
+
+        use super::*;
+        use crate::test_support::{create_test_product_with_repo, open_db};
+
+        const PR: &str = "https://github.com/acme/widget/pull/42";
+
+        /// Apply `root` as the scan of a PR bound to a fresh work item and
+        /// return the `(path, branch)` of the doc link the card would show.
+        /// `project_task` selects the item's shape: a project task (the
+        /// reported card) or a standalone chore; neither may matter.
+        fn doc_link_after_scan(
+            root: &serde_json::Value,
+            doc_only_enabled: bool,
+            project_task: bool,
+        ) -> Option<(String, String)> {
+            let (_dir, db) = open_db();
+            db.set_doc_link_doc_only_prs(doc_only_enabled).unwrap();
+            let product = create_test_product_with_repo(&db, "widget", Some("git@github.com:acme/widget.git"));
+            let item = if project_task {
+                let project = db
+                    .create_project(
+                        CreateProjectInput::builder()
+                            .product_id(product.id.clone())
+                            .name("operator-docs")
+                            .no_design_task(true)
+                            .build(),
+                    )
+                    .unwrap();
+                db.create_task(
+                    CreateTaskInput::builder()
+                        .product_id(product.id.clone())
+                        .project_id(project.id)
+                        .name("Document the operator flow")
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap()
+            } else {
+                db.create_chore(
+                    CreateChoreInput::builder()
+                        .product_id(product.id.clone())
+                        .name("Document the operator flow")
+                        .autostart(false)
+                        .build(),
+                )
+                .unwrap()
+            };
+            apply_task_doc_scan(&db, &item.id, &product.id, PR, scan_task_doc(root));
+            let (WorkItem::Task(item) | WorkItem::Chore(item)) = db.get_work_item(&item.id).unwrap() else {
+                panic!("task or chore expected")
+            };
+            match item.doc_link_state {
+                Some(ProjectDesignDocState::Resolved { resolved, .. }) => Some((resolved.path, resolved.branch)),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn doc_only_pr_stores_the_doc_on_the_pr_head_branch() {
+            let root = changed_files_json(&[("tools/boss/docs/operator-notes.md", "MODIFIED", 4, 1)]);
+            let expected = Some((
+                "tools/boss/docs/operator-notes.md".to_owned(),
+                "boss/exec_docs_1".to_owned(),
+            ));
+            assert_eq!(doc_link_after_scan(&root, true, true), expected, "project task");
+            assert_eq!(doc_link_after_scan(&root, true, false), expected, "chore");
+        }
+
+        #[test]
+        fn doc_only_pr_with_several_docs_stores_the_primary_doc() {
+            let root = changed_files_json(&[
+                ("README.md", "MODIFIED", 90, 10),
+                ("tools/boss/docs/new-topic.md", "ADDED", 5, 0),
+            ]);
+            assert_eq!(
+                doc_link_after_scan(&root, true, true),
+                Some(("tools/boss/docs/new-topic.md".to_owned(), "boss/exec_docs_1".to_owned()))
+            );
+        }
+
+        #[test]
+        fn mixed_pr_stores_no_doc_link() {
+            let root = changed_files_json(&[
+                ("tools/boss/docs/operator-notes.md", "MODIFIED", 4, 1),
+                ("tools/boss/engine/core/src/lib.rs", "MODIFIED", 10, 2),
+            ]);
+            assert_eq!(doc_link_after_scan(&root, true, true), None);
+        }
+
+        #[test]
+        fn disabled_flag_stores_no_doc_only_link() {
+            let root = changed_files_json(&[("tools/boss/docs/operator-notes.md", "MODIFIED", 4, 1)]);
+            assert_eq!(doc_link_after_scan(&root, false, true), None);
+        }
     }
 }

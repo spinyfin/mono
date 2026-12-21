@@ -151,6 +151,10 @@ async fn isolated_engine_trial_routes_overflows_and_stays_inert_by_default() -> 
     assert_ne!(mirrored.as_deref(), Some("true"), "the trial ships inert");
 
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    // Isolated engine tests run without host driver binaries on PATH; disable
+    // the background host-capability filter so it cannot drop Bedrock or Claude
+    // mid-test.
+    set_flag(&mut client, "traffic_split_host_capability", false).await?;
     let product_id = create_product(&mut client).await?;
     let off = enroll_trial_chore(&db, &product_id, "e2e off", true);
     let off_exec = ready_chore(&db, &off.id);
@@ -228,6 +232,10 @@ async fn isolated_engine_ordinary_split_overflows_capped_bedrock() -> Result<()>
     .await?;
     let db = WorkDb::open(engine.db_path.clone())?;
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    // Isolated engine tests run without host driver binaries on PATH; disable
+    // the background host-capability filter so it cannot drop Bedrock or Claude
+    // mid-test.
+    set_flag(&mut client, "traffic_split_host_capability", false).await?;
     let product_id = create_product(&mut client).await?;
     db.set_driver_traffic_split(DriverTrafficSplit {
         bedrock: 50,
