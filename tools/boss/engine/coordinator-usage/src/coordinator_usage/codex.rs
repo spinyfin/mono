@@ -225,6 +225,7 @@ impl Capture {
                             }
                         }
                         IntentRecordKind::Requeued { .. }
+                        | IntentRecordKind::Steering { .. }
                         | IntentRecordKind::Withdrawn { .. }
                         | IntentRecordKind::Notice { .. } => {}
                     }
