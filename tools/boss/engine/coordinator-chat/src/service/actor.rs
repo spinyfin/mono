@@ -716,8 +716,28 @@ impl Actor {
             // once the connection is live and caught up.
             return Err(ChatError::Disconnected);
         }
-        let mut returned = Vec::with_capacity(plan.returned_operator_prompts.len());
-        for prompt in &plan.returned_operator_prompts {
+        let returned = if self.convo.reducer.queue().has_pending_steering() {
+            // Defer durable withdrawals until steering settles so a failed,
+            // uncertain, or interrupted Stop never drops unsent drafts.
+            Vec::new()
+        } else {
+            self.withdraw_operator_prompts_for_stop(&plan.returned_operator_prompts)?
+        };
+        if plan.send_cancel && self.convo.pending_cancels.is_empty() && self.write_cancel_on_wire().await.is_err() {
+            self.link_state.cancel_pending = true;
+        }
+        Ok(CancelOutcome {
+            cancelled_turn: plan.send_cancel,
+            returned_to_composer: returned,
+        })
+    }
+
+    fn withdraw_operator_prompts_for_stop(
+        &mut self,
+        prompts: &[crate::queue::QueuedPrompt],
+    ) -> Result<Vec<ReturnedDraft>, ChatError> {
+        let mut returned = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
             let record = self
                 .convo
                 .intent
@@ -742,25 +762,13 @@ impl Actor {
                 text: self.wiring.redactor.redact_str(prompt.text()),
             });
         }
-        if plan.send_cancel && self.convo.pending_cancels.is_empty() && self.write_cancel_on_wire().await.is_err() {
-            self.link_state.cancel_pending = true;
-        }
-        Ok(CancelOutcome {
-            cancelled_turn: plan.send_cancel,
-            returned_to_composer: returned,
-        })
+        Ok(returned)
     }
 
-    /// Return only input whose insertion has been ruled out. A delivered steer
-    /// stays in the conversation even if Stop raced its acknowledgement.
+    /// Return only input whose insertion has been ruled out. A delivered or
+    /// uncertain steer stays out of the composer even if Stop raced it.
     fn settle_pending_cancels(&mut self) -> bool {
         if self.convo.pending_cancels.is_empty() {
-            return false;
-        }
-        if self.convo.reducer.has_uncertain_steering() {
-            for pending in self.convo.pending_cancels.drain(..) {
-                let _ = pending.reply.send(Err(ChatError::Rejected("Codex has not confirmed whether the pending input was received; it cannot be returned as an unsent draft.".to_owned())));
-            }
             return false;
         }
         if let CoordinatorChatConnectionPhase::Failed { reason } = &self.convo.reducer.state().phase {
@@ -782,17 +790,35 @@ impl Actor {
                 _ => None,
             })
             .collect();
-        for mut pending in self.convo.pending_cancels.drain(..) {
-            pending.outcome.returned_to_composer.retain(|draft| {
-                !draft
+        let queued_operator: Vec<_> = self
+            .convo
+            .reducer
+            .queue()
+            .queued()
+            .iter()
+            .filter(|prompt| prompt.origin == PromptOrigin::Operator)
+            .filter(|prompt| {
+                !prompt
                     .client_message_id
                     .as_ref()
                     .is_some_and(|id| delivered.contains(id))
-            });
-            for draft in &pending.outcome.returned_to_composer {
-                if let Some(id) = &draft.client_message_id {
-                    self.convo.client_message_ids.remove(id);
+            })
+            .cloned()
+            .collect();
+        let returned = match self.withdraw_operator_prompts_for_stop(&queued_operator) {
+            Ok(returned) => returned,
+            Err(error) => {
+                for pending in self.convo.pending_cancels.drain(..) {
+                    let message = error.to_string();
+                    let _ = pending.reply.send(Err(ChatError::Storage(message)));
                 }
+                return false;
+            }
+        };
+        let mut returned = Some(returned);
+        for mut pending in self.convo.pending_cancels.drain(..) {
+            if let Some(drafts) = returned.take() {
+                pending.outcome.returned_to_composer = drafts;
             }
             let _ = pending.reply.send(Ok(pending.outcome));
         }
@@ -946,7 +972,7 @@ impl Actor {
             .is_live(self.is_live_for_writes())
             .phase(state.phase.clone())
             .has_session(state.session_id.is_some())
-            .has_active_turn(self.convo.reducer.has_active_turn_now())
+            .has_active_turn(self.convo.reducer.has_active_turn_now() || queue.has_pending_steering())
             .queued_prompts(queue.queued().len() + queue.dispatched_awaiting_wire().len())
             .running_subagents(self.convo.reducer.running_subagent_count())
             .maybe_agent_version(state.agent_version.clone())
@@ -962,7 +988,9 @@ impl Actor {
     fn prepare_for_replacement(&mut self) -> Result<ReplacementPreparation, ChatError> {
         self.upkeep.frozen_for_upgrade = true;
         let queue = self.convo.reducer.queue();
-        let interrupted_turn = self.convo.reducer.has_active_turn_now() || !queue.dispatched_awaiting_wire().is_empty();
+        let interrupted_turn = self.convo.reducer.has_active_turn_now()
+            || !queue.dispatched_awaiting_wire().is_empty()
+            || queue.has_pending_steering();
         let interrupted_agents = self.interrupted_agents_snapshot();
         if !interrupted_agents.is_empty() {
             let names: Vec<&str> = interrupted_agents.iter().map(|a| a.label.as_str()).collect();
@@ -989,6 +1017,11 @@ impl Actor {
         let queued = self.convo.reducer.queue().queued().to_vec();
         let mut returned_to_composer = Vec::new();
         for prompt in queued {
+            if self.convo.reducer.queue().has_steering_attempt_for(prompt.intent_id) {
+                // Steering input may already have been received by Codex; do not
+                // withdraw it or return it as an unsent composer draft.
+                continue;
+            }
             match prompt.origin {
                 PromptOrigin::Operator => {
                     let record = self

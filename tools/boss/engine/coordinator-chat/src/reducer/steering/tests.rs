@@ -191,6 +191,7 @@ fn an_unwritten_attempt_is_recovered_but_a_written_unacknowledged_attempt_is_nev
 fn a_wrong_turn_receipt_is_visible_as_uncertain_and_does_not_cancel_or_resend_work() {
     let mut scenario = Scenario::new();
     scenario.queue(2, PromptOrigin::Operator);
+    scenario.queue(3, PromptOrigin::Operator);
     scenario.steer(2, 4);
     scenario.wire(
         Direction::FromAgent,
@@ -201,7 +202,10 @@ fn a_wrong_turn_receipt_is_visible_as_uncertain_and_does_not_cancel_or_resend_wo
     assert!(!scenario.reducer.queue().cancel_requested());
     assert!(!scenario.reducer.items().iter().any(|item| matches!(&item.kind, CoordinatorChatItemKind::Message(m) if m.client_message_id.as_deref()==Some("client-2"))));
     scenario.wire(Direction::FromAgent, json!({"id":3,"result":{"stopReason":"end_turn"}}));
-    assert!(scenario.reducer.queue().peek_next_dispatchable().is_none());
+    assert!(!scenario.reducer.has_uncertain_steering());
+    assert!(!scenario.reducer.queue().has_pending_steering());
+    // Uncertain message 2 is never resent, while queued message 3 dispatches normally.
+    assert_eq!(scenario.reducer.queue().peek_next_dispatchable().unwrap().intent_id, 3);
     scenario.assert_replay();
 }
 

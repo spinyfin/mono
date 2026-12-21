@@ -309,3 +309,122 @@ async fn ordinary_input_does_not_answer_or_bypass_a_pending_approval() {
     assert_eq!(texts(&done, CoordinatorChatMessageRole::Operator), ["work", "question"]);
     service.shutdown().await;
 }
+
+#[tokio::test]
+async fn uncertain_steering_releases_queue_after_turn_end_and_stop_returns_only_unsent_drafts() {
+    let mut script = setup();
+    script.extend([
+        expects(prompt_request(3, "work")),
+        says(turn_started("copy-turn")),
+        says(tool_call("work", "working")),
+        expects(steer(4, "maybe delivered")),
+        says(rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": {"code": -32603, "message": "internal error"}
+        }))),
+        expects(cancel_notification()),
+        says(prompt_response(3, "cancelled")),
+        expects(prompt_request(5, "definitely unsent")),
+        says(prompt_response(5, "end_turn")),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    send(&service, "work", "work").await;
+    wait_fetch(&service, "running work", |f| f.items.len() >= 2).await;
+    send(&service, "maybe delivered", "first").await;
+    wait_fetch(&service, "uncertain delivery notice", |f| {
+        f.items.iter().any(|item| {
+            matches!(
+                &item.kind,
+                CoordinatorChatItemKind::Notice(notice)
+                    if notice.text.contains("could not confirm message delivery")
+            )
+        })
+    })
+    .await;
+    // Queue a second message behind the uncertain steering attempt.
+    send(&service, "definitely unsent", "second").await;
+    // Press Stop while the original turn is still active.
+    let stopped = tokio::time::timeout(STEP_TIMEOUT, service.cancel())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped
+            .returned_to_composer
+            .iter()
+            .map(|draft| draft.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["definitely unsent"]
+    );
+    assert!(service.is_idle().await.unwrap());
+    // Retrying A is idempotent and must never resend it.
+    send(&service, "maybe delivered", "first").await;
+    // Retrying B sends it as a normal turn and completes once.
+    send(&service, "definitely unsent", "second").await;
+    let done = wait_fetch(&service, "second message delivered once", |f| turns_ended(f) == 2).await;
+    assert_eq!(
+        texts(&done, CoordinatorChatMessageRole::Operator),
+        ["work", "definitely unsent"]
+    );
+    // Reconnect and verify replay keeps B once and never resends A.
+    service.shutdown().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    send(&service, "maybe delivered", "first").await;
+    let replayed = service.fetch(0).await.unwrap();
+    assert_eq!(
+        texts(&replayed, CoordinatorChatMessageRole::Operator),
+        ["work", "definitely unsent"]
+    );
+    assert!(replayed.items.iter().any(|item| {
+        matches!(
+            &item.kind,
+            CoordinatorChatItemKind::Notice(notice)
+                if notice.text.contains("could not confirm message delivery")
+        )
+    }));
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn activity_and_replacement_account_for_pending_steering() {
+    let mut script = setup();
+    script.extend([
+        expects(prompt_request(3, "work")),
+        says(turn_started("copy-turn")),
+        says(tool_call("work", "waiting")),
+        expects(steer(4, "in flight steer")),
+        // Turn completes while steering acknowledgement is still pending.
+        says(prompt_response(3, "end_turn")),
+        expects(prompt_request(999, "never sent")),
+    ]);
+    let harness = Harness::start(&script, &[]).await;
+    harness.establish_session().await;
+    let service = harness.start_service().await;
+    wait_live(&service).await;
+    send(&service, "work", "work").await;
+    wait_fetch(&service, "work", |f| f.items.len() >= 2).await;
+    send(&service, "in flight steer", "steer-1").await;
+    // Queue a second unsent operator message behind the pending steer.
+    send(&service, "queued draft", "queued-1").await;
+    wait_fetch(&service, "turn ended while steer pending", |f| turns_ended(f) == 1).await;
+
+    let snap = service.activity_snapshot().await.unwrap();
+    assert!(snap.has_active_turn);
+    assert!(!snap.is_quiescent());
+
+    let prep = service.prepare_for_replacement().await.unwrap();
+    assert!(prep.interrupted_turn);
+
+    let returned = service.withdraw_for_replacement().await.unwrap();
+    assert_eq!(
+        returned.iter().map(|draft| draft.text.as_str()).collect::<Vec<_>>(),
+        vec!["queued draft"]
+    );
+    service.shutdown().await;
+}

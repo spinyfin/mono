@@ -1003,6 +1003,7 @@ impl ConversationReducer {
                         .unwrap_or_else(|| "end_turn".to_owned())
                 });
             self.push_turn_boundary(record, false, origin, Some(stop_reason), None, delta);
+            self.resolve_uncertain_steering_if_turn_ended(record, delta);
             self.recompute_phase();
         } else if let Some(error) = message.get("error") {
             let code = error.get("code").and_then(Value::as_i64);
@@ -1022,6 +1023,7 @@ impl ConversationReducer {
                 Some(reason.clone()),
                 delta,
             );
+            self.resolve_uncertain_steering_if_turn_ended(record, delta);
             if is_session_fatal_error(code, &reason) {
                 self.state.phase = CoordinatorChatConnectionPhase::Failed { reason };
             } else {

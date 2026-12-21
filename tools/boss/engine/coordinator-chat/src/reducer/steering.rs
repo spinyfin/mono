@@ -9,13 +9,25 @@ mod tests;
 pub(crate) struct SteeringState {
     pub supported: bool,
     pub active_turn_id: Option<String>,
-    #[serde(default)]
-    uncertain_delivery: bool,
 }
 
 impl ConversationReducer {
+    #[cfg(test)]
     pub(crate) fn has_uncertain_steering(&self) -> bool {
-        self.wire.steering.uncertain_delivery
+        self.queue_state.queue.has_uncertain_steering()
+    }
+
+    pub(super) fn resolve_uncertain_steering_if_turn_ended(&mut self, record: &WireRecord, delta: &mut ReduceDelta) {
+        if self.queue_state.queue.has_active_turn() {
+            return;
+        }
+        let resolved = self.queue_state.queue.resolve_uncertain_steering();
+        if !resolved.is_empty() {
+            let reason =
+                "Codex finished the turn without confirming delivery of a pending message. It was not resent automatically."
+                    .to_owned();
+            self.push_notice(record, CoordinatorChatNoticeKind::Error, reason, delta);
+        }
     }
 
     pub(crate) fn steering_candidate(&self) -> Option<(&QueuedPrompt, &str)> {
@@ -60,7 +72,11 @@ impl ConversationReducer {
                 "Codex could not confirm message delivery. The pending message will not be resent automatically."
                     .to_owned();
             self.push_notice(record, CoordinatorChatNoticeKind::Error, reason, delta);
-            self.wire.steering.uncertain_delivery = true;
+            self.queue_state.queue.mark_steering_uncertain(id);
+            if !self.queue_state.queue.has_active_turn() {
+                self.queue_state.queue.resolve_uncertain_steering();
+            }
+            self.recompute_phase();
             return;
         }
         if unsupported {

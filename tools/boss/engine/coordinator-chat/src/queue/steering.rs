@@ -9,6 +9,8 @@ pub(crate) struct SteeringAttempt {
     pub request_id: RequestId,
     pub turn_id: String,
     pub wire_seq: Option<u64>,
+    #[serde(default)]
+    pub uncertain: bool,
 }
 
 impl TurnQueue {
@@ -32,6 +34,17 @@ impl TurnQueue {
         !self.steering.is_empty()
     }
 
+    pub(crate) fn has_steering_attempt_for(&self, intent_id: u64) -> bool {
+        self.steering
+            .iter()
+            .any(|attempt| attempt.prompt.intent_id == intent_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_uncertain_steering(&self) -> bool {
+        self.steering.iter().any(|attempt| attempt.uncertain)
+    }
+
     pub(crate) fn steering_client_ids(&self) -> impl Iterator<Item = &String> {
         self.steering
             .iter()
@@ -49,6 +62,7 @@ impl TurnQueue {
             request_id,
             turn_id,
             wire_seq: None,
+            uncertain: false,
         });
     }
 
@@ -68,6 +82,15 @@ impl TurnQueue {
             .find(|attempt| request_ids_equal(&attempt.request_id, request_id))
     }
 
+    pub(crate) fn mark_steering_uncertain(&mut self, request_id: &RequestId) -> Option<&SteeringAttempt> {
+        let attempt = self
+            .steering
+            .iter_mut()
+            .find(|attempt| request_ids_equal(&attempt.request_id, request_id))?;
+        attempt.uncertain = true;
+        Some(attempt)
+    }
+
     pub(crate) fn finish_steering(&mut self, request_id: &RequestId, inserted: bool) -> Option<SteeringAttempt> {
         let index = self
             .steering
@@ -82,6 +105,23 @@ impl TurnQueue {
                 .insert((attempt.prompt.intent_id, attempt.turn_id.clone()));
         }
         Some(attempt)
+    }
+
+    /// Releases uncertain steering attempts after their turn has ended,
+    /// removing their queued prompts so they are never auto-resent.
+    pub(crate) fn resolve_uncertain_steering(&mut self) -> Vec<SteeringAttempt> {
+        let mut resolved = Vec::new();
+        let mut remaining = Vec::with_capacity(self.steering.len());
+        for attempt in std::mem::take(&mut self.steering) {
+            if attempt.uncertain {
+                self.withdraw(attempt.prompt.intent_id);
+                resolved.push(attempt);
+            } else {
+                remaining.push(attempt);
+            }
+        }
+        self.steering = remaining;
+        resolved
     }
 
     /// Only the host's takeover fence proves a write never reached the adapter.
