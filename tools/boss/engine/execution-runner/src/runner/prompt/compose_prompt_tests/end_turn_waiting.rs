@@ -149,9 +149,12 @@ fn a_ci_fix_rebase_waits_for_the_rerun_behind_a_declared_wait() {
     assert!(prompt.contains("propose wait --reason \"CI re-run\""), "{prompt}");
 
     let restored = restore_in_turn_polling(&prompt);
-    assert!(restored.contains("(`gh pr checks --watch`)"), "{restored}");
     assert!(
-        restored.contains("so actually wait for `--watch` to finish."),
+        restored.contains("(`\"$BOSS_BIN\" pr checks --wait --timeout 2h`; the command registers the wait and follows the latest pushed head)"),
+        "{restored}"
+    );
+    assert!(
+        restored.contains("so actually wait for the shared CI check command to finish."),
         "{restored}"
     );
 }

@@ -2254,7 +2254,7 @@ fn compose_ci_remediation_fragment_with_evidence(
             } else {
                 out.push_str(
                     "_The engine did not record a parseable `failed_checks` blob for this attempt. \
-                 Read `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
+                 Read a one-shot `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
                 );
             }
         }
@@ -2525,7 +2525,7 @@ fn compose_ci_remediation_prompt(
         Some(md) => prompt.push_str(&md),
         None => prompt.push_str(
             "_The engine did not record a parseable `failed_checks` blob for this attempt. \
-             Read `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
+             Read a one-shot `gh pr checks` to enumerate the failing required checks before deciding the fix._\n",
         ),
     }
     prompt.push('\n');

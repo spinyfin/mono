@@ -332,7 +332,10 @@ fn the_end_turn_kill_switch_restores_the_in_turn_ci_watch() {
     task.kind = ExecutionKind::TaskImplementation;
     let treated = compose(&task, &chore_without_pr(), dir.path(), Some(true));
     let restored = crate::turn_end_wording::restore_in_turn_polling(&treated);
-    assert!(restored.contains("gh pr checks <pr-number> --watch"), "{restored}");
+    assert!(
+        restored.contains("\"$BOSS_BIN\" pr checks --wait --timeout 2h"),
+        "{restored}"
+    );
     assert!(
         restored.contains("do not end your turn while the checks are still running"),
         "{restored}"
