@@ -21,6 +21,7 @@ struct DriverTrafficLevelsControl: View {
             }
             Text("Work-kind capabilities and pins can restrict routing. Pins can use registered drivers at 0%. Kiro requires the local Mac.")
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             levelsGrid
             if showsClaudeTogetherWithAgy3pWarning {
                 Text("Claude and Antigravity (Claude) both have a share. When Claude is held for quota, its share redistributes across remaining funded drivers, including Antigravity (Claude).")
@@ -72,29 +73,45 @@ struct DriverTrafficLevelsControl: View {
     }
 
     private var levelsGrid: some View {
-        Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 6) {
-            GridRow {
-                Color.clear.frame(minWidth: 168, maxHeight: 1)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: DriverTrafficRowMetrics.columnSpacing) {
+                Color.clear
+                    .frame(
+                        minWidth: DriverTrafficRowMetrics.nameMinWidth,
+                        maxWidth: DriverTrafficRowMetrics.nameMaxWidth
+                    )
+                    .frame(height: 1)
+                    .layoutPriority(1)
                 ForEach(DriverTrafficLevel.allCases, id: \.self) { level in
                     Text(level.displayLabel)
                         .font(.caption)
                         .multilineTextAlignment(.center)
-                        .frame(width: 72)
+                        .frame(width: DriverTrafficRowMetrics.radioColumnWidth)
                 }
-                Color.clear.frame(minWidth: 48, maxHeight: 1)
-                Color.clear.frame(minWidth: 72, maxHeight: 1)
+                Color.clear.frame(width: DriverTrafficRowMetrics.percentColumnWidth, height: 1)
+                Color.clear.frame(width: DriverTrafficRowMetrics.effectiveWidth, height: 1)
+                Spacer(minLength: 0)
+                Color.clear.frame(width: DriverTrafficRowMetrics.shareBarWidth, height: 1)
             }
             ForEach(DriverSlug.allCases, id: \.self) { driver in
                 let level = displayedLevel(for: driver)
                 let percent = chatModel.displayedDriverTrafficSplit.share(for: driver)
-                GridRow {
+                let effectiveLabel = effectiveShareLabel(for: driver)
+                HStack(spacing: DriverTrafficRowMetrics.columnSpacing) {
                     HStack(spacing: 8) {
                         Circle()
                             .fill(driver.tint)
                             .frame(width: 8, height: 8)
                         Text(driver.displayName)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(minWidth: 168, alignment: .leading)
+                    .frame(
+                        minWidth: DriverTrafficRowMetrics.nameMinWidth,
+                        maxWidth: DriverTrafficRowMetrics.nameMaxWidth,
+                        alignment: .leading
+                    )
+                    .layoutPriority(1)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(rowAccessibilityLabel(driver: driver, level: level, percent: percent))
                     ForEach(DriverTrafficLevel.allCases, id: \.self) { candidate in
@@ -113,21 +130,23 @@ struct DriverTrafficLevelsControl: View {
                                 chatModel.clearDriverTrafficLevelPreview(driver: driver, level: candidate)
                             }
                         }
-                        .frame(width: 72)
+                        .frame(width: DriverTrafficRowMetrics.radioColumnWidth)
                     }
                     Text("\(percent)%")
                         .font(.body.monospacedDigit())
-                        .frame(minWidth: 48, alignment: .leading)
+                        .frame(width: DriverTrafficRowMetrics.percentColumnWidth, alignment: .leading)
                         .accessibilityHidden(true)
-                    if let effectiveLabel = effectiveShareLabel(for: driver) {
-                        Text(effectiveLabel)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 96, alignment: .leading)
-                            .accessibilityHidden(true)
-                    }
+                    Text(effectiveLabel ?? " ")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(width: DriverTrafficRowMetrics.effectiveWidth, alignment: .leading)
+                        .opacity(effectiveLabel == nil ? 0 : 1)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 0)
                     DriverTrafficShareTick(driver: driver, percent: percent)
-                        .frame(width: 72, height: 8)
+                        .frame(width: DriverTrafficRowMetrics.shareBarWidth, height: 8)
                 }
             }
         }
@@ -165,6 +184,19 @@ struct DriverTrafficLevelsControl: View {
     }
 }
 
+/// Fixed column widths that keep every Driver Traffic row inside the grouped
+/// card at the settings window's default (760) and minimum (560) widths.
+/// Extra space goes to a trailing spacer so the share bar stays on the right.
+enum DriverTrafficRowMetrics {
+    static let columnSpacing: CGFloat = 4
+    static let nameMinWidth: CGFloat = 100
+    static let nameMaxWidth: CGFloat = 168
+    static let radioColumnWidth: CGFloat = 46
+    static let percentColumnWidth: CGFloat = 40
+    static let effectiveWidth: CGFloat = 76
+    static let shareBarWidth: CGFloat = 44
+}
+
 private struct DriverTrafficLevelRadio: View {
     let driver: DriverSlug
     let level: DriverTrafficLevel
@@ -187,7 +219,7 @@ private struct DriverTrafficLevelRadio: View {
                         .frame(width: 8, height: 8)
                 }
             }
-            .frame(width: 72, height: 22)
+            .frame(width: DriverTrafficRowMetrics.radioColumnWidth, height: 22)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

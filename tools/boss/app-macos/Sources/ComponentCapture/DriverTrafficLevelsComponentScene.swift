@@ -58,6 +58,15 @@ enum DriverTrafficLevelsComponentScene {
         claude: .normal, codex: .off, grok: .aLot, agy: .off,
         agy3p: .normal, kiro: .off, bedrock: .off
     )
+    /// Typical live snapshot: configured shares plus an effective split that
+    /// redistributes excluded Bedrock, so each row shows the effective label.
+    static let exampleRouting = DriverEffectiveRouting(
+        effective: DriverTrafficSplit(
+            grok: 63, claude: 0, codex: 5, agy: 16, agy3p: 16, kiro: 0, bedrock: 0
+        ),
+        exclusions: ["bedrock"],
+        allUnavailable: false
+    )
 
     static func makeView(state: String, size: CGSize) -> some View {
         let model = ComponentCaptureContext.makeDisconnectedModel()
@@ -110,6 +119,7 @@ enum DriverTrafficLevelsComponentScene {
                 custom: false, lastOn: nil, levels: exampleLevels, preview: false
             )
             model.driverTrafficLevelsKnown = true
+            model.driverEffectiveRouting = exampleRouting
         }
         return Form {
             Section("Driver Traffic") {

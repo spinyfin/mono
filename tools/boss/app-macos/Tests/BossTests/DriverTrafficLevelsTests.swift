@@ -260,6 +260,23 @@ final class DriverTrafficLevelsTests: XCTestCase {
         XCTAssertEqual(levelsHeight, hoverHeight, accuracy: 1)
     }
 
+    func testLevelsRowColumnBudgetFitsMinimumSettingsCard() {
+        let columns = DriverTrafficRowMetrics.nameMinWidth
+            + CGFloat(DriverTrafficLevel.allCases.count) * DriverTrafficRowMetrics.radioColumnWidth
+            + DriverTrafficRowMetrics.percentColumnWidth
+            + DriverTrafficRowMetrics.effectiveWidth
+            + DriverTrafficRowMetrics.shareBarWidth
+        // name, radios, percent, effective, spacer, share bar — one gutter
+        // between each neighbouring pair.
+        let gutters = CGFloat(4 + DriverTrafficLevel.allCases.count) * DriverTrafficRowMetrics.columnSpacing
+        XCTAssertGreaterThanOrEqual(DriverTrafficRowMetrics.shareBarWidth, 40)
+        XCTAssertLessThanOrEqual(
+            columns + gutters,
+            480,
+            "row columns must fit the grouped card at the 560-pt settings minimum"
+        )
+    }
+
     @MainActor
     func testClaudeTogetherWithAgy3pWarningIsShown() throws {
         let model = connectedLevelsModel()
