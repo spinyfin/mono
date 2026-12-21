@@ -1487,6 +1487,7 @@ fn skipped_noop_review_baseline_never_suppresses_current_head_repair_review() {
         Some("repaired999"),
         crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         Some("approved000"),
+        None,
     )
     .unwrap();
 

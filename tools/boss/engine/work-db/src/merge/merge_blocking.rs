@@ -1400,7 +1400,13 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
 fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
     if task.merge_intent.as_ref().is_some_and(|intent| {
         intent.is_active()
-            && intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            && matches!(
+                intent.reason.as_deref(),
+                Some(
+                    boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX
+                        | boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW
+                )
+            )
     }) {
         let (detail, action) = if task.operator_question.is_some() {
             (
@@ -1412,6 +1418,33 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
                 "This card is blocked, so Boss cannot check the review fix or continue the merge request yet.",
                 "Resolve the issue on the card, or open the pull request to inspect it.",
             )
+        } else if let Some(detail) = task
+            .merge_intent
+            .as_ref()
+            .and_then(|i| i.detail.as_deref())
+            .filter(|d| d.starts_with("The unchanged review-fix push"))
+        {
+            (
+                detail,
+                "Open the review findings and push an authored fix, or request a fresh AI review of the pull request.",
+            )
+        } else if let Some(detail) = task
+            .merge_intent
+            .as_ref()
+            .and_then(|i| i.detail.as_deref())
+            .filter(|d| d.starts_with("The review-fix merge request remains held"))
+        {
+            return Some(MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+                badge_label: "held for review fix".to_owned(),
+                tooltip: detail.to_owned(),
+                status_line: detail.to_owned(),
+                next_actor: Some(NEXT_ACTOR_BOSS.to_owned()),
+                next_step: Some("Boss will check again when the outstanding review or repair completes.".to_owned()),
+                popover_title: Some("Merge: held for review fix".to_owned()),
+                conflict_fix_failed: false,
+                active_revision_id: None,
+            });
         } else {
             return None;
         };

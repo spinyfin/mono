@@ -46,12 +46,25 @@ fn skipped_fix() -> ReviewFixScene {
             Some(FIXED_1),
             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
             None,
+            None,
         )
         .unwrap();
     scene
 }
 
 fn approve(scene: &ReviewFixScene, reason: &str, keep_minor: bool, delta: bool) -> bool {
+    let execution = scene.db.list_executions(None).unwrap().into_iter().next().unwrap();
+    scene
+        .db
+        .record_settled_review_skip(
+            &execution.id,
+            &scene.candidate.work_item_id,
+            Some(FIXED_1),
+            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            None,
+            Some(reason),
+        )
+        .unwrap();
     scene
         .db
         .approve_merge_intent_after_trivial_review_fix_skip(
@@ -168,6 +181,21 @@ async fn review_fix_pure_rebase_with_findings_stays_held_on_later_probe() {
             .as_deref(),
         Some(APPROVED)
     );
+    let tree = scene.db.get_work_tree(&scene.candidate.product_id).unwrap();
+    let card = tree
+        .chores
+        .iter()
+        .find(|c| c.id == scene.candidate.work_item_id)
+        .unwrap();
+    let popover = card.merge_popover_status.as_ref().unwrap();
+    assert_eq!(popover.summary, "Merge: needs attention");
+    assert!(popover.detail.contains("does not resolve the findings"));
+    assert!(popover.detail.contains("push an authored fix"));
+    assert_eq!(popover.next_actor.as_deref(), Some("human"));
+    assert_eq!(
+        card.merge_blocking_state.as_ref().unwrap().next_actor.as_deref(),
+        Some("human")
+    );
 }
 
 #[tokio::test]
@@ -218,4 +246,85 @@ async fn review_fix_expired_retry_with_blocking_gate_does_not_rearm() {
             None
         );
     }
+}
+
+#[tokio::test]
+async fn review_fix_legacy_skip_without_evidence_assesses_the_diff() {
+    let scene = skipped_fix();
+    assert_eq!(
+        scene
+            .db
+            .review_skip_reason(&scene.candidate.work_item_id, FIXED_1)
+            .unwrap(),
+        None
+    );
+    let reviewer = RecordingReviewFixReviewer::returning(Ok(Decision::Equivalent("Adjusted the finding.".into())));
+    let result = settle_with_options(&scene.db, &scene.candidate, &scene.executor, &reviewer, true)
+        .await
+        .unwrap();
+    assert!(!reviewer.calls().is_empty());
+    assert!(matches!(result, Some(Settled::Remerged { .. })));
+}
+
+struct DeferredReviewFixDispatcher(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl DeltaReviewDispatcher for DeferredReviewFixDispatcher {
+    async fn dispatch_delta_review(
+        &self,
+        _db: &WorkDb,
+        _item: &str,
+        _pr: &str,
+        _head: &str,
+    ) -> anyhow::Result<boss_work_db::ReviewBatchDispatch> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(boss_work_db::ReviewBatchDispatch::AdmissionDeferred)
+    }
+}
+
+#[tokio::test]
+async fn review_fix_refused_skip_still_reconciles_awaiting_delta_review() {
+    let scene = skipped_fix();
+    assert!(!approve(&scene, "pure_rebase", true, true));
+    let intent = scene
+        .db
+        .active_merge_intent(&scene.candidate.work_item_id, PR)
+        .unwrap()
+        .unwrap();
+    scene
+        .db
+        .hold_merge_intent_for_delta_review(&intent.id, FIXED_1)
+        .unwrap();
+    let dispatcher = DeferredReviewFixDispatcher(std::sync::atomic::AtomicBool::new(false));
+    settle_with_delta_options(
+        &scene.db,
+        &scene.candidate,
+        &scene.executor,
+        &UnconfiguredReviewer,
+        Some(&dispatcher),
+        SettleOptions {
+            keep_minor_review_fix: true,
+            delta_ai_review: true,
+            auto_review_bounce: false,
+            repair_return_to_ready: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(dispatcher.0.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(scene.executor.merges().is_empty());
+    let tree = scene.db.get_work_tree(&scene.candidate.product_id).unwrap();
+    let card = tree
+        .chores
+        .iter()
+        .find(|c| c.id == scene.candidate.work_item_id)
+        .unwrap();
+    let popover = card.merge_popover_status.as_ref().unwrap();
+    assert_eq!(
+        popover.next_actor.as_deref(),
+        Some("boss"),
+        "card={}",
+        serde_json::to_string(card).unwrap()
+    );
+    assert!(popover.detail.contains("automatic review"));
 }

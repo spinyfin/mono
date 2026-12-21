@@ -212,6 +212,7 @@ fn reconciliation_preserves_skips_parking_and_revision_review_switch() {
         Some("new"),
         crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         None,
+        None,
     )
     .unwrap();
     assert!(

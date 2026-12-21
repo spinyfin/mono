@@ -75,7 +75,7 @@ impl WorkerCompletionHandler {
                 &review_execution,
                 root,
                 Some(head),
-                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                "pure_rebase",
                 Some(&baseline),
             )?;
             self.work_db.release_review_hold(root, None)?;
@@ -115,7 +115,7 @@ impl WorkerCompletionHandler {
                 &review_execution,
                 root,
                 Some(head),
-                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                "cycle_cap",
                 None,
             )?;
             self.work_db.release_review_hold(root, None)?;

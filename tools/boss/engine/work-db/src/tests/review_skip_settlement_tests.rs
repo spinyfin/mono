@@ -78,6 +78,7 @@ fn clean_noop_settles_capacity_wait_and_preserves_review_baseline() {
         Some("new"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
         Some("old"),
+        None,
     )
     .unwrap();
     let task = card(&db, &product, &id);
@@ -105,7 +106,7 @@ fn capped_and_unproven_noop_skips_are_actionable_without_automatic_readmission()
         verdict(&db, &id, REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP);
         db.file_admission_deferred_attention(&id, "https://github.com/test/repo/pull/7")
             .unwrap();
-        db.record_settled_review_skip(&execution, &id, Some("new"), outcome, Some("old"))
+        db.record_settled_review_skip(&execution, &id, Some("new"), outcome, Some("old"), None)
             .unwrap();
         let task = card(&db, &product, &id);
         assert_eq!(task.ai_review_badge.unwrap().label, label);
@@ -144,6 +145,7 @@ fn live_review_takes_precedence_over_previous_skip_and_cycle_attention() {
         &id,
         Some("new"),
         REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+        None,
         None,
     )
     .unwrap();
@@ -324,10 +326,11 @@ fn settled_skip_blocks_readmission_after_failed_or_stale_head_batch() {
                     Some("new"),
                     REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
                     Some("old"),
+                    None,
                 )
                 .unwrap();
             } else {
-                db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None)
+                db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None, None)
                     .unwrap();
             }
             assert_skip_blocks_automatic_admission(&db, &id, "new");
@@ -419,8 +422,15 @@ fn cycle_bound_attention_outranks_live_review_without_a_skip() {
 #[test]
 fn skipped_noop_chain_clearance_does_not_claim_verified_clean() {
     let (db, product, id, execution) = fixture();
-    db.record_settled_review_skip(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP, None)
-        .unwrap();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        None,
+    )
+    .unwrap();
     let chain = vec!["old".to_owned(), "new".to_owned()];
     assert_eq!(
         db.merge_intent_review_clearance(&id, Some(&chain)).unwrap(),
@@ -455,7 +465,7 @@ fn approved_owner_with_a_skipped_head_awaits_merge() {
                 [&id],
             )
             .unwrap();
-        db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None)
+        db.record_settled_review_skip(&execution, &id, Some("new"), outcome, None, None)
             .unwrap();
         assert_eq!(
             db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
@@ -477,8 +487,15 @@ fn disabling_settlement_restores_admission_for_skipped_heads() {
     for enabled in [true, false] {
         let (db, _, id, execution) = fixture();
         fail_newest_batch(&db, &id, "new");
-        db.record_settled_review_skip(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP, None)
-            .unwrap();
+        db.record_settled_review_skip(
+            &execution,
+            &id,
+            Some("new"),
+            REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            None,
+            None,
+        )
+        .unwrap();
         db.set_review_skip_settlement(enabled).unwrap();
         assert_eq!(
             db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(),
@@ -507,6 +524,7 @@ fn active_merge_request_authorizes_review_across_cycle_cap_and_stale_head() {
             Some("new"),
             REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
             Some("old"),
+            None,
         )
         .unwrap();
         db.create_attention_item(
@@ -602,6 +620,7 @@ fn owner_override_waiting_for_checks_and_noop_skip_do_not_force_review() {
         Some("new"),
         REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         Some("old"),
+        None,
     )
     .unwrap();
     db.record_waiting_merge_intent(&id, pr_url, "new").unwrap();
@@ -622,6 +641,7 @@ fn owner_override_waiting_for_checks_and_noop_skip_do_not_force_review() {
         Some("newer"),
         REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         Some("old"),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -639,6 +659,7 @@ fn owner_override_waiting_for_checks_and_noop_skip_do_not_force_review() {
         Some("new"),
         REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
         Some("old"),
+        None,
     )
     .unwrap();
     db.record_merge_intent(&id, pr_url, Some("old")).unwrap();
@@ -670,4 +691,41 @@ fn standing_request_readmission_still_admits_waiting_for_checks_head_without_bat
 
     db.set_merge_review_standing_request_readmission(false).unwrap();
     assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+}
+
+#[test]
+fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
+    let (db, _, id, execution) = fixture();
+    db.set_merge_intent_review_fix_settlement(false).unwrap();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        Some("trivial_diff"),
+    )
+    .unwrap();
+    assert_eq!(
+        db.review_skip_reason(&id, "new").unwrap().as_deref(),
+        Some("trivial_diff")
+    );
+    db.set_merge_intent_review_fix_settlement(true).unwrap();
+    assert_eq!(
+        db.review_skip_reason(&id, "new").unwrap().as_deref(),
+        Some("trivial_diff")
+    );
+    assert_eq!(db.review_skip_reason(&id, "other").unwrap(), None);
+    db.record_skip_review_verdict_with_reason(
+        &execution,
+        &id,
+        Some("legacy"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        "pure_rebase",
+    )
+    .unwrap();
+    assert_eq!(
+        db.review_skip_reason(&id, "legacy").unwrap().as_deref(),
+        Some("pure_rebase")
+    );
 }

@@ -977,23 +977,24 @@ impl WorkDb {
         ) {
             return Ok(false);
         }
-        // Persist the size gate's evidence so a later clean probe can recover
-        // approval after a hold clears. A changed SHA alone proves no authored diff.
         let evidence_key = format!("review_fix_skip:{work_item_id}:{head}");
-        if let Some(reason) = skip_reason {
-            tx.execute(
-                "INSERT INTO metadata(key, value) VALUES (?1, ?2)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![evidence_key, reason],
-            )?;
+        let recorded_reason: Option<String> = tx
+            .query_row("SELECT value FROM metadata WHERE key = ?1", [&evidence_key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let reason = skip_reason.or(recorded_reason.as_deref());
+        if reason.is_none() && outcome.as_deref() == Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) {
+            // Older skip verdicts have no size evidence. Assess their authored diff.
+            return Ok(false);
         }
-        let trivial: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1 AND value = 'trivial_diff')",
-            [&evidence_key],
-            |r| r.get(0),
-        )?;
+        let trivial = reason == Some("trivial_diff");
         let hold = if outcome.as_deref() != Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) && !trivial {
-            Some("The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.")
+            if intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
+                Some("The review-fix merge request remains held while the automatic review of this head is outstanding.")
+            } else {
+                Some("The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.")
+            }
         } else if rebase_active || crate::parking::is_parked(&tx, work_item_id)? || tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'in_review'
                 AND deleted_at IS NULL AND archived_at IS NULL AND blocked_reason IS NULL)

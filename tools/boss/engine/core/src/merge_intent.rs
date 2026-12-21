@@ -1037,20 +1037,28 @@ async fn settle_with_delta_options(
         && db.merge_intent_review_fix_head_accounted(&intent, head)?
         && db.current_head_has_noop_review_skip(&candidate.work_item_id, head)?
     {
-        if !db.approve_merge_intent_after_trivial_review_fix_skip(
+        let approved = db.approve_merge_intent_after_trivial_review_fix_skip(
             &candidate.work_item_id,
             &candidate.pr_url,
             head,
             None,
             options.keep_minor_review_fix,
             options.delta_ai_review,
-        )? {
-            return Ok(None);
-        }
+        )?;
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
             return Ok(Some(Settled::ReviewProgress));
         };
         intent = refreshed;
+        if !approved
+            && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+            && db.review_skip_reason(&candidate.work_item_id, head)?.is_some()
+        {
+            // A recorded skip was refused by a concrete hold. Keep the request
+            // active while the shared resolver displays the reason and next action.
+            return Ok(None);
+        }
+        // Missing historical evidence falls through to diff assessment. Delta
+        // review must also reconcile its batch even when shortcut approval refuses.
     }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         if let Some(head) = current_head.as_deref() {

@@ -1704,7 +1704,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            skip_reason,
             baseline.as_deref(),
         ) {
             tracing::warn!(
@@ -1757,7 +1757,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            "cycle_cap",
             None,
         ) {
             tracing::warn!(
@@ -1787,7 +1787,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
             &execution.id,
             &cycle_root_id,
             skip_head_sha,
-            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            "cycle_cap",
             None,
         ) {
             tracing::warn!(

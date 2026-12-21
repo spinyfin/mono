@@ -2792,7 +2792,9 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
         db.connect()
             .unwrap()
             .execute(
-                "UPDATE merge_intents SET reason = 'waiting_for_review_fix' WHERE work_item_id = ?1",
+                "UPDATE merge_intents SET reason = 'waiting_for_review_fix',
+                 detail = 'The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.'
+                 WHERE work_item_id = ?1",
                 [&id],
             )
             .unwrap();

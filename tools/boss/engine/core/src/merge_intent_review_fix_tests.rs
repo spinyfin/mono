@@ -1009,6 +1009,7 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
                 Some(TRIVIAL_5280),
                 crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
                 None,
+                Some("trivial_diff"),
             )
             .unwrap();
         let _ = scene.db.complete_merge_disarm(&root_id, PR);
@@ -1031,18 +1032,6 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
             .db
             .retire_settled_remediation_attempts_for_clean_head(&root_id, PR, TRIVIAL_5280)
             .unwrap();
-        if !approve_at_completion {
-            // Completion records the size-gate evidence even if a hold remains.
-            scene
-                .db
-                .connect()
-                .unwrap()
-                .execute(
-                    "INSERT INTO metadata(key, value) VALUES (?1, 'trivial_diff')",
-                    [format!("review_fix_skip:{root_id}:{TRIVIAL_5280}")],
-                )
-                .unwrap();
-        }
         if approve_at_completion {
             assert!(
                 scene
@@ -1307,6 +1296,7 @@ async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
             &scene.candidate.work_item_id,
             Some(FIXED_1),
             crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            None,
             None,
         )
         .unwrap();

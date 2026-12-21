@@ -386,55 +386,24 @@ fn held_review_fix_when_decision_cannot_run_explains_why_and_assigns_owner_respo
 }
 
 #[test]
-fn review_fix_capture_payloads_use_the_resolved_status() {
-    for state in ["held", "question", "blocked", "repair"] {
-        let mut task = requested_card();
-        task.merge_queue_state = None;
-        task.merge_intent = Some(
-            boss_protocol::MergeIntent::builder()
-                .id("capture-request")
-                .work_item_id(&task.id)
-                .pr_url(task.pr_url.as_deref().unwrap())
-                .status("active")
-                .requested_at("1")
-                .reason(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
-                .build(),
-        );
-        let mut signals = crate::merge_blocking::MergeBlockingSignals {
-            engine_owns_conflicts: true,
-            ..Default::default()
-        };
-        if state == "question" {
-            task.operator_question = Some(
-                boss_protocol::OperatorQuestionView::builder()
-                    .id("capture-question")
-                    .text("Keep the new fallback?")
-                    .answer_type(boss_protocol::OperatorAnswerType::YesNo)
-                    .explanation("A decision is needed.")
-                    .asked_at("1")
-                    .execution_id("capture-execution")
-                    .build(),
-            );
-        }
-        if state == "blocked" || state == "repair" {
-            task.status = TaskStatus::Blocked;
-            task.blocked_reason = Some(
-                if state == "repair" {
-                    "ci_failure"
-                } else {
-                    "dependency_failed"
-                }
-                .into(),
-            );
-        }
-        if state == "repair" {
-            signals.has_live_ci_repair = true;
-            task.ci_required_state = Some("fail".into());
-        }
-        task.merge_blocking_state = crate::merge_blocking::resolve(&task, Some(&signals)).map(Box::new);
-        let status = resolve(&task, None);
-        assert!(!status.summary.is_empty());
-        task.merge_popover_status = Some(status);
-        println!("MERGE_CAPTURE:{state}:{}", serde_json::to_string(&task).unwrap());
-    }
+fn review_fix_transient_hold_shows_the_reason_and_boss_responsibility() {
+    let mut task = requested_card();
+    task.merge_queue_state = None;
+    task.merge_intent = Some(boss_protocol::MergeIntent::builder()
+        .id("request").work_item_id(&task.id).pr_url(task.pr_url.as_deref().unwrap())
+        .status("active").requested_at("1").reason(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+        .detail("The review-fix merge request remains held while a card hold, unanswered decision, review, or repair is outstanding.")
+        .build());
+    task.merge_blocking_state =
+        crate::merge_blocking::resolve(&task, Some(&crate::merge_blocking::MergeBlockingSignals::default()))
+            .map(Box::new);
+    let status = rendered_copy(
+        &task,
+        "Merge: held for review fix",
+        "Waiting on Boss. Nothing is needed from you.",
+    );
+    assert!(status.detail.contains("review, or repair is outstanding"));
+    assert!(status.detail.contains("Boss will check again"));
+    assert!(!status.detail.contains("checking whether"));
+    assert_eq!(status.next_actor.as_deref(), Some("boss"));
 }

@@ -959,7 +959,7 @@ impl WorkerCompletionHandler {
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
-                            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+                            skip_reason,
                             baseline.as_deref(),
                         ) {
                             tracing::warn!(
@@ -995,7 +995,7 @@ impl WorkerCompletionHandler {
                             execution_id,
                             &cycle_root_id,
                             skip_head_sha,
-                            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                            "cycle_cap",
                             None,
                         ) {
                             tracing::warn!(
@@ -1025,7 +1025,7 @@ impl WorkerCompletionHandler {
                                 execution_id,
                                 &cycle_root_id,
                                 skip_head_sha,
-                                crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+                                "cycle_cap",
                                 None,
                             ) {
                                 tracing::warn!(
