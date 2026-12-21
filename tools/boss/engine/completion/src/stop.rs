@@ -138,7 +138,17 @@ impl WorkerCompletionHandler {
         log_ctx: &str,
     ) -> Option<String> {
         let entry = self.staged_pr_urls.get_entry(execution_id)?;
-        if entry.branch_verified {
+        // A live toggle also excludes reports staged before the toggle.
+        // Keep the original cache intact so rollback can still read them.
+        let candidates: Vec<_> = entry
+            .candidates()
+            .into_iter()
+            .filter(|url| {
+                !self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+                    || entry.origin_for(url) == crate::pr_url_capture::StagedPrUrlOrigin::Hook
+            })
+            .collect();
+        if entry.branch_verified && candidates.contains(&entry.pr_url) {
             return Some(entry.pr_url);
         }
         // `RevisionImplementation` executions push to the CHAIN ROOT's
@@ -154,7 +164,6 @@ impl WorkerCompletionHandler {
         // URL a compliant `cube pr update` call prints for a revision
         // IS the chain root's PR.
         if execution.kind == ExecutionKind::RevisionImplementation {
-            let candidates = entry.candidates();
             return match self.resolve_bound_pr_url(execution) {
                 Some(bound_url) => {
                     let mut matched = None;
@@ -209,7 +218,7 @@ impl WorkerCompletionHandler {
         let mut own_candidate = None;
         let mut predecessor_candidate = None;
         let mut rejected_candidates = Vec::new();
-        for staged_url in entry.candidates() {
+        for staged_url in candidates {
             match self.check_pr_url_deliverable(execution, &staged_url, log_ctx).await {
                 PrUrlDeliverable::Associated { head_ref } => {
                     let is_own = head_ref
@@ -401,8 +410,8 @@ impl WorkerCompletionHandler {
     }
 
     /// Stage a PR URL the worker delivered over the **structured-output file
-    /// contract** — the driver-agnostic primary channel (design: agent-driver
-    /// abstraction §1.6). Returns `true` when a URL was newly staged.
+    /// contract**, retained for runtime rollback. Returns `true` when a URL
+    /// was newly staged.
     ///
     /// The artifact is read and gated exactly like a hook-captured URL
     /// (product-repo check here, branch verification in
@@ -412,6 +421,9 @@ impl WorkerCompletionHandler {
     /// stream already captured from `gh pr create`'s own stdout is stronger
     /// evidence than a file the worker wrote by hand, and stays.
     pub(super) fn stage_pr_url_from_artifact(&self, execution: &crate::work::WorkExecution) -> bool {
+        if self.feature_flags.worker_terminal_policy().proposal_only_pr_reports {
+            return false;
+        }
         let payload = match crate::structured_output::read_json::<crate::structured_output::PrUrlPayload>(
             &self.structured_output_dir,
             &execution.id,
@@ -450,6 +462,9 @@ impl WorkerCompletionHandler {
     /// and the alternative it competes with is the far more expensive cold-path
     /// `detect_pr` reconstruction.
     async fn stage_pr_url_from_driver_prose(&self, execution: &crate::work::WorkExecution) -> bool {
+        if self.feature_flags.worker_terminal_policy().proposal_only_pr_reports {
+            return false;
+        }
         let (driver, transcript) = self.read_final_triage_message_with_driver(&execution.id).await;
         let Some(text) = transcript.into_message() else {
             return false;
@@ -989,6 +1004,17 @@ impl WorkerCompletionHandler {
                 )
             })
             .await;
+        }
+
+        // A stamped delivery must use the same verified report requirement
+        // at submission, Stop, and poller recovery, including revisions.
+        if self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+            && matches!(
+                self.work_db.execution_run_done_outcome(execution_id),
+                Ok(Some(boss_protocol::RunDoneOutcome::Delivered))
+            )
+        {
+            return Box::pin(self.finalize_declared_delivery(&execution)).await;
         }
 
         let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;

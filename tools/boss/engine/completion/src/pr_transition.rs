@@ -1983,22 +1983,30 @@ impl WorkerCompletionHandler {
         &self,
         execution: &crate::work::WorkExecution,
     ) -> (Option<String>, bool) {
-        let execution_id = &execution.id;
-        let proposals = match self
-            .work_db
-            .list_worker_proposals_for_execution(execution_id, ProposalKind::PrCreated)
-        {
-            Ok(proposals) => proposals,
+        let (url, row_existed) = match self.applied_pr_created_report(execution) {
+            Ok(report) => report,
             Err(err) => {
-                tracing::warn!(
-                    execution_id,
-                    ?err,
-                    "pr_created_proposals_seam: failed to look up proposals for this execution; \
-                     falling back to the legacy staging-cache / cold-reconstruction ladder",
-                );
+                tracing::warn!(execution_id = %execution.id, ?err, "could not read PR proposal evidence");
                 return (None, false);
             }
         };
+        let url = match url {
+            Some(url) if self.pr_created_url_matches_execution(execution, &url).await => Some(url),
+            _ => None,
+        };
+        (url, row_existed)
+    }
+
+    /// Read durable applied evidence separately from network association checks.
+    /// A rejected retry must not hide an earlier accepted report.
+    pub(super) fn applied_pr_created_report(
+        &self,
+        execution: &crate::work::WorkExecution,
+    ) -> anyhow::Result<(Option<String>, bool)> {
+        let execution_id = &execution.id;
+        let proposals = self
+            .work_db
+            .list_worker_proposals_for_execution(execution_id, ProposalKind::PrCreated)?;
         let row_existed = !proposals.is_empty();
         let Some(applied) = proposals.iter().find(|p| p.state == ProposalState::Applied) else {
             if let Some(latest) = proposals.first() {
@@ -2009,7 +2017,7 @@ impl WorkerCompletionHandler {
                         state = %latest.state,
                         reason = latest.decision_reason.as_deref().unwrap_or("no reason recorded"),
                         "pr_created_proposals_seam: newest pr_created proposal was rejected at submission \
-                         and no Applied row remains; falling back to the legacy ladder",
+                         and no Applied row remains; no usable PR report",
                     );
                 } else {
                     tracing::warn!(
@@ -2017,31 +2025,24 @@ impl WorkerCompletionHandler {
                         proposal_id = %latest.id,
                         state = %latest.state,
                         "pr_created_proposals_seam: newest pr_created proposal is unexpectedly not \
-                         Applied/Rejected and no Applied row remains; falling back to the legacy ladder",
+                         Applied/Rejected and no Applied row remains; no usable PR report",
                     );
                 }
             }
-            return (None, row_existed);
+            return Ok((None, row_existed));
         };
 
         match serde_json::from_str::<PrCreatedProposalPayload>(&applied.payload_json) {
-            Ok(payload) => {
-                let pr_url = payload.pr_url;
-                if self.pr_created_url_matches_execution(execution, &pr_url).await {
-                    (Some(pr_url), true)
-                } else {
-                    (None, true)
-                }
-            }
+            Ok(payload) => Ok((Some(payload.pr_url), true)),
             Err(err) => {
                 tracing::warn!(
                     execution_id,
                     proposal_id = %applied.id,
                     ?err,
                     "pr_created_proposals_seam: Applied pr_created proposal payload_json did not \
-                     deserialize; falling back to the legacy ladder",
+                     deserialize; no usable PR report",
                 );
-                (None, true)
+                Ok((None, true))
             }
         }
     }

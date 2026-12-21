@@ -16,6 +16,7 @@ pub struct WorkerTerminalPolicy {
     pub normal_instructions: bool,
     pub pr_created: bool,
     pub run_done: bool,
+    pub proposal_only_pr_reports: bool,
 }
 
 impl FeatureFlagsStore {
@@ -32,6 +33,7 @@ impl FeatureFlagsStore {
         let legacy = enabled("worker_proposals");
         WorkerTerminalPolicy {
             normal_instructions,
+            proposal_only_pr_reports: normal_instructions && enabled("proposal_only_pr_reports"),
             pr_created: normal_instructions || (legacy && enabled("pr_created_proposals_seam")),
             run_done: normal_instructions || (legacy && enabled("run_done_proposals_seam")),
         }
@@ -52,6 +54,7 @@ mod tests {
             store.worker_terminal_policy(),
             WorkerTerminalPolicy {
                 normal_instructions: true,
+                proposal_only_pr_reports: true,
                 pr_created: true,
                 run_done: true,
             }
@@ -71,6 +74,7 @@ mod tests {
                             restored.worker_terminal_policy(),
                             WorkerTerminalPolicy {
                                 normal_instructions: normal,
+                                proposal_only_pr_reports: normal,
                                 pr_created: normal || (master && pr),
                                 run_done: normal || (master && done),
                             }
@@ -82,5 +86,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reader_rollback_survives_restart_without_disabling_proposals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flags.toml");
+        let store = FeatureFlagsStore::new(path.clone());
+        store.load().unwrap();
+        for enabled in [false, true] {
+            store.set("proposal_only_pr_reports", enabled).unwrap();
+            let restored = FeatureFlagsStore::new(path.clone());
+            restored.load().unwrap();
+            let policy = restored.worker_terminal_policy();
+            assert_eq!(policy.proposal_only_pr_reports, enabled);
+            assert!(policy.pr_created && policy.run_done && policy.normal_instructions);
+        }
+        store.set("worker_terminal_protocol", false).unwrap();
+        assert!(!store.worker_terminal_policy().proposal_only_pr_reports);
     }
 }

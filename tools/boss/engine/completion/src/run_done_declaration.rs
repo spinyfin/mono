@@ -247,7 +247,9 @@ impl WorkerCompletionHandler {
         }
     }
 
-    /// Resolve the PR a `delivered` declaration binds to. In order:
+    /// Resolve the PR a `delivered` declaration binds to. Normal protocol mode
+    /// requires this execution's applied, association-verified PR proposal.
+    /// Runtime rollback retains the following fallback order:
     ///
     /// 1. The task/chore's own bound PR ([`Self::resolve_bound_pr_url`]:
     ///    `task.pr_url`, or `execution.pr_url` / the chain-root lookup for a
@@ -284,6 +286,39 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         allow_detector_closed_unmerged: bool,
     ) -> DeclaredPrResolution {
+        if self.feature_flags.worker_terminal_policy().proposal_only_pr_reports {
+            let (report, _) = match self.applied_pr_created_report(execution) {
+                Ok(report) => report,
+                Err(err) => {
+                    return DeclaredPrResolution::Transient {
+                        detail: format!("could not read this execution's PR proposals: {err}"),
+                    };
+                }
+            };
+            let Some(url) = report else {
+                return DeclaredPrResolution::NoneFound {
+                    detail: "this execution has no applied pr-created proposal. Publish and verify the PR, then run boss propose pr-created --url <PR URL> before declaring delivered.".to_owned(),
+                };
+            };
+            return match tokio::time::timeout(
+                DECLARED_DELIVERY_NETWORK_BUDGET,
+                self.check_pr_url_deliverable(execution, &url, "declared proposal delivery"),
+            )
+            .await
+            {
+                Ok(PrUrlDeliverable::Associated { .. }) => self.resolve_verified_pr_state(execution, url).await,
+                Ok(PrUrlDeliverable::Unassociated) => DeclaredPrResolution::NoneFound {
+                    detail: format!(
+                        "the applied pr-created proposal for {url} does not belong to this execution's work item"
+                    ),
+                },
+                Ok(PrUrlDeliverable::Undecided) | Err(_) => DeclaredPrResolution::Transient {
+                    detail: format!(
+                        "could not verify association of the applied pr-created proposal for {url}; legacy reports cannot authorize delivery"
+                    ),
+                },
+            };
+        }
         let mut transient_detail: Option<String> = None;
         let stored_url = self.resolve_bound_pr_url(execution);
         if let Some(url) = stored_url.clone() {

@@ -898,3 +898,40 @@ async fn batch_verdict_applied_before_finalization_requests_reconcile_after_comp
         "a later apply cannot supply the missing wakeup"
     );
 }
+
+#[tokio::test]
+async fn proposal_only_reports_skip_remote_pr_collection_but_preserve_review_collection() {
+    use crate::finalize_passes::RemoteCollectionResult;
+    use crate::structured_output::StructuredOutputKind;
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, execution, _) = remote_pr_review_exec_fixture(workspace.path(), "zakalwe");
+    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+        workspace.path().join("flags.toml"),
+    ));
+    flags.load().unwrap();
+    let adapter = Arc::new(FixedCollectAdapter {
+        host_id: "zakalwe",
+        fail_reason: Some("collection reached adapter"),
+        released: std::sync::Mutex::new(Vec::new()),
+    });
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(flags.clone())
+        .with_host_adapter_provider(Arc::new(FixedAdapterProvider(adapter)));
+    let run = db.get_execution(&execution).unwrap();
+    assert!(matches!(
+        handler
+            .collect_remote_structured_output(&run, StructuredOutputKind::PrUrl)
+            .await,
+        RemoteCollectionResult::NotAvailable
+    ));
+    assert!(
+        matches!(handler.collect_remote_structured_output(&run, StructuredOutputKind::ReviewResult).await,
+        RemoteCollectionResult::Failed { reason, .. } if reason == "collection reached adapter")
+    );
+    flags.set("proposal_only_pr_reports", false).unwrap();
+    assert!(
+        matches!(handler.collect_remote_structured_output(&run, StructuredOutputKind::PrUrl).await,
+        RemoteCollectionResult::Failed { reason, .. } if reason == "collection reached adapter")
+    );
+}
