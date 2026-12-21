@@ -232,7 +232,9 @@ oldest jj version, and setup inputs are retained. See
 
 All workspaces of a repository share one underlying `.git` directory. Cube serializes its remote-transport subprocesses (`jj git fetch`, `git fetch`, `jj git push`, and `git push`) per shared store with `cube-git-transport.lock` so non-coalesced fetches and branch pushes do not race Git's remote-tracking ref compare-and-swap updates, applies bounded retry backoff (`2s`, `6s`) on transient DNS/SSH failures, and lets `cube workspace release` complete a clean reset onto the store's cached `<main>@<upstream>` during a transient network outage when `--force-reset` is set or local store state already proves `@` holds no unpushed work. Any reset step that fails marks the workspace dirty and records structured `reset_failure` details (`step`, `command`, `outcome`, `exit_code`, `timed_out`, `timeout_secs`, `stderr_excerpt`) on the `lease.released` audit event and JSON output.
 
-The lock is held only for the remote-transport subprocess. Workspace-local recovery (`jj workspace update-stale`, `jj git init --colocate`) runs without it. Waiters emit a stderr heartbeat every 15s (the same interval as subprocess heartbeats) and record `workspace.git_transport_lock_wait` with the wait duration. A lock-wait timeout on release is eligible for the cached-upstream fallback under the same `--force-reset` / locally-proven-reusable guard as a fetch timeout.
+The lock is held only for the remote-transport subprocess. Workspace-local recovery (`jj workspace update-stale`, `jj git init --colocate`) runs without it. Waiters emit a stderr heartbeat every 15s (the same interval as subprocess heartbeats) and record `workspace.git_transport_lock_wait` with the wait duration only after contention. A lock-wait timeout on release is eligible for the cached-upstream fallback under the same `--force-reset` / locally-proven-reusable guard as a fetch timeout.
+
+Push subprocesses use `CUBE_PUSH_TIMEOUT_SECS` (300s by default); force-with-lease pushes are never retried. Release fetches share a 15s deadline across coalescing, lock waits, attempts, and backoff. The entire reset has 25s, leaving 5s before the shortest engine release timeout for recording state and returning. Lease fetches share a deadline of the lock wait plus one fetch timeout, capped at 60s within the engine’s 90s lease budget. On lock-wait or fetch-deadline expiry, a lease resets onto cached upstream state and records `workspace.lease_reset_cached_upstream`; reclaimed leases still check for unpushed work before resetting.
 
 Runtime switches under `[pool]` in `cube.toml` (and matching environment overrides):
 
@@ -242,6 +244,6 @@ serialize-git-transport = true            # CUBE_SERIALIZE_GIT_TRANSPORT=0 disab
 git-transport-lock-wait-secs = 300        # CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS
 git-transport-lock-wait-lease-secs = 30   # CUBE_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS (lease-path fetch)
 network-retry-backoff-ms = 2000           # CUBE_NETWORK_RETRY_BACKOFF_MS=0 disables backoff
-expanded-network-retry = true             # CUBE_EXPANDED_NETWORK_RETRY=0 restores the previous signature list and StaleRecoveryFailed wrapping
+expanded-network-retry = true             # CUBE_EXPANDED_NETWORK_RETRY=0 selects the narrower transient signature list and StaleRecoveryFailed wrapping
 release-cached-upstream-fallback = true   # CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK=0 disables
 ```

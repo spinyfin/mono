@@ -50,3 +50,5 @@ mod stuck_prune_tests;
 pub(crate) mod support;
 
 mod cleanup_source_tests;
+
+mod transport_lock_tests;

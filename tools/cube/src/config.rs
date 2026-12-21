@@ -234,22 +234,14 @@ pub const DEFAULT_STUCK_PRUNE_PROBE_FAIL_HOURS: u64 = 6;
 /// Default maximum wait for the per-shared-store Git remote-transport lock
 /// (`cube-git-transport.lock`) when no tighter caller deadline applies.
 ///
-/// A contended `jj git push` attempt is bounded at 300s. This wait matches
-/// that bound so a fetch can sit behind one full push without spinning
-/// forever on a wedged holder. Successful December 2026 `lease.released`
-/// resets (`15,053`) measured `reset_ms` of 4.49s at p50, 15.96s at p90,
-/// 22.37s at p95, and 41.95s at p99, so 300s is `>7x` p99 fetch/reset
-/// latency. Lease-path fetches use
-/// [`DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS`] instead, so they stay
-/// inside the engine's 90s lease budget.
+/// A push attempt is bounded at 300s. The general wait accommodates one
+/// full push. Release and lease fetches impose tighter total deadlines,
+/// including coalescing, lock waits, subprocesses, and retry backoff.
 pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_SECS: u64 = 300;
 
 /// Maximum wait for `cube-git-transport.lock` on the lease-path fetch.
-///
-/// The engine bounds a lease at 90s. p99 successful release reset is 41.95s;
-/// 30s of lock wait plus that p99 still finishes inside the 90s budget
-/// (~18s of slack). The general 300s wait would make every concurrent lease
-/// on a contended store miss that budget.
+/// The fetch also has a total deadline capped at 60s within the engine's
+/// 90s lease budget. Expiry permits a reset onto cached upstream state.
 pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS: u64 = 30;
 
 /// Base backoff in milliseconds before retrying a transient `jj` network
@@ -259,7 +251,7 @@ pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS: u64 = 30;
 /// threshold): `106 / 148` (`71.6%`) spanned `<= 8s`. The `2s` + `6s` span
 /// covers those short blips. Set to `0` via
 /// `[pool] network-retry-backoff-ms = 0` or `CUBE_NETWORK_RETRY_BACKOFF_MS=0`
-/// to restore immediate retries.
+/// to select immediate retries.
 pub const DEFAULT_NETWORK_RETRY_BACKOFF_MS: u64 = 2_000;
 
 /// Routine interval, in seconds, between background passes that advance idle
@@ -420,7 +412,7 @@ pub struct PoolConfig {
     /// Kill switch for the expanded transient-network signature list and for
     /// returning post-`update-stale` command errors raw (so network retry can
     /// see them). On unless set to `false` (or `CUBE_EXPANDED_NETWORK_RETRY=0`),
-    /// which restores the previous signature list and wraps every
+    /// which selects the narrower transient signature list and wraps every
     /// post-`update-stale` error in `StaleRecoveryFailed`.
     #[serde(rename = "expanded-network-retry")]
     pub expanded_network_retry: Option<bool>,
@@ -587,8 +579,8 @@ impl PoolConfig {
 
     /// Whether cube uses the expanded transient-network signature list and
     /// returns post-`update-stale` command errors raw. On by default.
-    /// `CUBE_EXPANDED_NETWORK_RETRY=0` (or `false`/`off`) restores the previous
-    /// signature list and `StaleRecoveryFailed` wrapping.
+    /// `CUBE_EXPANDED_NETWORK_RETRY=0` (or `false`/`off`) selects the narrower
+    /// transient signature list and `StaleRecoveryFailed` wrapping.
     pub fn expanded_network_retry(&self) -> bool {
         let from_env = config_env_var("CUBE_EXPANDED_NETWORK_RETRY").and_then(|value| parse_switch(&value));
         from_env.or(self.expanded_network_retry).unwrap_or(true)
@@ -730,7 +722,7 @@ fn env_u64(key: &str) -> Option<u64> {
     config_env_var(key).and_then(|v| v.parse::<u64>().ok())
 }
 
-fn config_env_var(key: &str) -> Option<String> {
+pub(crate) fn config_env_var(key: &str) -> Option<String> {
     #[cfg(test)]
     if let Some(override_val) = TEST_CONFIG_ENV.with(|cell| cell.borrow().get(key).cloned()) {
         return override_val;

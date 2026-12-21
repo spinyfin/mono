@@ -37,8 +37,7 @@ const NETWORK_CMD_RETRIES: u32 = 2;
 /// `CUBE_NETWORK_TIMEOUT_SECS` override (clamped to a sane floor so an
 /// operator typo can't reintroduce a near-zero/no timeout).
 pub(super) fn network_cmd_timeout() -> Duration {
-    let secs = std::env::var("CUBE_NETWORK_TIMEOUT_SECS")
-        .ok()
+    let secs = config::config_env_var("CUBE_NETWORK_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s >= 5)
         .unwrap_or(DEFAULT_NETWORK_CMD_TIMEOUT_SECS);
@@ -85,9 +84,8 @@ const PUSH_CMD_RETRIES: u32 = 1;
 /// Resolve the per-attempt `jj git push` timeout, honouring the
 /// `CUBE_PUSH_TIMEOUT_SECS` override (clamped to a sane floor so an
 /// operator typo can't reintroduce a near-zero/no timeout).
-fn push_cmd_timeout() -> Duration {
-    let secs = std::env::var("CUBE_PUSH_TIMEOUT_SECS")
-        .ok()
+pub(super) fn push_cmd_timeout() -> Duration {
+    let secs = config::config_env_var("CUBE_PUSH_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s >= 5)
         .unwrap_or(DEFAULT_PUSH_CMD_TIMEOUT_SECS);
@@ -219,9 +217,8 @@ pub(super) fn track_untracked_remote_bookmark(
 /// bounded retry) rather than a hard error like an auth or merge failure.
 /// Matched case-insensitively against a failed command's stderr.
 ///
-/// [`LEGACY_TRANSIENT_NETWORK_SIGNATURES`] is the list used before this
-/// change; `[pool] expanded-network-retry = false` / `CUBE_EXPANDED_NETWORK_RETRY=0`
-/// restores it.
+/// `[pool] expanded-network-retry = false` / `CUBE_EXPANDED_NETWORK_RETRY=0`
+/// selects the narrower [`LEGACY_TRANSIENT_NETWORK_SIGNATURES`] list.
 const LEGACY_TRANSIENT_NETWORK_SIGNATURES: &[&str] = &[
     "connection reset",
     "connection timed out",
@@ -574,12 +571,18 @@ fn run_jj_within_opts(
             // Sibling heal: workspace has .git but no .jj — colocate-init jj.
             // This is workspace-local and must not hold the shared-store lock.
             if jj_needs_colocate_init(&err, &invocation.cwd) {
+                let init = RealCommandRunner::invocation(&invocation.cwd, "jj", &["git", "init", "--colocate"]);
+                let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                    return Err(deadline_exceeded(&init));
+                };
                 eprintln!(
                     "cube: initialised jj on existing git workspace {}",
                     invocation.cwd.display()
                 );
-                let init = RealCommandRunner::invocation(&invocation.cwd, "jj", &["git", "init", "--colocate"]);
-                if runner.run(&init).is_err() {
+                if let Err(init_err) = runner.run_with_timeout(&init, timeout) {
+                    if is_time_budget_error(&init_err) {
+                        return Err(init_err);
+                    }
                     return Err(err);
                 }
                 audit!(
@@ -591,6 +594,7 @@ fn run_jj_within_opts(
                 );
                 return match run_invocation() {
                     Ok(out) => Ok(out),
+                    Err(retry_err) if is_time_budget_error(&retry_err) => Err(retry_err),
                     Err(_) => Err(err),
                 };
             }
@@ -621,7 +625,10 @@ fn run_jj_within_opts(
             // shared-store lock so a slow recovery cannot block every other
             // workspace's fetch/push.
             let update_stale = RealCommandRunner::invocation(&invocation.cwd, "jj", &["workspace", "update-stale"]);
-            if let Err(update_err) = runner.run(&update_stale) {
+            let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                return Err(deadline_exceeded(&update_stale));
+            };
+            if let Err(update_err) = runner.run_with_timeout(&update_stale, timeout) {
                 return Err(CubeError::StaleRecoveryFailed {
                     workspace_path: invocation.cwd.clone(),
                     cause: Box::new(update_err),

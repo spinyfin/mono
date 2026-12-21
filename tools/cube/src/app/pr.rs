@@ -776,6 +776,10 @@ fn infer_branch_from_ancestry(runner: &dyn CommandRunner, cwd: &Path) -> Result<
 /// position; cube keeps no per-PR pointer of its own.
 pub(super) fn pr_push(args: PrPushArgs, runner: &dyn CommandRunner) -> Result<RunResult> {
     let cwd = std::env::current_dir().map_err(CubeError::Io)?;
+    pr_push_at(args, runner, cwd)
+}
+
+pub(super) fn pr_push_at(args: PrPushArgs, runner: &dyn CommandRunner, cwd: PathBuf) -> Result<RunResult> {
     if super::fix_history::append_only(runner, &cwd)? {
         return Err(CubeError::InvalidArgument(
             "fix runs publish through cube pr update, which preserves published history and records unavoidable rewrites".into(),

@@ -18,7 +18,7 @@ use super::support::{
 };
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
-use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed, run_locked};
+use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed};
 use crate::app::jj::{run_jj_network, run_jj_push};
 use crate::app::reset::{ResetFailureReason, ResetStep, reset_workspace_on_release};
 use crate::cli::Cli;
@@ -390,7 +390,7 @@ impl CommandRunner for BackoffRecordingRunner {
     }
 }
 
-/// Root-cause regression test (#2): a stale working copy whose `update-stale`
+/// A stale working copy whose `update-stale`
 /// succeeds, followed by a transient libssh2 banner error and a DNS blip, must
 /// NOT mis-wrap the post-recovery network error in `StaleRecoveryFailed`; it
 /// must classify both transient signatures, request calibrated backoff (`2s`,
@@ -468,7 +468,7 @@ fn post_update_stale_transient_ssh_and_dns_errors_recover_with_backoff_and_honou
     assert_eq!(*no_delay_runner.backoffs.borrow(), vec![Duration::ZERO]);
 }
 
-/// Root-cause regression test (#3): during a persistent transient DNS outage
+/// During a persistent transient DNS outage
 /// on release, cube resets cleanly onto cached `<main>@<upstream>` when `@` is
 /// locally proven reusable or `--force-reset` is passed, fails closed (marking
 /// dirty with structured `fetch` reason) when `@` holds unverified non-empty
@@ -656,7 +656,7 @@ impl CommandRunner for ColocatedJjRunner {
     }
 }
 
-/// Root-cause regression test (#1): concurrent `jj git fetch`,
+/// Concurrent `jj git fetch`,
 /// `jj git fetch --remote origin` (distinct fetch shape, as in `local-rebase`),
 /// and `jj git push` (as in `cube pr create/update`) against one shared
 /// colocated `.git` store while upstream `main` and `boss/exec_*` branches
@@ -690,7 +690,7 @@ fn concurrent_fetches_and_pushes_on_colocated_shared_store_succeed_and_honour_of
     git_cmd(&source, &["config", "gc.auto", "0"]);
 
     // Add a 120ms delay in git-upload-pack so concurrent fetches widen the
-    // pre-fetch-read -> post-fetch-ref-CAS window that triggered 159 failures.
+    // window between reading remote refs and their compare-and-swap updates.
     let slow_upload = dir.path().join("slow-upload-pack.sh");
     std::fs::write(&slow_upload, "#!/bin/sh\nsleep 0.12\nexec git-upload-pack \"$@\"\n").unwrap();
     std::fs::set_permissions(&slow_upload, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -830,91 +830,6 @@ fn concurrent_fetches_and_pushes_on_colocated_shared_store_succeed_and_honour_of
     let bypassed = acquire_if_needed(&fetch_inv, Some(Instant::now() + Duration::from_secs(2)))
         .expect("off switch must bypass held lock");
     assert!(bypassed.is_none());
-    drop(held);
-}
-
-struct CountingRunner {
-    runs: std::sync::atomic::AtomicUsize,
-}
-
-impl CommandRunner for CountingRunner {
-    fn run(&self, _invocation: &CommandInvocation) -> Result<String> {
-        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(String::new())
-    }
-}
-
-/// The four cube push paths (`pr push` force-with-lease, `pr push` jj,
-/// `workspace rebase`, `workspace push`) go through [`run_locked`] and must
-/// wait for `cube-git-transport.lock` before spawning the push subprocess.
-#[test]
-fn cube_push_paths_wait_for_held_transport_lock() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let data_dir = dir.path().join("cube-data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let upstream = dir.path().join("upstream.git");
-    git_cmd(dir.path(), &["init", "-q", "--bare", upstream.to_str().unwrap()]);
-    git_cmd(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    let empty_tree = git_cmd(&upstream, &["mktree"]);
-    let c0 = git_cmd(&upstream, &["commit-tree", &empty_tree, "-m", "initial"]);
-    git_cmd(&upstream, &["update-ref", "refs/heads/main", &c0]);
-    let source = dir.path().join("source");
-    git_cmd(
-        dir.path(),
-        &["clone", "-q", upstream.to_str().unwrap(), source.to_str().unwrap()],
-    );
-    let binary = PathBuf::from(JjRepo::binary());
-    let jj_config = dir.path().join("jj-config.toml");
-    let mut cfg_text = String::from("[user]\nname = \"Cube Test\"\nemail = \"cube@example.invalid\"\n");
-    if git_utils::jj_compat::detected_version(binary.as_os_str()).unwrap().0 < 30 {
-        cfg_text.push_str("[git]\nsubprocess = true\n");
-    }
-    std::fs::write(&jj_config, cfg_text).unwrap();
-    let runner = ColocatedJjRunner {
-        binary,
-        config: jj_config,
-        data_dir,
-    };
-    runner
-        .run(&RealCommandRunner::invocation(
-            &source,
-            "jj",
-            &["git", "init", "--colocate"],
-        ))
-        .expect("colocate init");
-
-    let _wait = ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_SECS", "1");
-    let fetch_inv = RealCommandRunner::invocation(&source, "jj", &["git", "fetch"]);
-    let held = acquire_for_cwd(&source, &fetch_inv, None, Duration::from_secs(5))
-        .expect("acquire")
-        .expect("real store lock");
-
-    let shapes = [
-        RealCommandRunner::invocation(&source, "git", &["push", "--force-with-lease", "origin", "main"]),
-        RealCommandRunner::invocation(&source, "jj", &["git", "push", "-b", "main", "--remote", "origin"]),
-        RealCommandRunner::invocation(
-            &source,
-            "jj",
-            &["git", "push", "-b", "boss/exec_push", "--remote", "origin"],
-        ),
-        RealCommandRunner::invocation(&source, "jj", &["git", "push", "-b", "head", "--remote", "origin"]),
-    ];
-    let counting = CountingRunner {
-        runs: std::sync::atomic::AtomicUsize::new(0),
-    };
-    for inv in &shapes {
-        let err = run_locked(&counting, inv).expect_err("held lock must block push");
-        assert!(
-            matches!(err, CubeError::GitTransportLockTimeout { wait_secs: 1, .. }),
-            "expected GitTransportLockTimeout for {:?}, got {err:?}",
-            inv.args
-        );
-    }
-    assert_eq!(
-        counting.runs.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "push subprocess must not start while the lock is held"
-    );
     drop(held);
 }
 

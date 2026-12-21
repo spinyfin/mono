@@ -96,12 +96,12 @@ pub(super) fn acquire_if_needed_with(
 
 /// Run `invocation` while holding the shared-store Git transport lock for the
 /// subprocess only. Used by `cube pr push`, `cube workspace rebase`, and
-/// `cube workspace push`, which call `CommandRunner::run` directly rather than
-/// going through [`super::jj::run_jj_push`]. Does not retry: a
+/// `cube workspace push`, which do not retry through
+/// [`super::jj::run_jj_push`]. Does not retry: a
 /// `--force-with-lease` push is not safe to replay through `run_jj_push`.
 pub(super) fn run_locked(runner: &dyn CommandRunner, invocation: &CommandInvocation) -> Result<String> {
     let _transport_lock = acquire_if_needed(invocation, None)?;
-    runner.run(invocation)
+    runner.run_with_timeout(invocation, super::jj::push_cmd_timeout())
 }
 
 #[cfg(test)]
@@ -139,10 +139,14 @@ fn acquire_for_cwd_with_heartbeat(
 
     let started = Instant::now();
     let mut last_heartbeat = Duration::ZERO;
+    let mut contended = false;
     loop {
         if let Some(deadline) = deadline
             && deadline.saturating_duration_since(Instant::now()) < MIN_SUBPROCESS_BUDGET
         {
+            if contended {
+                record_lock_wait(database_path, cwd, invocation, started.elapsed(), max_wait, false);
+            }
             return Err(CubeError::DeadlineExceeded {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
@@ -154,11 +158,12 @@ fn acquire_for_cwd_with_heartbeat(
         })?;
         if locked {
             let waited = started.elapsed();
-            if !waited.is_zero() {
+            if contended {
                 record_lock_wait(database_path, cwd, invocation, waited, max_wait, true);
             }
             return Ok(Some(RepoLock::from_locked_file(file)));
         }
+        contended = true;
         let elapsed = started.elapsed();
         if elapsed >= max_wait {
             record_lock_wait(database_path, cwd, invocation, elapsed, max_wait, false);

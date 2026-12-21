@@ -20,6 +20,37 @@ use crate::app::fetch_coalesce::{coalesced_fetch_with, enabled_by, requested_fet
 use crate::app::jj::run_jj_network;
 use crate::command_runner::{CommandInvocation, CommandRunner, RealCommandRunner};
 
+#[test]
+fn lease_follower_obeys_its_deadline_while_another_fetch_leads() {
+    let store = Store::new(1);
+    let invocation = store.fetch_invocation(0);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let leader_invocation = &invocation;
+        let leader = scope.spawn(move || {
+            coalesced_fetch_with(true, None, leader_invocation, None, || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                Ok(String::new())
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _wait = crate::config::ScopedTestConfigEnv::set("CUBE_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS", "1");
+        let _network = crate::config::ScopedTestConfigEnv::set("CUBE_NETWORK_TIMEOUT_SECS", "5");
+        let start = Instant::now();
+        let result = crate::app::reset::fetch_for_lease(&store.runner(None), None, &invocation);
+        release_tx.send(()).unwrap();
+        leader.join().unwrap().unwrap();
+        assert!(
+            matches!(result, Err(crate::app::errors::CubeError::DeadlineExceeded { .. })),
+            "{result:?}"
+        );
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(15));
+    });
+}
+
 /// Callers in the overlap scenario, as in the busiest observed sample.
 const CALLERS: usize = 7;
 
