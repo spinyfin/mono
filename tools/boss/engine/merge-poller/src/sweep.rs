@@ -1317,6 +1317,12 @@ async fn sweep_one_inner(
     {
         tracing::warn!(?err, "merge poller: could not clear PR base refusal");
     }
+    // Populated in the Open arm so the post-match poll-state write can
+    // reuse the reaper's active-attempt snapshot instead of re-querying.
+    // `None` outside Open (or if the reaper was not run); `Some(…)` is the
+    // still-active merge-queue remediation after the reaper (inner `None`
+    // when none remains).
+    let mut known_active_queue_failure: Option<Option<CiRemediation>> = None;
     // Read before any transition: a merge moves the row to `done`, after which
     // it no longer reads as parked. The batched set is a fast skip for rows
     // already parked at load; a row parked since then is confirmed on the
@@ -1383,31 +1389,8 @@ async fn sweep_one_inner(
                     observation_sequence,
                 );
             }
-            let known_active_queue_failure =
-                reap_superseded_merge_queue_attempt(work_db, publisher, candidate, &probe_result).await;
-            // Persist and reconcile the fenced observation before upkeep writes
-            // (including CI blocking) advance this row's generation themselves.
-            let observed_generation = update_pr_poll_state_with_generation(
-                work_db,
-                publisher,
-                candidate,
-                &probe_result,
-                Some(known_active_queue_failure.as_ref()),
-                caller,
-                expected_head_observation_generation,
-            )
-            .await;
-            if !parked
-                && let (Some(handler), Some(head), Some(generation)) = (
-                    completion_handler,
-                    probe_result.head_ref_oid.as_deref(),
-                    observed_generation,
-                )
-            {
-                handler
-                    .reconcile_observed_head_review(&candidate.work_item_id, &candidate.pr_url, head, Some(generation))
-                    .await;
-            }
+            known_active_queue_failure =
+                Some(reap_superseded_merge_queue_attempt(work_db, publisher, candidate, &probe_result).await);
             // Design §Q1: conflict pre-empts CI — the conflict-resolver
             // owns the slot first, and CI will be re-evaluated against
             // the new base once the rebase pushes. Both clean drives
@@ -1500,7 +1483,12 @@ async fn sweep_one_inner(
                         outcome,
                     )
                     .await;
-                    dispatch_ci_axis(work_db, publisher, candidate, &probe_result, ci, outcome).await;
+                    // Failure detection writes ci_required_state and advances the
+                    // observation generation. Defer it until the fenced poll
+                    // write and review reconciliation have consumed this probe.
+                    if !matches!(ci, OpenPrCiStatus::Failing { .. }) {
+                        dispatch_ci_axis(work_db, publisher, candidate, &probe_result, ci, outcome).await;
+                    }
                 }
                 OpenPrMergeability::Clean => {
                     // Polymorphic clear dispatch (design §Q5 Phase 10 #31):
@@ -1536,7 +1524,12 @@ async fn sweep_one_inner(
                     // (no signal in the table yet) on the first failure.
                     // `InFlight` supersedes-failure and in-flight tracking
                     // are also independent of mergeability.
-                    dispatch_ci_axis(work_db, publisher, candidate, &probe_result, ci, outcome).await;
+                    // Failure detection writes ci_required_state and advances the
+                    // observation generation. Defer it until the fenced poll
+                    // write and review reconciliation have consumed this probe.
+                    if !matches!(ci, OpenPrCiStatus::Failing { .. }) {
+                        dispatch_ci_axis(work_db, publisher, candidate, &probe_result, ci, outcome).await;
+                    }
                 }
             }
             review_guide_ready::maybe_report_ready(work_db, completion_handler, candidate, &probe_result, open);
@@ -1619,7 +1612,12 @@ async fn sweep_one_inner(
             .await;
         }
     }
-    // Finish open-PR upkeep after routing lifecycle and CI transitions.
+    // For every open (or just-probed) PR, persist the CI + review poll
+    // state so the macOS kanban can render indicators with tooltips.
+    // We do this unconditionally after the lifecycle routing above so
+    // the columns stay fresh even when no status transition fired.
+    // Merged / closed-unmerged probes are skipped — the row will
+    // transition away from `in_review` and the indicators become moot.
     if let PrLifecycleState::Open(open) = &probe_result.state {
         if let Err(err) = work_db.clear_pr_review_guide_terminal_observation(&candidate.work_item_id, &candidate.pr_url)
         {
@@ -1631,6 +1629,30 @@ async fn sweep_one_inner(
             );
         }
         retire_moot_revisions(work_db, publisher, host, candidate, &probe_result, open).await;
+        let observed_generation = update_pr_poll_state_with_generation(
+            work_db,
+            publisher,
+            candidate,
+            &probe_result,
+            known_active_queue_failure.as_ref().map(|inner| inner.as_ref()),
+            caller,
+            expected_head_observation_generation,
+        )
+        .await;
+        if !parked
+            && let (Some(handler), Some(head), Some(generation)) = (
+                completion_handler,
+                probe_result.head_ref_oid.as_deref(),
+                observed_generation,
+            )
+        {
+            handler
+                .reconcile_observed_head_review(&candidate.work_item_id, &candidate.pr_url, head, Some(generation))
+                .await;
+        }
+        if open.mergeability != OpenPrMergeability::Conflict && matches!(open.ci, OpenPrCiStatus::Failing { .. }) {
+            dispatch_ci_axis(work_db, publisher, candidate, &probe_result, &open.ci, outcome).await;
+        }
         if open.mergeability == OpenPrMergeability::Clean
             && !waiting_handed_off_conflict
             && let Some(host) = host
