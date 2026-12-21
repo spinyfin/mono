@@ -2719,7 +2719,7 @@ index 07253be9..d669c535 100644
  
          // We need to guarantee that this will get to the end even if the parent future is dropped.
          // See: https://github.com/TraceMachina/nativelink/issues/495
-@@ -1936,8 +3709,34 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1936,8 +3709,31 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                  return Ok(());
              }
  
@@ -2740,10 +2740,7 @@ index 07253be9..d669c535 100644
 +            // reads the renamed file in between does not retire it.
 +            let _live_emplace = weak_store.upgrade().map(|store| {
 +                let generation = entry.generation().inner();
-+                store
-+                    .live_emplaced
-+                    .lock()
-+                    .insert((key.clone(), generation));
++                store.live_emplaced.lock().insert((key.clone(), generation));
 +                LiveEmplace {
 +                    store: weak_store.clone(),
 +                    key: key.clone(),
@@ -2754,7 +2751,7 @@ index 07253be9..d669c535 100644
              let final_path = get_file_path_raw(
                  &PathType::Content,
                  encoded_file_path.shared_context.as_ref(),
-@@ -1970,6 +3769,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1970,6 +3766,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                      warn!(?err, ?from_path, "Failed to set CAS blob read-only");
                  }
              }
@@ -2765,7 +2762,7 @@ index 07253be9..d669c535 100644
              let result = (rename_fn)(&from_path, &final_path).err_tip(|| {
                  format!(
                      "Failed to rename temp file to final path {}",
-@@ -1988,18 +3791,37 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
+@@ -1988,18 +3788,37 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
              encoded_file_path.key = key.clone();
              // Insertion can unref this entry immediately under cache pressure.
              drop(encoded_file_path);
@@ -2808,7 +2805,7 @@ index 07253be9..d669c535 100644
              Ok(())
          })
          .await
-@@ -2109,7 +3931,46 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2109,7 +3928,46 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
      }
  
      async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
@@ -2856,7 +2853,7 @@ index 07253be9..d669c535 100644
      }
  
      async fn has_with_results(
-@@ -2117,6 +3978,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2117,6 +3975,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
          keys: &[StoreKey<'_>],
          results: &mut [Option<u64>],
      ) -> Result<(), Error> {
@@ -2868,7 +2865,7 @@ index 07253be9..d669c535 100644
          let own_keys = keys
              .iter()
              .map(|sk| sk.borrow().into_owned())
-@@ -2301,6 +4167,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
+@@ -2301,6 +4164,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
              return Ok(());
          }
          let owned_key = key.into_owned();
@@ -2876,7 +2873,7 @@ index 07253be9..d669c535 100644
          let entry = self.evicting_map.get(&owned_key).await.ok_or_else(|| {
              make_err!(
                  Code::NotFound,
-@@ -2400,6 +4267,12 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
+@@ -2400,6 +4264,12 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
          let stat = tokio::fs::metadata(&content_path);
          match timeout(HEALTH_PROBE_TIMEOUT, stat).await {
              Ok(Ok(meta)) if meta.is_dir() => {
