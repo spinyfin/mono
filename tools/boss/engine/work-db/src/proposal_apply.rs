@@ -259,8 +259,7 @@ pub(super) fn apply_in_transaction(
             payload_json,
             proposal_id,
             &now_string(),
-            ctx.flags.background_coordinator,
-            ctx.flags.project_plan_submission_gate,
+            ctx.flags,
         ),
         ProposalKind::ReviewGuide => super::review_guide_submission::accept(
             tx,

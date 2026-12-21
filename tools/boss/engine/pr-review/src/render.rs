@@ -1330,12 +1330,13 @@ pub(crate) fn render_rubric_section(scope: &ReviewScope) -> String {
              " files, or 1,500 changed lines must be \
                split by the design author along capability boundaries before approval. \
                A purely mechanical file-count overage the target repo documents (moving files, a crate extraction, \
-               a coordinated rename, with no behaviour change) still fails automatic materialization \
-               and follow-up shape: those checks reject or reshape every entry over the file target. \
-               Record `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` in the entry \
-               and have the coordinator file that single row with `boss task create` / `boss chore create`; \
-               other file-count overages must be split. When the target repo does not document that \
-               exception, keep the normal split rule. \
+               a coordinated rename, with no behaviour change) is accepted by automatic footprint validation \
+               when the entry records a non-empty `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>` bypass; \
+               that exception permits only the file-count overage, and all other footprint checks still apply. \
+               Other file-count overages must be split. Follow-up shape still reshapes an over-target follow-up \
+               estimate into a project, including a mechanical refactor: file that single follow-up row with \
+               `boss task create` / `boss chore create` instead of accepting it through follow-up triage. \
+               When the target repo does not document that exception, keep the normal split rule. \
                The one exception is an optional `Generated deletions: ~K lines (<path>, <path>)` \
                line for whole-file deletions of generated lockfiles (package-lock.json, \
                pnpm-lock.yaml, yarn.lock, Cargo.lock, MODULE.bazel.lock, go.sum, poetry.lock, \
@@ -2350,7 +2351,7 @@ mod tests {
             "docs-only rubric must name the file target derived from boss_protocol::PR_FILE_TARGET"
         );
         assert!(prompt.contains("the target repo documents"));
-        assert!(prompt.contains("still fails automatic materialization"));
+        assert!(prompt.contains("accepted by automatic footprint validation"));
         assert!(prompt.contains("boss task create"));
         assert!(prompt.contains("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved>"));
         // Code rubric must NOT appear in docs-only prompt.

@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use boss_engine_planner_validation::{
-    ProjectPlanValidationOptions, ValidationResult, footprint::parse_task_footprint,
+    ProjectPlanValidationOptions, ValidationResult,
+    footprint::{TaskFootprintValidationOptions, parse_task_footprint_with_options},
     validate_project_plan_with_options, validate_with_existing_handles,
 };
 use boss_protocol::{
@@ -40,6 +41,7 @@ pub(super) fn attempt_stored_project_plan(
     params: &AttemptPlanParams<'_>,
     record: &ProjectPlanRecord,
     merge_validation_enabled: bool,
+    mechanical_refactor_file_count_bypass_enabled: bool,
 ) -> anyhow::Result<PlanAttempt> {
     let AttemptPlanParams {
         project_id,
@@ -117,6 +119,7 @@ pub(super) fn attempt_stored_project_plan(
             max_tasks,
             ProjectPlanValidationOptions {
                 force_dedup_existing_titles: force,
+                allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
             },
         );
         if !violations.is_empty() {
@@ -138,7 +141,8 @@ pub(super) fn attempt_stored_project_plan(
         }
     }
 
-    let output = project_plan_to_planner_output(plan, &all_existing_tasks);
+    let output =
+        project_plan_to_planner_output(plan, &all_existing_tasks, mechanical_refactor_file_count_bypass_enabled);
 
     if let Some(run_id) = run_id {
         let raw_output = serde_json::to_string(&output).unwrap_or_else(|e| format!("<unserializable: {e}>"));
@@ -322,6 +326,7 @@ fn stored_plan_bad_graph_attempt(design_task_id: &str, reason: String) -> PlanAt
 pub(super) fn project_plan_to_planner_output(
     plan: &ProjectPlan,
     existing_tasks: &[ProjectPlanExistingTask],
+    mechanical_refactor_file_count_bypass_enabled: bool,
 ) -> PlannerOutput {
     let mut alias_to_canonical: HashMap<String, String> = HashMap::new();
     let mut canonical_handles: Vec<String> = Vec::with_capacity(plan.entries.len());
@@ -381,9 +386,16 @@ pub(super) fn project_plan_to_planner_output(
         effort_audit.push(effort_line.clone());
 
         let footprint_markdown = entry.render_footprint_markdown();
-        let footprint_brief = parse_task_footprint(&footprint_markdown)
-            .map(|footprint| footprint.brief())
-            .unwrap_or(footprint_markdown);
+        let extra_bypass = mechanical_refactor_file_count_bypass_enabled.then_some(entry.description.as_str());
+        let footprint_brief = parse_task_footprint_with_options(
+            &footprint_markdown,
+            extra_bypass,
+            TaskFootprintValidationOptions {
+                allow_mechanical_refactor_file_count_bypass: mechanical_refactor_file_count_bypass_enabled,
+            },
+        )
+        .map(|footprint| footprint.brief())
+        .unwrap_or(footprint_markdown);
 
         let mut description = entry.description.trim().to_owned();
         if !entry.deliverables.is_empty() {

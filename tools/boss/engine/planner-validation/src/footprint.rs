@@ -3,7 +3,8 @@
 /// Maximum major deliverables a single implementation entry may declare.
 pub const MAX_MAJOR_DELIVERABLES: usize = 3;
 /// Maximum estimated files a single implementation entry may declare. This is
-/// below the repository's enforced PR file limit to leave margin.
+/// below the repository's enforced PR file limit to leave margin. Mechanical
+/// refactors may exceed it with an explicit recorded bypass.
 pub const MAX_ESTIMATED_FILES: usize = boss_protocol::PR_FILE_TARGET as usize;
 /// Maximum changed lines an entry may estimate, excluding declared
 /// [`GeneratedDeletions`].
@@ -33,7 +34,8 @@ pub struct GeneratedDeletions {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, bon::Builder)]
+#[builder(on(String, into))]
 pub struct TaskFootprint {
     pub deliverables: Vec<String>,
     pub likely_changed_files: Vec<String>,
@@ -41,6 +43,8 @@ pub struct TaskFootprint {
     /// Changed lines excluding any [`GeneratedDeletions`].
     pub changed_lines: usize,
     pub generated_deletions: Option<GeneratedDeletions>,
+    /// Recorded mechanical-refactor plan, preserved for the implementation worker.
+    pub mechanical_refactor_bypass: Option<String>,
 }
 
 impl TaskFootprint {
@@ -57,24 +61,78 @@ impl TaskFootprint {
                 generated.paths.join(", ")
             ));
         }
+        if let Some(bypass) = &self.mechanical_refactor_bypass {
+            brief.push_str(&format!("\n{bypass}"));
+        }
         brief
     }
 }
+
+/// Runtime options for [`validate_task_footprint_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskFootprintValidationOptions {
+    /// When true, a recorded non-empty `BYPASS_CHANGE_FILE_COUNT=Mechanical refactor:`
+    /// line skips only the estimated-file limit. When false, over-limit entries
+    /// are always rejected and bypass lines are not interpreted.
+    pub allow_mechanical_refactor_file_count_bypass: bool,
+}
+
+impl Default for TaskFootprintValidationOptions {
+    fn default() -> Self {
+        Self {
+            allow_mechanical_refactor_file_count_bypass: true,
+        }
+    }
+}
+
+const MECHANICAL_BYPASS_FORM: &str =
+    "expected BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: <what moved> with a non-empty description of what moved";
 
 /// Accept the documented field labels, including Markdown bold/bullet styling.
 /// Fenced examples cannot satisfy a required field. Reject duplicate fields so
 /// a second, larger estimate cannot be hidden behind the first.
 pub fn parse_task_footprint(body: &str) -> Result<TaskFootprint, String> {
-    validate_task_footprint(body).map_err(|errors| errors.join("; "))
+    parse_task_footprint_with_options(body, None, TaskFootprintValidationOptions::default())
+}
+
+/// [`parse_task_footprint`] with an optional extra bypass source and kill-switch options.
+pub fn parse_task_footprint_with_options(
+    body: &str,
+    extra_bypass_source: Option<&str>,
+    options: TaskFootprintValidationOptions,
+) -> Result<TaskFootprint, String> {
+    validate_task_footprint_with_options(body, extra_bypass_source, options).map_err(|errors| errors.join("; "))
 }
 
 /// Report independently detectable footprint violations together.
 pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>> {
+    validate_task_footprint_with_options(body, None, TaskFootprintValidationOptions::default())
+}
+
+/// Validate a structured footprint block, optionally combining a separately
+/// extracted mechanical-refactor bypass from free-form prose.
+///
+/// `extra_bypass_source` is scanned only for bypass directives (closed fences
+/// are skipped; an unclosed fence marker does not hide later lines). It is not
+/// parsed for deliverables, file lists, or estimates. When the mechanical
+/// bypass option is off, that source is ignored and `BYPASS_CHANGE_FILE_COUNT`
+/// lines in `body` are ordinary text.
+///
+/// A `BYPASS_CHANGE_FILE_COUNT` line in `body` does not end the current
+/// deliverable or file list. When the option is on, a line that uses that
+/// prefix but is not the documented mechanical form is always an error,
+/// including on under-limit entries: the prefix is a directive, not prose.
+pub fn validate_task_footprint_with_options(
+    body: &str,
+    extra_bypass_source: Option<&str>,
+    options: TaskFootprintValidationOptions,
+) -> Result<TaskFootprint, Vec<String>> {
     let mut errors = Vec::new();
     let mut deliverables = Vec::new();
     let mut files = Vec::new();
     let mut estimate = None;
     let mut generated = None;
+    let mut mechanical_refactor_bypass = None;
     let mut seen = std::collections::HashSet::new();
     let mut active = "";
     let mut in_fence = false;
@@ -87,6 +145,19 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
             continue;
         }
         if in_fence || line.is_empty() {
+            continue;
+        }
+        let directive = normalize_directive_line(line);
+        if options.allow_mechanical_refactor_file_count_bypass
+            && let Some(parsed) = parse_mechanical_refactor_bypass_line(directive)
+        {
+            if !seen.insert("file-count bypass") {
+                errors.push("duplicate file-count bypass field".to_owned());
+            }
+            match parsed {
+                Ok(canonical) => mechanical_refactor_bypass = Some(canonical),
+                Err(reason) => errors.push(reason),
+            }
             continue;
         }
         let plain = line.trim_start_matches("- ");
@@ -153,6 +224,21 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
             _ => {}
         }
     }
+    if options.allow_mechanical_refactor_file_count_bypass
+        && let Some(source) = extra_bypass_source
+    {
+        match extract_mechanical_refactor_bypass(source) {
+            Ok(Some(extra)) => {
+                if !seen.insert("file-count bypass") {
+                    errors.push("duplicate file-count bypass field".to_owned());
+                } else {
+                    mechanical_refactor_bypass = Some(extra);
+                }
+            }
+            Ok(None) => {}
+            Err(extra_errors) => errors.extend(extra_errors),
+        }
+    }
     if deliverables.is_empty() {
         errors.push("missing numbered Major deliverables list".to_owned());
     }
@@ -196,7 +282,7 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
         errors.push("missing Estimated size: ~N files / ~M changed lines".to_owned());
     }
     if let Some((file_count, changed_lines)) = estimate {
-        if file_count > MAX_ESTIMATED_FILES {
+        if file_count > MAX_ESTIMATED_FILES && mechanical_refactor_bypass.is_none() {
             errors.push(format!(
             "estimated {file_count} files / {changed_lines} changed lines exceeds limit of {MAX_ESTIMATED_FILES} files"
         ));
@@ -220,7 +306,93 @@ pub fn validate_task_footprint(body: &str) -> Result<TaskFootprint, Vec<String>>
         files: file_count,
         changed_lines,
         generated_deletions,
+        mechanical_refactor_bypass,
     })
+}
+
+fn normalize_directive_line(line: &str) -> &str {
+    let mut directive = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim();
+    while let Some(inner) = directive
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        .or_else(|| directive.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+    {
+        directive = inner.trim();
+    }
+    directive
+}
+
+fn parse_mechanical_refactor_bypass_line(directive: &str) -> Option<Result<String, String>> {
+    let value = directive
+        .trim_start_matches(['*', '`'])
+        .strip_prefix("BYPASS_CHANGE_FILE_COUNT")?;
+    let moved = value
+        .trim_start_matches(['*', '`'])
+        .strip_prefix("=Mechanical refactor:")
+        .map(|moved| moved.trim_start_matches(['*', '`']).trim())
+        .filter(|moved| {
+            !moved
+                .trim_matches(|c: char| c.is_whitespace() || c == '*' || c == '`')
+                .is_empty()
+        });
+    Some(match moved {
+        Some(moved) => Ok(format!("BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: {moved}")),
+        None => Err(MECHANICAL_BYPASS_FORM.to_owned()),
+    })
+}
+
+/// Extract mechanical-refactor bypass directives from free-form prose.
+/// Closed fenced regions are skipped so examples cannot supply a bypass; an
+/// unpaired fence marker does not hide later lines.
+pub fn extract_mechanical_refactor_bypass(source: &str) -> Result<Option<String>, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut found = None;
+    let mut seen = false;
+    for line in unfenced_lines(source) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(parsed) = parse_mechanical_refactor_bypass_line(normalize_directive_line(line)) else {
+            continue;
+        };
+        if seen {
+            errors.push("duplicate file-count bypass field".to_owned());
+        }
+        seen = true;
+        match parsed {
+            Ok(canonical) => found = Some(canonical),
+            Err(reason) => errors.push(reason),
+        }
+    }
+    if errors.is_empty() { Ok(found) } else { Err(errors) }
+}
+
+fn unfenced_lines(source: &str) -> Vec<&str> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if let Some(rel) = lines[index + 1..].iter().position(|candidate| {
+                let text = candidate.trim();
+                text.starts_with("```") || text.starts_with("~~~")
+            }) {
+                index += rel + 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        out.push(lines[index]);
+        index += 1;
+    }
+    out
 }
 
 fn validate_file_entry(item: &str) -> Result<(&str, &str, usize), String> {

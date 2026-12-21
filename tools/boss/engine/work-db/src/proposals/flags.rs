@@ -27,6 +27,11 @@ pub struct ProposalApplyFlags {
     /// changes nothing since a review that returned findings.
     #[builder(default)]
     pub project_plan_submission_gate: bool,
+    /// Accept a recorded mechanical-refactor file-count bypass on project-plan
+    /// entries. Defaults on to match the registry; off restores over-limit
+    /// rejection and ignores bypass text.
+    #[builder(default = true)]
+    pub planner_mechanical_refactor_file_count_bypass: bool,
 }
 
 impl Default for ProposalApplyFlags {

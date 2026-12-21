@@ -135,12 +135,17 @@ Estimated size: ~12 files / ~100 changed lines";
 #[test]
 fn parses_entries_and_reports_all_invalid_entries() {
     let doc = format!("## Proposed implementation task breakdown\n### Handler\n{FIELDS}");
-    let parsed = crate::planner::validate_breakdown_footprints(&doc).unwrap();
+    let parsed = crate::planner::validate_breakdown_footprints(
+        &doc,
+        boss_engine_planner_validation::footprint::TaskFootprintValidationOptions::default(),
+    )
+    .unwrap();
     assert_eq!(parsed[0].0, "Handler");
     assert_eq!(parsed[0].1.files, 1);
     assert_eq!(parsed[0].1.likely_changed_files, ["`src/handler.rs`"]);
     let errors = crate::planner::validate_breakdown_footprints(
         "## Proposed implementation task breakdown\n### First\nScope: in-scope\n### Second\nScope: deferred",
+        boss_engine_planner_validation::footprint::TaskFootprintValidationOptions::default(),
     )
     .unwrap_err();
     assert!(errors.contains("First:"));
@@ -148,10 +153,40 @@ fn parses_entries_and_reports_all_invalid_entries() {
 }
 
 #[test]
+fn mechanical_refactor_plan_reaches_created_task_description() {
+    let bypass = "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate";
+    let fields = FIELDS.replace("~1 files", "~60 files");
+    let footprints = crate::planner::validate_breakdown_footprints(
+        &format!("## Proposed implementation task breakdown\n### Handler\n{fields}\n{bypass}"),
+        boss_engine_planner_validation::footprint::TaskFootprintValidationOptions::default(),
+    )
+    .unwrap();
+    let mut output = plan_output(vec![ptask("handler", "Handler")], vec![], Confidence::High, true);
+    crate::planner::attach_task_footprints(&mut output, &footprints).unwrap();
+    assert!(output.tasks[0].description.contains(bypass));
+    assert!(output.tasks[0].description.contains("~60 files"));
+}
+
+#[test]
+fn mechanical_bypass_kill_switch_rejects_over_limit_breakdown() {
+    let bypass = "BYPASS_CHANGE_FILE_COUNT=Mechanical refactor: move handlers into a focused crate";
+    let fields = FIELDS.replace("~1 files", "~60 files");
+    let error = crate::planner::validate_breakdown_footprints(
+        &format!("## Proposed implementation task breakdown\n### Handler\n{fields}\n{bypass}"),
+        boss_engine_planner_validation::footprint::TaskFootprintValidationOptions {
+            allow_mechanical_refactor_file_count_bypass: false,
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("exceeds limit"), "{error}");
+}
+
+#[test]
 fn output_cannot_invent_rename_or_split_entries() {
-    let footprints = crate::planner::validate_breakdown_footprints(&format!(
-        "## Proposed implementation task breakdown\n### Handler\n{FIELDS}"
-    ))
+    let footprints = crate::planner::validate_breakdown_footprints(
+        &format!("## Proposed implementation task breakdown\n### Handler\n{FIELDS}"),
+        boss_engine_planner_validation::footprint::TaskFootprintValidationOptions::default(),
+    )
     .unwrap();
     for tasks in [
         vec![ptask("invented", "Different name")],

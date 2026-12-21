@@ -5,6 +5,7 @@ edition.workspace = true
 workspace = "../../../.."
 
 [dependencies]
+bon = { workspace = true }
 boss-protocol = { path = "../../protocol" }
 boss-pr-template = { path = "../pr-template" }
 tracing = { workspace = true }

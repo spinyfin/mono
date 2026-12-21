@@ -148,6 +148,12 @@ pub trait PopulatorSteps: Send + Sync {
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         true
     }
+
+    /// Whether `planner_mechanical_refactor_file_count_bypass` is enabled.
+    /// Defaults to `true`, matching the flag's default state.
+    fn mechanical_refactor_file_count_bypass_enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Production [`PopulatorSteps`]: real `gh api` fetch + real utility-model call.
@@ -161,6 +167,8 @@ pub struct LivePopulatorSteps {
     pub background_coordinator_enabled: bool,
     /// Live value of the `stored_plan_merge_validation` feature flag.
     pub stored_plan_merge_validation_enabled: bool,
+    /// Live value of the `planner_mechanical_refactor_file_count_bypass` flag.
+    pub mechanical_refactor_file_count_bypass_enabled: bool,
 }
 
 #[async_trait]
@@ -191,6 +199,10 @@ impl PopulatorSteps for LivePopulatorSteps {
 
     fn stored_plan_merge_validation_enabled(&self) -> bool {
         self.stored_plan_merge_validation_enabled
+    }
+
+    fn mechanical_refactor_file_count_bypass_enabled(&self) -> bool {
+        self.mechanical_refactor_file_count_bypass_enabled
     }
 }
 
@@ -685,6 +697,7 @@ impl Populator {
                 &record,
                 steps.background_coordinator_enabled(),
                 steps.stored_plan_merge_validation_enabled(),
+                steps.mechanical_refactor_file_count_bypass_enabled(),
             );
         }
 
@@ -805,7 +818,12 @@ impl Populator {
             }
         };
 
-        let footprints = match crate::planner::validate_breakdown_footprints(&doc) {
+        let footprints = match crate::planner::validate_breakdown_footprints(
+            &doc,
+            boss_engine_planner_validation::footprint::TaskFootprintValidationOptions {
+                allow_mechanical_refactor_file_count_bypass: steps.mechanical_refactor_file_count_bypass_enabled(),
+            },
+        ) {
             Ok(footprints) => footprints,
             Err(reason) => return Ok(Self::bad_breakdown_attempt(reason)),
         };
@@ -926,6 +944,7 @@ impl Populator {
         stored: &boss_protocol::ProjectPlanRecord,
         background_coordinator_enabled: bool,
         stored_plan_merge_validation_enabled: bool,
+        mechanical_refactor_file_count_bypass_enabled: bool,
     ) -> anyhow::Result<PlanAttempt> {
         use boss_protocol::ProjectPlanReviewStatus;
         if db.project_plan_requires_editorial_approval(stored, background_coordinator_enabled)? {
@@ -976,7 +995,13 @@ impl Populator {
             });
         }
 
-        stored_plan::attempt_stored_project_plan(db, params, stored, stored_plan_merge_validation_enabled)
+        stored_plan::attempt_stored_project_plan(
+            db,
+            params,
+            stored,
+            stored_plan_merge_validation_enabled,
+            mechanical_refactor_file_count_bypass_enabled,
+        )
     }
 
     fn validate_plan_output(output: PlannerOutput, max_tasks: usize) -> PlanAttempt {
@@ -1387,6 +1412,9 @@ pub fn enqueue_from_merge(work_db: &WorkDb, ctx: PopulateContext) {
         stored_plan_merge_validation_enabled: config
             .feature_flags
             .is_enabled(boss_feature_flags::STORED_PLAN_MERGE_VALIDATION_FLAG),
+        mechanical_refactor_file_count_bypass_enabled: config
+            .feature_flags
+            .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
     };
     let max_tasks = config.max_tasks;
     let publisher = config.publisher.clone();
