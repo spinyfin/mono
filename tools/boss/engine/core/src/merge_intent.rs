@@ -1026,6 +1026,15 @@ async fn settle_with_delta_options(
         return Ok(None);
     }
     if db.merge_intent_repair_pending(&intent)? {
+        // An open findings revision is also a pending repair. Record the
+        // specific wait before this earlier guard returns, so the verdict
+        // wake's settlement is observable even before the delta-status check.
+        if matches!(
+            db.merge_intent_delta_findings_wait(&intent)?,
+            MergeIntentDeltaFindingsWait::Waiting
+        ) {
+            observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
+        }
         return Ok(None);
     }
     if review_fix_settlement
