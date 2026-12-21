@@ -27,3 +27,22 @@ rust_test(
         normal_dev = True,
     ),
 )
+
+# Work database, report and fit together, over a fleet recorded the way the
+# engine records one.
+rust_test(
+    name = "production_history_test",
+    size = "medium",
+    srcs = ["tests/production_history.rs"],
+    edition = "2024",
+    deps = [
+        ":quota-calibration",
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

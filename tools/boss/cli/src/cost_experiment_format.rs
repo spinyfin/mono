@@ -506,20 +506,38 @@ fn format_family_cost(metrics: &boss_protocol::FamilyOutcomeMetrics, pricing_as_
     let as_of = pricing_as_of
         .map(|date| format!(" [ESTIMATE, API list price as of {date}, not billing]"))
         .unwrap_or_else(|| " [ESTIMATE, API list price, not billing]".to_owned());
-    let unpriced = if metrics.unpriced_runs == 0 && metrics.merged_families_cost_unpriced == 0 {
+    let mut notes = Vec::new();
+    if metrics.unpriced_runs > 0 || metrics.merged_families_cost_unpriced > 0 {
+        notes.push(format!(
+            "{} unpriced runs, {} merged unpriced",
+            metrics.unpriced_runs, metrics.merged_families_cost_unpriced
+        ));
+    }
+    // Outside the priced share on purpose, so say so next to it.
+    if metrics.credit_billed_runs > 0 {
+        notes.push(format!(
+            "{} credit-billed runs and {} merged credit-billed left out, no dollar price",
+            metrics.credit_billed_runs, metrics.merged_families_credit_billed
+        ));
+    }
+    if metrics.never_launched_runs > 0 {
+        notes.push(format!("{} runs never launched", metrics.never_launched_runs));
+    }
+    let notes = if notes.is_empty() {
         String::new()
     } else {
-        format!(
-            " ({} unpriced runs, {} merged unpriced)",
-            metrics.unpriced_runs, metrics.merged_families_cost_unpriced
-        )
+        format!(" ({})", notes.join("; "))
     };
-    format!("{estimate}{as_of}{unpriced}")
+    format!("{estimate}{as_of}{notes}")
 }
 
 fn family_token_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
+    let cache_creation_not_provided = match metrics.merged_families_cache_creation_tokens_not_provided {
+        0 => String::new(),
+        families => format!(" ({families} merged include a driver that does not provide it)"),
+    };
     format!(
-        "tokens/merged family {} (median {}, trimmed mean {}); input {}; output {}; cache-creation {}; cache-read {}",
+        "tokens/merged family {} (median {}, trimmed mean {}); input {}; output {}; cache-creation {}{cache_creation_not_provided}; cache-read {}",
         format_tokens_per_merged(
             metrics.tokens_per_merged_family,
             metrics.merged_families_tokens_unmeasured,
@@ -561,11 +579,16 @@ fn affected_stage_runs_line(stats: &boss_protocol::AffectedStageRunStats, has_ru
     } else {
         String::new()
     };
-    let unpriced_note = if stats.runs_unpriced > 0 {
-        format!(" ({} unpriced)", stats.runs_unpriced)
-    } else {
-        String::new()
-    };
+    let mut unpriced_note = String::new();
+    for (runs, label) in [
+        (stats.runs_unpriced, "unpriced"),
+        (stats.runs_credit_billed, "credit-billed, left out"),
+        (stats.runs_never_launched, "never launched"),
+    ] {
+        if runs > 0 {
+            unpriced_note.push_str(&format!(" ({runs} {label})"));
+        }
+    }
     format!(
         "{prefix} {scope} runs: {}{measured_note}; estimated cost/run {} (median {}){unpriced_note}; mean tokens/run {}; median tokens/run {}; runs/qualifying family {}",
         stats.runs,

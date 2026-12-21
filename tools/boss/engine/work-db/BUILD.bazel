@@ -28,6 +28,7 @@ rust_library(
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/quota-calibration:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",

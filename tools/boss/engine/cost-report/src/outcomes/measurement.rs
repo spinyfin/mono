@@ -3,9 +3,10 @@
 //! only contributing runs and may include additional families.
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::cost::has_launched_run;
 use super::{CostRunRecord, FamilyOutcomeRecord, fold_record, run_stage};
 use boss_protocol::{CostMeasurement, ExecutionStatus};
-use boss_usage_report::RunFold;
+use boss_usage_report::{ClassState, RunFold, class_state};
 
 /// True when the run's execution has reached a terminal status, fencing live
 /// launches and partial token counters out of settled gate counts and verdicts.
@@ -25,9 +26,23 @@ pub(super) fn family_has_settled_execution(family: &FamilyOutcomeRecord) -> bool
 pub(super) struct MeasuredFamily {
     pub measurement: CostMeasurement,
     pub stage_tokens: BTreeMap<&'static str, i64>,
+    /// No run misses a cache-creation count its driver provides, so a `None`
+    /// family total is the drivers' limit and not a gap.
+    pub cache_creation_gap_is_driver_limit: bool,
 }
 
-/// One measured, non-credit-billed run and the token classes it reported.
+/// Why a family has no token total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FamilyTokenGap {
+    /// A launched, token-billed run has no token data, or nothing launched.
+    Unmeasured,
+    /// Every token-billed run is measured; the rest was billed in credits.
+    CreditBilled,
+}
+
+/// One measured, non-credit-billed run, the token classes it reported and the
+/// ones it should have reported. A class the driver does not provide is in
+/// neither set.
 pub(super) struct MeasuredRun {
     pub tokens: i64,
     pub present: BTreeSet<&'static str>,
@@ -44,15 +59,7 @@ pub(super) struct ClassCoverage {
 }
 
 impl ClassCoverage {
-    pub(super) fn note(
-        &mut self,
-        present: BTreeSet<&'static str>,
-        mut missing: BTreeSet<&'static str>,
-        driver: Option<&str>,
-    ) {
-        if boss_usage_report::classify::cache_writes_unreported_by_capture(driver) {
-            missing.remove("cache_creation");
-        }
+    pub(super) fn note(&mut self, present: BTreeSet<&'static str>, missing: BTreeSet<&'static str>) {
         self.present.extend(present);
         if !missing.is_empty() {
             self.partial_missing.push(missing);
@@ -71,24 +78,42 @@ impl ClassCoverage {
 /// Fold one family exactly as the per-finished-family outcome does: stage
 /// totals are retained only when every run is measured and non-credit-billed,
 /// and a stage the family never ran is zero once the family is measured.
-/// `None` when the family has no runs, an unmeasured run, or a credit-billed
-/// run; such a family is never counted as zero tokens.
-pub(super) fn measure_family(family: &FamilyOutcomeRecord) -> Option<MeasuredFamily> {
+/// Runs that ended before an agent launched called no model and are skipped.
+/// An error when the family launched no run, or has an unmeasured or a
+/// credit-billed run; such a family is never counted as zero tokens.
+pub(super) fn measure_family_or_gap(family: &FamilyOutcomeRecord) -> Result<MeasuredFamily, FamilyTokenGap> {
     let mut all = RunFold::default();
     let mut by_stage: BTreeMap<&'static str, i64> = BTreeMap::new();
     let mut gaps = BTreeSet::new();
-    for run in &family.runs {
+    let mut cache_creation_gap_is_driver_limit = true;
+    for run in family.runs.iter().filter(|run| !crate::is_never_launched(run)) {
+        cache_creation_gap_is_driver_limit &= class_state(
+            crate::record_driver_slug(run),
+            "cache_creation",
+            run.cache_creation_tokens,
+        ) != ClassState::Missing;
         let mut one_run = RunFold::default();
         fold_record(&mut all, run, false, &mut gaps);
         fold_record(&mut one_run, run, false, &mut gaps);
         *by_stage.entry(run_stage(run)).or_default() += one_run.finish().total_tokens;
     }
     let measurement = all.finish();
-    (!family.runs.is_empty() && measurement.runs_unmeasured == 0 && measurement.runs_excluded_credit_billed == 0)
-        .then_some(MeasuredFamily {
+    if measurement.runs_unmeasured > 0 || !has_launched_run(family) {
+        Err(FamilyTokenGap::Unmeasured)
+    } else if measurement.runs_excluded_credit_billed > 0 {
+        Err(FamilyTokenGap::CreditBilled)
+    } else {
+        Ok(MeasuredFamily {
             measurement,
             stage_tokens: by_stage,
+            cache_creation_gap_is_driver_limit,
         })
+    }
+}
+
+/// [`measure_family_or_gap`] for callers that do not report why it failed.
+pub(super) fn measure_family(family: &FamilyOutcomeRecord) -> Option<MeasuredFamily> {
+    measure_family_or_gap(family).ok()
 }
 
 /// Measure one run the same way the outcome table does. `None` for unmeasured
@@ -107,10 +132,14 @@ pub(super) fn measure_run(run: &CostRunRecord) -> Option<MeasuredRun> {
                 ("cache_creation", measured.cache_creation_tokens),
                 ("cache_read", measured.cache_read_tokens),
             ] {
-                if value.is_some() {
-                    present.insert(name);
-                } else {
-                    missing.insert(name);
+                match class_state(crate::record_driver_slug(run), name, value) {
+                    ClassState::Measured => {
+                        present.insert(name);
+                    }
+                    ClassState::Missing => {
+                        missing.insert(name);
+                    }
+                    ClassState::NotProvided => {}
                 }
             }
             MeasuredRun {
@@ -124,7 +153,8 @@ pub(super) fn measure_run(run: &CostRunRecord) -> Option<MeasuredRun> {
 
 /// Sum a family's contributing runs while applying the same coverage rules
 /// everywhere. Visit every run even after a gap so coverage and gap counts
-/// remain complete. An empty iterator is unmeasured.
+/// remain complete. Runs that never launched are skipped; with no launched
+/// run left, the result is unmeasured.
 pub(super) fn measure_family_runs<'a>(
     runs: impl IntoIterator<Item = &'a CostRunRecord>,
     coverage: &mut ClassCoverage,
@@ -132,12 +162,12 @@ pub(super) fn measure_family_runs<'a>(
     let mut tokens = 0;
     let mut count = 0;
     let mut unmeasured = 0;
-    for run in runs {
+    for run in runs.into_iter().filter(|run| !crate::is_never_launched(run)) {
         count += 1;
         match measure_run(run) {
             Some(measured) => {
                 tokens += measured.tokens;
-                coverage.note(measured.present, measured.missing, run.driver.as_deref());
+                coverage.note(measured.present, measured.missing);
             }
             None => unmeasured += 1,
         }

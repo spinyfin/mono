@@ -13,7 +13,9 @@ use super::*;
 const COORDINATOR_USAGE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 use boss_engine_runtime::cost_pricing::RateTableUsdEstimator;
-use boss_usage_report::{UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report, build_usage_series_report};
+use boss_usage_report::{
+    UsageRowsQuery, UsageSeriesQuery, build_usage_rows_report_with_coverage, build_usage_series_report,
+};
 
 impl ServerState {
     /// Refresh coordinator usage in the background and return immediately, so
@@ -709,7 +711,14 @@ pub(super) async fn handle_get_token_usage_rows(ctx: Dispatch, req: FrontendRequ
     let build = || {
         work_db
             .usage_records_for_window(since_epoch_s, until_epoch_s)
-            .map(|records| build_usage_rows_report(&query, &records, estimate_usd.then_some(&RateTableUsdEstimator)))
+            .map(|records| {
+                build_usage_rows_report_with_coverage(
+                    &query,
+                    &records,
+                    estimate_usd.then_some(&RateTableUsdEstimator),
+                    Some(&RateTableUsdEstimator),
+                )
+            })
     };
     // With the flag off a page request is answered with every row, which the
     // app recognises by the missing aggregates.

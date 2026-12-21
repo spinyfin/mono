@@ -1253,6 +1253,12 @@ pub struct UsageCoverage {
     pub notes: Vec<UsageNote>,
     /// Runs a USD estimate was produced for. `None` unless an estimate was requested.
     pub runs_priceable: Option<u32>,
+    /// Priced share and measured token classes per driver, over every matching
+    /// run. Counted whether or not a USD estimate was requested. Empty on
+    /// replies that do not break coverage down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub by_driver: Vec<super::DriverUsageCoverage>,
     /// Credit-billed runs (for example Kiro) left out of the token coverage
     /// breakdown (`runs_complete`/`runs_partial`/`runs_zero`/`runs_unmeasured`)
     /// rather than being counted as zero tokens.

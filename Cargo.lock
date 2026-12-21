@@ -1500,7 +1500,10 @@ name = "boss-engine-quota-calibration"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "boss-cost-report",
  "boss-protocol",
+ "boss-work-db",
+ "tempfile",
 ]
 
 [[package]]

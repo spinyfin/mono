@@ -22,11 +22,12 @@ use boss_protocol::{
 };
 
 use boss_usage_report::{
-    CaveatInput, RunFold, RunSample, RunTokens, UsdOutcome, cause,
+    CaveatInput, DriverCoverageFold, DriverRun, LaunchEvidence, RunFold, RunSample, RunTokens, UsdOutcome, cause,
     classify::{effective_usage_unavailable, is_credit_billed_run, is_driver_unpriced_cause},
     effective_run_model,
     fold::CreditFold,
-    input_convention, normalise_run_tokens, price_run_tokens, priceable_run_model, run_caveats, tool_class_breakdown,
+    input_convention, never_launched, normalise_run_tokens, price_run_tokens, priceable_run_model, pricing_gap_label,
+    refine_model_cause, run_caveats, tool_class_breakdown,
 };
 
 use boss_cost_pricing as cost_pricing;
@@ -339,12 +340,9 @@ pub mod sol {
     }
 }
 
-/// 2026-07-27T09:23:00Z (2026-07-27 04:23 America/Chicago, CDT) — the
-/// instant per-run token capture went live. Every `work_runs` row created
-/// before this has NULL token columns by construction, not by data loss;
 /// [`build_window_cost_report`] echoes this back so a window spanning it
 /// can be flagged rather than silently under-reported.
-pub const TOKEN_CAPTURE_START_EPOCH_S: i64 = 1_785_144_180;
+pub use boss_usage_report::TOKEN_CAPTURE_START_EPOCH_S;
 
 /// 2026-06-30T07:40:32Z (PR #1667) — when `tasks.completed_at` went live.
 /// Tasks that were already terminal when the column was added were backfilled
@@ -358,7 +356,6 @@ const NO_VALUE_LABEL: &str = "(none)";
 /// Name shown for a run whose execution has no task (answer agent,
 /// automation triage). Such a run is still ranked and counted.
 const NO_TASK_NAME: &str = "(no task)";
-const NO_MODEL_GAP_LABEL: &str = "(no model recorded)";
 
 /// A coordinator hour with a recorded event but no model calls, token
 /// classes, or capture gap is not a token-measurement unit.
@@ -385,6 +382,22 @@ fn is_credit_billed(record: &CostRunRecord) -> bool {
         record_driver_slug(record),
         run_tokens(record),
         record.provider_credits.is_some(),
+    )
+}
+
+/// Whether the run ended before an agent launched, so it has no usage to be
+/// missing.
+pub(crate) fn is_never_launched(record: &CostRunRecord) -> bool {
+    never_launched(
+        LaunchEvidence::builder()
+            .execution_kind(&record.execution_kind)
+            .execution_status(&record.execution_status)
+            .maybe_execution_model(record.execution_model.as_deref())
+            .maybe_run_model(record.model.as_deref())
+            .has_usage(run_tokens(record).is_measured() || record.provider_credits.is_some())
+            .created_at_epoch_s(record.created_at_epoch_s)
+            .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
+            .build(),
     )
 }
 
@@ -435,7 +448,7 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
     if want_usd && is_credit_billed(record) {
         return UsdOutcome::Unpriceable(cause::CREDIT_BILLED_UNPRICED);
     }
-    price_run_tokens(
+    let usd = price_run_tokens(
         record_driver_slug(record),
         run_tokens(record),
         record_priceable_model(record),
@@ -443,19 +456,23 @@ fn record_usd(record: &CostRunRecord, want_usd: bool) -> UsdOutcome {
         record.cache_creation_1h_tokens,
         record.peak_context_tokens.or(record.first_call_context_tokens),
         want_usd.then_some(&cost_pricing::RateTableUsdEstimator),
-    )
+    );
+    refine_model_cause(usd, record.model.as_deref(), record.execution_model.as_deref())
 }
 
 /// Price one run against the engine rate table. Unmeasured runs come back
-/// [`UsdOutcome::Unpriceable`] with cause `unmeasured`; a model with no
-/// table entry is `unknown_model`. Callers must never treat either as zero.
+/// [`UsdOutcome::Unpriceable`] with cause `unmeasured`; a run with no single
+/// priceable model carries the cause that says why. Callers must never treat either as zero.
 pub(crate) fn price_cost_run(record: &CostRunRecord) -> UsdOutcome {
     record_usd(record, true)
 }
 
 fn note_pricing_gap(record: &CostRunRecord, usd: UsdOutcome, gaps: &mut BTreeSet<String>) {
-    if matches!(usd, UsdOutcome::Unpriceable(c) if !is_driver_unpriced_cause(c) && c != cause::UNMEASURED) {
-        gaps.insert(record_priceable_model(record).unwrap_or(NO_MODEL_GAP_LABEL).to_owned());
+    if let UsdOutcome::Unpriceable(why) = usd
+        && !is_driver_unpriced_cause(why)
+        && why != cause::UNMEASURED
+    {
+        gaps.insert(pricing_gap_label(why, record_priceable_model(record)));
     }
 }
 
@@ -703,11 +720,21 @@ pub fn build_window_cost_report(
     let mut by_effort_value: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_effort_source: BTreeMap<String, RunFold> = BTreeMap::new();
     let mut by_tool_class = ToolClassBreakdown::default();
+    let mut driver_coverage = DriverCoverageFold::default();
 
     for record in records {
         if is_event_only_coordinator_record(record) {
             continue;
         }
+        driver_coverage.add(
+            &DriverRun::builder()
+                .maybe_driver(record_driver_slug(record))
+                .tokens(run_tokens(record))
+                .credit_billed(is_credit_billed(record))
+                .never_launched(is_never_launched(record))
+                .usd(price_cost_run(record))
+                .build(),
+        );
         if let Some(breakdown) = record_tool_class(record) {
             by_tool_class.add(&breakdown);
         }
@@ -779,6 +806,7 @@ pub fn build_window_cost_report(
         .by_reasoning(finish_buckets(by_reasoning))
         .by_tool_class(by_tool_class)
         .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
+        .driver_coverage(driver_coverage.finish())
         .generated_at_epoch_s(generated_at_epoch_s)
         .overall(overall.finish())
         .pricing_gaps(gaps.into_iter().collect())

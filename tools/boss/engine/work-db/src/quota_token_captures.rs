@@ -8,10 +8,18 @@
 //! since this driver's previous capture. Unchanged finished runs are omitted
 //! and treated as unchanged on read; `model` and `created_at` stay on
 //! `work_runs` instead of being duplicated per sample.
+//!
+//! A run is finished once its row is stamped **or its execution reached a
+//! terminal status**. Several paths cancel or abandon an execution without
+//! stamping the run row, and a row left open that way would otherwise count as
+//! spending an unknown amount in every later interval.
 
 use super::*;
 use boss_engine_storage_values::QuotaRunCounterSnapshot;
+use boss_usage_report::{LaunchEvidence, TOKEN_CAPTURE_START_EPOCH_S, never_launched};
 use std::collections::{BTreeMap, HashMap};
+
+use crate::recurring_read_indexes::terminal_execution_statuses_sql;
 
 /// Ledger id of the migration that adds `work_runs.usage_updated_at` and its
 /// partial index so late post-finish usage updates remain visible to sparse
@@ -164,6 +172,8 @@ impl WorkDb {
         driver: &str,
         observed_at_epoch_s: i64,
     ) -> Result<Vec<CaptureCandidateRow>> {
+        let terminal = terminal_execution_statuses_sql();
+        let run_finished = format!("(wr.finished_at IS NOT NULL OR we.status IN ({terminal}))");
         let mut by_run_id: BTreeMap<String, CaptureCandidateRow> = BTreeMap::new();
         let mut prior_by_run_id: HashMap<String, QuotaRunCounterSnapshot> = HashMap::new();
         {
@@ -182,20 +192,22 @@ impl WorkDb {
 
             let finished_since = prev_sample.map_or(observed_at_epoch_s, |(_, prev_at)| prev_at);
 
-            // 1. Currently unfinished runs (partial index covers only live rows).
-            let mut unfinished_stmt = conn.prepare_cached(
+            // 1. Runs with no finish stamp (partial index covers only those rows),
+            //    without the ones whose execution ended before the previous capture.
+            let mut unfinished_stmt = conn.prepare_cached(&format!(
                 "SELECT wr.id, wr.execution_id, we.driver,
                         wr.input_tokens, wr.output_tokens,
                         wr.cache_creation_tokens, wr.cache_creation_5m_tokens, wr.cache_creation_1h_tokens,
                         wr.cache_read_tokens, wr.agent_active_ms,
                         wr.usage_unavailable IS NOT NULL,
-                        0
+                        {run_finished}
                  FROM work_runs wr INDEXED BY work_runs_unfinished_idx
                  CROSS JOIN work_executions we ON we.id = wr.execution_id
                  WHERE wr.finished_at IS NULL
-                   AND (we.driver = ?1 OR we.driver IS NULL)",
-            )?;
-            for row in unfinished_stmt.query_map([driver], map_candidate_row)? {
+                   AND (we.status NOT IN ({terminal}) OR CAST(we.finished_at AS INTEGER) >= ?2)
+                   AND (we.driver = ?1 OR we.driver IS NULL)"
+            ))?;
+            for row in unfinished_stmt.query_map(params![driver, finished_since], map_candidate_row)? {
                 let row = row?;
                 by_run_id.insert(row.run_id.clone(), row);
             }
@@ -223,19 +235,19 @@ impl WorkDb {
             // 3. Runs whose usage counters were updated at or after the previous
             //    capture (catches late hook or full-replacement writes that arrive
             //    after a run's first post-finish capture).
-            let mut updated_stmt = conn.prepare_cached(
+            let mut updated_stmt = conn.prepare_cached(&format!(
                 "SELECT wr.id, wr.execution_id, we.driver,
                         wr.input_tokens, wr.output_tokens,
                         wr.cache_creation_tokens, wr.cache_creation_5m_tokens, wr.cache_creation_1h_tokens,
                         wr.cache_read_tokens, wr.agent_active_ms,
                         wr.usage_unavailable IS NOT NULL,
-                        wr.finished_at IS NOT NULL
+                        {run_finished}
                  FROM work_runs wr INDEXED BY work_runs_usage_updated_at_idx
                  CROSS JOIN work_executions we ON we.id = wr.execution_id
                  WHERE wr.usage_updated_at IS NOT NULL
                    AND wr.usage_updated_at >= ?2
-                   AND (we.driver = ?1 OR we.driver IS NULL)",
-            )?;
+                   AND (we.driver = ?1 OR we.driver IS NULL)"
+            ))?;
             for row in updated_stmt.query_map(params![driver, finished_since], map_candidate_row)? {
                 let row = row?;
                 by_run_id.insert(row.run_id.clone(), row);
@@ -245,19 +257,19 @@ impl WorkDb {
             //    skew where `finished_at` predates `prev_observed_at`), plus the
             //    previous capture's observations so unchanged finished runs are skipped.
             if let Some((prev_id, _)) = prev_sample {
-                let mut carryover_stmt = conn.prepare_cached(
+                let mut carryover_stmt = conn.prepare_cached(&format!(
                     "SELECT wr.id, wr.execution_id, we.driver,
                             wr.input_tokens, wr.output_tokens,
                             wr.cache_creation_tokens, wr.cache_creation_5m_tokens, wr.cache_creation_1h_tokens,
                             wr.cache_read_tokens, wr.agent_active_ms,
                             wr.usage_unavailable IS NOT NULL,
-                            wr.finished_at IS NOT NULL
+                            {run_finished}
                      FROM driver_quota_token_capture_runs prev
                      CROSS JOIN work_runs wr ON wr.id = prev.run_id
                      CROSS JOIN work_executions we ON we.id = wr.execution_id
                      WHERE prev.sample_id = ?1
-                       AND prev.finished = 0",
-                )?;
+                       AND prev.finished = 0"
+                ))?;
                 for row in carryover_stmt.query_map([prev_id], map_candidate_row)? {
                     let row = row?;
                     by_run_id.insert(row.run_id.clone(), row);
@@ -330,6 +342,11 @@ impl WorkDb {
     /// `[since, until]`. Missing `sample_id` entries denote legacy samples
     /// without a captured baseline; present entries with an empty `Vec` denote
     /// a capture with zero active or changed runs.
+    ///
+    /// Captures stored before finished runs included ended executions are read
+    /// the same way as new ones: a run counts as finished from the moment its
+    /// execution ended. Runs that never launched an agent are left out, since
+    /// they have no usage to wait for.
     pub fn quota_token_captures(&self, since: i64, until: i64) -> Result<BTreeMap<i64, Vec<QuotaRunCounterSnapshot>>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
@@ -347,18 +364,24 @@ impl WorkDb {
             }
         }
         if !captures.is_empty() {
-            let mut stmt = tx.prepare_cached(
+            let terminal = terminal_execution_statuses_sql();
+            let mut stmt = tx.prepare_cached(&format!(
                 "SELECT r.sample_id, r.run_id, wr.model, COALESCE(CAST(wr.created_at AS INTEGER), 0),
                         r.input_tokens, r.output_tokens,
                         r.cache_creation_tokens, r.cache_creation_5m_tokens, r.cache_creation_1h_tokens,
                         r.cache_read_tokens, r.agent_active_ms,
-                        r.usage_unavailable, r.finished
+                        r.usage_unavailable,
+                        r.finished OR COALESCE(
+                            we.status IN ({terminal})
+                                AND CAST(we.finished_at AS INTEGER) <= s.observed_at_epoch_s, 0),
+                        we.kind, we.status, we.model
                  FROM driver_quota_snapshots s
                  JOIN driver_quota_token_capture_runs r ON r.sample_id = s.id
                  LEFT JOIN work_runs wr ON wr.id = r.run_id
+                 LEFT JOIN work_executions we ON we.id = wr.execution_id
                  WHERE s.observed_at_epoch_s >= ?1 AND s.observed_at_epoch_s <= ?2
-                 ORDER BY s.id ASC, r.run_id ASC",
-            )?;
+                 ORDER BY s.id ASC, r.run_id ASC"
+            ))?;
             let rows = stmt.query_map(params![since, until], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -376,16 +399,45 @@ impl WorkDb {
                         usage_unavailable: row.get::<_, i64>(11)? != 0,
                         finished: row.get::<_, i64>(12)? != 0,
                     },
+                    row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             })?;
             for row in rows {
-                let (sample_id, snapshot) = row?;
-                captures.entry(sample_id).or_default().push(snapshot);
+                let (sample_id, snapshot, kind, status, execution_model) = row?;
+                let launched = kind.zip(status).is_none_or(|(kind, status)| {
+                    !never_launched(
+                        LaunchEvidence::builder()
+                            .execution_kind(&kind)
+                            .execution_status(&status)
+                            .maybe_execution_model(execution_model.as_deref())
+                            .maybe_run_model(snapshot.model.as_deref())
+                            .has_usage(has_token_counter(&snapshot))
+                            .created_at_epoch_s(snapshot.created_at_epoch_s)
+                            .capture_start_epoch_s(TOKEN_CAPTURE_START_EPOCH_S)
+                            .build(),
+                    )
+                });
+                if launched {
+                    captures.entry(sample_id).or_default().push(snapshot);
+                }
             }
         }
         tx.commit()?;
         Ok(captures)
     }
+}
+
+fn has_token_counter(snapshot: &QuotaRunCounterSnapshot) -> bool {
+    [
+        snapshot.input_tokens,
+        snapshot.output_tokens,
+        snapshot.cache_creation_tokens,
+        snapshot.cache_read_tokens,
+    ]
+    .iter()
+    .any(Option::is_some)
 }
 
 #[cfg(test)]
@@ -541,6 +593,88 @@ mod tests {
         );
         assert!(captures[&samples[3].sample_id].is_empty());
         assert!(!captures.contains_key(&samples[4].sample_id));
+    }
+
+    #[test]
+    fn a_run_row_left_open_by_a_cancelled_execution_is_finished() {
+        let db = WorkDb::open_in_memory().unwrap();
+        insert_run(
+            &db.connect().unwrap(),
+            "run_leaked",
+            "exec_leaked",
+            "claude",
+            50,
+            None,
+            Some(5),
+        );
+        db.driver_quota_insert(&reading("claude", 100, 1.0)).unwrap();
+        // The execution is cancelled and nothing stamps the run row.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET status = 'cancelled', finished_at = '150' WHERE id = 'exec_leaked'",
+                [],
+            )
+            .unwrap();
+        for at in [200, 300, 400] {
+            db.driver_quota_insert(&reading("claude", at, 1.0)).unwrap();
+        }
+        let samples = db.driver_quota_samples_with_ids_in_range(100, 400).unwrap();
+        let captures = db.quota_token_captures(100, 400).unwrap();
+        let at = |index: usize| &captures[&samples[index].sample_id];
+        assert!(!at(0)[0].finished, "it was still running at the first reading");
+        assert!(at(1)[0].finished);
+        assert!(at(2).is_empty() && at(3).is_empty(), "captured once after it ended");
+
+        // A capture stored while the leak was still recorded as unfinished
+        // reads the same way.
+        db.connect()
+            .unwrap()
+            .execute("UPDATE driver_quota_token_capture_runs SET finished = 0", [])
+            .unwrap();
+        let captures = db.quota_token_captures(100, 400).unwrap();
+        assert!(!captures[&samples[0].sample_id][0].finished);
+        assert!(captures[&samples[1].sample_id][0].finished);
+    }
+
+    #[test]
+    fn a_run_that_never_launched_is_not_read_back() {
+        let db = WorkDb::open_in_memory().unwrap();
+        let created = TOKEN_CAPTURE_START_EPOCH_S;
+        {
+            let conn = db.connect().unwrap();
+            for id in ["never", "launched"] {
+                insert_run(
+                    &conn,
+                    &format!("run_{id}"),
+                    &format!("exec_{id}"),
+                    "claude",
+                    created,
+                    None,
+                    None,
+                );
+            }
+            conn.execute_batch(
+                "UPDATE work_runs SET model = NULL;
+                 UPDATE work_executions SET model = 'claude-opus-4-6' WHERE id = 'exec_launched';",
+            )
+            .unwrap();
+        }
+        db.driver_quota_insert(&reading("claude", created + 100, 1.0)).unwrap();
+        let runs = || -> Vec<String> {
+            db.quota_token_captures(created, created + 100)
+                .unwrap()
+                .into_values()
+                .flatten()
+                .map(|run| run.run_id)
+                .collect()
+        };
+        assert_eq!(runs().len(), 2, "both may still launch");
+        db.connect()
+            .unwrap()
+            .execute("UPDATE work_executions SET status = 'failed'", [])
+            .unwrap();
+        assert_eq!(runs(), ["run_launched"]);
     }
 
     #[test]

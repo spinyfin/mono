@@ -33,13 +33,12 @@ mod readout;
 mod review_rounds;
 mod verdict;
 
-use measurement::{MeasuredFamily, measure_family};
+use measurement::{FamilyTokenGap, MeasuredFamily, measure_family_or_gap};
 pub use readout::{attach_readout, experiment_list_entry, experiment_timing};
 
 use boss_protocol::{
-    AffectedStageRunDeltas, AffectedStageRunStats, ArmOutcomes, DriverComparison, DriverOutcomes,
-    ExperimentOutcomeDeltas, ExperimentOutcomes, FamilyOutcomeMetrics, KiroAllowance, QuotaCalibrationReport,
-    StageTokens, StageTokensDelta,
+    AffectedStageRunDeltas, ArmOutcomes, DriverComparison, DriverOutcomes, ExperimentOutcomeDeltas, ExperimentOutcomes,
+    FamilyOutcomeMetrics, KiroAllowance, QuotaCalibrationReport, StageTokens, StageTokensDelta,
 };
 use boss_usage_report::{PIPELINE_STAGES, RunFold, median, pipeline_stage_of, trimmed_mean};
 
@@ -347,6 +346,10 @@ pub fn build_experiment_outcomes_with_options(
             "Left out before PR outcomes: {reason}, arm={arm}, first_driver={driver}: {count} families."
         ));
     }
+    report_notes.extend(
+        arms.iter()
+            .filter_map(|arm| cost::left_out_note(&arm.arm, &arm.outcomes)),
+    );
     ExperimentOutcomes::builder()
         .maybe_health(experiment.map(|_| health::build(families, options, stage_scope, &arms)))
         .maybe_experiment(experiment.map(str::to_owned))
@@ -753,7 +756,7 @@ fn metrics_scoped(
             .collect();
         enrolled_families = Some(enrolled.len() as u64);
         qualifying_families = Some(qualifying.len() as u64);
-        affected_stage_runs = Some(affected_stage_run_stats(&qualifying, scope));
+        affected_stage_runs = Some(cost::affected_stage_run_stats(&qualifying, scope));
         qualifying_storage = qualifying;
         if reached_stage { &qualifying_storage } else { enrolled }
     } else {
@@ -808,6 +811,7 @@ fn metrics_scoped(
     let (mut measured_cache_read_tokens, mut measured_cache_read_families) = (0u64, 0u64);
     let (mut measured_input_tokens, mut measured_input_families) = (0u64, 0u64);
     let (mut measured_cache_creation_tokens, mut measured_cache_creation_families) = (0u64, 0u64);
+    let (mut cache_creation_not_provided, mut credit_billed_families) = (0u64, 0u64);
     // Each fully measured family's tokens, in total and by pipeline stage.
     let mut family_tokens: Vec<i64> = Vec::new();
     let mut family_stage_tokens: Vec<BTreeMap<&'static str, i64>> = Vec::new();
@@ -815,10 +819,13 @@ fn metrics_scoped(
         for run in &family.runs {
             fold_record(&mut cost, run, false, &mut gaps);
         }
-        if let Some(MeasuredFamily {
+        let measured = measure_family_or_gap(family);
+        credit_billed_families += u64::from(matches!(measured, Err(FamilyTokenGap::CreditBilled)));
+        if let Ok(MeasuredFamily {
             measurement: one,
             stage_tokens,
-        }) = measure_family(family)
+            cache_creation_gap_is_driver_limit,
+        }) = measured
         {
             measured_tokens += one.total_tokens as u64;
             measured_families += 1;
@@ -837,6 +844,8 @@ fn metrics_scoped(
             if let Some(cache_creation) = one.cache_creation_tokens.and_then(|v| u64::try_from(v).ok()) {
                 measured_cache_creation_tokens += cache_creation;
                 measured_cache_creation_families += 1;
+            } else if cache_creation_gap_is_driver_limit {
+                cache_creation_not_provided += 1;
             }
             family_tokens.push(one.total_tokens);
             family_stage_tokens.push(stage_tokens);
@@ -845,6 +854,8 @@ fn metrics_scoped(
     let arm_cost = cost::fold_arm_cost(cohort, &merged);
     let stage_tokens = stage_token_rows(&family_stage_tokens, &arm_cost.family_stage_usd);
     let family_usd = arm_cost.family_usd;
+    // Credit-billed families have no token classes; they are counted apart.
+    let token_billed_merged = merged_families - credit_billed_families;
     FamilyOutcomeMetrics::builder()
         .families(families)
         .maybe_enrolled_families(enrolled_families)
@@ -885,24 +896,30 @@ fn metrics_scoped(
         .maybe_trimmed_mean_tokens_per_merged_family(trimmed_mean(&mut family_tokens, TRIM_EACH_SIDE))
         .stage_tokens(stage_tokens)
         .review_round_tokens(review_rounds::fold(&merged))
-        .merged_families_tokens_unmeasured(merged_families - measured_families)
+        .merged_families_tokens_unmeasured(token_billed_merged - measured_families)
         .maybe_output_tokens_per_merged_family(ratio(measured_output_tokens, measured_output_families))
-        .merged_families_output_tokens_unmeasured(merged_families - measured_output_families)
+        .merged_families_output_tokens_unmeasured(token_billed_merged - measured_output_families)
         .maybe_cache_read_tokens_per_merged_family(ratio(measured_cache_read_tokens, measured_cache_read_families))
-        .merged_families_cache_read_tokens_unmeasured(merged_families - measured_cache_read_families)
+        .merged_families_cache_read_tokens_unmeasured(token_billed_merged - measured_cache_read_families)
         .maybe_input_tokens_per_merged_family(ratio(measured_input_tokens, measured_input_families))
-        .merged_families_input_tokens_unmeasured(merged_families - measured_input_families)
+        .merged_families_input_tokens_unmeasured(token_billed_merged - measured_input_families)
         .maybe_cache_creation_tokens_per_merged_family(ratio(
             measured_cache_creation_tokens,
             measured_cache_creation_families,
         ))
-        .merged_families_cache_creation_tokens_unmeasured(merged_families - measured_cache_creation_families)
+        .merged_families_cache_creation_tokens_unmeasured(
+            token_billed_merged - measured_cache_creation_families - cache_creation_not_provided,
+        )
+        .merged_families_cache_creation_tokens_not_provided(cache_creation_not_provided)
+        .merged_families_credit_billed(arm_cost.merged_families_credit_billed)
         .maybe_estimated_usd_per_merged_family(cost::mean(&family_usd))
         .maybe_median_estimated_usd_per_merged_family(cost::median_f64(&family_usd))
         .maybe_trimmed_mean_estimated_usd_per_merged_family(cost::trimmed_mean_f64(&family_usd))
         .merged_families_cost_unpriced(arm_cost.merged_families_cost_unpriced)
-        .priced_runs(arm_cost.priced_runs)
-        .unpriced_runs(arm_cost.unpriced_runs)
+        .priced_runs(arm_cost.runs.priced.len() as u64)
+        .unpriced_runs(arm_cost.runs.unpriced)
+        .credit_billed_runs(arm_cost.runs.credit_billed)
+        .never_launched_runs(arm_cost.runs.never_launched)
         .ci_fix_attempts(cohort.iter().map(|family| family.ci_fix_attempts).sum())
         .ci_fix_bandaid_measured(cohort.iter().map(|family| family.ci_fix_bandaid_measured).sum())
         .ci_fix_bandaid_unavailable(cohort.iter().map(|family| family.ci_fix_bandaid_unavailable).sum())
@@ -997,49 +1014,6 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
     (denominator != 0).then(|| numerator as f64 / denominator as f64)
 }
 
-/// Per-run figures for an experiment's affected stage (or run-level predicate)
-/// across all qualifying families in one arm or driver cohort. Unmeasured runs
-/// are counted in `runs` and `runs_unmeasured` and excluded from mean/median
-/// (never priced as zero).
-fn affected_stage_run_stats(qualifying: &[&FamilyOutcomeRecord], scope: StageScope<'_>) -> AffectedStageRunStats {
-    let mut runs = 0u64;
-    let mut runs_unmeasured = 0u64;
-    let mut measured_tokens: Vec<i64> = Vec::new();
-    for family in qualifying {
-        for run in scope.matching_runs(family) {
-            runs += 1;
-            if let Some(measured) = measurement::measure_run(run) {
-                measured_tokens.push(measured.tokens);
-            } else {
-                runs_unmeasured += 1;
-            }
-        }
-    }
-    let runs_measured = measured_tokens.len() as u64;
-    let total_measured_tokens: u64 = measured_tokens
-        .iter()
-        .map(|&tokens| u64::try_from(tokens).unwrap_or(0))
-        .sum();
-    let mean_tokens_per_run = ratio(total_measured_tokens, runs_measured);
-    let median_tokens_per_run = median(&mut measured_tokens);
-    let run_costs = cost::fold_run_costs(qualifying.iter().flat_map(|family| scope.matching_runs(family)));
-    let priced_usd = run_costs.priced;
-    let runs_per_qualifying_family = ratio(runs, qualifying.len() as u64);
-    AffectedStageRunStats::builder()
-        .stage(scope.primary_stage)
-        .runs(runs)
-        .runs_measured(runs_measured)
-        .runs_unmeasured(runs_unmeasured)
-        .maybe_mean_tokens_per_run(mean_tokens_per_run)
-        .maybe_median_tokens_per_run(median_tokens_per_run)
-        .maybe_runs_per_qualifying_family(runs_per_qualifying_family)
-        .runs_unpriced(run_costs.unpriced)
-        .runs_priced(priced_usd.len() as u64)
-        .maybe_mean_estimated_usd_per_run(cost::mean(&priced_usd))
-        .maybe_median_estimated_usd_per_run(cost::median_f64(&priced_usd))
-        .build()
-}
-
 fn notes(
     experiment: Option<&str>,
     stage_scope: Option<StageScope<'_>>,
@@ -1109,11 +1083,11 @@ fn notes(
         "First-attempt CI is the first terminal CI result on the first head published after the family's first launch. Unobserved families are left out of the rate, with the denominator shown. CI-fix loops count launched CI-fix revisions and `ci_remediation` executions per family, merged or not.".into(),
         "Revisions per family, review batches and review findings are over every family, merged or not. Revisions per merged PR, post-merge follow-ups and median time to merge (first launch to merge) are over merged families only. Median time to ready (first launch to the first poll that saw the family ready for review: green CI on a head the family published, root in review, no open revision, no block, mergeable PR) is over every family that reached it, merged or not; the review-ready flag is derived on read and never stored, so the ledger re-evaluates it at each PR poll.".into(),
         format!(
-            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry is unpriced, never $0; a family with any unpriced run is left out of the cost mean. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
+            "Estimated cost per merged family is an API-equivalent list-price estimate from the engine pricing table (as of {}), not billing. Each run is priced from its model and four token classes (input, output, cache creation, cache read). A run whose model has no table entry, or that recorded no single model version, is unpriced, never $0; a family with any unpriced run is left out of the cost mean. Kiro is billed in provider credits, which are never converted to dollars: its runs and the families that used it are counted as credit-billed, are in no dollar or token mean, and are outside the unpriced share. Runs that ended before an agent launched called no model and are counted as never launched. The whole-family cost delta is withheld when either arm's unpriced share of measured runs or unpriced share of token-billed merged families exceeds {:.0}%; affected-stage per-run cost deltas are gated independently on that stage's own priced/unpriced runs.",
             boss_cost_pricing::PRICING_TABLE_AS_OF,
             cost::MAX_UNPRICED_SHARE_FOR_COST_DELTA * 100.0,
         ),
-        "Tokens, output tokens, input tokens, cache-creation tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
+        "Tokens, output tokens, input tokens, cache-creation tokens and cache-read tokens per merged family average only merged families whose every run, up to the merge, recorded that figure, with excluded counts reported; a cache-creation count the family's drivers do not provide is reported apart from one that should have been recorded; missing classes and unmeasured runs are never priced as zero. The median and the trimmed mean (highest and lowest 10% of families dropped, rounded down) are over the same families; one runaway family moves the mean but not them. Per-stage means count a family that ran nothing in a stage as zero, so they add up to the mean. Post-merge reviews run after the merge and are not in these figures: read them with `boss cost rows`.".into(),
         "Estimated % of weekly quota per merged family is fitted from the stored quota-weight calibration (boss cost quota-weights), not a provider figure. Tokens are grouped by the driver of each run. Each weekly allowance of a driver is its own pool and is never added to another; agy and agy-3p are separate. Kiro is credits over the plan allowance, never tokens.".into(),
     ]);
     notes
@@ -2654,10 +2628,21 @@ mod tests {
         );
 
         // And in the unexperimented all-families view, Kiro is never counted as
-        // a 0-token merged family.
+        // a 0-token merged family: it is credit-billed, not a token gap.
         let all = build_experiment_outcomes(None, &[kiro_t]);
-        assert_eq!(all.arms[0].outcomes.tokens_per_merged_family, None);
-        assert_eq!(all.arms[0].outcomes.merged_families_tokens_unmeasured, 1);
+        let outcomes = &all.arms[0].outcomes;
+        assert_eq!(outcomes.tokens_per_merged_family, None);
+        assert_eq!(outcomes.merged_families_credit_billed, 1);
+        assert_eq!(outcomes.credit_billed_runs, 1);
+        assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
+        assert_eq!(outcomes.unpriced_runs, 0);
+        assert!(
+            all.notes
+                .iter()
+                .any(|note| note.contains("1 credit-billed runs (1 merged families)")),
+            "left out of the priced share, so it is stated: {:?}",
+            all.notes
+        );
     }
 
     fn priced_staged_run(
