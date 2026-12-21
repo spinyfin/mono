@@ -219,7 +219,7 @@ fn coalesce_owed_by_finding_id(rows: Vec<OwedRejection>) -> Vec<OwedRejection> {
 
 /// Whether `answer_type` is an engine-owned per-finding scope-disposition
 /// decision whose answers map onto `pr_review_finding_dispositions` per finding.
-pub(crate) fn is_per_item_scope_decision(answer_type: &OperatorAnswerType) -> bool {
+pub fn is_per_item_scope_decision(answer_type: &OperatorAnswerType) -> bool {
     let OperatorAnswerType::PerItemChoice { choices, .. } = answer_type else {
         return false;
     };

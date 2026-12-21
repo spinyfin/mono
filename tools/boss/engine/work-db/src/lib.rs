@@ -1044,7 +1044,10 @@ pub use exec_tail::ClearedExecutionWorkspace;
 pub use exec_tail::content_checksum;
 pub use execution::*;
 pub use feedback_target::FeedbackTarget;
-pub use finding_confirmation::{ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS};
+pub use finding_confirmation::{
+    ANSWER_CONFIRMED, ANSWER_OVERTURNED, CONFIRM_REJECTIONS, OVERTURN_REJECTIONS, SCOPE_ACCEPT, SCOPE_FIX,
+    is_per_item_scope_decision,
+};
 pub use finding_dispositions::FindingDispositionRecord;
 pub use gatekeeper::declared_incomplete::DECLARED_INCOMPLETE_DECISIONS_FLAG;
 pub use gatekeeper::{
