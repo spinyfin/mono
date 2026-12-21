@@ -115,19 +115,30 @@ fn options(enabled: bool) -> SettleOptions {
     }
 }
 
-fn capture(f: &DeltaReviewScene, name: &str) {
-    if let Ok(directory) = std::env::var("TEST_UNDECLARED_OUTPUTS_DIR") {
-        std::fs::write(
-            std::path::Path::new(&directory).join(format!("{name}.json")),
-            serde_json::to_vec_pretty(&serde_json::json!({"task": ending_card(f), "caption": name})).unwrap(),
+fn last_deferred_reason(f: &DeltaReviewScene) -> Option<String> {
+    f.db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT reason_code FROM task_status_audit
+             WHERE work_item_id = ?1 AND property = 'merge_intent'
+               AND json_extract(new_value, '$.event') = 'deferred'
+             ORDER BY id DESC LIMIT 1",
+            [&f.candidate.work_item_id],
+            |row| row.get(0),
         )
+        .ok()
+}
+
+fn restore_attempt_receipt(f: &DeltaReviewScene, after: &str) {
+    f.db.connect()
+        .unwrap()
+        .execute("UPDATE ci_remediations SET head_sha_after = ?1", [after])
         .unwrap();
-    }
 }
 
 #[tokio::test]
 async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_request() {
-    for (name, reason) in [
+    for (_name, reason) in [
         ("rewrite", MergeHeadBounceReason::ReviewedCommitsRewritten),
         ("appended", MergeHeadBounceReason::CommitsAppended),
     ] {
@@ -153,7 +164,6 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
         );
         assert!(before.standing().unwrap().head_bounce.is_none());
         assert!(dispatcher.dispatched().is_empty());
-        capture(&before, &format!("before-bounce-{name}"));
 
         let f = DeltaReviewScene::new(APPROVED, FIXED);
         publish(&f, APPROVED, FIXED);
@@ -188,7 +198,6 @@ async fn merge_intent_bounce_reviews_rewrites_and_appends_then_merges_same_reque
         assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
         assert!(status.detail.contains(&FIXED[..8]));
         assert!(!status.detail.contains("Compare commits"));
-        capture(&f, &format!("after-bounce-{name}"));
         settle_with_delta_options(
             &f.db,
             &f.candidate,
@@ -270,14 +279,6 @@ async fn merge_intent_bounce_unknown_changes_require_an_explicit_decision() {
             assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
             assert!(status.detail.contains(&FIXED[..8]));
         }
-        capture(
-            &f,
-            if enabled {
-                "after-bounce-unknown"
-            } else {
-                "before-bounce-unknown"
-            },
-        );
     }
 }
 
@@ -499,32 +500,38 @@ impl RepairReview for FailingClassify {
 
 #[tokio::test]
 async fn merge_intent_bounce_waits_when_the_card_is_blocked_or_ci_is_red() {
-    let f = DeltaReviewScene::new(APPROVED, FIXED);
-    publish(&f, APPROVED, FIXED);
-    f.db.update_work_item(
-        &f.candidate.work_item_id,
-        WorkItemPatch {
-            status: Some(TaskStatus::Blocked.as_str().into()),
-            blocked_reason: Some("ci_failure".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let dispatcher = StubDeltaReviewDispatcher::new("base111");
-    settle_with_delta_options(
-        &f.db,
-        &f.candidate,
-        &f.github,
-        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
-        Some(&dispatcher),
-        options(true),
-    )
-    .await
-    .unwrap();
-    assert!(dispatcher.dispatched().is_empty());
-    assert!(f.standing().is_some());
-    assert!(f.standing().unwrap().head_bounce.is_none());
-    assert!(f.github.merges().is_empty());
+    for (status, blocked_reason, ci_state) in [
+        (TaskStatus::Blocked, Some("ci_failure"), "success"),
+        (TaskStatus::InReview, None, "failure"),
+    ] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        publish(&f, APPROVED, FIXED);
+        f.db.update_work_item(
+            &f.candidate.work_item_id,
+            WorkItemPatch {
+                status: Some(status.as_str().into()),
+                blocked_reason: blocked_reason.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.observe(FIXED, ci_state);
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        settle_with_delta_options(
+            &f.db,
+            &f.candidate,
+            &f.github,
+            &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+            Some(&dispatcher),
+            options(true),
+        )
+        .await
+        .unwrap();
+        assert!(dispatcher.dispatched().is_empty(), "{status:?} {ci_state}");
+        assert!(f.standing().is_some());
+        assert!(f.standing().unwrap().head_bounce.is_none());
+        assert!(f.github.merges().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -564,6 +571,18 @@ async fn merge_intent_bounce_does_not_remint_a_completed_full_pair_review() {
             .unwrap();
     assert_eq!(generation, 1);
     assert!(f.standing().is_some());
+    f.observe(FIXED, "success");
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+        Some(&dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.github.merges(), vec![FIXED]);
 }
 
 #[tokio::test]
@@ -686,6 +705,15 @@ async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
         f.standing().is_some(),
         "a findings revision must not end the merge request as unknown changes"
     );
+    assert_eq!(
+        dispatcher.dispatched(),
+        vec![FIXED, REVISED],
+        "a findings revision is an automatic publication and must re-review the current head"
+    );
+    assert_eq!(
+        f.standing().unwrap().head_bounce.as_ref().unwrap().current_head,
+        REVISED
+    );
     publish(&f, REVISED, LATER);
     f.observe(LATER, "success");
     settle_with_delta_options(
@@ -782,7 +810,7 @@ async fn merge_intent_bounce_ends_a_human_push_while_bounce_review_is_pending() 
 }
 
 #[tokio::test]
-async fn merge_intent_bounce_backs_off_classify_failures_then_ends_as_unknown() {
+async fn merge_intent_bounce_backs_off_classify_failures_then_reviews_the_current_head() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
@@ -818,11 +846,19 @@ async fn merge_intent_bounce_backs_off_classify_failures_then_ends_as_unknown() 
     )
     .await
     .unwrap();
-    assert!(f.standing().is_none());
-    assert_eq!(
-        ending_card(&f).merge_intent.unwrap().head_bounce.unwrap().reason,
-        MergeHeadBounceReason::HumanOrUnknownChanges
+    assert!(f.standing().is_some());
+    assert_eq!(dispatcher.dispatched(), vec![FIXED]);
+    assert!(f.github.merges().is_empty());
+    let bounce = f.standing().unwrap().head_bounce.unwrap();
+    assert_eq!(bounce.reason, MergeHeadBounceReason::AutomaticFixesChangedReviewedHead);
+    let status = ending_card(&f).merge_popover_status.unwrap();
+    assert_eq!(status.next_actor.as_deref(), Some("boss"));
+    assert!(
+        status.detail.contains("Automatic fixes changed the reviewed head"),
+        "{status:?}"
     );
+    assert!(status.detail.contains(&APPROVED[..8]), "{status:?}");
+    assert!(status.detail.contains(&FIXED[..8]), "{status:?}");
 }
 
 #[tokio::test]
@@ -842,4 +878,71 @@ async fn merge_intent_bounce_does_not_rewrite_an_unchanged_note_on_backoff() {
         .await
         .unwrap();
     assert_eq!(f.standing().unwrap().head_bounce, first);
+}
+
+#[tokio::test]
+async fn merge_intent_bounce_restores_attempt_receipt_when_durable_evidence_is_off() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    publish(&f, APPROVED, FIXED);
+    restore_attempt_receipt(&f, FIXED);
+    f.db.set_merge_intent_durable_repair_evidence(false).unwrap();
+    f.probe_with_prior_review(FIXED, "success");
+    let dispatcher = StubDeltaReviewDispatcher::new("base111");
+    settle_with_delta_options(
+        &f.db,
+        &f.candidate,
+        &f.github,
+        &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+        Some(&dispatcher),
+        options(true),
+    )
+    .await
+    .unwrap();
+    assert!(
+        dispatcher.dispatched().is_empty(),
+        "attempt-receipt accounting must keep the existing continuation path"
+    );
+    assert_eq!(f.github.merges(), vec![FIXED]);
+    assert!(f.standing().is_some());
+    assert!(f.standing().unwrap().head_bounce.is_none());
+}
+
+#[tokio::test]
+async fn merge_intent_records_not_ready_wait_when_bounce_is_off() {
+    for (blocked_reason, mergeable, expected) in [
+        ("merge_conflict", "dirty", "waiting_for_conflict_resolution"),
+        ("ci_failure", "mergeable", "waiting_for_ci_fix"),
+    ] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        f.db.update_work_item(
+            &f.candidate.work_item_id,
+            WorkItemPatch {
+                status: Some(TaskStatus::Blocked.as_str().into()),
+                blocked_reason: Some(blocked_reason.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        f.db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_mergeable_state = ?2 WHERE id = ?1",
+                rusqlite::params![f.candidate.work_item_id, mergeable],
+            )
+            .unwrap();
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        settle_with_delta_options(
+            &f.db,
+            &f.candidate,
+            &f.github,
+            &AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten),
+            Some(&dispatcher),
+            options(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_deferred_reason(&f).as_deref(), Some(expected), "{blocked_reason}");
+        assert!(dispatcher.dispatched().is_empty(), "{blocked_reason}");
+        assert!(f.standing().is_some(), "{blocked_reason}");
+    }
 }

@@ -105,7 +105,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
             &review,
             Some(&dispatcher),
             SettleOptions {
-                auto_review_bounce: false,
+                auto_review_bounce: true,
                 repair_return_to_ready: false,
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
@@ -123,7 +123,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
             &review,
             Some(&dispatcher),
             SettleOptions {
-                auto_review_bounce: false,
+                auto_review_bounce: true,
                 repair_return_to_ready: true,
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
@@ -252,7 +252,7 @@ async fn repair_return_to_ready_does_not_require_delta_ai_review() {
         &ending_review(note.clone()),
         None,
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: true,
             delta_ai_review: false,
             keep_minor_review_fix: false,
@@ -618,7 +618,7 @@ async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_
             &review,
             Some(&dispatcher),
             SettleOptions {
-                auto_review_bounce: false,
+                auto_review_bounce: true,
                 repair_return_to_ready: true,
                 delta_ai_review,
                 keep_minor_review_fix: false,
@@ -1249,7 +1249,7 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1333,7 +1333,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1418,7 +1418,7 @@ async fn flag_off_restores_todays_owner_confirmation_question() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: false,
@@ -1455,7 +1455,7 @@ async fn owner_judgement_escalation_asks_concrete_question_and_is_not_recovered(
     let review = FixedDecisionReview::new(Decision::NeedsOwnerJudgement(escalation));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1512,7 +1512,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         &review,
         Some(&dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
@@ -1536,7 +1536,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
         &review,
         Some(&dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
@@ -1579,7 +1579,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
         &parked_review,
         Some(&dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
@@ -1604,7 +1604,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
         &judgement,
         Some(&dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
@@ -1626,13 +1626,13 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
 async fn core_sweep_host_honors_live_merge_intent_delta_ai_review_flag() {
     let dir = tempfile::tempdir().unwrap();
     let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
-    // Isolate the semantic-delta switch from publication-chain recovery.
-    flags
-        .set(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG, false)
-        .unwrap();
     assert!(
         flags.is_enabled(MERGE_INTENT_DELTA_AI_REVIEW_FLAG),
         "merge_intent_delta_ai_review must default ON"
+    );
+    assert!(
+        flags.is_enabled(boss_feature_flags::MERGE_BOUNCE_AUTO_REVIEW_FLAG),
+        "merge_bounce_auto_review must default ON"
     );
 
     // Default ON: CoreSweepHost dispatches delta AI review instead of asking owner.
@@ -1675,7 +1675,7 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1714,7 +1714,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1779,7 +1779,7 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
         defer: false,
     };
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1853,7 +1853,7 @@ async fn failed_batches_exhaust_as_operational_failure() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1888,7 +1888,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
     let review = FixedDecisionReview::new(Decision::StructuredNeedsReview(flagged_structured_review()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1939,7 +1939,7 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -1987,7 +1987,7 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
     let dispatcher = StubDeltaReviewDispatcher::new("base111");
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
@@ -2049,7 +2049,7 @@ async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
         &review,
         Some(&dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,

@@ -38,6 +38,16 @@ impl WorkDb {
         crate::merge_intent_repair_evidence::legacy_receipt_without_run_baseline(&*self.connect()?, intent, head)
     }
 
+    /// When durable run evidence is off, attempt receipts keep the older
+    /// continuation path instead of classifying the head as a human edit.
+    pub fn merge_bounce_falls_back_to_attempt_receipt(&self, intent: &MergeIntent, head: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        if crate::merge_intent_repair_evidence::durable_repair_evidence_enabled(&conn)? {
+            return Ok(false);
+        }
+        crate::merge_intent_continuation::attempt_recorded_head(&conn, intent, head)
+    }
+
     /// Save the cause only while both the request and the observed head still
     /// match. Recheck provenance inside the write transaction after network I/O.
     pub fn record_merge_head_bounce(&self, intent_id: &str, bounce: &MergeHeadBounce) -> Result<bool> {

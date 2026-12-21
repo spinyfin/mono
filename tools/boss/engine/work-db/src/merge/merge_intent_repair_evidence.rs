@@ -36,6 +36,25 @@ const ATTEMPT_TABLES: [&str; 2] = ["conflict_resolutions", "ci_remediations"];
 const ATTEMPT_IN_REQUEST: &str = "a.work_item_id = ?1 AND a.pr_url = ?2
      AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)";
 
+/// Findings-revision tasks that belong to this merge request: child
+/// `pr_review:` revisions created since the merge was requested, excluding
+/// scope follow-ups and post-merge reviews. Binds `?1` parent work item and
+/// `?2` the request time.
+pub(crate) fn findings_revision_in_request() -> String {
+    format!(
+        "t.parent_task_id = ?1
+           AND t.kind = 'revision'
+           AND t.deleted_at IS NULL
+           AND t.archived_at IS NULL
+           AND t.created_via LIKE '{pr_review}%'
+           AND t.created_via NOT LIKE 'pr_review:scope%'
+           AND t.created_via NOT LIKE '{post_merge}%'
+           AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)",
+        pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+        post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+    )
+}
+
 /// An attempt that was only predicted or deferred never started a repair, so
 /// it is not part of the chain a missing link is reported against.
 const STARTED: &str = "a.status NOT IN ('deferred', 'predicted')";
@@ -62,7 +81,9 @@ impl WorkDb {
         head: &str,
     ) -> Result<Option<MergeIntentRepairEvidenceGap>> {
         let conn = self.connect()?;
-        if !enabled(&conn)? || crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)? {
+        if !durable_repair_evidence_enabled(&conn)?
+            || crate::merge_intent_continuation::merge_intent_repaired_head_in(&conn, intent, head)?
+        {
             return Ok(None);
         }
         gap(&conn, intent, head)
@@ -167,7 +188,7 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-fn enabled(conn: &Connection) -> Result<bool> {
+pub(crate) fn durable_repair_evidence_enabled(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
         [KEY],
@@ -178,7 +199,7 @@ fn enabled(conn: &Connection) -> Result<bool> {
 /// Whether a run of a repair revision for this request shows pushing `head`
 /// itself. Always `false` with the kill switch off.
 pub(crate) fn run_pushed_head(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
-    if !enabled(conn)? {
+    if !durable_repair_evidence_enabled(conn)? {
         return Ok(false);
     }
     for run in runs_naming(conn, intent, head)? {
@@ -320,19 +341,11 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
                 e.pr_head_baseline_absorbed != 0,
                 TRIM(e.pr_head_after)
          FROM tasks t JOIN work_executions e ON e.work_item_id = t.id
-         WHERE t.parent_task_id = ?1
-           AND t.kind = 'revision'
-           AND t.deleted_at IS NULL
-           AND t.archived_at IS NULL
-           AND t.created_via LIKE '{pr_review}%'
-           AND t.created_via NOT LIKE 'pr_review:scope%'
-           AND t.created_via NOT LIKE '{post_merge}%'
-           AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+         WHERE {findings}
            AND e.kind = 'revision_implementation'
            AND e.status = 'completed'
            AND NULLIF(TRIM(e.pr_head_after), '') = ?3",
-        pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-        post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+        findings = findings_revision_in_request(),
     ))?;
     let rows = findings.query_map(
         params![intent.work_item_id, intent.requested_at, head.trim(), intent.id],

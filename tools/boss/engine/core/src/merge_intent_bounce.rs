@@ -41,15 +41,13 @@ pub(super) async fn reconcile(
     };
     if (intent.reason.is_some()
         && !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-            && intent.decided_head_sha.as_deref() != Some(head)))
+            && intent.decided_head_sha.as_deref() != Some(head))
+        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX))
         || db.merge_intent_repair_pending(intent)?
     {
         return Ok(ReconcileOutcome::NotApplicable);
     }
     if db.merge_intent_remediation(intent)?.fix_owed {
-        return Ok(ReconcileOutcome::NotApplicable);
-    }
-    if db.merge_intent_review_fix_head_accounted(intent, head)? {
         return Ok(ReconcileOutcome::NotApplicable);
     }
     let automatic = db.merge_bounce_has_automatic_chain(intent, head)?;
@@ -58,7 +56,10 @@ pub(super) async fn reconcile(
     }
     let awaiting_delta = intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW);
     if !automatic {
-        if db.merge_bounce_has_legacy_receipt(intent, head)? {
+        if db.merge_intent_review_fix_head_accounted(intent, head)?
+            || db.merge_bounce_has_legacy_receipt(intent, head)?
+            || db.merge_bounce_falls_back_to_attempt_receipt(intent, head)?
+        {
             return Ok(ReconcileOutcome::NotApplicable);
         }
         if !allows_settle && !awaiting_delta {
@@ -156,7 +157,8 @@ async fn classify_automatic_head(
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) -> anyhow::Result<Option<MergeHeadBounceReason>> {
     if db.merge_bounce_classify_exhausted(&intent.id, head)? {
-        return Ok(Some(MergeHeadBounceReason::HumanOrUnknownChanges));
+        db.clear_merge_bounce_classify(&intent.id, head)?;
+        return Ok(Some(MergeHeadBounceReason::AutomaticFixesChangedReviewedHead));
     }
     if !db.merge_bounce_classify_due(&intent.id, head)? {
         return Ok(None);
@@ -176,7 +178,8 @@ async fn classify_automatic_head(
                 "merge bounce: waiting for pinned ancestry evidence"
             );
             if attempts >= HEAD_BOUNCE_CLASSIFY_MAX_ATTEMPTS {
-                Ok(Some(MergeHeadBounceReason::HumanOrUnknownChanges))
+                db.clear_merge_bounce_classify(&intent.id, head)?;
+                Ok(Some(MergeHeadBounceReason::AutomaticFixesChangedReviewedHead))
             } else {
                 Ok(None)
             }
