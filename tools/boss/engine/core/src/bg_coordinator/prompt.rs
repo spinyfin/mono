@@ -15,6 +15,10 @@ use crate::work::WorkDb;
 pub const HEADER: &str = "Boss gatekeeper event: ";
 pub const WITHDRAWAL_HEADER: &str = "Boss gatekeeper withdrawal: ";
 
+/// Card-writing instructions embedded in the background coordinator system
+/// prompt. Every card the coordinator writes or rewrites must follow these.
+pub const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
+
 pub fn prompt_event_id(text: &str) -> Option<&str> {
     text.lines().next()?.strip_prefix(HEADER)
 }
@@ -969,6 +973,117 @@ mod followup_prompt_tests {
         assert!(
             off_before_fence.contains("`gatekeeper_over_limit_split_guard` is currently OFF"),
             "{off_before_fence}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_writing_tests {
+    use super::CARD_WRITING_INSTRUCTIONS;
+    use boss_protocol::{OperatorQuestion, validate_gatekeeper_card};
+    use serde::Deserialize;
+
+    const OWNER_CARD_REASONS: &str = include_str!("testdata/owner_card_reasons.jsonl");
+
+    #[derive(Deserialize)]
+    struct OwnerCardReasonFixture {
+        reason: String,
+        question: OperatorQuestion,
+    }
+
+    fn fixtures() -> Vec<OwnerCardReasonFixture> {
+        OWNER_CARD_REASONS
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect(line))
+            .collect()
+    }
+
+    #[test]
+    fn system_prompt_embeds_card_writing_instructions() {
+        let prompt = super::super::environment::SYSTEM_PROMPT;
+        assert!(
+            prompt.contains(CARD_WRITING_INSTRUCTIONS),
+            "background coordinator prompt must embed card_writing.md verbatim"
+        );
+        for instruction in [
+            "a real decision only they can make",
+            "an action reserved for them",
+            "a Boss limitation or bug that left finished work open",
+            "Claim a bug was filed only when one",
+            "Do not phrase already-verified facts as a question",
+            "Is this follow-up finished?",
+            "Archive this card: the wording fix is live, and a Boss bug left the",
+            "Do not hide these cards, auto-dismiss",
+            "Put the reason first",
+        ] {
+            assert!(
+                CARD_WRITING_INSTRUCTIONS.contains(instruction),
+                "card-writing instructions must cover: {instruction}"
+            );
+        }
+        assert!(
+            prompt.contains("do not ask whether it is finished"),
+            "close-versus-continue guidance must not ask if finished work is done: {prompt}"
+        );
+    }
+
+    #[test]
+    fn owner_card_reason_fixtures_cover_all_three_reasons_and_validate() {
+        let cards = fixtures();
+        let reasons: Vec<&str> = cards.iter().map(|card| card.reason.as_str()).collect();
+        assert_eq!(
+            reasons,
+            ["owner_decision", "reserved_action", "boss_limitation"],
+            "testdata must cover a real owner decision, a reserved owner action, and a Boss limitation or bug"
+        );
+        for card in &cards {
+            validate_gatekeeper_card(&card.question)
+                .unwrap_or_else(|err| panic!("{} card must be a valid owner card: {err}", card.reason));
+        }
+
+        let limitation = cards
+            .iter()
+            .find(|card| card.reason == "boss_limitation")
+            .expect("boss limitation fixture");
+        assert!(
+            !limitation.question.text.contains('?'),
+            "limitation/bug headline must say what to click, not ask if the work is finished: {}",
+            limitation.question.text
+        );
+        assert!(
+            limitation.question.text.contains("Archive this card"),
+            "{}",
+            limitation.question.text
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("couldn't declare it done due to a bug in Boss"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation.question.explanation.contains("The bug in Boss was filed"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("To clear this question card, archive it"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("The review's only remaining point"),
+            "background that does not change the choice belongs in Details: {}",
+            limitation.question.explanation
         );
     }
 }
