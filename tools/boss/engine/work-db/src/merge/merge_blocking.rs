@@ -1219,20 +1219,7 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
 
     // In-flight revisions on the chain, including ones omitted from the
     // current board slice. Same todo/active rule as `has_in_progress_revision`.
-    let rev_sql = format!(
-        "WITH RECURSIVE descendants(root_id, id, kind, name, status, depth) AS (
-            SELECT id, id, kind, name, status, 0 FROM tasks WHERE id IN ({placeholders})
-            UNION ALL
-            SELECT d.root_id, t.id, t.kind, t.name, t.status, d.depth + 1
-              FROM tasks t JOIN descendants d ON t.parent_task_id = d.id
-             WHERE t.kind = 'revision' AND t.deleted_at IS NULL AND t.archived_at IS NULL
-               AND t.archived_by IS NULL AND d.depth < 20
-         )
-         SELECT d.root_id, d.name, d.status, d.id FROM descendants d
-           JOIN tasks t ON t.id = d.id
-          WHERE d.kind = 'revision' AND d.status IN ('todo', 'active')
-            AND NULLIF(t.dispatch_failed_reason, '') IS NULL AND t.parked_at IS NULL"
-    );
+    let rev_sql = descendants_rev_sql(&placeholders);
     let mut stmt = conn.prepare(&rev_sql)?;
     let rev_rows = collect_rows(stmt.query_map(params_from_iter(ids.iter().copied()), |row| {
         Ok((
@@ -1248,6 +1235,29 @@ fn load_signals(conn: &Connection, candidates: &[(&str, &str)]) -> Result<HashMa
     }
 
     Ok(result)
+}
+
+/// SQL for finding in-flight descendant revisions of `placeholders` root ids.
+///
+/// Carries `dispatch_failed_reason` and `parked_at` inside `descendants`
+/// (avoiding a final `JOIN tasks t ON t.id = d.id` that SQLite's planner can
+/// drive by scanning `tasks` when table statistics are present) and uses
+/// `CROSS JOIN` in the recursive step so SQLite always drives from
+/// `descendants` into `idx_tasks_parent_kind_id`.
+pub(crate) fn descendants_rev_sql(placeholders: &str) -> String {
+    format!(
+        "WITH RECURSIVE descendants(root_id, id, kind, name, status, dispatch_failed_reason, parked_at, depth) AS (
+            SELECT id, id, kind, name, status, dispatch_failed_reason, parked_at, 0 FROM tasks WHERE id IN ({placeholders})
+            UNION ALL
+            SELECT d.root_id, t.id, t.kind, t.name, t.status, t.dispatch_failed_reason, t.parked_at, d.depth + 1
+              FROM descendants d CROSS JOIN tasks t ON t.parent_task_id = d.id
+             WHERE t.kind = 'revision' AND t.deleted_at IS NULL AND t.archived_at IS NULL
+               AND t.archived_by IS NULL AND d.depth < 20
+         )
+         SELECT d.root_id, d.name, d.status, d.id FROM descendants d
+          WHERE d.kind = 'revision' AND d.status IN ('todo', 'active')
+            AND NULLIF(d.dispatch_failed_reason, '') IS NULL AND d.parked_at IS NULL"
+    )
 }
 
 fn apply_github_dequeue_reason(

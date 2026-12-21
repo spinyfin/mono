@@ -487,3 +487,127 @@ fn legacy_ending_attribution_survives_second_boundary_without_misattributing_nei
     assert!(!detail.contains("Earlier revision"));
     assert!(!detail.contains("Later revision"));
 }
+
+#[test]
+fn descendants_query_uses_index_with_statistics_for_one_and_many_ids() {
+    let db = test_db();
+    let product = create_test_product_named(&db, "p");
+    let target = create_test_chore_manual(&db, &product.id, "target");
+    db.update_work_item(
+        &target.id,
+        WorkItemPatch {
+            status: Some("in_review".into()),
+            pr_url: Some("https://github.com/example/repo/pull/4361".into()),
+            ..WorkItemPatch::default()
+        },
+    )
+    .unwrap();
+    let pr_checker = FakePrStateChecker::always(PrOpenState::Open);
+    let parked_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&target.id)
+                .name("parked-parent-rev")
+                .description("desc")
+                .autostart(false)
+                .build(),
+            &pr_checker,
+        )
+        .unwrap();
+    let child_active_rev = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&parked_rev.id)
+                .name("child-active-rev")
+                .description("desc")
+                .autostart(false)
+                .build(),
+            &pr_checker,
+        )
+        .unwrap();
+
+    let mut batch_ids = vec![target.id.clone()];
+    {
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'active', parked_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+            [&parked_rev.id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET status = 'active' WHERE id = ?1",
+            [&child_active_rev.id],
+        )
+        .unwrap();
+        for idx in 0..2_000 {
+            let id = format!("task_filler_{idx:04}");
+            tx.execute(
+                "INSERT INTO tasks (id, product_id, kind, name, description, status, ordinal, created_at, updated_at)
+                 VALUES (?1, ?2, 'chore', 'filler', '', 'done', ?3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![&id, &product.id, idx],
+            )
+            .unwrap();
+            if batch_ids.len() < 50 {
+                batch_ids.push(id);
+            }
+        }
+        tx.execute("ANALYZE", []).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let conn = db.connect().unwrap();
+    for (label, ids) in [
+        ("one id", std::slice::from_ref(&target.id)),
+        ("many ids", batch_ids.as_slice()),
+    ] {
+        let placeholders = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(", ");
+        let sql = crate::merge_blocking::descendants_rev_sql(&placeholders);
+
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut eqp = conn.prepare(&explain).unwrap();
+        let plan: Vec<String> = eqp
+            .query_map(rusqlite::params_from_iter(ids.iter()), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let joined_plan = plan.join("\n");
+        assert!(
+            joined_plan.contains("sqlite_autoindex_tasks_1") && joined_plan.contains("idx_tasks_parent_kind_id"),
+            "{label}: expected index lookups on tasks, got:\n{joined_plan}"
+        );
+        assert!(
+            !joined_plan.contains("SCAN t") && !joined_plan.contains("SCAN tasks"),
+            "{label}: descendants query must not full-scan tasks, got:\n{joined_plan}"
+        );
+
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows: Vec<(String, String, String, String)> = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                target.id.clone(),
+                "child-active-rev".to_owned(),
+                "active".to_owned(),
+                child_active_rev.id.clone(),
+            )],
+            "{label}: unexpected descendants rows"
+        );
+        let fullscan_steps = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+        assert!(
+            fullscan_steps < 100,
+            "{label}: expected bounded full-scan steps, got {fullscan_steps}"
+        );
+    }
+}
