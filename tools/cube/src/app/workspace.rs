@@ -37,8 +37,9 @@ use crate::app::lease_reclaim::{
     report_provisioning,
 };
 use crate::app::lease_scan::{
-    advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline, order_effective_free,
-    probe_backoff_secs, probe_error_is_scan_budget_exhaustion, scan_should_truncate,
+    ProbeBackoffGate, advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline,
+    maybe_record_probe_timeout, order_effective_free, probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
+    scan_should_truncate,
 };
 use crate::app::orphan_bazel_bases::{OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases};
 use crate::app::process_guard::{
@@ -2922,54 +2923,6 @@ pub(super) fn release_if_setup_not_run<T>(
         }
     }
     result
-}
-
-/// Gates for [`maybe_record_probe_timeout`]: backoff must be on, the probe
-/// must have had the full [`LEASE_HEALTH_PROBE_BUDGET`], and the initial
-/// backoff duration comes from pool config.
-struct ProbeBackoffGate {
-    enabled: bool,
-    granted_full_budget: bool,
-    initial_secs: i64,
-}
-
-/// Record probe-timeout backoff only when the probe was granted the full
-/// [`LEASE_HEALTH_PROBE_BUDGET`]. A probe clipped by the scan deadline is a
-/// skip, not evidence the workspace is slow. `CommandTimedOut` is the
-/// workspace using its own budget; `DeadlineExceeded` is the scan/probe
-/// deadline firing without a timed-out subprocess.
-fn maybe_record_probe_timeout(
-    store: &mut Store,
-    database_path: Option<&Path>,
-    repo: &str,
-    workspace_id: &str,
-    now_epoch_s: i64,
-    gate: ProbeBackoffGate,
-    error: &CubeError,
-) -> Result<bool> {
-    let budget_exhausted = matches!(error, CubeError::CommandTimedOut { .. });
-    if !gate.enabled || !gate.granted_full_budget || !budget_exhausted {
-        return Ok(false);
-    }
-    let Some(backoff) = store.record_workspace_probe_timeout(
-        repo,
-        workspace_id,
-        now_epoch_s,
-        gate.initial_secs,
-        config::MAX_PROBE_BACKOFF_SECS,
-    )?
-    else {
-        return Ok(false);
-    };
-    audit!(
-        database_path,
-        "workspace.probe_backoff_recorded",
-        repo = repo,
-        workspace_id = workspace_id,
-        backoff_until_epoch_s = backoff.backoff_until_epoch_s,
-        timeout_count = backoff.timeout_count,
-    );
-    Ok(true)
 }
 
 /// Why force-release cannot clear quarantine while a cleanup mark is set. A

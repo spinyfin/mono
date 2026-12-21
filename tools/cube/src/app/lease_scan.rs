@@ -22,6 +22,11 @@
 //! - MRU ordering with the persisted per-repo rotation cursor, matching the
 //!   dirty-revalidation and lease-reclaim cursors.
 
+use crate::app::errors::Result;
+use crate::store::Store;
+use crate::{audit, config};
+use std::path::Path;
+
 use std::time::{Duration, Instant};
 
 use crate::app::errors::CubeError;
@@ -319,4 +324,52 @@ mod tests {
         assert!(!scan_should_truncate(&failed, future, true));
         assert!(scan_should_truncate(&failed, Instant::now(), false));
     }
+}
+
+/// Gates for [`maybe_record_probe_timeout`]: backoff must be on, the probe
+/// must have had the full 3-second lease health probe budget, and the initial
+/// backoff duration comes from pool config.
+pub(super) struct ProbeBackoffGate {
+    pub(super) enabled: bool,
+    pub(super) granted_full_budget: bool,
+    pub(super) initial_secs: i64,
+}
+
+/// Record probe-timeout backoff only when the probe was granted the full
+/// 3-second lease health probe budget. A probe clipped by the scan deadline is a
+/// skip, not evidence the workspace is slow. `CommandTimedOut` is the
+/// workspace using its own budget; `DeadlineExceeded` is the scan/probe
+/// deadline firing without a timed-out subprocess.
+pub(super) fn maybe_record_probe_timeout(
+    store: &mut Store,
+    database_path: Option<&Path>,
+    repo: &str,
+    workspace_id: &str,
+    now_epoch_s: i64,
+    gate: ProbeBackoffGate,
+    error: &CubeError,
+) -> Result<bool> {
+    let budget_exhausted = matches!(error, CubeError::CommandTimedOut { .. });
+    if !gate.enabled || !gate.granted_full_budget || !budget_exhausted {
+        return Ok(false);
+    }
+    let Some(backoff) = store.record_workspace_probe_timeout(
+        repo,
+        workspace_id,
+        now_epoch_s,
+        gate.initial_secs,
+        config::MAX_PROBE_BACKOFF_SECS,
+    )?
+    else {
+        return Ok(false);
+    };
+    audit!(
+        database_path,
+        "workspace.probe_backoff_recorded",
+        repo = repo,
+        workspace_id = workspace_id,
+        backoff_until_epoch_s = backoff.backoff_until_epoch_s,
+        timeout_count = backoff.timeout_count,
+    );
+    Ok(true)
 }
