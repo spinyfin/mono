@@ -85,11 +85,11 @@ fn lane_reads_do_not_sort_in_sqlite() {
     }
 }
 
-#[cfg(boss_scale_tests)]
 mod board_lane_scale_tests {
     use super::*;
 
     #[test]
+    #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
     fn lane_reads_do_not_sort_in_sqlite_with_production_statistics() {
         // The production-cardinality fixture, before and after a full ANALYZE:
         // the planner picks different access paths for the lanes once it has

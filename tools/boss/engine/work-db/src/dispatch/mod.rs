@@ -12,7 +12,7 @@ pub use dispatch_admission::{DEFAULT_DISPATCH_CONCURRENCY_LIMIT, METADATA_KEY_DI
 pub use dispatch_claim::PrerequisiteDispatchHold;
 pub use dispatch_class::DispatchClass;
 pub use dispatch_helpers::*;
-#[cfg(boss_scale_tests)]
+#[cfg(test)]
 pub(crate) use execution::orphan_active_candidates_sql;
 pub use execution::{BoardExecutionPreparation, BoardExecutionRollback, ReviewBatchDispatchFailure};
 pub(crate) use execution::{

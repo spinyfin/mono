@@ -129,10 +129,9 @@ fn in_flight_plan_avoids_terminal_history_and_sort() {
 }
 
 /// The 61-way contention reproduction runs over a 50,000-row, 100 MB history
-/// and reports timings: a scale measurement, built and run only by
-/// `:work_db_scale_test`. The module is named `scale` so the target's name
-/// filter selects it.
-#[cfg(boss_scale_tests)]
+/// and reports timings: a scale measurement, ignored in `:work_db_test` and
+/// run by `:work_db_scale_test`. The module is named `scale` so the target's
+/// name filter selects it.
 mod scale {
     use super::*;
     use std::sync::Barrier;
@@ -154,6 +153,7 @@ mod scale {
     }
 
     #[test]
+    #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
     fn sixty_one_concurrent_resolvers_allow_writes_and_release_before_workspace_lookup() {
         let (_dir, path) = disk_db_path("design-doc-contention");
         let db = WorkDb::open(path.clone()).unwrap();

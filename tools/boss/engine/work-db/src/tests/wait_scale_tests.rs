@@ -182,6 +182,7 @@ const VARIANT_REASONS: &[(&str, &str)] = &[
 /// variants under each pause state, and the two agreed on every row; these
 /// are the censuses and the per-row reasons it gave.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn every_item_keeps_the_reason_the_per_item_rules_gave_it() {
     let (_dir, db) = open_seeded("wait-scale-reasons");
     let conn = db.connect().unwrap();
@@ -321,6 +322,7 @@ fn in_first_half_of_its_group(task: &Task) -> bool {
 /// them must run the same statements in every branch, and that number is
 /// pinned. Before this was set-based the whole set took 1,717 statements.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn classification_statements_do_not_grow_with_the_cards_classified() {
     let (_dir, db) = open_seeded("wait-scale-statements");
     let conn = db.connect().unwrap();
@@ -377,6 +379,7 @@ fn operator_new_work_pause(conn: &Connection) {
 /// the same statements, with both exempt (critical main-pool) and held
 /// candidates in each, and the same ones are held as the per-item rule holds.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn pause_exemptions_are_read_for_the_whole_set() {
     let (_dir, db) = open_seeded("wait-scale-pause");
     let conn = db.connect().unwrap();
@@ -467,6 +470,7 @@ fn warm_board(db: &WorkDb, product: &str, caches: &BoardCaches) -> (i64, BTreeMa
 /// the heartbeat pass (every statement it runs, not only classification's)
 /// adds exactly those four for both products together.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn pause_cost_is_fixed_through_board_and_heartbeat() {
     let (_dir, db) = open_seeded("wait-scale-pause-entry");
     // The engine's connection is shared, so it is not held across the calls
@@ -566,6 +570,7 @@ fn plan_of(conn: &Connection, sql: &str) -> Vec<String> {
 /// USING COVERING INDEX work_executions_item_kind_status_finished_idx` (the
 /// family probe: every task and every execution).
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn classification_statements_seek_instead_of_scanning() {
     let (_dir, db) = open_seeded("wait-scale-plans");
     let conn = db.connect().unwrap();
@@ -641,6 +646,7 @@ fn percentile(values: &mut [f64], p: usize) -> f64 {
 /// Board assembly and heartbeat cost on the seeded board. Pins the statement
 /// counts; prints the timings (`--test_arg=--nocapture`).
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn board_and_heartbeat_statements_on_the_seeded_board() {
     let (_dir, db) = open_seeded("wait-scale-board");
     let samples: usize = std::env::var("BOSS_BENCH_SAMPLES")
@@ -784,6 +790,7 @@ fn board_and_heartbeat_statements_on_the_seeded_board() {
 /// dependency graph per card. Statement count is already pinned above; this
 /// guards the query *shape* after extra edges make a whole-graph CTE expensive.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn board_runtime_and_queued_display_do_not_rescan_the_dependency_graph() {
     thread_local! {
         static SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1007,6 +1014,7 @@ fn assert_recursive_graph_seeks(conn: &rusqlite::Connection, statements: &[Strin
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 #[should_panic(expected = "recursive SQL must seek graph rows instead of scanning them")]
 fn recursive_graph_scan_guard_rejects_an_unfiltered_tasks_scan() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1023,6 +1031,7 @@ fn recursive_graph_scan_guard_rejects_an_unfiltered_tasks_scan() {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn parking_predicate_seeks_parent_for_each_outer_alias() {
     let (_dir, db) = open_seeded("wait-scale-parking-aliases");
     let conn = db.connect().unwrap();
@@ -1043,6 +1052,7 @@ fn parking_predicate_seeks_parent_for_each_outer_alias() {
 /// via `resolve_among`, so extra waiters cost execution projection rather
 /// than a per-card walk of the chain.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn multi_level_waiting_dependency_chain_is_walked_once() {
     fn seed(waiters: usize) -> (WorkDb, Vec<Task>, Vec<Task>) {
         let db = WorkDb::open_in_memory().unwrap();

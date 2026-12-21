@@ -38,7 +38,7 @@ bazel test //tools/boss/engine/work-db:work_db_scale_test --test_filter=board_pr
   --test_output=all --test_timeout=2400 --test_env=BOSS_BENCH_SAMPLES=5
 ```
 
-`work_db_scale_test` holds the seeded-board scale tests and measurements; `work_db_test` does not build them. It runs them all, once each and side by side, on every `bazel test //...`, and never captures their output, so the figures are in the test log of every run; only a filtered `BOSS_BENCH_SAMPLES` run like the one above is free of the other tests' load.
+`work_db_scale_test` runs the seeded-board scale tests and measurements from the `work_db_test` binary (`#[ignore]`, `--ignored`; no second compile). It runs them all, once each and side by side, on every `bazel test //...`, and never captures their output, so the figures are in the test log of every run; only a filtered `BOSS_BENCH_SAMPLES` run like the one above is free of the other tests' load.
 
 Live counters distinguish `board.projection.incremental`, `board.projection.cards` and `board.projection.snapshot.<reason>`. The existing `board.assembly.full` counter counts actual complete assemblies, including recovery. The measurements establish per-batch costs on a synthetic board, not a concurrent-worker capacity limit or a production invalidation mix.
 
