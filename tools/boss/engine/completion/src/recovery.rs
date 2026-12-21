@@ -90,6 +90,9 @@ pub enum RecoveryReason {
     PrDiscovered,
     /// An applied `run_done` outcome that is not a successful delivery.
     NonDeliveryDeclaration,
+    /// The declaration row could not be read. Fail closed rather than
+    /// treating the run as undeclared.
+    StorageUnavailable,
 }
 
 impl RecoveryReason {
@@ -106,6 +109,7 @@ impl RecoveryReason {
             Self::BindingRepair => "binding_repair",
             Self::PrDiscovered => "pr_discovered",
             Self::NonDeliveryDeclaration => "non_delivery_declaration",
+            Self::StorageUnavailable => "storage_unavailable",
         }
     }
 }
@@ -288,8 +292,8 @@ impl WorkerCompletionHandler {
         self.feature_flags.worker_terminal_policy().inference_recovery_only
     }
 
-    fn run_done_outcome(&self, execution_id: &str) -> Option<boss_protocol::RunDoneOutcome> {
-        self.work_db.execution_run_done_outcome(execution_id).ok().flatten()
+    fn run_done_outcome(&self, execution_id: &str) -> anyhow::Result<Option<boss_protocol::RunDoneOutcome>> {
+        self.work_db.execution_run_done_outcome(execution_id)
     }
 
     /// Outcomes that may authorize a PR-backed terminal transition.
@@ -330,11 +334,15 @@ impl WorkerCompletionHandler {
         if !self.inference_recovery_only() {
             return Ok(CompletionAuthority::LegacyInference);
         }
-        if let Some(outcome) = self.run_done_outcome(&execution.id) {
-            if Self::declaration_authorizes_pr_transition(execution, outcome) {
-                return Ok(CompletionAuthority::WorkerDeclaration);
+        match self.run_done_outcome(&execution.id) {
+            Ok(Some(outcome)) => {
+                if Self::declaration_authorizes_pr_transition(execution, outcome) {
+                    return Ok(CompletionAuthority::WorkerDeclaration);
+                }
+                return Err(RecoveryReason::NonDeliveryDeclaration);
             }
-            return Err(RecoveryReason::NonDeliveryDeclaration);
+            Ok(None) => {}
+            Err(_) => return Err(RecoveryReason::StorageUnavailable),
         }
         // Even a dead worker's outstanding operator/worker signals protect
         // its row. These are the same checks the undeclared-close backstop
@@ -411,6 +419,14 @@ impl WorkerCompletionHandler {
                     observe(&self.metrics, source, reason, RecoveryOutcome::Attempted);
                 }
                 Ok(Some(authority))
+            }
+            Err(RecoveryReason::StorageUnavailable) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    pr_url,
+                    "pr completion: run_done declaration lookup failed; refusing completion"
+                );
+                Err(StopOutcome::DbError)
             }
             Err(reason) => {
                 record_deferred(&self.metrics, source, reason, &execution.id, pr_url);

@@ -759,10 +759,13 @@ impl WorkerCompletionHandler {
         if !merged {
             // Keep the delivery future out of the Stop dispatch stack frame.
             match on_heap(|| {
-                self.conflict_delivery_decision_after_contribution(
+                self.conflict_delivery_decision_guarded(
                     &execution,
                     Some(&pr_url),
                     accepted_contribution.as_ref(),
+                    recovery_source,
+                    eligible,
+                    at_stop,
                 )
             })
             .await
@@ -1422,14 +1425,12 @@ impl WorkerCompletionHandler {
             None => None,
         };
 
-        if eligible.is_some_and(|check| !check()) {
-            return Self::undeclared_close_deferred();
-        }
-
         // Final-transition authority gate. Every GitHub read and guarded
         // reviewer admission is behind this point; a
         // worker that was live at discovery but declared in the meantime is
         // honored, and one that appeared during the awaits is not reaped.
+        // Authority runs before the eligible guard so a late wait or hold is
+        // recorded as a deferred recovery rather than a silent undeclared close.
         let recovery_authority = match on_heap(|| {
             self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, true)
         })
@@ -1438,6 +1439,10 @@ impl WorkerCompletionHandler {
             Ok(authority) => authority,
             Err(outcome) => return outcome,
         };
+
+        if eligible.is_some_and(|check| !check()) {
+            return Self::undeclared_close_deferred();
+        }
 
         if let Some(head) = head_to_record
             && let Err(err) = self.work_db.set_revision_stop_contributed_head(execution_id, head)

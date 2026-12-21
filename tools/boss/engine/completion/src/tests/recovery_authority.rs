@@ -700,23 +700,35 @@ async fn bound_revision_stop_paths_require_authority_and_preserve_contribution()
         for enabled in [true, false] {
             let workspace = tempdir().unwrap();
             let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-            let (_dir, db, execution_id) = match path {
+            let (_dir, db, execution_id, parent_id, attempt_id) = match path {
                 "conflict" => {
-                    let (dir, db, _, _, _, exec, _) = conflict_revision_fixture(workspace.path(), PR, head);
-                    (dir, db, exec)
+                    let (dir, db, _, parent, _, exec, attempt) = conflict_revision_fixture(workspace.path(), PR, head);
+                    db.insert_trunk_merge_intent(
+                        crate::work::TrunkMergeIntentInsertInput::builder()
+                            .work_item_id(parent.as_str())
+                            .pr_url(PR)
+                            .pr_number(4242)
+                            .repo("spinyfin/mono")
+                            .target_branch("main")
+                            .initial_trunk_state(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT)
+                            .build(),
+                    )
+                    .unwrap()
+                    .expect("the parent has no other queue intent");
+                    (dir, db, exec, Some(parent), Some(attempt))
                 }
                 "ci" => {
-                    let (dir, db, _, _, _, exec, _) = ci_revision_fixture(
+                    let (dir, db, _, parent, _, exec, attempt) = ci_revision_fixture(
                         workspace.path(),
                         PR,
                         head,
                         r#"[{"name":"build","conclusion":"FAILURE","target_url":"","provider":"other","provider_job_id":null}]"#,
                     );
-                    (dir, db, exec)
+                    (dir, db, exec, Some(parent), Some(attempt))
                 }
                 _ => {
                     let (dir, db, _, _, exec) = revision_fixture(workspace.path(), PR, head);
-                    (dir, db, exec)
+                    (dir, db, exec, None, None)
                 }
             };
             let flags = recovery_flags(workspace.path());
@@ -725,7 +737,9 @@ async fn bound_revision_stop_paths_require_authority_and_preserve_contribution()
             let verifier = StubBranchVerifier::ok("boss/parent");
             verifier.set_head_oid(Ok(head.into())).await;
             verifier.set_fresh_head_oid(Ok(head.into())).await;
-            let TestHarness { handler, pane, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+            let TestHarness {
+                handler, pane, cube, ..
+            } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
             let handler = handler
                 .with_feature_flags(flags)
                 .with_live_worker_states(states.clone())
@@ -745,11 +759,50 @@ async fn bound_revision_stop_paths_require_authority_and_preserve_contribution()
                 );
                 assert!(db.get_execution(&execution_id).unwrap().status.is_live());
                 assert!(pane.calls.lock().await.is_empty());
+                assert!(cube.release_calls.lock().await.is_empty());
                 assert_eq!(
                     db.get_execution(&execution_id).unwrap().pr_head_before.as_deref(),
                     Some(head),
                     "{path}: deferral must retain the contribution baseline"
                 );
+                if path == "conflict" {
+                    let attempt = attempt_id.as_deref().unwrap();
+                    let parent = parent_id.as_deref().unwrap();
+                    assert_ne!(
+                        db.get_conflict_resolution(attempt).unwrap().unwrap().status,
+                        "succeeded",
+                        "deferred conflict Stop must leave the attempt non-terminal"
+                    );
+                    match db.get_work_item(parent).unwrap() {
+                        WorkItem::Chore(task) | WorkItem::Task(task) => {
+                            assert_eq!(task.status, TaskStatus::Blocked);
+                            assert_eq!(task.blocked_reason.as_deref(), Some("merge_conflict"));
+                        }
+                        other => panic!("expected parent chore, got {other:?}"),
+                    }
+                    let intent = db.get_active_trunk_merge_intent(parent).unwrap().unwrap();
+                    assert_eq!(
+                        intent.last_trunk_state.as_deref(),
+                        Some(crate::work::TRUNK_INTENT_SUPERSEDED_BY_CONFLICT),
+                        "deferred conflict Stop must not release queue intent"
+                    );
+                }
+                if path == "ci" {
+                    let attempt = attempt_id.as_deref().unwrap();
+                    let parent = parent_id.as_deref().unwrap();
+                    assert_ne!(
+                        db.get_ci_remediation(attempt).unwrap().unwrap().status,
+                        "succeeded",
+                        "deferred CI Stop must leave the attempt non-terminal"
+                    );
+                    match db.get_work_item(parent).unwrap() {
+                        WorkItem::Chore(task) | WorkItem::Task(task) => {
+                            assert_eq!(task.status, TaskStatus::Blocked);
+                            assert_eq!(task.blocked_reason.as_deref(), Some("ci_failure"));
+                        }
+                        other => panic!("expected parent chore, got {other:?}"),
+                    }
+                }
             } else {
                 assert!(
                     matches!(
@@ -830,6 +883,95 @@ async fn restarted_wait_and_worker_signal_block_direct_and_automatic_completion(
             assert!(cube.release_calls.lock().await.is_empty());
         }
     }
+}
+
+struct GatedConflictAfterCleanProbe {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    proceed: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl MergeProbe for GatedConflictAfterCleanProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            return Ok(PrLifecycleProbe::builder()
+                .url(url)
+                .head_ref_oid("new-head")
+                .state(PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus::clean()))
+                .labels(Vec::new())
+                .review(boss_observation_contracts::PrReviewState::Unknown)
+                .in_merge_queue(false)
+                .build());
+        }
+        if n == 1 {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            let proceed = self.proceed.lock().unwrap().take();
+            if let Some(proceed) = proceed {
+                let _ = proceed.await;
+            }
+        }
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .head_ref_oid("new-head")
+            .state(PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus {
+                mergeability: boss_observation_contracts::OpenPrMergeability::Conflict,
+                ..boss_observation_contracts::OpenPrStatus::clean()
+            }))
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .in_merge_queue(false)
+            .build())
+    }
+}
+
+#[tokio::test]
+async fn hold_during_conflict_probe_defers_before_stamp_or_failure() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, _, execution_id, _) = conflict_revision_fixture(workspace.path(), PR, "old-head");
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    let hold_registry = Arc::new(crate::hold_registry::HoldRegistry::new());
+    let TestHarness {
+        handler, pane, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_feature_flags(recovery_flags(workspace.path()))
+        .with_recovery_liveness(Arc::new(FixedLiveness(RecoveryWorkerLiveness::Dead)))
+        .with_hold_registry(hold_registry.clone())
+        .with_merge_probe(Arc::new(GatedConflictAfterCleanProbe {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            proceed: std::sync::Mutex::new(Some(proceed_rx)),
+        }))
+        .with_max_review_cycles(0);
+    let outcome_fut = handler.finalize_pr_transition(
+        &execution_id,
+        PR.into(),
+        WorkerPrCompletionTarget::InReview,
+        "pr_recheck",
+    );
+    tokio::pin!(outcome_fut);
+    tokio::select! {
+        biased;
+        outcome = &mut outcome_fut => panic!("conflict verification returned before the gated probe: {outcome:?}"),
+        _ = entered_rx => {}
+    }
+    hold_registry.hold(&execution_id, Some("inspection".into()), 0);
+    proceed_tx.send(()).unwrap();
+    let outcome = outcome_fut.await;
+    assert!(
+        matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "{outcome:?}"
+    );
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert!(execution.status.is_live());
+    assert!(execution.pr_head_after.is_none());
+    assert!(pane.calls.lock().await.is_empty());
+    assert!(cube.release_calls.lock().await.is_empty());
 }
 
 #[tokio::test]

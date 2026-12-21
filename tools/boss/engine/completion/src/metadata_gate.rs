@@ -697,9 +697,17 @@ impl WorkerCompletionHandler {
                 outcome == Some(boss_protocol::RunDoneOutcome::Delivered)
             }
             Err(err) => {
-                // Fails OPEN, matching every other proposals-first read in
-                // this subsystem (see `evaluate_satisfied_deliverable_on_stop`):
-                // a storage error must not hold a finished run open forever.
+                if recovery_only {
+                    tracing::warn!(
+                        execution_id,
+                        ?err,
+                        "primary staged-url finalize gate: declaration lookup failed; refusing \
+                         inferred finalize while recovery-only enforcement is on",
+                    );
+                    return false;
+                }
+                // Flag-off retains the legacy fail-open: a storage error must
+                // not hold a finished run open forever.
                 tracing::warn!(
                     execution_id,
                     ?err,
