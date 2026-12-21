@@ -1,20 +1,33 @@
 import DiffModel
 import Foundation
 
+/// Which visual line a caret on a wrap boundary belongs to.
+package enum DiffCaretAffinity: Hashable {
+    /// The later fragment: the start of the next visual line.
+    case downstream
+    /// The earlier fragment: the end of the previous visual line.
+    case upstream
+}
+
 /// A caret between two characters of a row. `offset` counts UTF-16 units of the
 /// whole line, including any part too long to be drawn; rows without source text
 /// only use 0. A position stays valid while its file is collapsed.
+///
+/// At a wrap boundary, `offset` is shared by two fragments; `affinity` says
+/// which visual line the caret is on.
 package struct DiffTextPosition: Hashable, Comparable {
     package var row: DiffRowPosition
     package var offset: Int
+    package var affinity: DiffCaretAffinity
 
-    package init(row: DiffRowPosition, offset: Int) {
+    package init(row: DiffRowPosition, offset: Int, affinity: DiffCaretAffinity = .downstream) {
         self.row = row
         self.offset = offset
+        self.affinity = affinity
     }
 
-    package init(file: Int, row: Int, offset: Int = 0) {
-        self.init(row: DiffRowPosition(file: file, row: row), offset: offset)
+    package init(file: Int, row: Int, offset: Int = 0, affinity: DiffCaretAffinity = .downstream) {
+        self.init(row: DiffRowPosition(file: file, row: row), offset: offset, affinity: affinity)
     }
 
     package static func < (left: Self, right: Self) -> Bool {
@@ -42,7 +55,7 @@ package struct DiffSelection: Equatable {
 
     package var start: DiffTextPosition { min(anchor, head) }
     package var end: DiffTextPosition { max(anchor, head) }
-    package var isEmpty: Bool { anchor == head }
+    package var isEmpty: Bool { anchor.row == head.row && anchor.offset == head.offset }
 
     /// The selected part of a line of `length` units at `row`, and whether the
     /// selection carries on past the end of it. Nil when the row is outside.

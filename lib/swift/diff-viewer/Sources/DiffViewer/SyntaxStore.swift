@@ -229,7 +229,7 @@ final class SyntaxStore {
             let input = DiffFileInput(oldPath: file.id.oldPath, newPath: file.id.newPath, status: file.status,
                                       source: .contents(old: supplied.old, new: supplied.new))
             let computed = DiffDocument(files: [input])
-            return .computed(computed, columns: DiffLayout.widestLine(in: computed))
+            return .computed(computed, columns: DiffLayout.widestLine(in: computed, wrappingMarkdown: false))
         }
         do {
             guard let highlighter else { return .failed }

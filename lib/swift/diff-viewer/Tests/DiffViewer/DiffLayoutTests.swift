@@ -18,6 +18,29 @@ final class DiffLayoutTests: XCTestCase {
         XCTAssertEqual(layout.headerFile(atOffset: secondTop + metrics.fileSpacing + 1), 1)
     }
 
+    func testRebuiltComputedFileKeepsMovedCountsAfterModeAndFontChanges() {
+        let block = (1...5).map { "Moved line \($0) with enough distinct text for move detection." }
+        let contents = Data((block.joined(separator: "\n") + "\n").utf8)
+        let original = DiffDocument(files: [
+            DiffFileInput(oldPath: "old.md", newPath: nil, status: .deleted, source: .contents(old: contents, new: nil)),
+            DiffFileInput(oldPath: nil, newPath: "new.md", status: .added,
+                          source: .unavailable(message: "Diff omitted", canCompute: true)),
+        ])
+        let computed = DiffDocument(files: [
+            DiffFileInput(oldPath: nil, newPath: "new.md", status: .added,
+                          source: .contents(old: nil, new: contents)),
+        ])
+        var layout = DiffLayout(document: original, metrics: metrics, viewportWidth: 420)
+        layout.replaceFile(at: 1, with: computed)
+        layout.setMoves(DiffMoveDetection.detect(sources: layout.moveSources))
+        XCTAssertEqual(layout.counts[1].moved, block.count)
+
+        let afterMode = layout.rebuilt(metrics: metrics, mode: .sideBySide)
+        XCTAssertEqual(afterMode.counts[1], layout.counts[1])
+        let afterFont = afterMode.rebuilt(metrics: DiffMetrics(fontSize: 18), mode: .sideBySide)
+        XCTAssertEqual(afterFont.counts[1], layout.counts[1])
+    }
+
     func testCollapsingRemovesOnlyThatFilesRows() {
         var layout = DiffLayout(document: document, metrics: metrics)
         let height = layout.totalHeight

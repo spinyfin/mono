@@ -25,7 +25,7 @@ struct RowPainter {
         let band = band(of: column, in: row)
         fill(band, colors.background)
 
-        let codeX = layout.codeX(column)
+        let codeX = laidOut.wraps ? layout.wrappedCodeX(column, visibleMinX: visible.minX) : layout.codeX(column)
         context.saveGState()
         // Keeps a long line out of the column beside it.
         let left = visible.minX + column.minX + column.gutterWidth
@@ -33,42 +33,51 @@ struct RowPainter {
         context.clip(to: clipRect)
         if let wordColor = colors.word {
             for range in laidOut.text.utf16Ranges(words) {
-                let start = CTLineGetOffsetForStringIndex(laidOut.line, range.lowerBound, nil)
-                let end = CTLineGetOffsetForStringIndex(laidOut.line, range.upperBound, nil)
-                context.setFillColor(wordColor.cgColor)
-                context.addPath(CGPath(roundedRect: CGRect(x: codeX + min(start, end), y: row.minY + 1,
-                                                           width: max(abs(end - start), 2), height: row.height - 2),
-                                       cornerWidth: 2, cornerHeight: 2, transform: nil))
-                context.fillPath()
+                drawHighlight(range, of: laidOut, x: codeX, in: row, color: wordColor)
             }
         }
         if let selected { drawSelection(selected, of: laidOut, x: codeX, in: row) }
-        let baseline = baseline(in: row)
-        draw(laidOut, x: codeX, baseline: baseline)
+        for (index, fragment) in laidOut.fragments.enumerated() {
+            draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
+        }
 
-        var width = laidOut.width
+        var badgeLine = max(0, laidOut.fragments.count - 1)
+        var cursor = laidOut.fragments.last?.width ?? laidOut.width
+        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : .greatestFiniteMagnitude
         var labelFrame: CGRect?
-        if laidOut.text.isTruncated {
-            width += metrics.advance
-            width += drawBadge("⋯ line truncated", x: codeX + width, in: row).width
-        }
-        if line.hasNoFinalNewline {
-            width += metrics.advance
-            width += drawBadge("no newline at end of file", x: codeX + width, in: row).width
-        }
-        if let moveLabel {
-            width += metrics.advance
-            let badge = drawBadge(moveLabel, x: codeX + width, in: row, color: theme.moveText)
-            let clipped = badge.frame.intersection(clipRect)
-            if clipped.width > 0.5, clipped.height > 0.5 {
-                labelFrame = clipped
+        let badges: [(text: String, color: NSColor?, isMoveLabel: Bool)] = [
+            laidOut.text.isTruncated ? (LineText.truncatedBadge, nil, false) : nil,
+            line.hasNoFinalNewline ? (LineText.noFinalNewlineBadge, nil, false) : nil,
+            moveLabel.map { ($0, theme.moveText, true) },
+        ].compactMap { $0 }
+
+        for entry in badges {
+            let measured = LineText.badgeWidth(entry.text, font: metrics.font)
+            if laidOut.wraps, availableWidth.isFinite, availableWidth > 0 {
+                if cursor > 0, cursor + metrics.advance + measured > availableWidth + 0.5 {
+                    badgeLine += 1
+                    cursor = 0
+                } else if cursor > 0 {
+                    cursor += metrics.advance
+                }
+            } else {
+                cursor += metrics.advance
             }
-            width += badge.width
+            let badgeRow = fragmentBand(badgeLine, in: row)
+            let badge = drawBadge(entry.text, x: codeX + cursor, in: badgeRow, color: entry.color)
+            if entry.isMoveLabel {
+                let clipped = badge.frame.intersection(clipRect)
+                if clipped.width > 0.5, clipped.height > 0.5 {
+                    labelFrame = clipped
+                }
+            }
+            cursor += badge.width
         }
         context.restoreGState()
 
-        drawGutter(line, colors, moved: moved, in: column, of: row, baseline: baseline)
-        return (width, labelFrame)
+        let gutterBaseline = baseline(ofFragment: 0, in: row)
+        drawGutter(line, colors, moved: moved, in: column, of: row, baseline: gutterBaseline)
+        return (laidOut.wraps ? 0 : cursor, labelFrame)
     }
 
     /// The space beside a line that has no partner on the other side.
@@ -91,12 +100,40 @@ struct RowPainter {
     private func drawSelection(_ selected: (range: Range<Int>, continues: Bool), of laidOut: LaidOutLine,
                                x: CGFloat, in row: CGRect) {
         let shown = laidOut.text.string.utf16.count
-        let start = CTLineGetOffsetForStringIndex(laidOut.line, min(selected.range.lowerBound, shown), nil)
-        var end = CTLineGetOffsetForStringIndex(laidOut.line, min(selected.range.upperBound, shown), nil)
-        // Through the line break, or the part of a cut line that is not drawn.
-        if selected.continues || selected.range.upperBound > shown { end = max(start, row.maxX - x) }
-        fill(CGRect(x: x + min(start, end), y: row.minY, width: abs(end - start), height: row.height),
-             theme.selectionBackground)
+        let lastIndex = laidOut.fragments.count - 1
+        for (index, fragment) in laidOut.fragments.enumerated() {
+            let isLast = index == lastIndex
+            if !isLast, selected.range.lowerBound >= fragment.range.upperBound { continue }
+            let band = fragmentBand(index, in: row)
+            let lower = max(selected.range.lowerBound, fragment.range.lowerBound)
+            var upper = min(selected.range.upperBound, fragment.range.upperBound)
+            let pastFragment = selected.range.upperBound > fragment.range.upperBound
+                || (isLast && (selected.continues || selected.range.upperBound > shown))
+            if lower >= upper, !pastFragment { continue }
+            if lower >= upper, pastFragment { upper = fragment.range.upperBound }
+            let start = CTLineGetOffsetForStringIndex(fragment.line, min(lower, shown), nil)
+            var end = CTLineGetOffsetForStringIndex(fragment.line, min(upper, shown), nil)
+            if pastFragment { end = max(start, band.maxX - x) }
+            fill(CGRect(x: x + min(start, end), y: band.minY, width: abs(end - start), height: band.height),
+                 theme.selectionBackground)
+        }
+    }
+
+    private func drawHighlight(_ range: Range<Int>, of laidOut: LaidOutLine, x: CGFloat, in row: CGRect,
+                               color: NSColor) {
+        for (index, fragment) in laidOut.fragments.enumerated() {
+            let lower = max(range.lowerBound, fragment.range.lowerBound)
+            let upper = min(range.upperBound, fragment.range.upperBound)
+            guard lower < upper else { continue }
+            let start = CTLineGetOffsetForStringIndex(fragment.line, lower, nil)
+            let end = CTLineGetOffsetForStringIndex(fragment.line, upper, nil)
+            let band = fragmentBand(index, in: row)
+            context.setFillColor(color.cgColor)
+            context.addPath(CGPath(roundedRect: CGRect(x: x + min(start, end), y: band.minY + 1,
+                                                       width: max(abs(end - start), 2), height: band.height - 2),
+                                   cornerWidth: 2, cornerHeight: 2, transform: nil))
+            context.fillPath()
+        }
     }
 
     private func drawGutter(_ line: DiffLine, _ colors: LineColors, moved: Bool, in column: DiffColumn,
@@ -281,10 +318,19 @@ struct RowPainter {
         context.fill(rect)
     }
 
+    private func fragmentBand(_ index: Int, in row: CGRect) -> CGRect {
+        CGRect(x: row.minX, y: row.minY + CGFloat(index) * metrics.lineHeight,
+               width: row.width, height: metrics.lineHeight)
+    }
+
+    private func baseline(ofFragment index: Int, in row: CGRect) -> CGFloat {
+        baseline(in: fragmentBand(index, in: row))
+    }
+
     /// Source text, each run in its syntax colour.
-    private func draw(_ laidOut: LaidOutLine, x: CGFloat, baseline: CGFloat) {
-        guard laidOut.isColored, let runs = CTLineGetGlyphRuns(laidOut.line) as? [CTRun] else {
-            draw(laidOut.line, theme.text, x: x, baseline: baseline)
+    private func draw(_ line: CTLine, colored: Bool, x: CGFloat, baseline: CGFloat) {
+        guard colored, let runs = CTLineGetGlyphRuns(line) as? [CTRun] else {
+            draw(line, theme.text, x: x, baseline: baseline)
             return
         }
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
