@@ -321,6 +321,57 @@ async fn no_change_and_blocked_declarations_do_not_require_pr_reports() {
 }
 
 #[tokio::test]
+async fn recheck_of_stamped_delivery_without_a_report_retires_a_merge_conflict_attempt() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, _, execution, attempt) = conflict_revision_fixture(workspace.path(), PR, "old-head");
+    declare_delivery(&db, &execution, &db.get_execution(&execution).unwrap().work_item_id);
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(normal_flags(workspace.path()));
+    let outcome = handler.recheck_for_pr(&execution).await;
+    assert!(
+        matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { ref detail } if detail.contains("pr-created")),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution).unwrap().status, ExecutionStatus::Failed);
+    let row = db.get_conflict_resolution(&attempt).unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.failure_reason.as_deref(), Some(CONFLICT_NO_PUSH_REASON));
+    assert!(matches!(
+        handler
+            .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
+            .await,
+        StopOutcome::AlreadyTerminal
+    ));
+    assert_eq!(db.get_conflict_resolution(&attempt).unwrap().unwrap().status, "failed");
+}
+
+#[tokio::test]
+async fn ci_remediation_retrigger_can_declare_delivered_against_the_bound_pr() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, item, execution, attempt) = ci_remediation_fixture(workspace.path());
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE ci_remediations SET attempt_kind = 'retrigger' WHERE id = ?1",
+            [&attempt],
+        )
+        .unwrap();
+    declare_delivery(&db, &execution, &item);
+    let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
+        .handler
+        .with_feature_flags(normal_flags(workspace.path()));
+    let outcome = handler
+        .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::PrDetected { ref pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/88"),
+        "{outcome:?}"
+    );
+    assert_eq!(db.get_execution(&execution).unwrap().status, ExecutionStatus::Completed);
+}
+
+#[tokio::test]
 async fn proposal_association_outage_keeps_delivery_pending_until_verification_recovers() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, item, execution) = fixture(workspace.path());

@@ -83,6 +83,10 @@ impl WorkerCompletionHandler {
         };
         // A stamped delivery must use the same verified report requirement
         // at submission, Stop, and poller recovery, including revisions.
+        // Recheck holds no lock of its own: go through the locked declaration
+        // finalizer so a crash-recovered conflict revision retires its
+        // attempt instead of failing the execution and leaving the ledger row
+        // pending for an AlreadyTerminal submission retry.
         if proposed_pr_url.is_none()
             && self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
             && matches!(
@@ -90,7 +94,8 @@ impl WorkerCompletionHandler {
                 Ok(Some(boss_protocol::RunDoneOutcome::Delivered))
             )
         {
-            return on_heap(|| self.finalize_declared_delivery(&execution)).await;
+            return on_heap(|| self.finalize_declared_run_done(execution_id, boss_protocol::RunDoneOutcome::Delivered))
+                .await;
         }
 
         if let Some(proposed_pr_url) = proposed_pr_url {

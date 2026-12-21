@@ -249,6 +249,8 @@ impl WorkerCompletionHandler {
 
     /// Resolve the PR a `delivered` declaration binds to. Normal protocol mode
     /// requires this execution's applied, association-verified PR proposal.
+    /// Non-publishing `ci_remediation` retrigger runs have no PR to report and
+    /// bind the parent work item's existing PR instead.
     /// Runtime rollback retains the following fallback order:
     ///
     /// 1. The task/chore's own bound PR ([`Self::resolve_bound_pr_url`]:
@@ -296,6 +298,14 @@ impl WorkerCompletionHandler {
                 }
             };
             let Some(url) = report else {
+                // Retrigger `ci_remediation` runs publish nothing: the brief is
+                // to re-run the build and mark-retriggered. The bound PR is the
+                // parent already in review, not a report this execution must make.
+                if self.non_publishing_ci_retrigger(execution)
+                    && let Some(url) = self.resolve_bound_pr_url(execution)
+                {
+                    return self.resolve_verified_pr_state(execution, url).await;
+                }
                 return DeclaredPrResolution::NoneFound {
                     detail: "this execution has no applied pr-created proposal. Publish and verify the PR, then run boss propose pr-created --url <PR URL> before declaring delivered.".to_owned(),
                 };
@@ -867,6 +877,26 @@ impl WorkerCompletionHandler {
              with a durable task failure",
         );
         StopOutcome::RunDoneDeclaredWithoutDelivery { detail }
+    }
+
+    /// True when this execution is a non-publishing CI retrigger: the worker
+    /// re-runs the failing build and does not open or push a PR.
+    fn non_publishing_ci_retrigger(&self, execution: &crate::work::WorkExecution) -> bool {
+        if execution.kind != ExecutionKind::CiRemediation {
+            return false;
+        }
+        if self
+            .work_db
+            .has_active_ci_flaky_retrigger_signal(&execution.work_item_id)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.work_db
+            .list_ci_remediations(None, &[], Some(&execution.work_item_id), Some(1))
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .is_some_and(|attempt| attempt.attempt_kind == "retrigger")
     }
 
     /// A genuine blocker fails the attempt. The failure transaction records the
