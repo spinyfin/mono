@@ -137,6 +137,7 @@ impl WorkDb {
                                 | "effort_matched_rule"
                                 | "effort_reasons"
                                 | "autostart"
+                                | "target_repo_remote_url"
                         ) {
                             return Err(refuse(
                                 Refusal::Scope,

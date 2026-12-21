@@ -213,3 +213,101 @@ async fn chore_create_explicit_repo_accepted_on_multi_repo_product() -> Result<(
     );
     Ok(())
 }
+
+/// The CLI declaration reaches the update request and arms the dispatch guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_target_repo_persists_a_dispatch_hold() -> Result<()> {
+    let engine = TestEngine::spawn().await?;
+    let mut client = BossClient::connect_socket(engine.socket_str()).await?;
+    let product = create_product_with(
+        &mut client,
+        CreateProductInput::builder()
+            .name("Declared repository")
+            .repo_remote_url("https://github.com/spinyfin/mono")
+            .build(),
+    )
+    .await?;
+    for verb in ["task", "chore"] {
+        let chore = create_chore_with(
+            &mut client,
+            CreateChoreInput::builder()
+                .product_id(&product.id)
+                .name("Port to another repository")
+                .autostart(false)
+                .build(),
+        )
+        .await?;
+        run_boss(
+            engine.socket_str(),
+            &[verb, "update", &chore.id, "--target-repo", "spinyfin/nativelink"],
+        )?;
+        let db = engine.db()?;
+        let execution = db.create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&chore.id)
+                .kind(boss_protocol::ExecutionKind::ChoreImplementation)
+                .build(),
+        )?;
+        // The isolated engine starts with the unattended coordinator unavailable.
+        db.set_bg_coordinator_available(true)?;
+        db.enqueue_gatekeeper_live_signal(&execution.id, boss_protocol::GatekeeperTriggerKind::LiveBlocked, "{}")?;
+        let event = db
+            .get_active_gatekeeper_event_for_item(&chore.id)?
+            .expect("live signal queued");
+        db.mark_gatekeeper_event_evaluating(&event.id, Some("repo-test"))?
+            .expect("event claimed");
+        let binding = boss_engine::work::gatekeeper_guard::GatekeeperBinding {
+            event_id: event.id.clone(),
+            spawn_token: "repo-test".into(),
+        };
+        db.apply_gatekeeper_mutation(
+            &binding,
+            boss_protocol::FrontendRequest::UpdateWorkItem {
+                id: chore.id.clone(),
+                patch: Box::new(
+                    boss_protocol::WorkItemPatch::builder()
+                        .name("Port the repository patch")
+                        .build(),
+                ),
+            },
+            |_| false,
+        )?;
+        let refused = db.apply_gatekeeper_mutation(
+            &binding,
+            boss_protocol::FrontendRequest::RequestExecution {
+                input: boss_protocol::RequestExecutionInput::builder()
+                    .work_item_id(&chore.id)
+                    .build(),
+            },
+            |_| false,
+        );
+        assert!(refused.is_err(), "coordinator cannot start a mismatching item");
+        let held = match db.get_work_item(&chore.id)? {
+            boss_protocol::WorkItem::Chore(task) | boss_protocol::WorkItem::Task(task) => task,
+            other => panic!("expected leaf, got {other:?}"),
+        };
+        assert_eq!(held.status, boss_protocol::TaskStatus::Blocked);
+        assert_eq!(held.blocked_reason.as_deref(), Some("repo_mismatch"));
+        assert!(!held.autostart);
+        assert_eq!(
+            db.get_execution(&execution.id)?.status,
+            boss_protocol::ExecutionStatus::Cancelled
+        );
+        let error = db
+            .request_execution(
+                boss_protocol::RequestExecutionInput::builder()
+                    .work_item_id(&chore.id)
+                    .explicit_start(true)
+                    .build(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("is not dispatched"), "{error:#}");
+        db.mark_gatekeeper_event_resolved(
+            &event.id,
+            boss_protocol::GatekeeperDisposition::Judged,
+            Some("verified"),
+            None,
+        )?;
+    }
+    Ok(())
+}

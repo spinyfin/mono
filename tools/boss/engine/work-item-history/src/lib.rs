@@ -1444,6 +1444,8 @@ fn build_decision_event(decision: &HistoryDecisionRecord, short_id: Option<i64>)
                 decision.title
             ),
         )
+    } else if decision.source == "gatekeeper_routed_followup" {
+        (WorkItemHistoryEventKind::DecisionRecorded, decision.title.clone())
     } else {
         (
             WorkItemHistoryEventKind::DecisionRecorded,

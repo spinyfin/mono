@@ -306,6 +306,14 @@ pub struct WorkItemPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub repo_remote_url: Option<String>,
+    /// Declared repository this item's work belongs to. Stored on the
+    /// item's target-repo declaration, not `repo_remote_url` (a per-task
+    /// override the product-repo invariant refuses). `None` leaves any
+    /// existing declaration unchanged. A non-empty value records the
+    /// declaration so dispatch can hold the item when it disagrees with
+    /// the product's repository. An empty string is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_repo_remote_url: Option<String>,
     pub status: Option<String>,
     /// Product-level worker branch-name prefix. Only honoured on
     /// product-targeted updates; ignored when patching a task / chore /

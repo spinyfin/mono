@@ -203,11 +203,18 @@ pub(crate) fn resolve_creation_target(
             [] => return Err(TargetError::NoProductForRepo(repo.to_owned()).into_error()),
             [only] => (*only).clone(),
             many => {
-                return Err(TargetError::AmbiguousRepo {
-                    repo: repo.to_owned(),
-                    products: many.iter().map(|product| product.slug.clone()).collect(),
+                // Naming a shared repository from a product that already owns
+                // it stays home. Only refuse when the asking product is not
+                // among the owners, so a coordinator must name the product.
+                if let Some(home) = many.iter().find(|product| product.id == asking_product_id) {
+                    (*home).clone()
+                } else {
+                    return Err(TargetError::AmbiguousRepo {
+                        repo: repo.to_owned(),
+                        products: many.iter().map(|product| product.slug.clone()).collect(),
+                    }
+                    .into_error());
                 }
-                .into_error());
             }
         }
     };
@@ -323,6 +330,7 @@ pub(crate) fn declare_target_repo_in_tx(
 /// An item whose declared repository is not the one its product works in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoMismatch {
+    pub work_item_id: String,
     pub declared: String,
     pub effective: Option<String>,
     pub product_slug: String,
@@ -434,6 +442,7 @@ pub(crate) fn repo_mismatch(conn: &Connection, work_item_id: &str) -> Result<Opt
         return Ok(None);
     }
     Ok(Some(RepoMismatch {
+        work_item_id: work_item_id.to_owned(),
         declared,
         effective,
         product_slug,

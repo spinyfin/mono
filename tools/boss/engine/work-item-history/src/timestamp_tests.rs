@@ -259,6 +259,35 @@ fn synthesized_heads_and_each_attention_source_use_their_occurrence_time() {
 }
 
 #[test]
+fn routed_followup_decision_uses_its_title() {
+    let mut s = snapshot();
+    s.decisions.push(
+        HistoryDecisionRecord::builder()
+            .id("gk")
+            .work_item_id("root")
+            .source("gatekeeper_routed_followup")
+            .kind("create_followup")
+            .status("filed")
+            .title("Filed a follow-up in product `nativelink` because it owns repository `spinyfin/nativelink`")
+            .actor("bg_coordinator")
+            .detail("Created task_new from this item.")
+            .created_at(OCCURRED)
+            .build(),
+    );
+    let event = build_work_item_history(&s, false, 1_800_000_000)
+        .events
+        .into_iter()
+        .find(|e| e.id == "decision:gk")
+        .unwrap();
+    assert_eq!(event.kind, WorkItemHistoryEventKind::DecisionRecorded);
+    assert_eq!(
+        event.title,
+        "Filed a follow-up in product `nativelink` because it owns repository `spinyfin/nativelink`"
+    );
+    assert_eq!(event.actor.as_deref(), Some("bg_coordinator"));
+}
+
+#[test]
 fn archive_only_emits_delivery_when_it_was_recorded_before_archival() {
     let mut s = scenario(WorkItemHistoryEventKind::RevisionDelivered);
     s.revisions[0].status = "archived".into();

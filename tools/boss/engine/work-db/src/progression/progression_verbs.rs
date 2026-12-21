@@ -236,10 +236,14 @@ pub(crate) type VerbResult<T> = std::result::Result<T, VerbError>;
 
 /// Run an engine path the verb routes through. A refusal from the path itself
 /// (a gate, a cycle, a missing repository) becomes a typed refusal the agent can
-/// act on; a database fault stays an engine error.
+/// act on; a database fault stays an engine error. Keep repository holds typed
+/// until the outer transaction commits their block and cancellation effects.
 pub(crate) fn via_engine_path<T>(verb: ProposalKind, result: Result<T>) -> VerbResult<T> {
     result.map_err(|error| {
-        if error.chain().any(|cause| cause.is::<rusqlite::Error>()) {
+        if error
+            .chain()
+            .any(|cause| cause.is::<rusqlite::Error>() || cause.is::<crate::bg_cross_product_target::RepoMismatch>())
+        {
             VerbError::Internal(error)
         } else {
             VerbError::Refused(ProgressionVerbRefusal::EnginePath {
@@ -697,6 +701,29 @@ impl WorkDb {
                 record_refusal(&tx, &key)?;
                 tx.commit()?;
                 return Ok(Err(refusal.into_submission_error()));
+            }
+            Err(VerbError::Internal(error))
+                if error
+                    .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                    .is_some() =>
+            {
+                record_refusal(&tx, &key)?;
+                let mut held = PendingEvents::new();
+                let mismatch = error
+                    .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                    .unwrap();
+                crate::bg_cross_product_target::hold_for_repo_mismatch(
+                    &tx,
+                    &mut held,
+                    &mismatch.work_item_id,
+                    mismatch,
+                )?;
+                self.commit_pending(tx, held)?;
+                return Ok(Err(ProgressionVerbRefusal::EnginePath {
+                    verb: input.kind.to_string(),
+                    message: format!("{error:#}"),
+                }
+                .into_submission_error()));
             }
             Err(VerbError::Internal(error)) => return Err(error),
         };

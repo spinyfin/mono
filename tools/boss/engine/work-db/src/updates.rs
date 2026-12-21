@@ -519,6 +519,18 @@ impl WorkDb {
             }
         }
         apply_repo_remote_url_patch(&mut task.repo_remote_url, patch.repo_remote_url);
+        let declared_target_repo = match patch.target_repo_remote_url {
+            Some(repo) => {
+                let trimmed = repo.trim().to_owned();
+                if trimmed.is_empty() {
+                    bail!(
+                        "target_repo_remote_url cannot be empty on {id}; omit the field to leave the declaration unchanged"
+                    );
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         if let Some(priority_patch) = patch.priority {
             let requested = normalize_priority(Some(&priority_patch))?;
             // `critical` is the human owner's escape hatch: a raise to it
@@ -815,6 +827,11 @@ impl WorkDb {
                 task.critical_set_at,
             ],
         )?;
+
+        if let Some(repo) = declared_target_repo.as_deref() {
+            let event_id = (actor == crate::gatekeeper_guard::ACTOR).then_some(basis);
+            crate::bg_cross_product_target::declare_target_repo_in_tx(tx, id, repo, actor, event_id)?;
+        }
 
         if cascade_project_to_revisions {
             cascade_project_id_to_revisions(tx, id, task.project_id.as_deref(), &task.updated_at)?;

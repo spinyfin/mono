@@ -6,8 +6,10 @@
 //! (every new edge is in place before any old one is removed, so nothing is
 //! released early), closes open worker questions on the old item and archives
 //! it with a reason that names the replacement. Any failure rolls the whole
-//! operation back. An item with a live run, a pull request, or a place in a
-//! project is left for the owner.
+//! operation back. An item with a live run or a pull request is left for the
+//! owner. A project member is repaired as a chore in the owning product; the
+//! moved edges keep the project's dependent gated, and the action records that
+//! the replacement is outside the project.
 
 use super::*;
 use crate::bg_cross_product_target::{creation_allowed, declare_target_repo_in_tx, resolve_creation_target};
@@ -67,12 +69,6 @@ fn check_repairable(tx: &Connection, event: &GatekeeperEvent, old: &Task) -> Res
         return Err(refuse(
             Refusal::HumanOnly,
             format!("The item has a pull request or revisions, so it cannot be replaced. {to_owner}"),
-        ));
-    }
-    if old.project_id.is_some() {
-        return Err(refuse(
-            Refusal::HumanOnly,
-            format!("The item belongs to a project, whose plan a replacement would not join. {to_owner}"),
         ));
     }
     let mut queued = Vec::new();
@@ -154,6 +150,9 @@ impl WorkDb {
                 old.id
             ))
             .build();
+        // A project member is replaced by a product-level chore. Copied kind
+        // would leave a `project_task` with no project; other kinds stay.
+        let left_project = old.project_id.clone();
         let input = CreateChoreInput::builder()
             .product_id(&new_product_id)
             .name(&old.name)
@@ -161,7 +160,7 @@ impl WorkDb {
             .autostart(old.autostart)
             .deferred(old.deferred)
             .human_driven(old.human_driven)
-            .kind_override(old.kind.clone())
+            .maybe_kind_override(left_project.is_none().then_some(old.kind.clone()))
             .maybe_effort_level(old.effort_level)
             .maybe_effort_matched_rule(old.effort_matched_rule.clone())
             .maybe_effort_reasons(old.effort_reasons.clone())
@@ -327,6 +326,8 @@ impl WorkDb {
                 "edges_not_carried": not_carried,
                 "questions_closed": closed,
                 "executions_cancelled": queued,
+                "left_project": left_project,
+                "replacement_outside_project": left_project.is_some(),
             },
             "routed_target": {
                 "product_id": target.product.id,

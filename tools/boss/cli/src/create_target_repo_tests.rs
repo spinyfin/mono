@@ -77,3 +77,28 @@ fn chore_create_rejects_repo_together_with_target_repo() {
         "{text}"
     );
 }
+
+#[test]
+fn parses_task_and_chore_update_with_target_repo() {
+    for verb in ["task", "chore"] {
+        let cli = Cli::parse_from([
+            "boss",
+            verb,
+            "update",
+            "task_fixture",
+            "--target-repo",
+            "spinyfin/nativelink",
+        ]);
+        let args = match cli.command {
+            Commands::Task {
+                command: TaskCommand::Update(args),
+            }
+            | Commands::Chore {
+                command: ChoreCommand::Update(args),
+            } => args,
+            _ => panic!("expected update command"),
+        };
+        assert_eq!(args.target_repo.as_deref(), Some("spinyfin/nativelink"));
+        assert!(args.repo_remote_url.is_none());
+    }
+}

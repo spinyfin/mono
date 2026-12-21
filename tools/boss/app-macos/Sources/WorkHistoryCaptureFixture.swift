@@ -91,6 +91,19 @@ enum WorkHistoryCaptureFixture {
                 append("revision_delivered", "Legacy revision delivered", at: after ? nil : morning + 600)
             }
         }
+        if state.hasPrefix("history-routed-") {
+            events = []
+            append("work_item_created", "Work item created", at: morning - 3600)
+            if !state.hasSuffix("before") {
+                let count = state.contains("multiple") ? 2 : 1
+                for index in 1...count {
+                    append("decision_recorded", "Filed a follow-up in product `nativelink` because it owns repository `spinyfin/nativelink`",
+                           at: morning + Int64(index * 60),
+                           actor: "bg_coordinator",
+                           detail: "Created routed-followup-\(index) from this item.")
+                }
+            }
+        }
         let runs = state == "history-empty" ? 0 : state == "history-single" ? 1 : 5
         var cost = CostMeasurement.empty
         cost.totalTokens = runs == 0 ? 0 : 21_090_855

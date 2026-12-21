@@ -143,9 +143,23 @@ impl WorkDb {
         ensure_dispatch_repo_resolvable(&mut conn, &input.work_item_id)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let value = f(&tx, &mut pending, input)?;
-        commit_and_publish(tx, pending, &self.event_bus)?;
-        Ok(value)
+        match f(&tx, &mut pending, input) {
+            Ok(value) => {
+                commit_and_publish(tx, pending, &self.event_bus)?;
+                Ok(value)
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<crate::bg_cross_product_target::RepoMismatch>()
+                    .is_some() =>
+            {
+                // Hold the item, then surface the refusal. Rolling back here
+                // would drop the block, reason, and cancelled executions.
+                commit_and_publish(tx, pending, &self.event_bus)?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn request_execution_with_live_check<F: FnOnce(&str) -> bool>(

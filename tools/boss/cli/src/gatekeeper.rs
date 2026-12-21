@@ -49,8 +49,9 @@ pub(crate) enum GatekeeperCommand {
     /// Replace an item filed in the wrong product with one in the product that
     /// owns the named repository, in one transaction: dependency edges move to
     /// the replacement, open worker questions on the old item close, and the
-    /// old item is archived with a reason naming the replacement. Refused for
-    /// an item with a live run, a pull request, or a project.
+    /// old item is archived with a reason naming the replacement. A project
+    /// member is replaced by a chore in the owning product; refused for an
+    /// item with a live run or a pull request.
     Repair(RepairArgs),
 }
 

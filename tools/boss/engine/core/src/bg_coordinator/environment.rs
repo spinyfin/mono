@@ -211,9 +211,10 @@ closing the event:
   product: pass `--target-repo <owner/name>` (or `--product-id <id-or-slug>`)
   to `followup accept`. Name the repository or product explicitly from the
   brief or the code; never guess it from words in the title. The engine files
-  it in the one active product that owns the repository and refuses when none
-  or several do. When it refuses because no single active product owns the
-  repository, do not create the item here: forward the proposal with
+  it in the one active product that owns the repository. When several products
+  own it, the asking product is chosen if it is an owner; otherwise the request
+  is refused as ambiguous. When no product owns the repository, do not create
+  the item here: forward the proposal with
   `followup forward`, saying which repository has no product.
   The same applies to creating a prerequisite or follow-up with a create verb:
   name the target with `--product` or `--target-repo`, then link it with an audited
@@ -226,8 +227,13 @@ closing the event:
   product with the same brief, effort, reasoning and autostart, moves every
   dependency edge to it, closes open worker questions on the old item, and
   archives it naming the replacement; on any failure nothing changes. It refuses
-  an item with a live run, a pull request or a project: forward those to the
-  owner. Never try to change an item's repository or product with an update.
+  an item with a live run or a pull request: forward those to the owner.
+  Project members are repaired into chores outside the project, carrying their
+  dependency edges. To declare the intended repository of an existing item,
+  use `boss task update <item> --target-repo <owner/name>` (also supported by
+  `chore update`). A mismatch holds dispatch until repair; this declaration
+  does not move the item or change its execution repository. Never try to
+  change an item's repository or product with `--repo` on update.
 - Forward a proposal to the human as a Yes/No decision card with
   `boss gatekeeper followup forward <event-id> <proposal-or-attention-id> --question "..." --explanation-file scratch/...`
   when it is a judgment call: policy or architecture changes, unclear value, or
