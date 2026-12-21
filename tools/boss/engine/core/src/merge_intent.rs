@@ -708,10 +708,6 @@ async fn settle_with_delta_options(
     let Some(intent) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
         return Ok(None);
     };
-    // The bounce switch owns retries of reviews it admitted, independently of
-    // the older semantic-delta switch. Turning it off stops new bounce batches.
-    // A stale bounce after approval or a later head move must not redirect.
-    let requested_delta_review = delta_review;
     // The waiting continuation owns this request until it submits or pauses it.
     if intent.reason.as_deref() == Some("waiting_for_checks") {
         return Ok(None);
@@ -799,6 +795,28 @@ async fn settle_with_delta_options(
     });
     let allows_settle = review_section_allows_settle(&task)
         || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
+    let current_head = db
+        .get_pr_status_snapshot(&candidate.work_item_id)?
+        .and_then(|snapshot| snapshot.head_sha)
+        .filter(|sha| !sha.is_empty());
+    let head_moved = current_head.as_deref().is_some_and(|head| {
+        intent
+            .approved_head_sha
+            .as_deref()
+            .is_some_and(|approved| approved != head)
+    });
+    let bounce_may_apply = options.auto_review_bounce
+        && !task.has_in_progress_revision
+        && delta_review.is_some()
+        && bounce::automatic_bounce_ready(&task)
+        && head_moved;
+    if !bounce_may_apply
+        && !allows_settle
+        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    {
+        observe_wait(db, &candidate.work_item_id, not_ready_wait_reason(&task));
+        return Ok(None);
+    }
     // Ready also holds deferred-conflict cards that are otherwise reviewable.
     // Settling a merge request still requires the PR to actually be mergeable.
     if task.pr_mergeable_state.as_deref() != Some("mergeable") {
@@ -833,10 +851,6 @@ async fn settle_with_delta_options(
         observe_wait(db, &candidate.work_item_id, "waiting_for_ci_or_conflict_resolution");
         return Ok(None);
     }
-    let current_head = db
-        .get_pr_status_snapshot(&candidate.work_item_id)?
-        .and_then(|snapshot| snapshot.head_sha)
-        .filter(|sha| !sha.is_empty());
     let mut intent = intent;
     if db.reconcile_merge_intent_decisions_for_head(&candidate.work_item_id, current_head.as_deref())? {
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
@@ -845,6 +859,9 @@ async fn settle_with_delta_options(
         intent = refreshed;
     }
 
+    // The bounce switch owns retries of reviews it admitted, independently of
+    // the older semantic-delta switch. Turning it off stops new bounce batches.
+    // A stale bounce after approval or a later head move must not redirect.
     let bounce_for_head = intent
         .head_bounce
         .as_ref()
@@ -854,7 +871,7 @@ async fn settle_with_delta_options(
     } else {
         options.delta_ai_review
     };
-    let delta_review = requested_delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
+    let delta_review = delta_review.filter(|_| bounce_for_head.is_none() || options.auto_review_bounce);
     if !options.auto_review_bounce
         && intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
         && let Some(bounce) = bounce_for_head
@@ -906,13 +923,7 @@ async fn settle_with_delta_options(
         }
     }
     if !allows_settle && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
-        let reason = match task.blocked_reason.as_deref() {
-            Some("merge_conflict") => "waiting_for_conflict_resolution",
-            Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
-            _ if task.ci_required_state.as_deref() == Some("in_progress") => "waiting_for_ci",
-            _ => "waiting_for_review",
-        };
-        observe_wait(db, &candidate.work_item_id, reason);
+        observe_wait(db, &candidate.work_item_id, not_ready_wait_reason(&task));
         return Ok(None);
     }
     if delta_ai_review
@@ -1190,6 +1201,15 @@ fn end_request(
         db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
     }
     Ok(ended.then_some(Settled::Ended(end)))
+}
+
+fn not_ready_wait_reason(task: &Task) -> &'static str {
+    match task.blocked_reason.as_deref() {
+        Some("merge_conflict") => "waiting_for_conflict_resolution",
+        Some("ci_failure" | "ci_failure_exhausted") => "waiting_for_ci_fix",
+        _ if task.ci_required_state.as_deref() == Some("in_progress") => "waiting_for_ci",
+        _ => "waiting_for_review",
+    }
 }
 
 fn observe_wait(db: &WorkDb, work_item_id: &str, reason: &str) {

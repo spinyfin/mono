@@ -233,7 +233,7 @@ async fn settle(f: &DeltaReviewScene, review: &FetcherBackedRepairReview, dispat
         review,
         Some(dispatcher),
         SettleOptions {
-            auto_review_bounce: false,
+            auto_review_bounce: true,
             repair_return_to_ready: true,
             delta_ai_review: true,
             keep_minor_review_fix: false,
@@ -358,7 +358,7 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
             let review = review();
             let dispatcher = StubDeltaReviewDispatcher::new("base-new");
             let options = SettleOptions {
-                auto_review_bounce: false,
+                auto_review_bounce: true,
                 repair_return_to_ready: true,
                 delta_ai_review,
                 keep_minor_review_fix: false,
@@ -428,7 +428,7 @@ async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = ModelDownAfterSnapshot(AtomicUsize::new(0));
     let options = SettleOptions {
-        auto_review_bounce: false,
+        auto_review_bounce: true,
         repair_return_to_ready: false,
         delta_ai_review: false,
         keep_minor_review_fix: false,

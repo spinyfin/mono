@@ -39,17 +39,16 @@ pub(super) async fn reconcile(
     let Some(approved) = intent.approved_head_sha.as_deref().filter(|approved| *approved != head) else {
         return Ok(ReconcileOutcome::NotApplicable);
     };
+    let waiting_for_review_fix = intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
     if (intent.reason.is_some()
         && !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
-            && intent.decided_head_sha.as_deref() != Some(head)))
+            && intent.decided_head_sha.as_deref() != Some(head))
+        && !(options.keep_minor_review_fix && waiting_for_review_fix))
         || db.merge_intent_repair_pending(intent)?
     {
         return Ok(ReconcileOutcome::NotApplicable);
     }
     if db.merge_intent_remediation(intent)?.fix_owed {
-        return Ok(ReconcileOutcome::NotApplicable);
-    }
-    if db.merge_intent_review_fix_head_accounted(intent, head)? {
         return Ok(ReconcileOutcome::NotApplicable);
     }
     let automatic = db.merge_bounce_has_automatic_chain(intent, head)?;
@@ -58,7 +57,10 @@ pub(super) async fn reconcile(
     }
     let awaiting_delta = intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW);
     if !automatic {
-        if db.merge_bounce_has_legacy_receipt(intent, head)? {
+        if db.merge_intent_review_fix_head_accounted(intent, head)?
+            || db.merge_bounce_has_legacy_receipt(intent, head)?
+            || db.merge_bounce_falls_back_to_attempt_receipt(intent, head)?
+        {
             return Ok(ReconcileOutcome::NotApplicable);
         }
         if !allows_settle && !awaiting_delta {
@@ -104,15 +106,21 @@ pub(super) async fn reconcile(
     }
     // Keep the existing scope and explicit-owner-decision check. Full review
     // is still required even when that comparison calls the repair equivalent.
-    let assessment = continuation::assess(
-        db,
-        intent,
-        head,
-        review,
-        Some(dispatcher),
-        options.repair_return_to_ready,
-    )
-    .await?;
+    // Review-fix holds keep their stricter significance gate first so
+    // significant fixes still end for owner review while minor fixes re-review.
+    let assessment = if waiting_for_review_fix {
+        continuation::assess_review_fix(db, intent, head, review).await?
+    } else {
+        continuation::assess(
+            db,
+            intent,
+            head,
+            review,
+            Some(dispatcher),
+            options.repair_return_to_ready,
+        )
+        .await?
+    };
     let mut progress = bounce_changed;
     if assessment == continuation::Assessment::Approved {
         if already_completed_full_pair_review(db, intent, head)? {
@@ -141,7 +149,7 @@ pub(super) async fn reconcile(
     }
 }
 
-fn automatic_bounce_ready(task: &Task) -> bool {
+pub(super) fn automatic_bounce_ready(task: &Task) -> bool {
     task.status == TaskStatus::InReview
         && task.blocked_reason.is_none()
         && task.operator_question.is_none()
@@ -156,7 +164,8 @@ async fn classify_automatic_head(
     review: &dyn boss_engine_merge_intent_review::RepairReview,
 ) -> anyhow::Result<Option<MergeHeadBounceReason>> {
     if db.merge_bounce_classify_exhausted(&intent.id, head)? {
-        return Ok(Some(MergeHeadBounceReason::HumanOrUnknownChanges));
+        db.clear_merge_bounce_classify(&intent.id, head)?;
+        return Ok(Some(MergeHeadBounceReason::AutomaticFixesChangedReviewedHead));
     }
     if !db.merge_bounce_classify_due(&intent.id, head)? {
         return Ok(None);
@@ -176,7 +185,8 @@ async fn classify_automatic_head(
                 "merge bounce: waiting for pinned ancestry evidence"
             );
             if attempts >= HEAD_BOUNCE_CLASSIFY_MAX_ATTEMPTS {
-                Ok(Some(MergeHeadBounceReason::HumanOrUnknownChanges))
+                db.clear_merge_bounce_classify(&intent.id, head)?;
+                Ok(Some(MergeHeadBounceReason::AutomaticFixesChangedReviewedHead))
             } else {
                 Ok(None)
             }

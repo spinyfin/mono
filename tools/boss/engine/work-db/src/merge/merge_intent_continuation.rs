@@ -608,19 +608,11 @@ impl WorkDb {
         let review_fix_pending: bool = conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM tasks t
-                 WHERE t.parent_task_id = ?1
-                   AND t.kind = 'revision'
-                   AND t.deleted_at IS NULL
-                   AND t.archived_at IS NULL
-                   AND t.created_via LIKE '{pr_review}%'
-                   AND t.created_via NOT LIKE 'pr_review:scope%'
-                   AND t.created_via NOT LIKE '{post_merge}%'
-                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                 WHERE {findings}
                    AND t.status IN ('todo', 'active', 'in_review')
                    AND NOT EXISTS(SELECT 1 FROM work_executions e
                        WHERE e.work_item_id = t.id AND e.status = 'completed'))",
-                pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-                post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+                findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
             ),
             params![intent.work_item_id, intent.requested_at],
             |row| row.get(0),
@@ -664,18 +656,10 @@ impl WorkDb {
                          LIMIT 1)
                     ) AS proposal_id
              FROM tasks t
-             WHERE t.parent_task_id = ?1
-               AND t.kind = 'revision'
-               AND t.deleted_at IS NULL
-               AND t.archived_at IS NULL
-               AND t.created_via LIKE '{pr_review}%'
-               AND t.created_via NOT LIKE 'pr_review:scope%'
-               AND t.created_via NOT LIKE '{post_merge}%'
-               AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+             WHERE {findings}
              ORDER BY CAST(t.created_at AS INTEGER) ASC, t.id ASC",
             prefix_len = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX.len() + 1,
-            pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
         ))?;
         let rows = stmt.query_map(params![intent.work_item_id, intent.requested_at], |row| {
             Ok((
@@ -1287,22 +1271,14 @@ fn merge_intent_review_fix_head_accounted_in(conn: &Connection, intent: &MergeIn
         &format!(
             "SELECT EXISTS(SELECT 1 FROM tasks t
                  JOIN work_executions e ON e.work_item_id = t.id
-                 WHERE t.parent_task_id = ?1
-                   AND t.kind = 'revision'
-                   AND t.deleted_at IS NULL
-                   AND t.archived_at IS NULL
-                   AND t.created_via LIKE '{pr_review}%'
-                   AND t.created_via NOT LIKE 'pr_review:scope%'
-                   AND t.created_via NOT LIKE '{post_merge}%'
-                   AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                 WHERE {findings}
                    AND e.kind = 'revision_implementation'
                    AND e.status = 'completed'
                    AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
                        AND mi.last_dequeue_at IS NOT NULL
                        AND (e.finished_at IS NULL OR CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at))
                    AND NULLIF(TRIM(e.pr_head_after), '') = ?3)",
-            pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
-            post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+            findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
         ),
         params![intent.work_item_id, intent.requested_at, head, intent.id],
         |row| row.get::<_, bool>(0),
