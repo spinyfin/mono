@@ -132,6 +132,7 @@ impl Board {
             .get_work_tree_cached_at(&self.product_id, &mut trace, &self.cache, now)
             .unwrap();
         let plain = self.db.get_work_tree_at(&self.product_id, now).unwrap();
+        super::board_runtime_equivalence::assert_scalar_runtimes(&self.db.connect().unwrap(), &plain, now);
         assert_eq!(
             serde_json::to_value(&cached).unwrap(),
             serde_json::to_value(&plain).unwrap(),

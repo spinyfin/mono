@@ -671,13 +671,13 @@ fn work_tree_authorized_snapshot_measurement() {
         return;
     };
     let (_dir, path) = disk_db_path("snapshot-scale");
-    let source = Connection::open_with_flags(
-        format!("file:{source}?immutable=1"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-    )
-    .unwrap();
-    source.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
-    drop(source);
+    assert!(
+        std::process::Command::new("cp")
+            .args(["-c", &source, path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
     let db = WorkDb::open(path).unwrap();
     let product: String = db
         .connect()
@@ -688,5 +688,90 @@ fn work_tree_authorized_snapshot_measurement() {
             |r| r.get(0),
         )
         .unwrap();
-    measure(&db, &product, None);
+    let selection = boss_protocol::DoneSectionSelection {
+        expanded_buckets: Default::default(),
+        visible_revision_roots: true,
+        recency_buckets: vec![boss_protocol::DoneRecencyBucketBoundary {
+            id: "earlier".into(),
+            start_epoch_secs: None,
+            end_epoch_secs: None,
+        }],
+    };
+    for sample in 0..3 {
+        let caches = crate::board_caches::BoardCaches::default();
+        let mut model = None;
+        let mut expected = None;
+        for pass in 0..2 {
+            let ((tree, refresh), reads) = crate::db_diagnostics::read_volume::measure(|| {
+                db.refresh_board_projection_for_selection(
+                    &product,
+                    &mut model,
+                    &mut PopulationTrace::disabled(),
+                    &caches,
+                    1797766920,
+                    Some(&selection),
+                )
+                .unwrap()
+            });
+            println!(
+                "snapshot sample={sample} pass={pass} refresh={refresh:?} cards={} pages={} statements={} scans={} held_ms={:.3}",
+                tree.tasks.len() + tree.chores.len(),
+                reads.pages,
+                reads.statements,
+                reads.full_scan_steps,
+                reads.held.as_secs_f64() * 1000.0
+            );
+            let actual = serde_json::to_value(&tree).unwrap();
+            if let Some(expected) = &expected {
+                assert!(expected == &actual, "full and incremental card data differ");
+            }
+            expected = Some(actual);
+        }
+    }
+    // Include every live card, including collapsed Done cards, and compare
+    // runtime patches with the full tree at the same instant and snapshot.
+    let conn = db.connect().unwrap();
+    let tree = WorkDb::assemble_work_tree_in(
+        &conn,
+        &product,
+        &mut PopulationTrace::disabled(),
+        None,
+        1797766920,
+        None,
+    )
+    .unwrap();
+    let cards: HashMap<_, _> = tree
+        .tasks
+        .iter()
+        .chain(&tree.chores)
+        .map(|card| (&card.id, card))
+        .collect();
+    let ids = cards.keys().map(|id| (*id).clone()).collect();
+    let patch = crate::board_patch::read_cards(&conn, &product, &ids, &[], 1797766920).unwrap();
+    assert!(patch.absent.is_empty());
+    assert_eq!(patch.items.len(), cards.len());
+    let runtimes: HashMap<_, _> = tree
+        .task_runtimes
+        .iter()
+        .map(|runtime| (&runtime.work_item_id, runtime))
+        .collect();
+    for item in patch.items {
+        let (WorkItem::Task(card) | WorkItem::Chore(card)) = item.item else {
+            panic!("a board patch must contain cards");
+        };
+        assert!(
+            serde_json::to_value(&card).unwrap() == serde_json::to_value(cards[&card.id]).unwrap(),
+            "full and patch card data differ"
+        );
+        assert!(
+            serde_json::to_value(&item.runtime).unwrap() == serde_json::to_value(runtimes[&card.id]).unwrap(),
+            "full and patch runtimes differ"
+        );
+    }
+    super::board_runtime_equivalence::assert_scalar_runtimes(&conn, &tree, 1797766920);
+    println!(
+        "snapshot equivalence: full/patch cards={} and single-item runtimes={} identical",
+        cards.len(),
+        runtimes.len()
+    );
 }

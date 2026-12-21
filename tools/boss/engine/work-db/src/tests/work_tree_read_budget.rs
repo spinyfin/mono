@@ -95,6 +95,7 @@ fn work_tree_read_budget_revision_plan() {
 #[test]
 fn work_tree_read_budget_refresh() {
     let (_dir, db) = open_seeded("tree-refresh-reads");
+    review_waits(&db, 80);
     {
         let conn = db.connect().unwrap();
         let pages: u64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
@@ -161,5 +162,71 @@ fn work_tree_read_budget_refresh() {
             let budget = if pass == 0 { 80_000 } else { 2_000 };
             assert!(reads.pages < budget, "{reads:?}");
         }
+    }
+}
+
+/// Independent waiting cards with an in-review PR prerequisite: unlike a
+/// backlog prerequisite, this exercises the review-family branch of the walk.
+fn review_waits(db: &WorkDb, waiting: usize) {
+    let conn = db.connect().unwrap();
+    conn.execute_batch(
+        "UPDATE tasks SET kind = 'project_task', parent_task_id = NULL
+         WHERE id >= 'task_ws03560' AND id < 'task_ws03640';
+         INSERT INTO work_executions(id, work_item_id, kind, status, repo_remote_url, created_at)
+         SELECT 'exec_' || id, id, 'task_implementation', 'completed', 'https://example.invalid/wait-scale', '1800000000'
+         FROM tasks WHERE id >= 'task_ws03560' AND id < 'task_ws03640';
+         DELETE FROM work_item_dependencies
+         WHERE dependent_id >= 'task_ws03560' AND dependent_id < 'task_ws03640';
+         INSERT INTO work_item_dependencies(dependent_id, prerequisite_id, relation, created_at)
+         SELECT id, 'task_ws06505', 'blocks', '1760000000' FROM tasks
+         WHERE id >= 'task_ws03560' AND id < 'task_ws03640';",
+    ).unwrap();
+    conn.execute(
+        "UPDATE work_executions SET status = CASE WHEN work_item_id < ?1
+         THEN 'waiting_dependency' ELSE 'completed' END
+         WHERE work_item_id >= 'task_ws03560' AND work_item_id < 'task_ws03640'",
+        [format!("task_ws{:05}", 3560 + waiting)],
+    )
+    .unwrap();
+}
+
+#[test]
+fn work_tree_read_budget_wait_statements_do_not_grow() {
+    let mut baseline = None;
+    for waiting in [10, 80] {
+        let (_dir, db) = open_seeded("tree-wait-statements");
+        review_waits(&db, waiting);
+        let caches = BoardCaches::default();
+        let mut model = None;
+        db.refresh_board_projection(
+            PRODUCT,
+            &mut model,
+            &mut PopulationTrace::disabled(),
+            &caches,
+            1900000000,
+        )
+        .unwrap();
+        let ((_, refresh), reads) = measure(|| {
+            db.refresh_board_projection(
+                PRODUCT,
+                &mut model,
+                &mut PopulationTrace::disabled(),
+                &caches,
+                1900000000,
+            )
+            .unwrap()
+        });
+        assert_eq!(refresh, crate::board_projection::Refresh::Incremental(waiting));
+        println!(
+            "incremental waiting={waiting} statements={} pages={}",
+            reads.statements, reads.pages
+        );
+        if let Some(baseline) = baseline {
+            assert_eq!(
+                reads.statements, baseline,
+                "incremental statements must not grow with waiting cards"
+            );
+        }
+        baseline = Some(reads.statements);
     }
 }

@@ -782,7 +782,7 @@ fn review_due_sql() -> String {
     let recoverable_dead_pr_review = format!(
         "(NOT {batch_owns}
           AND EXISTS(SELECT 1 FROM family f
-                     JOIN tasks cand ON cand.id = f.id
+                     CROSS JOIN tasks cand INDEXED BY sqlite_autoindex_tasks_1 ON cand.id = f.id
                      CROSS JOIN work_executions we INDEXED BY work_executions_item_kind_status_finished_idx
                        ON we.work_item_id = cand.id
                      WHERE f.root = root.id
@@ -830,7 +830,8 @@ pub(crate) fn current_heads_sql(placeholders: &str, key: ReviewKey) -> String {
         "{family}
          SELECT o.card, v.gate_outcome, v.revision_task_id,
                 root.ci_required_state, root.pr_mergeable_state,
-                root.status = 'active' OR EXISTS(SELECT 1 FROM family f JOIN tasks t ON t.id = f.id
+                root.status = 'active' OR EXISTS(SELECT 1 FROM family f
+                       CROSS JOIN tasks t INDEXED BY sqlite_autoindex_tasks_1 ON t.id = f.id
                        WHERE f.root = root.id AND t.kind = 'revision'
                          AND t.deleted_at IS NULL AND t.status IN ('todo', 'active', 'blocked')),
                 EXISTS(SELECT 1 FROM tasks r

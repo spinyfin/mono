@@ -308,13 +308,12 @@ impl WalkCache {
     }
 
     fn ensure_gating(&mut self, conn: &Connection, ids: &[String]) -> Result<()> {
-        for id in ids {
-            if self.gating.contains_key(id) {
-                continue;
-            }
-            let gating = deps::gating_prereqs_for(conn, id)?;
-            self.gating.insert(id.clone(), gating);
-        }
+        let missing: Vec<_> = ids
+            .iter()
+            .filter(|id| !self.gating.contains_key(*id))
+            .map(String::as_str)
+            .collect();
+        self.gating.extend(deps::gating_prereqs_many(conn, &missing)?);
         Ok(())
     }
 

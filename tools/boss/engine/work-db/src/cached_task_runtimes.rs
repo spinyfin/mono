@@ -1,15 +1,15 @@
 use super::board_runtime_cache::{BoardRuntimeCache, CachedRuntime};
 use super::db_diagnostics::StatementCounter;
-use super::dispatch_helpers::{RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, compute_task_runtime_with_walk};
-use super::queued_wait::{ReviewNaming, RootWalk};
+use super::dispatch_helpers::{RuntimeCacheCost, RuntimePassCost, RuntimePhaseCost, compute_board_task_runtime};
 use super::*;
 use std::time::Instant;
 
 /// [`collect_task_runtimes`] backed by the engine-wide [`BoardRuntimeCache`].
 /// Epochs are read in the same snapshot as the fallback computation, so a hit
 /// is exactly the value the uncached path would compute from that snapshot;
-/// only misses (changed, expired, never seen, or consulting other items) run
-/// execution point queries.
+/// only misses (changed, expired, never seen, or consulting other items) load
+/// execution inputs. Full loads, incremental refreshes and runtime patches
+/// all use this collector; callers without a retained cache supply an empty one.
 ///
 /// Task-derived wait annotation runs on hits too, because no epoch versions
 /// the task row it reads. It names every card with nothing pending in one
@@ -17,9 +17,8 @@ use std::time::Instant;
 /// over a settled board costs the epoch read plus that fixed handful.
 ///
 /// The returned cost splits the pass by phase. Statements are counted as the
-/// segment always has: the epoch read, the execution point queries each miss
-/// reports, and every statement of the annotation, which one SQLite trace
-/// hook counts for the whole pass rather than one per card.
+/// epoch read, the batched execution inputs plus any specialized per-item
+/// classification, and every statement of the annotation.
 pub(crate) fn collect_task_runtimes_cached(
     conn: &Connection,
     product_id: &str,
@@ -52,18 +51,29 @@ pub(crate) fn collect_task_runtimes_cached(
         ..RuntimePhaseCost::default()
     };
     let walked = super::dispatch_helpers::wait_roots_for_board(conn, &ids)?;
+    let misses: Vec<_> = items
+        .iter()
+        .zip(&lookup.hits)
+        .filter_map(|((id, _), hit)| hit.is_none().then_some(*id))
+        .collect();
+    let loading = Instant::now();
+    let (inputs, statements) = super::db_diagnostics::count_statements(conn, || {
+        super::board_runtime_inputs::load(conn, &misses, &walked, now)
+    });
+    let mut inputs = inputs?;
+    computed.statements += statements;
+    computed.millis += loading.elapsed().as_secs_f64() * 1000.0;
     for (((id, epoch), hit), expires_at) in items.iter().zip(lookup.hits).zip(lookup.expiries) {
         let (runtime, cacheable, expires_at) = match hit {
             Some(runtime) => (runtime, true, expires_at),
             None => {
                 let miss = Instant::now();
-                let result = compute_task_runtime_with_walk(
+                let result = compute_board_task_runtime(
                     conn,
                     id,
                     &mut computed.statements,
                     now,
-                    ReviewNaming::Deferred,
-                    RootWalk::Skip,
+                    inputs.remove(*id).expect("every cache miss has runtime inputs"),
                     walked.get(*id),
                 )?;
                 computed.millis += miss.elapsed().as_secs_f64() * 1000.0;

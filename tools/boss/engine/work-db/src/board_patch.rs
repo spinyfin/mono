@@ -363,24 +363,24 @@ pub(super) fn read_cards(
     now: i64,
 ) -> Result<WorkRuntimePatch> {
     let select = format!(
-        "SELECT {BOARD_TASK_COLUMNS} FROM tasks \
-             WHERE product_id = ?1 AND id = ?2 AND ({BOARD_TASKS_LANE} OR {BOARD_CHORES_LANE}) AND {BOARD_LIVE}"
+        "SELECT {BOARD_TASK_COLUMNS} FROM tasks INDEXED BY sqlite_autoindex_tasks_1 \
+             WHERE product_id = ?1 AND id IN (SELECT value FROM json_each(?2)) \
+             AND ({BOARD_TASKS_LANE} OR {BOARD_CHORES_LANE}) AND {BOARD_LIVE}"
     );
     let mut tasks = Vec::new();
     let mut chores = Vec::new();
     {
         let mut stmt = conn.prepare(&select)?;
-        for id in closure {
-            let row = stmt
-                .query_row(
-                    params![product_id, id],
-                    map_task_with_external_ref_parent_source_and_provenance,
-                )
-                .optional()?;
-            match row {
-                Some(task) if boss_board_projection::is_chore(&task) => chores.push(task),
-                Some(task) => tasks.push(task),
-                None => {}
+        let rows = stmt.query_map(
+            params![product_id, serde_json::to_string(closure)?],
+            map_task_with_external_ref_parent_source_and_provenance,
+        )?;
+        for row in rows {
+            let task = row?;
+            if boss_board_projection::is_chore(&task) {
+                chores.push(task);
+            } else {
+                tasks.push(task);
             }
         }
     }
@@ -390,24 +390,15 @@ pub(super) fn read_cards(
     }
     tasks.sort_by(boss_board_projection::task_order);
     chores.sort_by(boss_board_projection::chore_order);
-    let mut queries = 0u64;
     let mut validity = HashMap::new();
-    let mut computed = Vec::with_capacity(tasks.len() + chores.len());
-    for task in tasks.iter().chain(chores.iter()) {
-        let result = dispatch_helpers::compute_task_runtime(
-            conn,
-            &task.id,
-            &mut queries,
-            now,
-            super::queued_wait::ReviewNaming::Deferred,
-        )?;
-        validity.insert(task.id.clone(), (result.cacheable, result.expires_at));
-        computed.push(result.runtime);
-    }
-    super::queued_wait::annotate_unscheduled_many(
+    let (computed, _) = super::cached_task_runtimes::collect_task_runtimes_cached(
         conn,
-        tasks.iter().chain(chores.iter()).zip(computed.iter_mut()),
-        None,
+        product_id,
+        &tasks,
+        &chores,
+        &super::board_runtime_cache::BoardRuntimeCache::default(),
+        now,
+        Some(&mut validity),
     )?;
     let mut runtimes: HashMap<String, TaskRuntime> = computed
         .into_iter()

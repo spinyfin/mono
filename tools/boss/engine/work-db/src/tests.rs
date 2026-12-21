@@ -664,6 +664,7 @@ mod work_item_write_tests;
 
 mod board_review_cache_tests;
 mod board_runtime_cache_tests;
+mod board_runtime_equivalence;
 mod progression_sweep_transaction_tests;
 mod sweep_read_budget_tests;
 

@@ -804,6 +804,7 @@ pub mod board_projection;
 pub mod board_projection_schema;
 pub mod board_review_cache;
 pub mod board_runtime_cache;
+mod board_runtime_inputs;
 mod boothby;
 mod cached_task_runtimes;
 pub mod candidate_decisions;
