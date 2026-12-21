@@ -147,7 +147,7 @@ private struct NavigatorListCaptureHost: View {
     @FocusState private var focus: NavigatorFocus?
 
     var body: some View {
-        WorkNavigatorList(model: model, focus: $focus)
+        WorkNavigatorSidebar(model: model, focus: $focus)
             .equatable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))

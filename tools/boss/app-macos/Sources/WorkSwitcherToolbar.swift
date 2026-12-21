@@ -14,6 +14,7 @@ struct WorkSwitcherToolbar: View {
     var chrome: WorkSwitcherChrome
     @StateObject private var label: WorkPresentationValue<String>
     @State private var isPresented = false
+    @Environment(\.isEnabled) private var isEnabled
 
     init(
         model: ChatViewModel,
@@ -34,6 +35,12 @@ struct WorkSwitcherToolbar: View {
         model.navigationMode == .work && model.isWorkSidebarHidden
     }
 
+    static func selectProductInstruction(isWorkSidebarHidden: Bool) -> String {
+        isWorkSidebarHidden
+            ? "Choose a product from the switcher in the toolbar."
+            : "Choose a product from the switcher in the sidebar."
+    }
+
     var body: some View {
         Group {
             if chrome == .sidebar {
@@ -50,6 +57,9 @@ struct WorkSwitcherToolbar: View {
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             WorkSwitcherMenu(model: model, productsOnly: productsOnly) { isPresented = false }
         }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { isPresented = false }
+        }
     }
 
     private var helpPrefix: String {
@@ -58,7 +68,10 @@ struct WorkSwitcherToolbar: View {
 
     private var helpText: String { "\(helpPrefix) (⌘⇧P)" }
 
-    private func toggle() { isPresented.toggle() }
+    private func toggle() {
+        guard isEnabled else { return }
+        isPresented.toggle()
+    }
 
     private var toolbarLabel: some View {
         HStack(spacing: 5) {

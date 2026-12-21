@@ -18,7 +18,7 @@ struct WorkNavigatorView: View, @MainActor Equatable {
 
     var body: some View {
         HSplitView {
-            WorkNavigatorList(model: model, focus: $focus)
+            WorkNavigatorSidebar(model: model, focus: $focus)
                 .equatable()
                 .frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
             WorkNavigatorPane(model: model, workspace: workspace, registry: registry, focus: $focus)
@@ -91,6 +91,65 @@ struct WorkNavigatorPane: View, @MainActor Equatable {
     }
 }
 
+struct NavigatorSidebarValue: Equatable {
+    let hasActiveProducts: Bool
+    let presentation: NavigatorSidebarPresentation
+
+    @MainActor
+    init(model: ChatViewModel) {
+        let activeProductIDs = model.activeProducts.map(\.id)
+        hasActiveProducts = !activeProductIDs.isEmpty
+        let main = workMainPresentation(
+            load: model.productListLoad,
+            activeProductIDs: activeProductIDs,
+            selectedProductID: model.selectedProduct?.id
+        )
+        presentation = navigatorSidebarPresentation(
+            main: main,
+            isBoardLoaded: { model.isBoardLoaded($0) }
+        )
+    }
+}
+
+/// The Work sidebar column in Navigator mode: keeps the product/project picker
+/// at the top whenever active products exist, above the loading, empty, and
+/// compatibility gates for the task list below.
+struct WorkNavigatorSidebar: View, @MainActor Equatable {
+    let model: ChatViewModel
+    let focus: FocusState<NavigatorFocus?>.Binding
+    @StateObject private var state: WorkPresentationValue<NavigatorSidebarValue>
+
+    init(model: ChatViewModel, focus: FocusState<NavigatorFocus?>.Binding) {
+        self.model = model
+        self.focus = focus
+        _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            NavigatorSidebarValue(model: model)
+        })
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
+
+    var body: some View {
+        let value = state.value
+        VStack(spacing: 0) {
+            if value.hasActiveProducts {
+                WorkSwitcherSidebarHeader(model: model, productsOnly: false)
+            }
+            switch value.presentation {
+            case .list:
+                WorkNavigatorList(model: model, focus: focus).equatable()
+            case .loading:
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .empty:
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}
+
 /// The work navigator: search field plus collapsible status sections.
 struct WorkNavigatorList: View, @MainActor Equatable {
     let model: ChatViewModel
@@ -120,6 +179,7 @@ struct WorkNavigatorList: View, @MainActor Equatable {
                 navigator(value)
             } else {
                 Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .environmentObject(model)
@@ -132,7 +192,6 @@ struct WorkNavigatorList: View, @MainActor Equatable {
         let sections = value.sections
         let searchText = value.searchText
         return VStack(spacing: 8) {
-            WorkSwitcherSidebarHeader(model: model, productsOnly: false)
             HStack(spacing: 6) {
                 TextField("Search tasks and revision asks", text: Binding(
                     get: { searchText }, set: { model.workSearchText = $0 }))
@@ -215,7 +274,8 @@ struct WorkNavigatorList: View, @MainActor Equatable {
             }
             .id(scope)
         }
-        .padding(.vertical, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
     }
 
     private func sectionHeader(_ section: NavigatorSectionRows, value: NavigatorChromeValue) -> some View {

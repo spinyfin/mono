@@ -277,4 +277,221 @@ final class WorkSwitcherTests: XCTestCase {
             XCTAssertTrue(dismissed)
         }
     }
+
+    func testSelectProductInstructionFollowsSidebarVisibility() {
+        XCTAssertEqual(
+            WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: false),
+            "Choose a product from the switcher in the sidebar."
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: true),
+            "Choose a product from the switcher in the toolbar."
+        )
+    }
+
+    func testNavigatorSidebarShowsSwitcherWhenUnselectedLoadingAndIncompatible() {
+        withDefaults { defaults in
+            // 1. No active products -> no switcher header.
+            let emptyModel = model(defaults)
+            emptyModel.setWorkViewMode(.navigator)
+            emptyModel.presentationUpdates.flush()
+            XCTAssertFalse(NavigatorSidebarValue(model: emptyModel).hasActiveProducts)
+            XCTAssertNil(findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: emptyModel)))
+
+            // 2. Active products, no selection (.selectProduct -> .empty).
+            let unselectedModel = model(defaults)
+            unselectedModel.products = [product("Alpha"), product("Beta")]
+            unselectedModel.setWorkViewMode(.navigator)
+            unselectedModel.presentationUpdates.flush()
+            let unselectedValue = NavigatorSidebarValue(model: unselectedModel)
+            XCTAssertTrue(unselectedValue.hasActiveProducts)
+            XCTAssertEqual(unselectedValue.presentation, .empty)
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: unselectedModel)),
+                "Navigator sidebar must mount the product switcher when no product is selected"
+            )
+
+            // 3. Selected product whose board has not loaded (.board -> .loading).
+            let loadingModel = model(defaults)
+            loadingModel.products = [product("Alpha"), product("Beta")]
+            loadingModel.selectWorkProduct("Alpha")
+            loadingModel.setWorkViewMode(.navigator)
+            loadingModel.presentationUpdates.flush()
+            let loadingValue = NavigatorSidebarValue(model: loadingModel)
+            XCTAssertTrue(loadingValue.hasActiveProducts)
+            XCTAssertEqual(loadingValue.presentation, .loading)
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: loadingModel)),
+                "Navigator sidebar must mount the product switcher while the board is loading"
+            )
+
+            // 4. Loaded board with an incompatible projection (compatibilityMessage != nil).
+            let incompatibleModel = model(defaults)
+            let alpha = product("Alpha")
+            let legacyTask = WorkTask(
+                id: "legacy", productID: alpha.id, projectID: nil, kind: "task",
+                name: "Legacy task", description: "", status: "todo", priority: "medium",
+                ordinal: 0, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+            )
+            incompatibleModel.products = [alpha, product("Beta")]
+            incompatibleModel.selectWorkProduct(alpha.id)
+            incompatibleModel.applyEventForTest(.workTree(
+                product: alpha, projects: [], tasks: [legacyTask], chores: [],
+                taskRuntimes: [], dependencies: [], ideas: []
+            ))
+            incompatibleModel.setWorkViewMode(.navigator)
+            incompatibleModel.presentationUpdates.flush()
+            let incompatibleValue = NavigatorSidebarValue(model: incompatibleModel)
+            XCTAssertTrue(incompatibleValue.hasActiveProducts)
+            XCTAssertEqual(incompatibleValue.presentation, .list)
+            XCTAssertNotNil(incompatibleModel.navigatorCompatibilityMessage)
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: incompatibleModel)),
+                "Navigator sidebar must keep the product switcher mounted when the projection is incompatible"
+            )
+        }
+    }
+
+    func testNavigatorAndKanbanSidebarSwitchersAlignVertically() throws {
+        withDefaults { defaults in
+            let alpha = product("Alpha")
+            let task = WorkTask(
+                id: "t1", productID: alpha.id, projectID: nil, kind: "task",
+                name: "Task", description: "", status: "todo", priority: "medium",
+                ordinal: 0, prURL: nil, deletedAt: nil, createdAt: "", updatedAt: ""
+            )
+            let navModel = model(defaults)
+            navModel.products = [alpha]
+            navModel.selectWorkProduct(alpha.id)
+            navModel.applyEventForTest(.workTree(
+                product: alpha, projects: [], tasks: [task], chores: [],
+                taskRuntimes: [], dependencies: [], ideas: []
+            ))
+            navModel.setWorkViewMode(.navigator)
+            navModel.presentationUpdates.flush()
+
+            let kanbanModel = model(defaults)
+            kanbanModel.products = [alpha]
+            kanbanModel.selectWorkProduct(alpha.id)
+            kanbanModel.setWorkViewMode(.kanban)
+            kanbanModel.presentationUpdates.flush()
+
+            let navTopInset = try XCTUnwrap(findSwitcherTopInset(in: NavigatorSidebarTestHost(model: navModel)))
+            let kanbanTopInset = try XCTUnwrap(findSwitcherTopInset(in: WorkSidebarView(model: kanbanModel)))
+            XCTAssertEqual(
+                navTopInset, kanbanTopInset, accuracy: 1.0,
+                "Navigator and Kanban sidebar switchers must sit at the same top inset"
+            )
+        }
+    }
+
+    func testDisabledSidebarSwitcherIgnoresCmdShiftP() {
+        withDefaults { defaults in
+            let model = model(defaults)
+            model.products = [product("Alpha"), product("Beta")]
+            model.selectWorkProduct("Alpha")
+            model.presentationUpdates.flush()
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(
+                rootView: WorkSwitcherSidebarHeader(model: model, productsOnly: false)
+                    .disabled(true)
+                    .accessibilityHidden(true)
+            )
+            window.contentView = host
+            defer { window.close() }
+            for _ in 0..<5 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+
+            let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: "P", charactersIgnoringModifiers: "p",
+                isARepeat: false, keyCode: 35
+            )!
+            XCTAssertFalse(
+                window.performKeyEquivalent(with: event),
+                "Cmd-Shift-P must not trigger a disabled sidebar switcher"
+            )
+            XCTAssertTrue(
+                window.childWindows?.isEmpty ?? true,
+                "Disabled sidebar switcher must not present a popover"
+            )
+        }
+    }
+
+    private func findSwitcherAccessibilityFrame<V: View>(in rootView: V) -> NSRect? {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+        window.contentView = host
+        defer { window.close() }
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        return findAccessibilityElement(id: "work.recentSwitcher", in: host)?.accessibilityFrame()
+    }
+
+    private func findSwitcherTopInset<V: View>(in rootView: V) -> CGFloat? {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 400),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: rootView.frame(width: 280, height: 400))
+        window.contentView = host
+        defer { window.close() }
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard let switcher = findAccessibilityElement(id: "work.recentSwitcher", in: host) else { return nil }
+        let hostFrame = host.accessibilityFrame()
+        let switcherFrame = switcher.accessibilityFrame()
+        // AppKit screen coordinates have origin at bottom-left, so top inset is host.maxY - switcher.maxY.
+        return hostFrame.maxY - switcherFrame.maxY
+    }
+
+    private func findAccessibilityElement(id: String, in root: AnyObject) -> NSAccessibilityElementProtocol? {
+        if let element = root as? NSAccessibilityElementProtocol,
+           let identifier = element.accessibilityIdentifier?(),
+           identifier == id {
+            return element
+        }
+        if let container = root as? NSAccessibilityElementProtocol,
+           let children = container.accessibilityChildren?() {
+            for child in children {
+                if let found = findAccessibilityElement(id: id, in: child as AnyObject) {
+                    return found
+                }
+            }
+        }
+        if let view = root as? NSView {
+            for subview in view.subviews {
+                if let found = findAccessibilityElement(id: id, in: subview) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+}
+
+private struct NavigatorSidebarTestHost: View {
+    let model: ChatViewModel
+    @FocusState private var focus: NavigatorFocus?
+
+    var body: some View {
+        WorkNavigatorSidebar(model: model, focus: $focus)
+    }
 }
