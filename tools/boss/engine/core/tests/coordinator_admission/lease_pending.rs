@@ -113,7 +113,7 @@ async fn per_repo_lease_attempt_bound_holds_ready_rows() {
         hang_lease: true,
         ..FakeCubeClient::default()
     });
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let coordinator = Arc::new(
         ExecutionCoordinator::new(
             db.clone(),
@@ -163,8 +163,8 @@ async fn per_repo_lease_attempt_bound_holds_ready_rows() {
             .await
             .into_iter()
             .filter(|e| {
-                e.stage == crate::dispatch_events::Stage::WorkerClaimed.as_str()
-                    && e.outcome == crate::dispatch_events::Outcome::Skipped.as_str()
+                e.stage == boss_engine_runtime::dispatch_events::Stage::WorkerClaimed.as_str()
+                    && e.outcome == boss_engine_runtime::dispatch_events::Outcome::Skipped.as_str()
                     && e.details.get("reason").and_then(|v| v.as_str()) == Some("repo_lease_bound")
             })
             .count();
@@ -254,7 +254,7 @@ async fn cap_hold_text_names_working_and_lease_pending() {
     db.reconcile_product_executions(&product.id).unwrap();
     let execution = db.list_executions(Some(&chore.id)).unwrap().pop().unwrap();
 
-    let recording = Arc::new(crate::dispatch_events::RecordingDispatchEventSink::new());
+    let recording = Arc::new(boss_engine_runtime::dispatch_events::RecordingDispatchEventSink::new());
     let coordinator = Arc::new(
         ExecutionCoordinator::new(
             db.clone(),
@@ -295,8 +295,8 @@ async fn cap_hold_text_names_working_and_lease_pending() {
     let cap_event = events
         .iter()
         .find(|e| {
-            e.stage == crate::dispatch_events::Stage::WorkerClaimed.as_str()
-                && e.outcome == crate::dispatch_events::Outcome::Skipped.as_str()
+            e.stage == boss_engine_runtime::dispatch_events::Stage::WorkerClaimed.as_str()
+                && e.outcome == boss_engine_runtime::dispatch_events::Outcome::Skipped.as_str()
         })
         .expect("a WorkerClaimed/Skipped event for the cap-held row");
     assert_eq!(

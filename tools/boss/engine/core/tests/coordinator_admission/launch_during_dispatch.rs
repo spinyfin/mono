@@ -12,7 +12,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
-use crate::live_worker_state::LiveWorkerStateRegistry;
+use boss_engine_runtime::live_worker_state::LiveWorkerStateRegistry;
 
 struct PausedLiveness {
     inside: std::sync::mpsc::Sender<()>,

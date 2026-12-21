@@ -801,6 +801,7 @@ dependencies = [
  "boss-engine-log-rotation",
  "boss-engine-planner-validation",
  "boss-engine-runtime",
+ "boss-engine-test-support",
  "boss-engine-utils",
  "boss-engine-worker-bin",
  "boss-execution-contracts",
@@ -808,6 +809,7 @@ dependencies = [
  "boss-keychain",
  "boss-log-files",
  "boss-protocol",
+ "boss-review-guide",
  "boss-tmux",
  "boss-trunk-auth",
  "boss-work-db-fixtures",
@@ -1788,6 +1790,29 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "boss-engine-test-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-engine-recovery",
+ "boss-engine-runtime",
+ "boss-engine-storage-values",
+ "boss-engine-test-git",
+ "boss-engine-utils",
+ "boss-event-bus",
+ "boss-execution-contracts",
+ "boss-host-execution",
+ "boss-protocol",
+ "boss-tmux",
+ "boss-work-db",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

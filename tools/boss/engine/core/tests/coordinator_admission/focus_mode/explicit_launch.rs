@@ -45,7 +45,7 @@ fn followup_execution(h: &Harness, root: &str, reason: &str, suffix: &str) -> St
         "post_merge" => {
             let task =
                 h.db.create_review_findings_followup(
-                    crate::work::ReviewFindingsFollowupInsert::builder()
+                    boss_engine_runtime::work::ReviewFindingsFollowupInsert::builder()
                         .product_id(&h.product_id)
                         .name("Post-merge findings")
                         .created_via(format!("pr_review:post_merge:{suffix}"))
@@ -208,7 +208,7 @@ fn review_of_revision_push(h: &Harness, root: &str, revision: &str, head: &str) 
 async fn a_launched_revisions_review_dispatches_though_the_row_owning_its_pr_is_out_of_focus() {
     let h = harness();
     for driver in ["claude", "codex"] {
-        crate::test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
+        boss_engine_test_support::insert_host_capability(&h.db, "local", &format!("driver={driver}"), "auto");
     }
     let focused = h.project("Focused elsewhere");
     let mut focus = DispatchFocus::default();
