@@ -1072,7 +1072,7 @@ fn interrupted(job_root: &Path) -> bool {
         .and_then(|journal| journal.load())
         .is_ok_and(|ledger| {
             watchable(job_root)
-                && (capture_runner::watchdog::overdue(&ledger, 30_000)
+                && (capture_runner::watchdog::overdue(&ledger, 30_000, capture_runner::ownership::now_ms())
                     || ledger.timeline.iter().any(|m| m.step == Step::Recovering)
                     || !is_alive(&ledger.supervisor).unwrap_or(true))
         })
