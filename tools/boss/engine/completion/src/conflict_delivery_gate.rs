@@ -57,7 +57,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, None, RecoverySource::BoundPr, None, false)).await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, None, RecoverySource::BoundPr, None, false, false)).await
     }
 
     pub(super) async fn conflict_delivery_decision_for_no_op(
@@ -65,7 +65,7 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         pr_url: Option<&str>,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, true, None, RecoverySource::BoundPr, None, false)).await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, true, None, RecoverySource::BoundPr, None, false, false)).await
     }
 
     /// Reuse accepted publication evidence on the Stop/recovery path.
@@ -78,7 +78,7 @@ impl WorkerCompletionHandler {
         eligible: Option<&(dyn Fn() -> bool + Send + Sync)>,
         at_stop: bool,
     ) -> ConflictDeliveryDecision {
-        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution, source, eligible, at_stop)).await
+        on_heap(|| self.conflict_delivery_decision_with_mode(execution, pr_url, false, contribution, source, eligible, at_stop, true)).await
     }
 
     async fn conflict_delivery_decision_with_mode(
@@ -90,6 +90,7 @@ impl WorkerCompletionHandler {
         source: RecoverySource,
         eligible: Option<&(dyn Fn() -> bool + Send + Sync)>,
         at_stop: bool,
+        recheck_authority: bool,
     ) -> ConflictDeliveryDecision {
         if execution.kind != ExecutionKind::RevisionImplementation {
             return ConflictDeliveryDecision::Proceed { verified_head: None };
@@ -166,13 +167,14 @@ impl WorkerCompletionHandler {
             self.delivered_revision_head(execution, pr_url, observed_head.clone())
                 .await
         };
-        // Recheck after GitHub IO and before any head stamp or worker failure.
-        // A hold, wait or live worker that appeared during the awaits must not
-        // be terminalized or stamped. Declared delivery and flag-off still
-        // authorize the writes through the same predicate.
-        if let Err(outcome) = self
-            .enforce_completion_authority(execution, pr_url, source, eligible, at_stop, false)
-            .await
+        // Recheck only on the recovery/Stop funnel (`conflict_delivery_decision_guarded`).
+        // Declared delivery uses the unguarded entry points and must keep
+        // writing after GitHub IO even when the worker is still live or the
+        // run_done stamp is not yet visible to `completion_authority`.
+        if recheck_authority
+            && let Err(outcome) = self
+                .enforce_completion_authority(execution, pr_url, source, eligible, at_stop, false)
+                .await
         {
             return ConflictDeliveryDecision::Unsettled(outcome);
         }
