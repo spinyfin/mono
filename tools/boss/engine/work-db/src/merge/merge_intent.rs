@@ -854,6 +854,53 @@ pub(crate) fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) 
     )
 }
 
+/// Stage [`boss_event_bus::Event::MergeIntentWaitSatisfied`] onto `pending`
+/// when `work_item_id` (or its revision chain root) currently has an active
+/// merge intent bound to its PR. No-op when no active merge intent exists, so
+/// ordinary PR reviews never trigger extra merge-flow work or GitHub probes.
+pub(crate) fn stage_wait_satisfied_if_active_in_tx(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+    reason: &str,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    if !crate::schema_init::table_exists(conn, "merge_intents")? {
+        return Ok(false);
+    }
+    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    let requested_head = head_sha.map(str::trim).filter(|sha| !sha.is_empty());
+    let active: Option<(String, Option<String>)> = conn
+        .query_row(
+            &format!(
+                "SELECT mi.pr_url, COALESCE(?2, NULLIF(TRIM(t.pr_head_sha), ''))
+                 FROM merge_intents mi
+                 JOIN tasks t ON t.id = mi.work_item_id
+                 WHERE mi.work_item_id = ?1
+                   AND mi.status = '{MERGE_INTENT_ACTIVE}'
+                   AND t.deleted_at IS NULL
+                   AND t.pr_url = mi.pr_url
+                 LIMIT 1"
+            ),
+            params![root_id, requested_head],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((pr_url, resolved_head)) = active else {
+        return Ok(false);
+    };
+    if pr_url.is_empty() {
+        return Ok(false);
+    }
+    pending.push(boss_event_bus::Event::MergeIntentWaitSatisfied {
+        work_item_id: root_id,
+        pr_url,
+        reason: reason.to_owned(),
+        head_sha: resolved_head,
+    });
+    Ok(true)
+}
+
 /// An ended request already absorbed this merge-conflict dequeue, or ended at
 /// or after the event. Timeline replay must not rewrite the task columns the
 /// end trigger or backfill cleared. A later event still records.

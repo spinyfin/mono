@@ -567,6 +567,94 @@ async fn merge_intent_bounce_does_not_remint_a_completed_full_pair_review() {
 }
 
 #[tokio::test]
+async fn merge_intent_bounce_completed_full_pair_wakeup_flag_gates_single_pass_enqueue() {
+    let review = AncestryReview(MergeHeadBounceReason::ReviewedCommitsRewritten);
+
+    let on = DeltaReviewScene::new(APPROVED, FIXED);
+    publish(&on, APPROVED, FIXED);
+    let dispatcher_on = StubDeltaReviewDispatcher::new("base111");
+    assert!(matches!(
+        dispatcher_on
+            .dispatch_delta_review(&on.db, &on.candidate.work_item_id, PR, FIXED)
+            .await
+            .unwrap(),
+        ReviewBatchDispatch::Created { .. }
+    ));
+    apply_batch_verdict(&on.db, &on.candidate.work_item_id, PR, FIXED, false);
+    settle_with_delta_options(
+        &on.db,
+        &on.candidate,
+        &on.github,
+        &review,
+        Some(&dispatcher_on),
+        SettleOptions {
+            auto_review_bounce: true,
+            delta_ai_review: true,
+            review_wakeup: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        on.github.merges(),
+        vec![FIXED],
+        "flag ON reuses the completed full-pair review and enqueues in one pass"
+    );
+
+    let off = DeltaReviewScene::new(APPROVED, FIXED);
+    publish(&off, APPROVED, FIXED);
+    let dispatcher_off = StubDeltaReviewDispatcher::new("base111");
+    assert!(matches!(
+        dispatcher_off
+            .dispatch_delta_review(&off.db, &off.candidate.work_item_id, PR, FIXED)
+            .await
+            .unwrap(),
+        ReviewBatchDispatch::Created { .. }
+    ));
+    apply_batch_verdict(&off.db, &off.candidate.work_item_id, PR, FIXED, false);
+    let off_opts = SettleOptions {
+        auto_review_bounce: true,
+        delta_ai_review: true,
+        review_wakeup: false,
+        ..Default::default()
+    };
+    settle_with_delta_options(
+        &off.db,
+        &off.candidate,
+        &off.github,
+        &review,
+        Some(&dispatcher_off),
+        off_opts,
+    )
+    .await
+    .unwrap();
+    assert!(
+        off.github.merges().is_empty(),
+        "flag OFF must hold the completed review instead of enqueuing in the same pass"
+    );
+    assert_eq!(
+        off.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    settle_with_delta_options(
+        &off.db,
+        &off.candidate,
+        &off.github,
+        &review,
+        Some(&dispatcher_off),
+        off_opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        off.github.merges(),
+        vec![FIXED],
+        "the next settle pass still enqueues after the completed review was held"
+    );
+}
+
+#[tokio::test]
 async fn merge_intent_bounce_keeps_findings_revisions_and_later_ci_repairs() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     publish(&f, APPROVED, FIXED);
