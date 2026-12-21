@@ -41,7 +41,7 @@ const MAX_REVALIDATIONS: usize = 4;
 struct LadderCtl {
     wake: Notify,
     sinks: StdMutex<Vec<Arc<SessionSink>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     registered_requests: AtomicUsize,
 }
 
@@ -50,7 +50,7 @@ impl LadderCtl {
         Self {
             wake: Notify::new(),
             sinks: StdMutex::new(vec![sink]),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             registered_requests: AtomicUsize::new(1),
         }
     }
@@ -92,7 +92,7 @@ enum Begin {
 /// Every `GetProductDesignDoc` would otherwise spawn its own 2s / 4s / 8s
 /// schedule; while GitHub is unreachable that stacks `gh` subprocesses.
 /// One ladder per triple, restarted (not stacked) on a later open/Retry.
-pub(super) struct RevalidationRegistry {
+pub struct RevalidationRegistry {
     in_flight: StdMutex<HashMap<DocKey, std::sync::Arc<LadderCtl>>>,
     policy: RetryPolicy,
     ladders_started: AtomicUsize,
@@ -105,7 +105,7 @@ impl Default for RevalidationRegistry {
 }
 
 impl RevalidationRegistry {
-    pub(super) fn with_policy(policy: RetryPolicy) -> Self {
+    pub fn with_policy(policy: RetryPolicy) -> Self {
         Self {
             in_flight: StdMutex::new(HashMap::new()),
             policy,
@@ -118,6 +118,22 @@ impl RevalidationRegistry {
         self.ladders_started.load(Ordering::SeqCst)
     }
 
+    /// Number of active document fetches, exposed only to app composition tests.
+    #[cfg(feature = "test-support")]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+
+    /// Waitable observation for socket tests that hold the shared fetch open.
+    #[cfg(feature = "test-support")]
+    pub fn registered_requests(&self, repo: &str, path: &str, git_ref: &str) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .get(&(repo.to_owned(), path.to_owned(), git_ref.to_owned()))
+            .map_or(0, |ctl| ctl.registered_requests.load(Ordering::SeqCst))
+    }
+
     /// Acquire before spawning or making any network call. Existing keys
     /// wake their sleeper and gain the caller's session as a recipient. New
     /// keys at capacity report [`Begin::AtCapacity`] rather than allocating
@@ -128,7 +144,7 @@ impl RevalidationRegistry {
         if let Some(ctl) = g.get(&key) {
             ctl.add_sink(sink);
             ctl.wake.notify_waiters();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             ctl.registered_requests.fetch_add(1, Ordering::SeqCst);
             return Begin::Coalesced;
         }
@@ -162,9 +178,9 @@ impl Drop for RevalidationGuard {
     }
 }
 
-pub(super) async fn handle_list_product_design_docs(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_product_design_docs(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         request_id,
@@ -190,8 +206,8 @@ pub(super) async fn handle_list_product_design_docs(ctx: Dispatch, req: Frontend
 
     // Awaited, not detached: the admission permits live exactly as long as
     // this handler, so the response must be produced before it returns.
-    let state = server_state
-        .design_docs
+    let state = services
+        .design_docs()
         .list_markdown_docs(product.repo_remote_url.as_deref(), refresh)
         .await;
     send_response(
@@ -201,9 +217,9 @@ pub(super) async fn handle_list_product_design_docs(ctx: Dispatch, req: Frontend
     );
 }
 
-pub(super) async fn handle_get_product_design_doc(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_product_design_doc(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         sink,
         request_id,
         ..
@@ -217,8 +233,8 @@ pub(super) async fn handle_get_product_design_doc(ctx: Dispatch, req: FrontendRe
         unreachable!()
     };
 
-    let design_docs = server_state.design_docs.clone();
-    let registry = server_state.design_doc_revalidation.clone();
+    let design_docs = services.design_docs().clone();
+    let registry = services.design_doc_revalidation().clone();
     // The correlated response is produced inline so it stays inside the read
     // admission permits. Only the follow-up revalidation (network, with a
     // backoff ladder) is detached, and it is bounded by `registry`.
@@ -452,6 +468,9 @@ fn content_is_stale(content: &DesignDocContent) -> bool {
         }
     )
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_source;
 
 #[cfg(test)]
 mod tests;

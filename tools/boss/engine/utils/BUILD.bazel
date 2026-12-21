@@ -42,6 +42,7 @@ rust_library(
         "//tools/boss/engine/pr-diff:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/rpc-read-admission:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/structured-call:__pkg__",
         "//tools/boss/engine/structured-output:__pkg__",

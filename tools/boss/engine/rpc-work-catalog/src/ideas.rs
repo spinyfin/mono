@@ -10,9 +10,9 @@
 
 use super::*;
 
-pub(super) async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -26,7 +26,7 @@ pub(super) async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
     match work_db.create_idea(input) {
         Ok(idea) => {
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],
@@ -41,7 +41,7 @@ pub(super) async fn handle_create_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_list_ideas(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_list_ideas(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,
@@ -57,7 +57,7 @@ pub(super) async fn handle_list_ideas(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_get_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_idea(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
         work_db,
         sink,
@@ -80,9 +80,9 @@ pub(super) async fn handle_get_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -96,7 +96,7 @@ pub(super) async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
         Ok(idea) => {
             let product_id = idea.product_id.clone();
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],
@@ -111,9 +111,9 @@ pub(super) async fn handle_update_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -143,7 +143,7 @@ pub(super) async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
     match work_db.delete_idea(&id) {
         Ok(()) => {
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],
@@ -158,9 +158,9 @@ pub(super) async fn handle_delete_idea(ctx: Dispatch, req: FrontendRequest) {
     }
 }
 
-pub(super) async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
-        server_state,
+        services,
         work_db,
         sink,
         session_id,
@@ -178,8 +178,11 @@ pub(super) async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
     else {
         unreachable!()
     };
-    let provenance = resolve_write_basis(&server_state, peer_pid, &session_id, &request_id, "rpc:graduate_idea").await;
-    let actor = resolve_status_actor(&server_state, peer_pid);
+    let provenance = services
+        .clone()
+        .resolve_write_basis(peer_pid, &session_id, &request_id, "rpc:graduate_idea")
+        .await;
+    let actor = services.resolve_status_actor(peer_pid);
     match work_db.graduate_idea_as_actor_with_provenance(
         &id,
         target,
@@ -195,7 +198,7 @@ pub(super) async fn handle_graduate_idea(ctx: Dispatch, req: FrontendRequest) {
                 item_ids.push(graduated_to_id);
             }
             let revision = publish_work_invalidation(
-                &server_state,
+                &services,
                 &session_id,
                 &request_id,
                 vec![work_product_topic(&product_id)],

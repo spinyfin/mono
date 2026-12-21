@@ -1,9 +1,8 @@
 //! Read-only attention health report handler (`FrontendRequest::GetAttentionReport`).
 
 use super::*;
-use crate::app::handler_helpers::{send_response, send_work_error};
 
-pub(super) async fn handle_get_attention_report(ctx: Dispatch, req: FrontendRequest) {
+pub async fn handle_get_attention_report(ctx: Dispatch, req: FrontendRequest) {
     let FrontendRequest::GetAttentionReport { since_epoch_s } = req else {
         unreachable!()
     };

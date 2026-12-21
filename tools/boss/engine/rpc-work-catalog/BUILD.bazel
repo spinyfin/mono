@@ -1,0 +1,90 @@
+load("@mono_crates_rs//boss-rpc-work-catalog:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+_DEPS = [
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/engine/design-docs",
+    "//tools/boss/engine/editorial",
+    "//tools/boss/engine/task-scope",
+    "//tools/boss/protocol",
+    "//tools/boss/http_retry",
+]
+
+_TEST_SUPPORT_ALIASES = {
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
+    "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+}
+
+_TEST_SUPPORT_DEPS = [d for d in _DEPS if d not in [
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/work-db",
+]] + [
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+]
+
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/design_docs/test_source.rs",
+        "src/design_docs/tests.rs",
+    ],
+)
+
+rust_library(
+    name = "rpc-work-catalog",
+    srcs = _SRCS,
+    crate_name = "boss_rpc_work_catalog",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "rpc-work-catalog_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _TEST_SUPPORT_ALIASES,
+    crate_name = "boss_rpc_work_catalog",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = _TEST_SUPPORT_DEPS + [
+        "//tools/boss/github",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_library(
+    name = "rpc_work_catalog_test_support",
+    testonly = True,
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/design_docs/tests.rs"],
+    ),
+    aliases = _TEST_SUPPORT_ALIASES,
+    crate_features = ["test-support"],
+    crate_name = "boss_rpc_work_catalog_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _TEST_SUPPORT_DEPS + [
+        "//tools/boss/github",
+        "@mono_crates_rs//async-trait",
+        "@mono_crates_rs//bon",
+        "@mono_crates_rs//tokio",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

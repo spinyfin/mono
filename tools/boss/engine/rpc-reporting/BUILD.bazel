@@ -1,0 +1,92 @@
+load("@mono_crates_rs//boss-rpc-reporting:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+_DEPS = [
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/work-db",
+    "//tools/boss/engine/cost-report",
+    "//tools/boss/engine/cost-pricing",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/usage-report",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/work-item-history",
+    "//tools/boss/protocol",
+]
+
+_TEST_SUPPORT_ALIASES = {
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
+    "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+}
+
+_TEST_SUPPORT_DEPS = [d for d in _DEPS if d not in [
+    "//tools/boss/engine/rpc-handler-context",
+    "//tools/boss/engine/work-db",
+]] + [
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+]
+
+_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/tests.rs",
+        "src/cost_guide_tests.rs",
+        "src/cost_scale_tests.rs",
+    ],
+)
+
+rust_library(
+    name = "rpc-reporting",
+    srcs = _SRCS,
+    crate_name = "boss_rpc_reporting",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "rpc-reporting_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = _TEST_SUPPORT_ALIASES,
+    compile_data = [
+        "//tools/boss/engine/usage-report:token_usage_seed_sql",
+        "//tools/boss/engine/work-db:experiment_comparison_seed",
+    ],
+    crate_name = "boss_rpc_reporting",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {
+        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
+        "BOSS_EXPERIMENT_SCALE_SQL": "$(execpath //tools/boss/engine/work-db:experiment_comparison_seed)",
+    },
+    deps = _TEST_SUPPORT_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_library(
+    name = "rpc_reporting_test_support",
+    testonly = True,
+    srcs = _SRCS,
+    aliases = _TEST_SUPPORT_ALIASES,
+    crate_features = ["test-support"],
+    crate_name = "boss_rpc_reporting_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _TEST_SUPPORT_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
