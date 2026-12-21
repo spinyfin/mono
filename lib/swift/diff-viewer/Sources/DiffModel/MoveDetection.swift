@@ -110,13 +110,18 @@ public struct DiffMoves: Sendable, Equatable {
 }
 
 /// Finds deleted lines that reappear as added lines, within a file and across
-/// the whole patch. Matching ignores leading spaces and tabs.
+/// the whole patch. Matching ignores leading spaces and tabs, and compares the
+/// remaining UTF-8 bytes so canonically equivalent spellings stay distinct.
 public enum DiffMoveDetection {
     public static let minimumLines = 3
     public static let minimumAlphanumerics = 20
     /// Wall-clock budget used by the viewer. Exceeding it yields no overlay.
     public static let defaultTimeBudget: Duration = .milliseconds(200)
     public static let defaultComparisonBudget = 5_000_000
+    /// A line that appears more often than this on either side is not a move.
+    public static let maxOccurrencesPerLine = 32
+    /// More candidate runs than this yields no overlay.
+    public static let maxCandidates = 10_000
 
     public static func detect(
         in document: DiffDocument,
@@ -138,6 +143,7 @@ public enum DiffMoveDetection {
         deadline: ContinuousClock.Instant? = nil,
         comparisonBudget: Int = defaultComparisonBudget
     ) -> DiffMoves {
+        if Task.isCancelled { return .empty }
         var budget = Budget(deadline: deadline, limit: comparisonBudget)
         let tokens = collectTokens(sources, budget: &budget)
         guard !budget.exceeded, !tokens.dels.isEmpty, !tokens.adds.isEmpty else { return .empty }
@@ -151,8 +157,9 @@ public enum DiffMoveDetection {
         let file: Int
         let id: DiffFileID
         let lineNumber: Int
-        let normalized: String
-        let indent: String
+        /// Line text after leading spaces and tabs, as UTF-8 bytes.
+        let normalized: [UInt8]
+        let indent: [UInt8]
         let alphanumerics: Int
         let isAnchor: Bool
     }
@@ -160,7 +167,7 @@ public enum DiffMoveDetection {
     fileprivate struct Tokens {
         let dels: [Token]
         let adds: [Token]
-        let addIndex: [String: [Int]]
+        let addIndex: [[UInt8]: [Int]]
     }
 
     private static func collectTokens(_ sources: [(file: DiffFile, bytes: [UInt8])],
@@ -179,7 +186,7 @@ public enum DiffMoveDetection {
             if budget.exceeded { return Tokens(dels: [], adds: [], addIndex: [:]) }
         }
         guard !adds.isEmpty else { return Tokens(dels: [], adds: [], addIndex: [:]) }
-        var addIndex: [String: [Int]] = [:]
+        var addIndex: [[UInt8]: [Int]] = [:]
         addIndex.reserveCapacity(adds.count)
         for (index, token) in adds.enumerated() {
             addIndex[token.normalized, default: []].append(index)
@@ -191,8 +198,7 @@ public enum DiffMoveDetection {
                                      into tokens: inout [Token], budget: inout Budget) {
         for hunk in file.hunks {
             for line in hunk.lines where line.kind == kind {
-                let raw = String(decoding: bytes[line.byteRange], as: UTF8.self)
-                let parsed = parse(raw)
+                let parsed = parse(bytes[line.byteRange])
                 let number = (kind == .deletion ? line.oldLineNumber : line.newLineNumber) ?? 0
                 tokens.append(Token(file: index, id: file.id, lineNumber: number, normalized: parsed.body,
                                     indent: parsed.indent, alphanumerics: parsed.alphanumerics,
@@ -202,20 +208,53 @@ public enum DiffMoveDetection {
         }
     }
 
-    private static func parse(_ line: String) -> (indent: String, body: String, alphanumerics: Int, isAnchor: Bool) {
+    private static func parse(_ line: ArraySlice<UInt8>) -> (indent: [UInt8], body: [UInt8], alphanumerics: Int,
+                                                            isAnchor: Bool) {
         var index = line.startIndex
-        while index < line.endIndex, line[index] == " " || line[index] == "\t" {
-            index = line.index(after: index)
+        while index < line.endIndex {
+            let byte = line[index]
+            if byte != 0x20 && byte != 0x09 { break }
+            index += 1
         }
-        let indent = String(line[..<index])
-        let body = String(line[index...])
-        let trimmed = body.trimmingCharacters(in: .whitespaces)
+        let indent = Array(line[..<index])
+        let body = Array(line[index...])
+        var trimEnd = body.endIndex
+        while trimEnd > body.startIndex {
+            let byte = body[trimEnd - 1]
+            if byte != 0x20 && byte != 0x09 { break }
+            trimEnd -= 1
+        }
+        let trimmed = body[..<trimEnd]
         var alphanumerics = 0
-        for character in body where character.isLetter || character.isNumber { alphanumerics += 1 }
-        let braces = CharacterSet(charactersIn: "{}()[];,")
-        let onlyBraces = trimmed.unicodeScalars.allSatisfy { braces.contains($0) }
-        let isImport = trimmed.hasPrefix("import ") || trimmed.hasPrefix("use ") || trimmed.hasPrefix("#include")
-            || trimmed.hasPrefix("from ") || trimmed.hasPrefix("package ") || trimmed.hasPrefix("using ")
+        var asciiOnly = true
+        for byte in body {
+            if byte < 0x80 {
+                let isDigit = byte >= 0x30 && byte <= 0x39
+                let isUpper = byte >= 0x41 && byte <= 0x5a
+                let isLower = byte >= 0x61 && byte <= 0x7a
+                if isDigit || isUpper || isLower { alphanumerics += 1 }
+            } else {
+                asciiOnly = false
+                break
+            }
+        }
+        if !asciiOnly {
+            alphanumerics = 0
+            for character in String(decoding: body, as: UTF8.self) where character.isLetter || character.isNumber {
+                alphanumerics += 1
+            }
+        }
+        let isBrace: (UInt8) -> Bool = { byte in
+            byte == 0x7b || byte == 0x7d || byte == 0x28 || byte == 0x29
+                || byte == 0x5b || byte == 0x5d || byte == 0x3b || byte == 0x2c
+        }
+        let onlyBraces = !trimmed.isEmpty && trimmed.allSatisfy(isBrace)
+        let isImport = trimmed.starts(with: "import ".utf8)
+            || trimmed.starts(with: "use ".utf8)
+            || trimmed.starts(with: "#include".utf8)
+            || trimmed.starts(with: "from ".utf8)
+            || trimmed.starts(with: "package ".utf8)
+            || trimmed.starts(with: "using ".utf8)
         let isAnchor = !trimmed.isEmpty && !onlyBraces && !isImport
         return (indent, body, alphanumerics, isAnchor)
     }
@@ -233,12 +272,28 @@ public enum DiffMoveDetection {
         let addStart: Int
     }
 
+    private struct FilePair: Hashable {
+        let origin: Int
+        let dest: Int
+    }
+
+    private struct LengthPos: Hashable {
+        let length: Int
+        let pos: Int
+    }
+
     private static func match(_ tokens: Tokens, minimumLines: Int, minimumAlphanumerics: Int,
                               budget: inout Budget) -> DiffMoves {
         let dels = tokens.dels
         let adds = tokens.adds
         var usedDel = [Bool](repeating: false, count: dels.count)
         var usedAdd = [Bool](repeating: false, count: adds.count)
+
+        var delFrequency: [[UInt8]: Int] = [:]
+        delFrequency.reserveCapacity(dels.count)
+        for token in dels {
+            delFrequency[token.normalized, default: 0] += 1
+        }
 
         func extendForward(del i: Int, add j: Int) -> Int {
             var length = 0
@@ -268,13 +323,23 @@ public enum DiffMoveDetection {
             return length
         }
 
+        func isSeedable(_ token: Token) -> Bool {
+            guard token.isAnchor else { return false }
+            if (tokens.addIndex[token.normalized]?.count ?? 0) > maxOccurrencesPerLine { return false }
+            if delFrequency[token.normalized, default: 0] > maxOccurrencesPerLine { return false }
+            return true
+        }
+
         var candidates: [Run] = []
         var seen: Set<RunKey> = []
         for (i, token) in dels.enumerated() {
-            guard token.isAnchor, !usedDel[i] else { continue }
-            for j in tokens.addIndex[token.normalized] ?? [] {
+            if !budget.tick() { return .empty }
+            guard isSeedable(token), !usedDel[i] else { continue }
+            let js = tokens.addIndex[token.normalized] ?? []
+            for j in js {
+                if !budget.tick() { return .empty }
                 guard !usedAdd[j] else { continue }
-                if i > 0, j > 0, dels[i - 1].isAnchor, !usedDel[i - 1], !usedAdd[j - 1],
+                if i > 0, j > 0, isSeedable(dels[i - 1]), !usedDel[i - 1], !usedAdd[j - 1],
                    dels[i - 1].normalized == adds[j - 1].normalized,
                    dels[i - 1].file == dels[i].file, adds[j - 1].file == adds[j].file,
                    dels[i].lineNumber == dels[i - 1].lineNumber + 1,
@@ -291,11 +356,13 @@ public enum DiffMoveDetection {
                 let startAdd = j - back
                 if seen.insert(RunKey(delStart: startDel, addStart: startAdd)).inserted {
                     candidates.append(Run(delStart: startDel, addStart: startAdd, length: length))
+                    if candidates.count > maxCandidates { return .empty }
                 }
             }
         }
 
         candidates.sort(by: shouldAcceptBefore)
+        var pending = Pending(candidates)
 
         func unusedStretches(_ run: Run) -> [Run] {
             var stretches: [Run] = []
@@ -337,45 +404,102 @@ public enum DiffMoveDetection {
         }
 
         var accepted: [Run] = []
-        var queue = candidates
-        while !queue.isEmpty {
-            if budget.exceeded { return .empty }
-            let candidate = queue.removeFirst()
+        var acceptedByStart: [FilePair: [Int: [Run]]] = [:]
+        var acceptedByEnd: [FilePair: [Int: [Run]]] = [:]
+
+        func filePair(_ run: Run) -> FilePair {
+            FilePair(origin: dels[run.delStart].file, dest: adds[run.addStart].file)
+        }
+
+        func hasNeighbour(_ run: Run) -> Bool? {
+            let key = filePair(run)
+            let start = dels[run.delStart].lineNumber
+            let end = dels[run.delStart + run.length - 1].lineNumber
+            for gap in 0...8 {
+                if let existing = acceptedByEnd[key]?[start - 1 - gap] {
+                    for other in existing {
+                        if !budget.tick() { return nil }
+                        if neighbors(run, other) { return true }
+                    }
+                }
+            }
+            for gap in 0...8 {
+                if let existing = acceptedByStart[key]?[end + 1 + gap] {
+                    for other in existing {
+                        if !budget.tick() { return nil }
+                        if neighbors(run, other) { return true }
+                    }
+                }
+            }
+            return false
+        }
+
+        while let candidate = pending.pop() {
+            if !budget.tick() { return .empty }
             let stretches = unusedStretches(candidate)
             if stretches.isEmpty { continue }
             if stretches.count != 1 || stretches[0].length != candidate.length {
-                for stretch in stretches { enqueue(stretch, into: &queue) }
+                for stretch in stretches { pending.push(stretch) }
                 continue
             }
 
-            var ties = [candidate]
-            while let next = queue.first, next.length == candidate.length, next.delStart == candidate.delStart {
-                queue.removeFirst()
-                let other = unusedStretches(next)
-                if other.count == 1, other[0].length == next.length {
-                    ties.append(next)
+            guard let others = pending.takeContentGroup(of: candidate, budget: &budget) else {
+                return .empty
+            }
+            var eligible = [candidate]
+            for run in others {
+                let leftover = unusedStretches(run)
+                if leftover.count == 1, leftover[0].length == run.length {
+                    eligible.append(run)
                 } else {
-                    for stretch in other { enqueue(stretch, into: &queue) }
+                    for stretch in leftover { pending.push(stretch) }
                 }
             }
 
-            func hasNeighbour(_ run: Run) -> Bool {
-                accepted.contains { neighbors(run, $0) }
+            var nearby: [Bool] = []
+            nearby.reserveCapacity(eligible.count)
+            for run in eligible {
+                guard let flag = hasNeighbour(run) else { return .empty }
+                nearby.append(flag)
             }
-            let neighbouring = ties.filter(hasNeighbour)
+
+            let destFiles = Set(eligible.map { adds[$0.addStart].file })
+            let originFiles = Set(eligible.map { dels[$0.delStart].file })
+            let destTies = eligible.enumerated().filter { $0.element.delStart == candidate.delStart }
+            let originGroup = eligible.enumerated().filter { $0.element.addStart == candidate.addStart }
+            let destNeighbouring = destTies.filter { nearby[$0.offset] }.map(\.element)
+            let originNeighbouring = originGroup.filter { nearby[$0.offset] }.map(\.element)
+            let otherNeighbouring = eligible.enumerated().compactMap { index, run -> Run? in
+                guard nearby[index] else { return nil }
+                if run.delStart == candidate.delStart || run.addStart == candidate.addStart { return nil }
+                return run
+            }
             let chosen: Run?
-            if !neighbouring.isEmpty {
-                chosen = neighbouring.min { $0.addStart < $1.addStart }
-            } else if Set(ties.map { adds[$0.addStart].file }).count == 1 {
-                chosen = ties.min { $0.addStart < $1.addStart }
-            } else if ties.count == 1 {
-                chosen = ties[0]
-            } else {
-                // Several destinations in different files and no neighbour to
-                // prefer: a wrong pairing is worse than none.
+            if (destFiles.count > 1 || originFiles.count > 1) && !nearby.contains(true) {
+                // Ambiguous origins or destinations and no neighbour to prefer:
+                // a wrong pairing is worse than none, including leftover 2×2
+                // pairings that would look unique after consuming the rest.
                 chosen = nil
+            } else if !originNeighbouring.isEmpty {
+                chosen = originNeighbouring.min {
+                    $0.delStart != $1.delStart ? $0.delStart < $1.delStart : $0.addStart < $1.addStart
+                }
+            } else if !destNeighbouring.isEmpty {
+                chosen = destNeighbouring.min { $0.addStart < $1.addStart }
+            } else if !otherNeighbouring.isEmpty {
+                chosen = otherNeighbouring.min {
+                    $0.delStart != $1.delStart ? $0.delStart < $1.delStart : $0.addStart < $1.addStart
+                }
+            } else {
+                chosen = destTies.map(\.element).min { $0.addStart < $1.addStart }
             }
             guard let chosen else { continue }
+
+            for run in eligible {
+                if run.delStart != chosen.delStart || run.addStart != chosen.addStart {
+                    pending.push(run)
+                }
+            }
 
             let length = extendForward(del: chosen.delStart, add: chosen.addStart)
             if budget.exceeded { return .empty }
@@ -385,11 +509,16 @@ public enum DiffMoveDetection {
                 usedAdd[chosen.addStart + offset] = true
             }
             accepted.append(chosen)
+            let key = filePair(chosen)
+            let originStart = dels[chosen.delStart].lineNumber
+            let originEnd = dels[chosen.delStart + chosen.length - 1].lineNumber
+            acceptedByStart[key, default: [:]][originStart, default: []].append(chosen)
+            acceptedByEnd[key, default: [:]][originEnd, default: []].append(chosen)
         }
         if budget.exceeded { return .empty }
 
         return assemble(accepted, dels: dels, adds: adds, minimumLines: minimumLines,
-                        minimumAlphanumerics: minimumAlphanumerics)
+                        minimumAlphanumerics: minimumAlphanumerics, budget: &budget)
     }
 
     private static func shouldAcceptBefore(_ left: Run, _ right: Run) -> Bool {
@@ -398,25 +527,229 @@ public enum DiffMoveDetection {
         return left.addStart < right.addStart
     }
 
-    private static func enqueue(_ run: Run, into queue: inout [Run]) {
-        var low = 0
-        var high = queue.count
-        while low < high {
-            let mid = (low + high) / 2
-            if shouldAcceptBefore(run, queue[mid]) {
-                high = mid
-            } else {
-                low = mid + 1
+    /// Sorted candidates walked with a cursor, plus remainder stretches in a
+    /// longest-first heap. Ties are looked up by `(length, delStart)` /
+    /// `(length, addStart)` so same-length non-ties are not visited.
+    private struct Pending {
+        let sorted: [Run]
+        var taken: [Bool]
+        var index = 0
+        var extra: [Run] = []
+        var extraTaken: [Bool] = []
+        var extraHeap: [Int] = []
+        var extraByDel: [LengthPos: [Int]] = [:]
+        var extraByAdd: [LengthPos: [Int]] = [:]
+        let byDel: [LengthPos: [Int]]
+        let byAdd: [LengthPos: [Int]]
+
+        init(_ sorted: [Run]) {
+            self.sorted = sorted
+            self.taken = [Bool](repeating: false, count: sorted.count)
+            var byDel: [LengthPos: [Int]] = [:]
+            var byAdd: [LengthPos: [Int]] = [:]
+            byDel.reserveCapacity(sorted.count)
+            byAdd.reserveCapacity(sorted.count)
+            for (idx, run) in sorted.enumerated() {
+                byDel[LengthPos(length: run.length, pos: run.delStart), default: []].append(idx)
+                byAdd[LengthPos(length: run.length, pos: run.addStart), default: []].append(idx)
+            }
+            self.byDel = byDel
+            self.byAdd = byAdd
+        }
+
+        mutating func skipTaken() {
+            while index < sorted.count, taken[index] { index += 1 }
+        }
+
+        mutating func skipExtraTaken() {
+            while let idx = extraHeap.first, extraTaken[idx] {
+                extraPopRoot()
             }
         }
-        queue.insert(run, at: low)
+
+        mutating func extraPopRoot() {
+            guard !extraHeap.isEmpty else { return }
+            let last = extraHeap.removeLast()
+            if !extraHeap.isEmpty {
+                extraHeap[0] = last
+                extraSiftDown(0)
+            }
+        }
+
+        mutating func extraSiftUp(_ offset: Int) {
+            var child = offset
+            while child > 0 {
+                let parent = (child - 1) / 2
+                if shouldAcceptBefore(extra[extraHeap[child]], extra[extraHeap[parent]]) {
+                    extraHeap.swapAt(child, parent)
+                    child = parent
+                } else {
+                    return
+                }
+            }
+        }
+
+        mutating func extraSiftDown(_ offset: Int) {
+            var parent = offset
+            while true {
+                let left = parent * 2 + 1
+                let right = left + 1
+                var best = parent
+                if left < extraHeap.count,
+                   shouldAcceptBefore(extra[extraHeap[left]], extra[extraHeap[best]]) {
+                    best = left
+                }
+                if right < extraHeap.count,
+                   shouldAcceptBefore(extra[extraHeap[right]], extra[extraHeap[best]]) {
+                    best = right
+                }
+                guard best != parent else { return }
+                extraHeap.swapAt(parent, best)
+                parent = best
+            }
+        }
+
+        mutating func popExtra() -> Run? {
+            skipExtraTaken()
+            guard let idx = extraHeap.first else { return nil }
+            extraTaken[idx] = true
+            extraPopRoot()
+            return extra[idx]
+        }
+
+        mutating func pop() -> Run? {
+            skipTaken()
+            skipExtraTaken()
+            let head = index < sorted.count ? sorted[index] : nil
+            let extraHead = extraHeap.first.map { extra[$0] }
+            switch (head, extraHead) {
+            case (nil, nil): return nil
+            case (_?, nil):
+                taken[index] = true
+                let run = sorted[index]
+                index += 1
+                return run
+            case (nil, _):
+                return popExtra()
+            case (let left?, let right?):
+                if shouldAcceptBefore(left, right) {
+                    taken[index] = true
+                    index += 1
+                    return left
+                }
+                return popExtra()
+            }
+        }
+
+        mutating func push(_ run: Run) {
+            let idx = extra.count
+            extra.append(run)
+            extraTaken.append(false)
+            extraByDel[LengthPos(length: run.length, pos: run.delStart), default: []].append(idx)
+            extraByAdd[LengthPos(length: run.length, pos: run.addStart), default: []].append(idx)
+            extraHeap.append(idx)
+            extraSiftUp(extraHeap.count - 1)
+        }
+
+        mutating func takeExtras(length: Int, pos: Int, byDel: Bool, budget: inout Budget) -> [Run]? {
+            let key = LengthPos(length: length, pos: pos)
+            let list = byDel
+                ? extraByDel.removeValue(forKey: key) ?? []
+                : extraByAdd.removeValue(forKey: key) ?? []
+            var found: [Run] = []
+            for idx in list {
+                if extraTaken[idx] { continue }
+                if !budget.tick() { return nil }
+                extraTaken[idx] = true
+                found.append(extra[idx])
+            }
+            return found
+        }
+
+        /// Still-pending same-length runs that share a deleted or added stretch
+        /// with `run`, including pairings reachable only through other ties.
+        mutating func takeContentGroup(of run: Run, budget: inout Budget) -> [Run]? {
+            var found: [Run] = []
+            var seenDel: Set<Int> = [run.delStart]
+            var seenAdd: Set<Int> = [run.addStart]
+            var delQueue = [run.delStart]
+            var addQueue = [run.addStart]
+            var di = 0
+            var ai = 0
+            while di < delQueue.count || ai < addQueue.count {
+                while di < delQueue.count {
+                    let delStart = delQueue[di]
+                    di += 1
+                    let key = LengthPos(length: run.length, pos: delStart)
+                    for idx in byDel[key] ?? [] {
+                        if taken[idx] { continue }
+                        if !budget.tick() { return nil }
+                        taken[idx] = true
+                        let other = sorted[idx]
+                        found.append(other)
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
+                        }
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
+                        }
+                    }
+                    guard let extras = takeExtras(length: run.length, pos: delStart, byDel: true,
+                                                  budget: &budget) else {
+                        return nil
+                    }
+                    for other in extras {
+                        found.append(other)
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
+                        }
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
+                        }
+                    }
+                }
+                while ai < addQueue.count {
+                    let addStart = addQueue[ai]
+                    ai += 1
+                    let key = LengthPos(length: run.length, pos: addStart)
+                    for idx in byAdd[key] ?? [] {
+                        if taken[idx] { continue }
+                        if !budget.tick() { return nil }
+                        taken[idx] = true
+                        let other = sorted[idx]
+                        found.append(other)
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
+                        }
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
+                        }
+                    }
+                    guard let extras = takeExtras(length: run.length, pos: addStart, byDel: false,
+                                                  budget: &budget) else {
+                        return nil
+                    }
+                    for other in extras {
+                        found.append(other)
+                        if seenDel.insert(other.delStart).inserted {
+                            delQueue.append(other.delStart)
+                        }
+                        if seenAdd.insert(other.addStart).inserted {
+                            addQueue.append(other.addStart)
+                        }
+                    }
+                }
+            }
+            return found
+        }
     }
 
     /// Groups neighbouring exact runs in the same file pair so a block moved
     /// with small edits inside stays one move. Only the matched lines are
     /// partners; gap lines stay ordinary changes.
     private static func assemble(_ runs: [Run], dels: [Token], adds: [Token],
-                                 minimumLines: Int, minimumAlphanumerics: Int) -> DiffMoves {
+                                 minimumLines: Int, minimumAlphanumerics: Int,
+                                 budget: inout Budget) -> DiffMoves {
         let ordered = runs.sorted {
             let left = dels[$0.delStart]
             let right = dels[$1.delStart]
@@ -429,28 +762,38 @@ public enum DiffMoveDetection {
         }
 
         var groups: [[Run]] = []
+        var groupsByFiles: [FilePair: [Int]] = [:]
         for run in ordered {
             var attached = false
-            for index in groups.indices.reversed() {
-                guard let last = groups[index].last else { continue }
-                let lastDel = dels[last.delStart]
-                let nextDel = dels[run.delStart]
-                let lastAdd = adds[last.addStart]
-                let nextAdd = adds[run.addStart]
-                guard lastDel.file == nextDel.file, lastAdd.file == nextAdd.file else { continue }
-                let delEnd = dels[last.delStart + last.length - 1].lineNumber
-                let addEnd = adds[last.addStart + last.length - 1].lineNumber
-                let delGap = nextDel.lineNumber - delEnd - 1
-                let addGap = nextAdd.lineNumber - addEnd - 1
-                let matched = groups[index].reduce(0) { $0 + $1.length }
-                let slack = max(4, min(matched, run.length))
-                if delGap >= 0, addGap >= 0, delGap <= 8, addGap <= 8, delGap + addGap <= slack {
-                    groups[index].append(run)
-                    attached = true
-                    break
+            let key = FilePair(origin: dels[run.delStart].file, dest: adds[run.addStart].file)
+            if var previous = groupsByFiles[key] {
+                for listOffset in previous.indices.reversed() {
+                    if !budget.tick() { return .empty }
+                    let index = previous[listOffset]
+                    guard let last = groups[index].last else { continue }
+                    let nextDel = dels[run.delStart]
+                    let nextAdd = adds[run.addStart]
+                    let delEnd = dels[last.delStart + last.length - 1].lineNumber
+                    let addEnd = adds[last.addStart + last.length - 1].lineNumber
+                    let delGap = nextDel.lineNumber - delEnd - 1
+                    let addGap = nextAdd.lineNumber - addEnd - 1
+                    if delGap > 8 { break }
+                    let matched = groups[index].reduce(0) { $0 + $1.length }
+                    let slack = max(4, min(matched, run.length))
+                    if delGap >= 0, addGap >= 0, addGap <= 8, delGap + addGap <= slack {
+                        groups[index].append(run)
+                        previous.remove(at: listOffset)
+                        previous.append(index)
+                        groupsByFiles[key] = previous
+                        attached = true
+                        break
+                    }
                 }
             }
-            if !attached { groups.append([run]) }
+            if !attached {
+                groupsByFiles[key, default: []].append(groups.count)
+                groups.append([run])
+            }
         }
 
         var partners: [DiffLineAddress: DiffLineAddress] = [:]
@@ -531,12 +874,35 @@ private struct Budget {
 
     mutating func add(_ count: Int = 1) -> Bool {
         guard !exceeded else { return false }
+        if Task.isCancelled {
+            exceeded = true
+            return false
+        }
         comparisons += count
         if comparisons > limit {
             exceeded = true
             return false
         }
         if comparisons.isMultiple(of: 4_096), let deadline, ContinuousClock.now >= deadline {
+            exceeded = true
+            return false
+        }
+        return true
+    }
+
+    /// Counts one unit of matching-phase work and checks the deadline often.
+    mutating func tick() -> Bool {
+        guard !exceeded else { return false }
+        if Task.isCancelled {
+            exceeded = true
+            return false
+        }
+        comparisons += 1
+        if comparisons > limit {
+            exceeded = true
+            return false
+        }
+        if comparisons.isMultiple(of: 64), let deadline, ContinuousClock.now >= deadline {
             exceeded = true
             return false
         }
