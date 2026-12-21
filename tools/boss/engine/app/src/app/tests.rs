@@ -158,10 +158,19 @@ pub(super) fn test_server_state_with_fakes_and_pr_detector(
     pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
+    test_server_state_with_fakes_pr_detector_and_verifier(pr_detector, workspace_diff_verifier, None)
+}
+
+pub(super) fn test_server_state_with_fakes_pr_detector_and_verifier(
+    pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
+    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
+    branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
+) -> (Arc<ServerState>, tempfile::TempDir) {
     test_server_state_with_overrides(ServerStateOverrides {
         cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
         execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
         pr_detector: Some(pr_detector),
+        branch_verifier,
         pr_state_checker: Some(Arc::new(
             boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
                 .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
@@ -904,8 +913,9 @@ async fn publish_output_citing_the_origin_pr_first_binds_the_pr_on_the_execution
             .is_live()
     );
 
-    // The dispatcher's staged cache drives the finalizer: the new PR binds,
-    // never the origin PR the output printed first.
+    // The worker reports the published PR before declaring delivery, never
+    // the origin PR the output printed first.
+    boss_engine_completion::tests::report_pr_created(&server_state.work_db, &execution_id, SOURCE_CAPTURE_PR_URL);
     let outcome = server_state
         .completion_handler
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)

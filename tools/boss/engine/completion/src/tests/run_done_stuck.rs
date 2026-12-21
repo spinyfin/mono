@@ -1,4 +1,4 @@
-//! Regression for a worker that opened its PR, wrote the PR-URL artifact and
+//! Rollback regression for an old worker that opened its PR, wrote the PR-URL artifact and
 //! went quiet without declaring done, on a driver that never reported the turn
 //! boundary the completion question waits for.
 
@@ -52,6 +52,10 @@ fn stuck_agy_run(stuck_run_backstop: bool) -> StuckRun {
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
+    // This historical incident exercises compatibility for a worker whose
+    // prompt taught the artifact channel. Proposal-based liveness is covered
+    // by run_done_backstop and run_done_close under the normal protocol.
+    flags.set("proposal_only_pr_reports", false).unwrap();
     flags.set("worker_proposals", true).unwrap();
     flags.set("run_done_proposals_seam", true).unwrap();
     flags.set("run_done_stuck_run_backstop", stuck_run_backstop).unwrap();

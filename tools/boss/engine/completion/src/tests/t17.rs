@@ -200,6 +200,7 @@ async fn retry_outlives_a_transient_pr_resolution_failure_after_a_db_failure() {
 async fn sweep_finalizes_a_stamped_declaration_after_handler_recreation() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    report_pr_created(&db, &execution_id, OWN_PR);
     stamp_delivered(&db, &execution_id);
     // A declaration made moments ago is left to the submission path.
     let TestHarness { handler, cube, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(OWN_PR)));

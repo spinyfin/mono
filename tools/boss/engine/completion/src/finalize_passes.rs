@@ -2634,6 +2634,11 @@ impl WorkerCompletionHandler {
         execution: &crate::work::WorkExecution,
         kind: crate::structured_output::StructuredOutputKind,
     ) -> RemoteCollectionResult {
+        if kind == crate::structured_output::StructuredOutputKind::PrUrl
+            && self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+        {
+            return RemoteCollectionResult::NotAvailable;
+        }
         let host_id = match self.work_db.execution_host_id(&execution.id) {
             Ok(Some(host_id)) if host_id != "local" => host_id,
             Ok(_) => return RemoteCollectionResult::NotRemote,

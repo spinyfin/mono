@@ -168,6 +168,7 @@ impl Scene {
 
     /// The worker declares its run delivered, the way a run normally ends.
     async fn declare_delivered(&self, handler: &WorkerCompletionHandler) {
+        boss_engine_completion::tests::report_pr_created(&self.db, &self.execution_id, PR);
         let outcome = handler
             .finalize_declared_run_done(&self.execution_id, boss_protocol::RunDoneOutcome::Delivered)
             .await;

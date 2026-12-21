@@ -1396,6 +1396,7 @@ async fn on_stop_chore_pr_opened_advances_to_in_review_slot_freed() {
     // visible without a second execution.
     .with_max_review_cycles(0);
 
+    report_pr_created(&db, &execution_id, "https://github.com/spinyfin/mono/pull/1449");
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,

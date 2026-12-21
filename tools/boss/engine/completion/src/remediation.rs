@@ -122,7 +122,17 @@ impl WorkerCompletionHandler {
             return;
         }
 
-        if matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. }) {
+        if matches!(outcome, StopOutcome::RunDoneDeclaredWithoutDelivery { .. })
+            && !matches!(
+                self.work_db.execution_run_done_outcome(&execution.id),
+                Ok(Some(boss_protocol::RunDoneOutcome::Delivered))
+            )
+        {
+            // A `blocked` declaration uses the repeated-blocker path, which
+            // leaves the first occurrence pending for one retry. A
+            // `delivered` declaration that could not bind a PR falls through
+            // and retires the attempt, so a later AlreadyTerminal submission
+            // retry cannot leave the ledger row pending.
             match self.work_db.evaluate_dead_conflict_revision(&attempt.id, None) {
                 Ok(crate::work::DeadConflictRevisionVerdict::StoppedRepeatedBlocker(updated)) => {
                     tracing::warn!(

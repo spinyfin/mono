@@ -73,13 +73,17 @@ struct Fixture {
 impl Fixture {
     /// A live chore execution running on a spoke host, as dispatch leaves it.
     fn new(pr: boss_engine_completion::PrStatus) -> Self {
-        let (state, dir) = test_server_state_with_fakes_and_pr_detector(
+        let verifier = Arc::new(SettableHeadRefVerifier::default());
+        let (state, dir) = test_server_state_with_fakes_pr_detector_and_verifier(
             Arc::new(FixedPrDetector(pr)),
             Some(Arc::new(EmptyProposalWorkspace)),
+            Some(verifier.clone()),
         );
         state.feature_flags.set("worker_proposals", true).unwrap();
         state.feature_flags.set("run_done_proposals_seam", true).unwrap();
-        let (execution_id, work_item_id) = new_execution(&state, "Spoke run-done target");
+        let (execution_id, work_item_id) =
+            new_execution_with_repo(&state, "Spoke run-done target", "https://github.com/example/repo");
+        verifier.set_head_ref(&format!("boss/{execution_id}"));
         Self::on_spoke(state, dir, execution_id, work_item_id, true)
     }
 
@@ -293,6 +297,9 @@ fn queued_done() -> Value {
 #[tokio::test]
 async fn a_done_queued_while_the_hub_was_away_finalizes_the_run_once_however_often_it_is_replayed() {
     let mut fx = delivered_with_a_resolvable_pr();
+    // The worker reported its PR before losing contact with the hub.
+    boss_engine_completion::tests::report_pr_created(&fx.state.work_db, &fx.execution_id, PR_URL);
+    let reports = fx.proposals();
     // The spoke queued the declaration; the hub received it and acknowledged it
     // without applying it. The execution is still live.
     fx.receive_done("key-1", queued_done());
@@ -304,7 +311,7 @@ async fn a_done_queued_while_the_hub_was_away_finalizes_the_run_once_however_oft
             .status
             .is_live()
     );
-    assert!(fx.proposals().is_empty(), "receipt applies nothing");
+    assert_eq!(fx.proposals(), reports, "receipt applies nothing");
 
     // The spoke cannot be reached for the decision yet.
     fx.wire.unreachable.store(true, Ordering::SeqCst);
@@ -316,7 +323,11 @@ async fn a_done_queued_while_the_hub_was_away_finalizes_the_run_once_however_oft
         first.status.is_terminal(),
         "the queued done finalized the run: {first:?}"
     );
-    let proposals = fx.proposals();
+    let proposals: Vec<_> = fx
+        .proposals()
+        .into_iter()
+        .filter(|p| p.kind == ProposalKind::RunDone)
+        .collect();
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].kind, ProposalKind::RunDone);
     assert_eq!(proposals[0].state, ProposalState::Applied);
@@ -343,7 +354,7 @@ async fn a_done_queued_while_the_hub_was_away_finalizes_the_run_once_however_oft
     );
     assert_eq!(
         fx.proposals().len(),
-        1,
+        2,
         "the idempotency key made the replay the same proposal"
     );
     assert_eq!(
@@ -369,7 +380,7 @@ async fn a_done_queued_while_the_hub_was_away_finalizes_the_run_once_however_oft
     // restarted hub receives that too. Nothing more happens.
     fx.receive_done("key-1", queued_done());
     restarted.drain().await;
-    assert_eq!(fx.proposals().len(), 1);
+    assert_eq!(fx.proposals().len(), 2);
     assert_eq!(fx.wire.decisions().len(), 1);
     assert_eq!(
         fx.state.work_db.get_execution(&fx.execution_id).unwrap().finished_at,
