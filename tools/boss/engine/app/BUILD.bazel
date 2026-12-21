@@ -36,6 +36,7 @@ APP_DEPS = [
     "//tools/boss/engine/finding-decision",
     "//tools/boss/engine/completion",
     "//tools/boss/engine/coordinator-chat",
+    "//tools/boss/engine/coordinator-thread-classifier",
     "//tools/boss/engine/coordinator-thread-reconciler",
     "//tools/boss/engine/design-docs",
     "//tools/boss/engine/dispatch",

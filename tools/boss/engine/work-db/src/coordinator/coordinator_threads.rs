@@ -10,6 +10,10 @@ use std::collections::BTreeSet;
 #[path = "coordinator_thread_status.rs"]
 mod status;
 
+#[path = "coordinator_thread_followup.rs"]
+mod followup;
+pub use followup::CoordinatorTurnExcerpt;
+
 #[path = "../coordinator_thread_reconciliation.rs"]
 pub(crate) mod reconciliation;
 

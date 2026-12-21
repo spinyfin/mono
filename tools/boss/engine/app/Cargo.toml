@@ -26,6 +26,7 @@ anyhow = { workspace = true }
 boss-comment-anchor = { path = "../../comment_anchor" }
 boss-ci-log-reader = { path = "../ci-log-reader" }
 boss-engine-comment-classifier = { path = "../comment-classifier" }
+boss-engine-coordinator-thread-classifier = { path = "../coordinator-thread-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
 boss-credential-store = { path = "../../credential-store" }
