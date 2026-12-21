@@ -69,7 +69,7 @@ cards, auto-dismiss them, or add a fixed boilerplate sentence.
 
 If the item already has a more specific open question, do not also forward the
 generic stop card. Point the owner to that question (`--outcome answer` without
-`--answer`), or replace both with one card using `--outcome raise-card`.
+`--answer`).
 Never stack a second, generic card beside it.
 
 Worked example. A follow-up stopped because storing where each doc link came

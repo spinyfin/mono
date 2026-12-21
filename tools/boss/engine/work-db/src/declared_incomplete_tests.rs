@@ -696,7 +696,7 @@ fn forwarding_the_generic_stop_card_is_restored_when_the_flag_is_off() {
     db.resolve_structured_gatekeeper_event(
         &binding,
         &outcome(),
-        forward_resolution(GENERIC_STOP_HEADLINE, generic_recommendation_explanation()),
+        forward_resolution(decision_rewrite().0, decision_rewrite().1),
     )
     .unwrap();
     let question = task(&db, &original.id).operator_question.unwrap();
@@ -713,17 +713,25 @@ fn forwarding_the_generic_stop_card_is_restored_when_the_flag_is_off() {
         question.answer_type.choice_disposition("Edit brief and re-run"),
         Some(boss_protocol::ChoiceDisposition::Resume)
     );
-    let stored_text: String = db
-        .connect()
-        .unwrap()
-        .query_row(
-            "SELECT json_extract(question_json, '$.text') FROM operator_questions
+    let stored: OperatorQuestion = serde_json::from_str(
+        &db.connect()
+            .unwrap()
+            .query_row(
+                "SELECT question_json FROM operator_questions
              WHERE work_item_id = ?1 AND status = 'open'",
-            [&original.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stored_text, GENERIC_STOP_HEADLINE);
+                [&original.id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored.text, GENERIC_STOP_HEADLINE);
+    assert_eq!(question.text, stored.text);
+    assert_eq!(question.explanation, stored.explanation);
+    assert_eq!(
+        question.provenance.unwrap().origin,
+        boss_protocol::OperatorQuestionProvenanceOrigin::Rewritten
+    );
 }
 
 #[test]
@@ -754,8 +762,61 @@ fn answering_without_a_choice_leaves_the_existing_open_question() {
         .unwrap();
     let after = task(&db, &original.id);
     assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    assert!(after.blocked_detail.is_none());
     let remaining = after.operator_question.as_ref().unwrap();
     assert_eq!(remaining.id, "oq_specific_doc_link");
     assert_eq!(remaining.text, specific);
     assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_none());
+}
+
+#[test]
+fn independent_cards_do_not_replace_or_block_the_worker_stop_decision() {
+    for kind in ["candidate_review", "origin_gap"] {
+        let (_dir, db) = open_db();
+        let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
+        insert_open_question(&db, &original.id, "oq_independent", "Review the independent proposal?");
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE operator_questions SET question_kind = ?1 WHERE id = 'oq_independent'",
+                [kind],
+            )
+            .unwrap();
+        let pending_id = db
+            .get_active_gatekeeper_event_for_item(&original.id)
+            .unwrap()
+            .unwrap()
+            .operator_question_id
+            .unwrap();
+        let err = db
+            .resolve_structured_gatekeeper_event(&binding, &outcome(), GatekeeperResolution::Answer { answer: None })
+            .unwrap_err();
+        assert_invalid_resolution(err, "An answer is required");
+        assert_eq!(
+            task(&db, &original.id).blocked_reason.as_deref(),
+            Some("awaiting_gatekeeper")
+        );
+        assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_some());
+        let (text, explanation) = decision_rewrite();
+        db.resolve_structured_gatekeeper_event(&binding, &outcome(), forward_resolution(&text, &explanation))
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let (status, stored_text): (String, String) = conn
+            .query_row(
+                "SELECT status, json_extract(question_json, '$.text') FROM operator_questions WHERE id = ?1",
+                [pending_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "open");
+        assert_eq!(stored_text, text);
+        let independent_status: String = conn
+            .query_row(
+                "SELECT status FROM operator_questions WHERE id = 'oq_independent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(independent_status, "open");
+    }
 }

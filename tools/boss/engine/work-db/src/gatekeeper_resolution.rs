@@ -1518,7 +1518,7 @@ impl WorkDb {
             let mut summary = crate::gatekeeper_bugs::with_bug_outcomes(tx, &event.id, summary)?;
             let mut enriched_outcome = outcome.cloned();
             let now = now_string();
-            let resolution_detail = serde_json::to_value(&resolution)?;
+            let mut resolution_detail = serde_json::to_value(&resolution)?;
             if event.trigger_kind == GatekeeperTriggerKind::DeferredScope {
                 let (kind, target, detail) =
                     crate::deferred_scope_triage::resolve_in_tx(tx, pending, event, &summary, outcome, &resolution)?;
@@ -1706,6 +1706,10 @@ impl WorkDb {
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
                     }
+                    // Read-time forwarding overlays the persisted resolution. Record the
+                    // effective prose so immutable cards cannot recover a rejected rewrite.
+                    resolution_detail["text"] = text.clone().into();
+                    resolution_detail["explanation"] = explanation.clone().into();
                     let question = OperatorQuestion { text, explanation, answer_type };
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &event.work_item_id)? {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;

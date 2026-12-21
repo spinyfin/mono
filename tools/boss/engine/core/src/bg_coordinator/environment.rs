@@ -27,9 +27,8 @@ action:
   existing button will do. Option keys, park, archive, and bound answers stay as
   they are. Never forward the generic "worker could not finish: Re-run as is /
   Edit brief and re-run / Park" card unchanged. If a more specific question is
-  already open on the item, point to it with `--outcome answer` (no `--answer`)
-  or replace both with one card (`--outcome raise-card`); do not stack a second
-  generic card beside it.
+  already open on the item, point to it with `--outcome answer` (no `--answer`);
+  do not stack a second generic card beside it.
 The rerun and park actions require `declared_incomplete_decisions` to be on;
 forward remains available when it is off. A coordinator
 rerun is allowed once per unchanged brief. If that run declares incomplete

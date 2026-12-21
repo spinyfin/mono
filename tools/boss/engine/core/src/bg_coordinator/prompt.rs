@@ -382,6 +382,7 @@ pub fn compose_turn_prompt(
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
     let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
+    let forwarded_card_decision_enabled = db.forwarded_card_decision_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
         db.project_plan_value_review_enabled().unwrap_or(true),
@@ -451,7 +452,15 @@ pub fn compose_turn_prompt(
         .as_deref()
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
-        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer, or replace both with one card using raise-card; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+        instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send a rewritten card that states the real decision, your recommendation, and what each existing button will do. Never forward the generic worker-stop card (Re-run as is / Edit brief and re-run / Park) unchanged. If a more specific question is already open, point to it with --outcome answer without --answer; do not stack a second generic card. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. An unchanged-brief repeat after your rerun goes directly to the owner.");
+    }
+    if !forwarded_card_decision_enabled && !is_dedicated_triage {
+        instruction.push_str(
+            "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE: `forwarded_card_decision` is currently OFF. \
+             Forward declared-incomplete cards with their stored generic question and explanation; \
+             the engine preserves that prose instead of applying a decision rewrite. Do not use \
+             --outcome answer without --answer merely because another question is open.",
+        );
     }
     if !owner_approved_ci_rerun_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -1226,5 +1235,14 @@ mod card_writing_tests {
             !before_fence.contains("unchanged decision and verbatim explanation"),
             "{before_fence}"
         );
+        assert!(before_fence.contains("point to it with --outcome answer without --answer;"));
+        assert!(!before_fence.contains("replace both with one card"));
+        assert!(!before_fence.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
+        db.set_forwarded_card_decision(false).unwrap();
+        let prompt_off = super::compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_off, _) = prompt_off.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT FORWARDED-CARD GUIDANCE"));
+        assert!(before_fence_off.contains("`forwarded_card_decision` is currently OFF"));
+        assert!(before_fence_off.contains("stored generic question and explanation"));
     }
 }

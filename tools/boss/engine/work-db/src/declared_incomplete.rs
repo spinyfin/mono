@@ -20,8 +20,8 @@ pub const FORWARDED_CARD_DECISION_FLAG: &str = "forwarded_card_decision";
 pub const GENERIC_STOP_HEADLINE: &str = "The worker could not finish. What should happen next?";
 
 const GENERIC_STOP_RECOMMENDATION: &str = "Review the worker's explanation before choosing";
-const GENERIC_STOP_FORWARD_REFUSAL: &str = "Do not forward the generic worker-stop card. Rewrite --question and --explanation to the real decision, your recommendation, and what each existing button will do. If a more specific question is already open, resolve with --outcome answer (no --answer) or replace both with one card using raise-card.";
-const EXISTING_QUESTION_FORWARD_REFUSAL: &str = "This item already has a more specific open question. Do not forward a second generic stop card beside it. Resolve with --outcome answer (no --answer) to leave that question, or replace both with one card using raise-card.";
+const GENERIC_STOP_FORWARD_REFUSAL: &str = "Do not forward the generic worker-stop card. Rewrite --question and --explanation to the real decision, your recommendation, and what each existing button will do. If a more specific question is already open, resolve with --outcome answer (no --answer).";
+const EXISTING_QUESTION_FORWARD_REFUSAL: &str = "This item already has a more specific open question. Do not forward a second generic stop card beside it. Resolve with --outcome answer (no --answer) to leave that question.";
 
 /// Missing metadata keeps the requirement on (default-on kill switch).
 pub(crate) fn forward_requires_decision(conn: &Connection) -> Result<bool> {
@@ -63,6 +63,7 @@ pub(crate) fn other_visible_question_id(
         .query_row(
             "SELECT id FROM operator_questions
              WHERE work_item_id = ?1 AND id != ?2 AND status = 'open'
+               AND COALESCE(question_kind, 'worker') NOT IN ('candidate_review', 'origin_gap')
              ORDER BY created_at ASC, id ASC LIMIT 1",
             params![work_item_id, pending_id],
             |row| row.get(0),
@@ -150,7 +151,7 @@ pub(crate) fn restore_awaiting_answer(tx: &rusqlite::Transaction<'_>, work_item_
         tx,
         "declared_incomplete_existing_question",
         ACTOR,
-        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer',
+        "UPDATE tasks SET blocked_reason = 'awaiting_operator_answer', blocked_detail = NULL,
          last_status_actor = ?2, updated_at = ?3
          WHERE id = ?1 AND blocked_reason = 'awaiting_gatekeeper'",
         params![work_item_id, ACTOR, now],
@@ -159,6 +160,11 @@ pub(crate) fn restore_awaiting_answer(tx: &rusqlite::Transaction<'_>, work_item_
 }
 
 impl WorkDb {
+    /// Whether forwarding a stopped worker requires a decision rewrite.
+    pub fn forwarded_card_decision_enabled(&self) -> Result<bool> {
+        forward_requires_decision(&self.connect()?)
+    }
+
     /// Mirror `forwarded_card_decision` into the transactional read model.
     pub fn set_forwarded_card_decision(&self, enabled: bool) -> Result<()> {
         self.connect()?.execute(
