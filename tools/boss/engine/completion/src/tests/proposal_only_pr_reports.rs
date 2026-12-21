@@ -343,7 +343,7 @@ async fn proposal_association_outage_keeps_delivery_pending_until_verification_r
     )));
     let outcome = handler.recheck_for_pr(&execution).await;
     assert!(
-        matches!(outcome, StopOutcome::PrDetected { ref pr_url } if pr_url == PR),
+        matches!(outcome, StopOutcome::ReviewerEnqueued { ref pr_url } if pr_url == PR),
         "{outcome:?}"
     );
     assert_eq!(db.get_execution(&execution).unwrap().status, ExecutionStatus::Completed);

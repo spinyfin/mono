@@ -1006,9 +1006,16 @@ impl WorkerCompletionHandler {
             .await;
         }
 
+        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
+        let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
+            on_heap(|| self.pr_created_from_proposal(&execution)).await
+        } else {
+            (None, false)
+        };
         // A stamped delivery must use the same verified report requirement
         // at submission, Stop, and poller recovery, including revisions.
-        if self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
+        if proposed_pr_url.is_none()
+            && self.feature_flags.worker_terminal_policy().proposal_only_pr_reports
             && matches!(
                 self.work_db.execution_run_done_outcome(execution_id),
                 Ok(Some(boss_protocol::RunDoneOutcome::Delivered))
@@ -1017,12 +1024,6 @@ impl WorkerCompletionHandler {
             return Box::pin(self.finalize_declared_delivery(&execution)).await;
         }
 
-        let pr_created_proposals_first = self.feature_flags.worker_terminal_policy().pr_created;
-        let (proposed_pr_url, pr_created_proposal_row_existed) = if pr_created_proposals_first {
-            on_heap(|| self.pr_created_from_proposal(&execution)).await
-        } else {
-            (None, false)
-        };
         if let Some(proposed_pr_url) = proposed_pr_url {
             tracing::info!(
                 execution_id,

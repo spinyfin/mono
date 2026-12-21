@@ -567,7 +567,7 @@ async fn pr_created_proposal_with_delivered_run_done_finalizes_on_stop() {
 
     let outcome = handler.on_stop(&execution_id).await;
     assert!(
-        matches!(&outcome, StopOutcome::PrDetected { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),
+        matches!(&outcome, StopOutcome::ReviewerEnqueued { pr_url } if pr_url == "https://github.com/spinyfin/mono/pull/500"),
         "a delivered declaration must allow proposal-first completion, got {outcome:?}",
     );
     let execution = db.get_execution(&execution_id).unwrap();
