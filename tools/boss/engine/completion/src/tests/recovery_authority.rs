@@ -374,6 +374,7 @@ async fn dead_worker_with_an_operator_hold_is_not_recovered() {
 async fn explicit_declaration_authorizes_an_active_worker() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
+    report_pr_created(&db, &execution_id, PR);
     db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
@@ -387,10 +388,16 @@ async fn explicit_declaration_authorizes_an_active_worker() {
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
     let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(PR)));
+    let verifier = StubBranchVerifier::ok(&expected_branch_name(
+        &execution_id,
+        &BranchNaming::BossExecPrefix,
+        None,
+    ));
     let handler = handler
         .with_feature_flags(recovery_flags(workspace.path()))
         .with_live_worker_states(states.clone())
         .with_recovery_liveness(registry_liveness(&states))
+        .with_branch_verifier(verifier)
         .with_metrics(metrics.clone())
         .with_max_review_cycles(0);
 
