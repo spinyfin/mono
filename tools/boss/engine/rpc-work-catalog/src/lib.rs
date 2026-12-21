@@ -75,7 +75,7 @@ mod tests {
         }
         async fn publish_work_invalidation(&self, invalidation: WorkInvalidation) -> u64 {
             // Reading through a separate connection proves publication follows commit.
-            let reader = boss_work_db::test_support::open_with_cached_schema(self.db_path()).unwrap();
+            let reader = boss_work_db::WorkDb::open_existing(self.db_path()).unwrap();
             for id in &invalidation.item_ids {
                 reader
                     .get_work_item(id)
@@ -132,9 +132,9 @@ mod tests {
 
     #[tokio::test]
     async fn committed_product_is_published_before_its_revisioned_response() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let (_dir, db) = boss_work_db_test_support::open_db();
         let services = Arc::new(Services {
-            db: Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap()),
+            db: Arc::new(db),
             revision: AtomicU64::new(40),
             publications: Mutex::new(Vec::new()),
         });

@@ -18,9 +18,9 @@ boss-http-retry = { path = "../../http_retry" }
 [dev-dependencies]
 async-trait = { workspace = true }
 bon = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 boss-work-db = { path = "../work-db" }
+boss-work-db-test-support = { path = "../work-db-test-support" }
 boss-github = { path = "../../github" }
 
 [features]

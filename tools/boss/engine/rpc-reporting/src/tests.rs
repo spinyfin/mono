@@ -20,9 +20,9 @@ pub(crate) fn test_services_with_flag_registries(
     flags: Vec<boss_feature_flags::FeatureFlagSpec>,
     experiments: Vec<boss_feature_flags::ExperimentSpec>,
 ) -> (Arc<TestServices>, tempfile::TempDir) {
-    let dir = tempfile::TempDir::new().unwrap();
+    let (dir, db) = boss_work_db_test_support::open_db();
     let state = Arc::new(TestServices {
-        work_db: Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap()),
+        work_db: Arc::new(db),
         feature_flags: boss_feature_flags::FeatureFlagsStore::with_registries(
             dir.path().join("flags.json"),
             flags,

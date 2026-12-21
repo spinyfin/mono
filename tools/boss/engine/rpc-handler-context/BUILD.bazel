@@ -29,6 +29,9 @@ rust_library(
     ),
 )
 
+# Legacy fixture variant: `RequestContext.work_db` is the `work_db_test_support`
+# `WorkDb` type. The application and rpc-session-queue graphs still consume this
+# while those crates remain unmigrated.
 rust_library(
     name = "rpc_handler_context_test_support",
     testonly = True,
@@ -49,6 +52,29 @@ rust_library(
     ],
     deps = [d for d in _DEPS if d != "//tools/boss/engine/work-db"] + [
         "//tools/boss/engine/work-db:work_db_test_support",
+        "@mono_crates_rs//tokio",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# Standalone RPC tests need `RecordingSink` / `make_session_sink` without a
+# second `WorkDb` type. `test_support.rs` is sink helpers only; this target
+# compiles them against production `work-db`.
+rust_library(
+    name = "rpc_handler_context_prod_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["test-support"],
+    crate_name = "boss_rpc_handler_context_prod_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
+    ],
+    deps = _DEPS + [
         "@mono_crates_rs//tokio",
     ] + all_crate_deps(
         cargo_only = True,

@@ -19,6 +19,7 @@ mod fixtures;
 pub mod log_capture;
 mod pr_state;
 mod review_guide;
+mod sqlite_vm_steps;
 
 pub use db_template::open_db;
 pub use fixtures::{
@@ -31,3 +32,4 @@ pub use review_guide::{
     add_guide_comment, review_guide_source_packet, seed_published_guide, seed_review_guide_series,
     seed_review_guide_series_for_pr,
 };
+pub use sqlite_vm_steps::SqliteVmSteps;

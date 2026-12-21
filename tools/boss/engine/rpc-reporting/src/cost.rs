@@ -1310,7 +1310,7 @@ mod tests {
 
     /// A family with a published PR whose first execution launched under `arms`.
     fn seed_family(state: &Arc<TestServices>, product: &str, name: &str, arms: &str, merged: bool) -> String {
-        use boss_work_db::test_support::{create_ready_chore_execution, create_test_chore};
+        use boss_work_db_test_support::{create_ready_chore_execution, create_test_chore};
         let db = &state.work_db;
         let root = create_test_chore(db, product, name);
         db.connect()
@@ -1383,7 +1383,7 @@ mod tests {
             ],
             vec![no_pr_spec, ci_fix_spec],
         );
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         for (key, no_pr) in [(LOCAL_NO_PR, true), (LOCAL_CI_FIX, false)] {
             let arms = format!(r#"{{"{key}":"treatment"}}"#);
             let root = seed_family(&state, &product, key, &arms, false);
@@ -1459,7 +1459,7 @@ mod tests {
             vec![experiment(LOCAL_EXP, None)],
         );
         state.feature_flags().set(LOCAL_EXP, true).unwrap();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         let treated_root = seed_family(
             &state,
             &product,
@@ -1533,7 +1533,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_reads_arms_from_the_launch_record_and_lists_every_experiment() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         seed_family(
             &state,
             &product,
@@ -1693,7 +1693,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_report_the_prompt_and_instruction_placements_separately() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         seed_family(
             &state,
             &product,
@@ -1800,7 +1800,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_restricts_duration_cohort_to_matching_affected_stage_runs() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         let key = "ci_fix_standard_tier_v2";
         let arms = format!(r#"{{"{key}":"treatment"}}"#);
         let root = seed_family(&state, &product, "ci-fix family", &arms, false);
@@ -1813,7 +1813,7 @@ mod tests {
             )
             .unwrap();
         for (name, matches, finish) in [("matching", &[key][..], "160"), ("investigation", &[][..], "180")] {
-            let revision = boss_work_db::test_support::create_test_chore(db, &product, name);
+            let revision = boss_work_db_test_support::create_test_chore(db, &product, name);
             db.connect()
                 .unwrap()
                 .execute(
@@ -1821,7 +1821,7 @@ mod tests {
                     [&revision.id, &root],
                 )
                 .unwrap();
-            let execution = boss_work_db::test_support::create_ready_chore_execution(db, &revision.id);
+            let execution = boss_work_db_test_support::create_ready_chore_execution(db, &revision.id);
             db.record_execution_launch(
                 &boss_work_db::ExecutionLaunchRecord::builder()
                     .execution_id(&execution.id)
@@ -1895,7 +1895,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_without_a_key_reads_every_family_as_one_arm() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         seed_family(&state, &product, "no experiment", "{}", true);
         seed_family(&state, &product, "treated", r#"{"batched_search":"treatment"}"#, false);
         let (_, payload) = ask_experiment(&state, None, "req-experiment-all").await;
@@ -1942,7 +1942,7 @@ mod tests {
             ("supervisor_standard_tier", "2026-12-08"),
         ] {
             let (state, _dir) = test_services();
-            let product = boss_work_db::test_support::create_product(&state.work_db);
+            let product = boss_work_db_test_support::create_product(&state.work_db);
             seed_family(
                 &state,
                 &product,
@@ -1982,7 +1982,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_filters_by_optional_since_and_until_and_rejects_invalid_range() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         let early = seed_family(&state, &product, "early", r#"{"batched_search":"treatment"}"#, false);
         let inside = seed_family(&state, &product, "inside", r#"{"batched_search":"control"}"#, false);
         let late = seed_family(&state, &product, "late", r#"{"batched_search":"treatment"}"#, false);
@@ -2053,7 +2053,7 @@ mod tests {
     #[tokio::test]
     async fn lean_environment_versions_have_separate_readouts() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         for (name, arms) in [
             ("old treatment", r#"{"claude_lean_environment":"treatment"}"#),
             ("old control", r#"{"claude_lean_environment":"control"}"#),
@@ -2069,7 +2069,7 @@ mod tests {
             r#"{"claude_lean_environment":"treatment"}"#,
             false,
         );
-        let later = boss_work_db::test_support::create_ready_chore_execution(&state.work_db, &spanning);
+        let later = boss_work_db_test_support::create_ready_chore_execution(&state.work_db, &spanning);
         state
             .work_db
             .record_execution_launch(
@@ -2109,7 +2109,7 @@ mod tests {
     #[tokio::test]
     async fn experiment_outcomes_applies_declared_driver_scope_to_historical_records() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         // Seed one Claude-first family and one historical Grok-first family that both
         // recorded `treatment` for `claude_lean_environment_v2`.
         let claude_root = seed_family(
@@ -2156,7 +2156,7 @@ mod tests {
     #[tokio::test]
     async fn retired_revision_gate_reports_primary_stage_and_merged_guardrail() {
         let (state, _dir) = test_services();
-        let product = boss_work_db::test_support::create_product(&state.work_db);
+        let product = boss_work_db_test_support::create_product(&state.work_db);
         seed_family(
             &state,
             &product,
