@@ -47,7 +47,7 @@ async fn weekly_quota_hold_dispatches_only_after_resolving_a_healthy_driver() {
     for profile in [ReviewProfile::Light, ReviewProfile::Standard, ReviewProfile::Deep] {
         for fallback in [false, true] {
             let dir = tempdir().unwrap();
-            let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+            let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
             db.set_metadata("review_current_pair_fallback", &fallback.to_string())
                 .unwrap();
             for driver in ["claude", "codex"] {
@@ -177,7 +177,7 @@ async fn existing_review_batch_reservation_does_not_filter_out_its_peers() {
 
 async fn assert_single_pass_fanout(first_already_dispatching: bool) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     for driver in ["claude", "codex"] {
         crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
     }
@@ -225,7 +225,7 @@ async fn assert_single_pass_fanout(first_already_dispatching: bool) {
 #[test]
 fn duplicate_ready_review_execution_never_gets_a_second_reservation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let executions = batch(&db);
     let inflight = InflightDispatches::new();
     let first = inflight.try_reserve(&executions[0], &db).unwrap();
@@ -247,7 +247,7 @@ fn duplicate_ready_review_execution_never_gets_a_second_reservation() {
 #[test]
 fn ordinary_duplicate_and_other_root_batch_cannot_share_a_reservation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let executions = batch(&db);
     let inflight = InflightDispatches::new();
     let _first = inflight.try_reserve(&executions[0], &db).unwrap();
@@ -271,7 +271,7 @@ fn ordinary_duplicate_and_other_root_batch_cannot_share_a_reservation() {
 #[test]
 fn a_new_heads_batch_on_the_same_cycle_root_shares_the_reservation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let previous = batch(&db);
     let next = batch_at(&db, &previous[0].work_item_id, "next-head-sha");
     let inflight = InflightDispatches::new();
@@ -290,7 +290,7 @@ fn a_new_heads_batch_on_the_same_cycle_root_shares_the_reservation() {
 #[tokio::test]
 async fn spawn_guard_does_not_abandon_a_new_heads_leaf_behind_a_live_supervisor() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     for driver in ["claude", "codex"] {
         crate::test_support::insert_host_capability(&db, "local", &format!("driver={driver}"), "auto");
     }
@@ -391,7 +391,7 @@ async fn spawn_guard_does_not_abandon_a_new_heads_leaf_behind_a_live_supervisor(
 #[test]
 fn racing_ready_review_rows_have_exactly_one_reservation_owner() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let executions = batch(&db);
     let inflight = InflightDispatches::new();
     let start = std::sync::Barrier::new(8);
@@ -423,7 +423,7 @@ fn racing_ready_review_rows_have_exactly_one_reservation_owner() {
 #[test]
 fn unavailable_batch_membership_fails_closed() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let executions = batch(&db);
     let inflight = InflightDispatches::new();
     let _first = inflight.try_reserve(&executions[0], &db).unwrap();

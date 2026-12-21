@@ -212,7 +212,7 @@ async fn ensure_fresh_gives_up_once_the_per_pass_refresh_budget_is_spent() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_that_goes_stale_mid_walk_stops_and_re_probes_only_the_remainder() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let stub = StubProbe::new();
     let mut chores = Vec::new();
     for (i, pr) in urls(4).iter().enumerate() {

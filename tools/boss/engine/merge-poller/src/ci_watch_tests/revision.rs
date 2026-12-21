@@ -11,7 +11,7 @@ async fn detection_spawns_revision_and_stamps_attempt() {
     // from the rescue recovery query.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/100";
     let (product, chore) = make_in_review(&db, "C-rev-spawn", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -70,7 +70,7 @@ async fn detection_spawns_revision_and_stamps_attempt() {
 async fn spawned_revision_inherits_critical_priority_from_chain_root() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/foo/bar/pull/101";
     let (product, chore) = make_in_review(&db, "C-rev-critical", pr);
     db.connect()
@@ -119,7 +119,7 @@ async fn spawned_revision_pins_standard_reasoning_regardless_of_chain_root() {
     // `standard`.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/103";
     let (product, chore) = make_in_review(&db, "C-rev-reasoning", pr);
     db.connect()
@@ -161,7 +161,7 @@ async fn spawned_revision_pins_standard_reasoning_regardless_of_chain_root() {
 #[tokio::test]
 async fn evidence_free_trunk_eviction_spawns_an_investigation_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/104";
     let (product, chore) = make_in_review(&db, "C-trunk-reasoning", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -202,7 +202,7 @@ async fn detection_idempotent_does_not_double_spawn_revision() {
     // revision_task_id is already set) and spawns no second revision.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/101";
     let (product, chore) = make_in_review(&db, "C-rev-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -256,7 +256,7 @@ async fn retrigger_creates_bespoke_execution_and_no_revision() {
     // revision or consumes budget.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/102";
     let (product, chore) = make_in_review(&db, "C-retrigger", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -313,7 +313,7 @@ async fn retrigger_creates_bespoke_execution_and_no_revision() {
 async fn detection_defers_when_prior_ci_fix_revision_still_in_flight() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/200";
     let (product, chore) = make_in_review(&db, "C-overlap-guard", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -410,7 +410,7 @@ async fn detection_defers_when_prior_ci_fix_revision_still_in_flight() {
 async fn detection_allowed_after_prior_revision_pushes() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/201";
     let (product, chore) = make_in_review(&db, "C-overlap-after-push", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -534,7 +534,7 @@ fn seed_exhausted_ci(db: &WorkDb, product: &str, chore: &str, pr: &str) {
 async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4299";
     let (product, chore) = make_in_review(&db, "C-grant-extra", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -581,7 +581,7 @@ async fn grant_ci_fix_attempt_records_extra_attempt_and_seeds_brief() {
 async fn grant_ci_fix_attempt_refuses_when_ci_fix_revision_is_live() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4300";
     let (product, chore) = make_in_review(&db, "C-grant-live", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -604,7 +604,7 @@ async fn grant_ci_fix_attempt_refuses_when_ci_fix_revision_is_live() {
 async fn grant_ci_fix_attempt_refuses_when_not_exhausted() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4301";
     let (product, chore) = make_in_review(&db, "C-grant-budget", pr);
     db.insert_ci_remediation(crate::work::CiRemediationInsertInput {
@@ -637,7 +637,7 @@ async fn grant_ci_fix_attempt_refuses_when_not_exhausted() {
 async fn grant_ci_fix_attempt_refuses_when_pr_is_closed() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4302";
     let (product, chore) = make_in_review(&db, "C-grant-closed", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -667,7 +667,7 @@ fn head_b_log_reader(
 async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4342";
     let (product, chore) = make_in_review(&db, "C-grant-current-head", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -737,7 +737,7 @@ async fn grant_ci_fix_attempt_targets_current_head_not_last_recorded_attempt() {
 #[tokio::test]
 async fn grant_ci_fix_attempt_on_same_head_keeps_the_copied_excerpt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4343";
     let (product, chore) = make_in_review(&db, "C-grant-same-head", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -779,7 +779,7 @@ fn hang_tail_factory(_: crate::ci_log_reader::CiProvider, _: &str) -> Box<dyn cr
 async fn grant_ci_fix_attempt_refuses_second_grant_while_first_is_gathering() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4343";
     let (product, chore) = make_in_review(&db, "C-grant-atomic", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -858,7 +858,7 @@ fn optional_and_required_fetched() -> Vec<crate::RequiredCheckFailure> {
 #[tokio::test]
 async fn grant_ci_fix_attempt_enriches_required_failures_without_optional_checks() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4344";
     let (product, chore) = make_in_review(&db, "C-grant-required-only", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -899,7 +899,7 @@ async fn grant_ci_fix_attempt_enriches_required_failures_without_optional_checks
 #[tokio::test]
 async fn grant_ci_fix_attempt_falls_back_to_ledger_identity_when_fetch_is_empty() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4345";
     let (product, chore) = make_in_review(&db, "C-grant-ledger-fallback", pr);
     seed_exhausted_ci(&db, &product, &chore, pr);
@@ -934,7 +934,7 @@ async fn grant_ci_fix_attempt_falls_back_to_ledger_identity_when_fetch_is_empty(
 #[tokio::test]
 async fn grant_ci_fix_attempt_works_with_zero_automatic_budget_and_no_prior_row() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4346";
     let (_product, chore) = make_in_review(&db, "C-grant-zero-budget", pr);
     db.set_ci_attempt_budget(&chore, Some(0)).unwrap();

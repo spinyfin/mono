@@ -21,7 +21,7 @@ fn remote_pr_review_exec_fixture(
 ) -> (TempDir, Arc<WorkDb>, String, String, String) {
     const PR_URL: &str = "https://github.com/spinyfin/mono/pull/188";
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host(host_id, "user@remote-host", 2, &[]).unwrap();
 
     let product = create_test_product(&db);

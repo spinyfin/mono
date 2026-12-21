@@ -107,7 +107,7 @@ impl CompletionRequests for RecordingCompletionHandler {
 async fn open_pr_is_reported_ready_for_a_guide_only_with_green_checks_and_no_conflict() {
     use boss_observation_contracts::{OpenPrCiStatus, OpenPrMergeability, OpenPrStatus};
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let cases = [
         ("clean", OpenPrMergeability::Clean, OpenPrCiStatus::Clean, true),
         ("in-flight", OpenPrMergeability::Clean, OpenPrCiStatus::InFlight, false),
@@ -153,7 +153,7 @@ async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_
     use boss_work_db::ConflictResolutionInsertInput;
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
 
     // 1. Deferred conflict (`conflict_resolution_deferral`) with green CI: ready for human review.
     let pr_deferred = "https://github.com/acme/widget/pull/4900";
@@ -242,7 +242,7 @@ async fn conflicting_pr_is_reported_ready_when_conflict_waits_on_human_and_flag_
 #[tokio::test]
 async fn merged_pr_is_promoted_and_publishes_invalidation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1";
     let (product_id, chore_id) = make_chore_in_review(&db, "C1", pr);
 
@@ -280,7 +280,7 @@ async fn merged_pr_is_promoted_and_publishes_invalidation() {
 #[tokio::test]
 async fn merged_pr_cancels_live_review_guide_attempts() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/acme/widget/pull/9";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-merge", pr);
     db.connect()
@@ -316,7 +316,7 @@ async fn merged_pr_cancels_live_review_guide_attempts() {
 #[tokio::test]
 async fn repeated_merged_probe_on_human_driven_row_keeps_explicit_review_guide_alive() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/acme/widget/pull/11";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-human-merged", pr);
     db.update_work_item(
@@ -385,7 +385,7 @@ async fn repeated_merged_probe_on_human_driven_row_keeps_explicit_review_guide_a
 #[tokio::test]
 async fn repeated_closed_unmerged_probe_on_human_driven_row_keeps_explicit_review_guide_alive() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/acme/widget/pull/12";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-human-closed", pr);
     db.update_work_item(
@@ -454,7 +454,7 @@ async fn repeated_closed_unmerged_probe_on_human_driven_row_keeps_explicit_revie
 #[tokio::test]
 async fn repeated_merged_probe_on_non_default_base_keeps_explicit_review_guide_alive() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/acme/widget/pull/13";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-non-default-base", pr);
     db.connect()
@@ -538,7 +538,7 @@ async fn repeated_merged_probe_on_non_default_base_keeps_explicit_review_guide_a
 #[tokio::test]
 async fn closed_unmerged_pr_cancels_live_review_guide_attempts() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/acme/widget/pull/10";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-close", pr);
     db.connect()
@@ -573,7 +573,7 @@ async fn closed_unmerged_pr_cancels_live_review_guide_attempts() {
 #[tokio::test]
 async fn delayed_terminal_observation_force_releases_only_the_observed_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let old_pr = "https://github.com/acme/widget/pull/9";
     let new_pr = "https://github.com/acme/widget/pull/11";
     let (_product_id, chore_id) = make_chore_in_review(&db, "guide-rebind", new_pr);
@@ -629,7 +629,7 @@ async fn delayed_terminal_observation_force_releases_only_the_observed_pr() {
 #[tokio::test]
 async fn late_merge_probe_records_evidence_for_a_manually_completed_task() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1";
     let (product_id, chore_id) = make_chore_in_review(&db, "late merge", pr);
     let candidate = PendingMergeCheck {
@@ -664,7 +664,7 @@ async fn late_merge_probe_records_evidence_for_a_manually_completed_task() {
 #[tokio::test]
 async fn stale_merge_probe_preserves_the_rebound_pr_and_queue() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let old_pr = "https://github.com/foo/bar/pull/1";
     let new_pr = "https://github.com/foo/bar/pull/2";
     let (product_id, chore_id) = make_chore_in_review(&db, "rebound", old_pr);
@@ -697,7 +697,7 @@ async fn stale_merge_probe_preserves_the_rebound_pr_and_queue() {
 #[tokio::test]
 async fn open_clean_pr_leaves_chore_in_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2";
     let (_pid, chore_id) = make_chore_in_review(&db, "C2", pr);
 
@@ -730,7 +730,7 @@ async fn open_clean_pr_leaves_chore_in_review() {
 #[tokio::test]
 async fn closed_unmerged_pr_reopens_addressed_comments() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3";
     let (product_id, chore_id) = make_chore_in_review(&db, "C3", pr);
 
@@ -800,7 +800,7 @@ async fn closed_unmerged_pr_reopens_addressed_comments() {
 #[tokio::test]
 async fn closed_unmerged_pr_retires_chore_to_done() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/5";
     let (product_id, chore_id) = make_chore_in_review(&db, "C5", pr);
 
@@ -837,7 +837,7 @@ async fn closed_unmerged_pr_retires_chore_to_done() {
 #[tokio::test]
 async fn probe_failure_does_not_crash_or_promote() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr_a = "https://github.com/foo/bar/pull/3";
     let pr_b = "https://github.com/foo/bar/pull/4";
     let (_pa, chore_a) = make_chore_in_review(&db, "Cerr", pr_a);
@@ -869,7 +869,7 @@ async fn merged_pr_promotes_project_task_to_done() {
     // A `kind = 'project_task'` row with a merged PR must be
     // promoted by the same sweep that handles chores.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr_chore = "https://github.com/foo/bar/pull/100";
     let pr_proj = "https://github.com/foo/bar/pull/101";
     let (_pid_c, chore_id) = make_chore_in_review(&db, "Cmix", pr_chore);
@@ -915,7 +915,7 @@ async fn unmerged_project_task_pr_stays_in_review() {
     // but for `kind = 'project_task'`. Guards against a future
     // change that filters back down to chores only.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/200";
     let (_pid, project_task_id) = make_project_task_in_review(&db, "PTopen", pr);
 
@@ -935,7 +935,7 @@ async fn unmerged_project_task_pr_stays_in_review() {
 #[tokio::test]
 async fn empty_corpus_is_skipped() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // No chores in review at all → no work, no errors, no events.
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
@@ -950,7 +950,7 @@ async fn empty_corpus_is_skipped() {
 #[tokio::test]
 async fn reconcile_one_scopes_to_named_pr_only() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr1 = "https://github.com/foo/bar/pull/301";
     let pr2 = "https://github.com/foo/bar/pull/302";
     let (_p1, chore1) = make_chore_in_review(&db, "C301", pr1);
@@ -988,7 +988,7 @@ async fn reconcile_one_scopes_to_named_pr_only() {
 #[tokio::test]
 async fn reconcile_one_returns_no_tier_for_unknown_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let probe = StubProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
 
@@ -1012,7 +1012,7 @@ async fn stranded_list_excludes_parent_without_remediation_ownership() {
     // NO conflict/ci remediation history is not the remediation flow's to
     // recover (it could be any non-remediation block); it must not surface.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3077";
     let (_p, chore) = make_chore_in_review(&db, "NoRem", pr);
     db.update_work_item(
@@ -1036,7 +1036,7 @@ async fn recanonicalize_blocked_only_claims_null_reason_blocked_rows() {
     // `blocked: NULL` row; it never disturbs an `in_review` row or
     // overwrites a foreign `blocked_reason` (e.g. `dependency`).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/4077";
     let (_p, chore) = make_chore_in_review(&db, "Recanon", pr);
 
@@ -1107,7 +1107,7 @@ async fn sweep_drives_full_ci_failure_cycle() {
     // retire path runs through the blocked_ci slice.
     // Pass 4: same retire (idempotent) → no transition.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/700";
     let (product, chore) = make_chore_in_review(&db, "Ccycle-ci", pr);
     let probe = StubProbe::new();
@@ -1189,7 +1189,7 @@ async fn sweep_drives_full_ci_failure_cycle() {
 async fn budget_exhausted_surfaces_attention_item() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/888";
     let (_product_id, chore) = make_chore_in_review(&db, "C-exhaust", pr);
 
@@ -1299,7 +1299,7 @@ async fn budget_exhausted_surfaces_attention_item() {
 #[tokio::test]
 async fn inflight_ci_does_not_spawn_until_failure_is_terminal_then_reconciles() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1143";
     let (_product, chore) = make_chore_in_review(&db, "C-inflight-gate", pr);
     let probe = StubProbe::new();
@@ -1424,7 +1424,7 @@ async fn list_chores_blocked_on_ci_failure_filters_correctly() {
     // `pr_url`, and excludes everything else (in_review,
     // blocked-on-other-reasons, soft-deleted, no-pr).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr_ci = "https://github.com/foo/bar/pull/800";
     let pr_exh = "https://github.com/foo/bar/pull/801";
     let pr_mc = "https://github.com/foo/bar/pull/802";
@@ -1463,7 +1463,7 @@ async fn list_chores_blocked_on_ci_failure_filters_correctly() {
 async fn polymorphic_clear_routes_ci_failure_signal_and_resets_budget() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/911";
     let (_product_id, chore) = make_chore_in_review(&db, "C-ci-only", pr);
 
@@ -1514,7 +1514,7 @@ async fn polymorphic_clear_routes_ci_failure_signal_and_resets_budget() {
 #[tokio::test]
 async fn advanced_pr_head_retires_queue_attempt_and_new_failure_mints_again() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2650";
     let (product_id, chore) = make_chore_in_review(&db, "C-queue-reaper", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -1617,7 +1617,7 @@ async fn advanced_pr_head_retires_queue_attempt_and_new_failure_mints_again() {
 #[tokio::test]
 async fn sweep_adopts_a_trunk_queue_eviction_and_counts_it() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/brianduff/flunge/pull/1156";
     let (product_id, chore) = make_chore_in_review(&db, "C-trunk-adopt", pr);
     db.set_product_merge_mechanism(&product_id, Some("trunk_queue"))
@@ -1674,7 +1674,7 @@ async fn sweep_adopts_a_trunk_queue_eviction_and_counts_it() {
 #[tokio::test]
 async fn run_one_pass_does_not_query_late_pr_candidates_without_handler() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_product_id, chore_id, _exec_id) = make_abandoned_chore_with_workspace(&db, "late-pr-no-handler");
 
     let probe = StubProbe::new();
@@ -1716,7 +1716,7 @@ async fn run_one_pass_does_not_query_late_pr_candidates_without_handler() {
 #[tokio::test]
 async fn ci_resolved_without_handler_does_not_stop_worker() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/899";
     let (_product_id, _chore, exec_id) = make_blocked_ci_chore_with_live_worker(&db, "C-898-nohandler", pr);
 
@@ -1753,7 +1753,7 @@ async fn ci_resolved_without_handler_does_not_stop_worker() {
 #[tokio::test]
 async fn ci_required_state_clears_when_rollup_recovers_to_success() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/702";
     let (product, chore) = make_chore_in_review(&db, "C-ci-state-clear", pr);
     let probe = StubProbe::new();
@@ -1850,7 +1850,7 @@ async fn ci_required_state_clears_when_rollup_recovers_to_success() {
 #[tokio::test]
 async fn stale_ci_failing_badge_cleared_by_poll_without_active_signal() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1151";
     let (product, chore) = make_chore_in_review(&db, "C-stale-badge", pr);
     let probe = StubProbe::new();
@@ -1930,7 +1930,7 @@ async fn stale_ci_failing_badge_cleared_by_poll_without_active_signal() {
 #[tokio::test]
 async fn a_lone_ci_flaky_retriggered_signal_is_cleared_when_ci_goes_green() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1153";
     let (product, chore) = make_chore_in_review(&db, "C-lone-flaky", pr);
     let probe = StubProbe::new();
@@ -1987,7 +1987,7 @@ async fn a_lone_ci_flaky_retriggered_signal_is_cleared_when_ci_goes_green() {
 #[tokio::test]
 async fn clean_poll_without_prior_failure_does_not_emit_clear() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1152";
     let (_product, _chore) = make_chore_in_review(&db, "C-no-spurious-clear", pr);
     let probe = StubProbe::new();
@@ -2018,7 +2018,7 @@ async fn clean_poll_without_prior_failure_does_not_emit_clear() {
 #[tokio::test]
 async fn merge_of_ci_blocked_pr_clears_badge() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/703";
     let (_product, chore) = make_chore_in_review(&db, "C-merge-clears-badge", pr);
     let probe = StubProbe::new();
@@ -2175,7 +2175,7 @@ fn review_detail_json_serializes_logins() {
 async fn merge_into_parent_branch_preserves_dependency_hold() {
     for (base, default) in [("feature/parent", "main"), ("main", "trunk"), ("", "main")] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/42";
         let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
         let dependent = db
@@ -2271,7 +2271,7 @@ fn batched_probe_preserves_default_branch_validation() {
 #[tokio::test]
 async fn successful_probe_preserves_base_refusal_about_another_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (_, chore) = make_chore_in_review(&db, "binding repair", pr);
     let kind = boss_engine_storage_values::attention_kinds::PR_BASE_REFUSED;
@@ -2296,7 +2296,7 @@ async fn successful_probe_preserves_base_refusal_about_another_pr() {
 #[tokio::test]
 async fn refused_open_base_still_refreshes_poll_state() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (_, chore) = make_chore_in_review(&db, "unsupported base", pr);
     let observed = crate::probe::parse_probe_json(
@@ -2364,7 +2364,7 @@ async fn mark_merged_refuses_a_merge_into_a_non_default_branch() {
     // Every merge-completion caller (the sweep and the pending-disarm drain)
     // shares this chokepoint.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
     let dependent = db
@@ -2405,7 +2405,7 @@ async fn mark_merged_refuses_a_merge_into_a_non_default_branch() {
 #[tokio::test]
 async fn pending_disarm_drain_refuses_a_merge_into_a_non_default_branch() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, parent) = make_chore_in_review(&db, "prerequisite", pr);
     let dependent = db
@@ -2486,7 +2486,7 @@ fn mark_disarm_pending(db: &WorkDb, work_item_id: &str, pr: &str) {
 #[tokio::test]
 async fn pending_disarm_drain_skips_a_cooling_pr_and_still_withdraws_another() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let cooling_pr = "https://github.com/foo/bar/pull/1";
     let ready_pr = "https://github.com/foo/bar/pull/2";
     let (_, cooling) = make_chore_in_review(&db, "cooling", cooling_pr);
@@ -2505,7 +2505,7 @@ async fn pending_disarm_drain_skips_a_cooling_pr_and_still_withdraws_another() {
 #[tokio::test]
 async fn pending_disarm_drain_skips_probe_when_every_disarm_is_cooling() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let cooling_pr = "https://github.com/foo/bar/pull/10";
     let (_, cooling) = make_chore_in_review(&db, "cooling-only", cooling_pr);
     mark_disarm_pending(&db, &cooling, cooling_pr);
@@ -2523,7 +2523,7 @@ async fn pending_disarm_drain_skips_probe_when_every_disarm_is_cooling() {
 async fn pending_disarm_drain_stands_down_engine_wide_after_rate_limit() {
     crate::mutation_guard::with_isolated_merge_disarm_cooldown(async {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let limited_pr = "https://github.com/foo/bar/pull/11";
         let ready_pr = "https://github.com/foo/bar/pull/12";
         let (_, limited) = make_chore_in_review(&db, "limited", limited_pr);
@@ -2545,7 +2545,7 @@ async fn pending_disarm_drain_stands_down_engine_wide_after_rate_limit() {
 #[tokio::test]
 async fn closed_unmerged_pr_on_a_non_default_base_still_retires() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (_, chore) = make_chore_in_review(&db, "closed stacked", pr);
     let probe = StubProbe::new();
@@ -2586,7 +2586,7 @@ async fn closed_unmerged_pr_on_a_non_default_base_still_retires() {
 #[tokio::test]
 async fn queue_rebounce_override_does_not_stamp_synthetic_fail_on_green_repair_head() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2651";
     let (product_id, chore) = make_chore_in_review(&db, "C-queue-override-ci-outcome", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -2672,7 +2672,7 @@ async fn queue_rebounce_override_does_not_stamp_synthetic_fail_on_green_repair_h
 #[tokio::test]
 async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_cancellation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/4126";
     let (product, chore) = make_chore_in_review(&db, "repair-merge-cancel", pr);
 
@@ -2765,7 +2765,7 @@ async fn merged_sweep_after_green_observation_keeps_ci_repair_outcome_through_ca
 #[tokio::test]
 async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_when_later_head_passes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/4299";
     let (_product, chore) = make_chore_in_review(&db, "C-budget-head-green", pr);
 
@@ -2864,7 +2864,7 @@ async fn ci_budget_exhausted_merge_block_stays_when_later_head_fails_and_clears_
 #[tokio::test]
 async fn queue_budget_exhaustion_preserves_queue_provenance_across_same_head_clean_poll_and_retirement() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/4351";
     let (product, chore) = make_chore_in_review(&db, "C-queue-budget-clean-poll", pr);
 

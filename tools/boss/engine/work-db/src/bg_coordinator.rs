@@ -311,7 +311,7 @@ mod tests {
             .execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
             .unwrap();
         drop(db);
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let plan: String = db.connect().unwrap().query_row(
             "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM gatekeeper_events WHERE coordinator_spawn_token = 'generation' AND state IN ('resolved', 'passthrough')",
             [], |row| row.get(3)).unwrap();
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn background_identity_does_not_overwrite_interactive_identity() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "interactive", "opus", None)
             .unwrap();
         db.save_bg_coordinator_record(
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn resolved_events_for_tokens_counts_only_coordinator_resolutions() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_product(&db);
         let cases = [
             ("ev-queued", "queued", None, None, "tok-a"),
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn spawn_token_ownership_distinguishes_active_retired_and_stale_tokens() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         assert_eq!(
             db.bg_coordinator_spawn_token_ownership("any").unwrap(),
             BgCoordinatorTokenOwnership::NotBgCoordinator

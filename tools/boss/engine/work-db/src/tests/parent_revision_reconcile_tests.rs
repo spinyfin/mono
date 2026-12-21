@@ -25,7 +25,7 @@ fn task_row(db: &WorkDb, id: &str) -> Task {
 }
 
 fn setup_running_ci_fix_revision(label: &str) -> (CiFixFixture, String) {
-    let db = WorkDb::open(temp_db_path(label)).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
     let product_id = make_revision_product(&db, label);
     let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
     db.connect()
@@ -507,7 +507,7 @@ fn kill_switch_and_protected_parent_holds_preserve_blocked_parent() {
 
 #[test]
 fn finish_execution_run_failed_always_records_finished_at_and_error() {
-    let db = WorkDb::open(temp_db_path("finish-exec-run-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("finish-exec-run-failed")).unwrap();
     let product_id = make_revision_product(&db, "finish-exec-run-failed");
     let chore = create_test_chore(&db, product_id, "Test failure closeout");
     let exec = db
@@ -554,7 +554,7 @@ fn finish_execution_run_failed_always_records_finished_at_and_error() {
 
 #[test]
 fn passive_run_start_preserves_watcher_ci_failure_until_explicit_start() {
-    let db = WorkDb::open(temp_db_path("passive-ci-failure-signal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("passive-ci-failure-signal")).unwrap();
     let product_id = make_revision_product(&db, "passive-ci-failure-signal");
     let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
     let attempt = db
@@ -760,7 +760,7 @@ fn human_blocked_pr_parent_stays_blocked_across_passive_run_start_and_product_re
         ("human-block-freeform", Some("holding for release window")),
         ("human-block-null", None),
     ] {
-        let db = WorkDb::open(temp_db_path(label)).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap();
         let product_id = make_revision_product(&db, label);
         let parent_id = make_in_review_chore(&db, &product_id, PR_URL);
         let checker = StaticPrStateChecker(PrOpenState::Open);
@@ -902,7 +902,7 @@ fn passive_reconcile_lifts_engine_owned_holds_but_preserves_question_dismissed()
 
 #[test]
 fn fail_execution_start_records_finished_at_and_last_error() {
-    let db = WorkDb::open(temp_db_path("fail-execution-start-last-error")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("fail-execution-start-last-error")).unwrap();
     let product_id = make_revision_product(&db, "fail-execution-start-last-error");
     let chore = create_test_chore(&db, product_id, "Start failure closeout");
 

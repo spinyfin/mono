@@ -183,7 +183,7 @@ async fn restart_reconciles_overdue_wait_submitted_through_proposal_handler() {
     drop(state);
 
     // Reopen DB into a brand-new ServerState to model engine restart.
-    let reopened_db = boss_work_db::WorkDb::open(db_path).unwrap();
+    let reopened_db = boss_work_db::test_support::open_with_cached_schema(db_path).unwrap();
     let (restarted, _dir2) = test_server_state_with_overrides(ServerStateOverrides {
         work_db: Some(reopened_db),
         ..Default::default()

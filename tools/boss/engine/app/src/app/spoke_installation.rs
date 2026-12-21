@@ -271,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn composer_defers_paused_review_without_spawn_or_launch_config() {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = db
             .create_product(
                 boss_protocol::CreateProductInput::builder()
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn missing_configuration_is_inert_only_without_spoke_ownership_history() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("work.db")).unwrap();
         assert!(prepare(db.clone(), &HubConfig::default()).unwrap().is_none());
         db.add_host("spoke", "worker@spoke", 1, &[]).unwrap();
         db.set_host_transport("spoke", boss_work_db::HostTransport::SpokeReady)
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn spoke_ready_host_without_paths_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("work.db")).unwrap();
         db.add_host("spoke", "worker@spoke", 1, &[]).unwrap();
         db.set_host_transport("spoke", boss_work_db::HostTransport::SpokeReady)
             .unwrap();
@@ -428,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn production_composer_composes_a_spawn_when_host_paths_are_set() {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(workspace.path().join("work.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(workspace.path().join("work.db")).unwrap();
         let product = boss_work_db::test_support::create_test_product(&db);
         let mut task = boss_work_db::test_support::create_test_chore(&db, &product.id, "Compose");
         task.driver = Some("claude".into());
@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn production_composer_does_not_enrol_spoke_workers_in_running_experiments() {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(workspace.path().join("work.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(workspace.path().join("work.db")).unwrap();
         let product = boss_work_db::test_support::create_test_product(&db);
         let mut task = boss_work_db::test_support::create_test_chore(&db, &product.id, "Experiment isolation");
         task.driver = Some("claude".into());

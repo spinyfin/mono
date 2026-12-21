@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn no_autostart_answer_preserves_parked_conflict_revision() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/268";
         let (product_id, root_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 268);
         fail_revision_worker(&db, &rev.id);
@@ -725,7 +725,7 @@ mod tests {
 
     #[test]
     fn progression_resume_redispatches_failed_conflict_revision_and_keeps_it_live() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/255";
         let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 
@@ -797,7 +797,7 @@ mod tests {
 
     #[test]
     fn human_resume_resets_churn_guard_while_preserving_subsequent_repeat_stop() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/256";
         let (product_id, chore_id, a3, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 
@@ -913,7 +913,7 @@ mod tests {
 
     #[test]
     fn archived_conflict_revision_and_abandoned_attempt_surface_needs_human_not_resolving() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/257";
         let (product_id, chore_id, a1, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 
@@ -1289,7 +1289,7 @@ mod tests {
 
     #[test]
     fn unbound_waiting_option_does_not_reset_churn_guard_or_resolve_stop_attention() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/260";
         let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 260);
         let dep_chore = create_test_chore_manual(&db, product_id.clone(), "Build fix PR");
@@ -1343,7 +1343,7 @@ mod tests {
 
     #[test]
     fn unrelated_yes_no_answer_does_not_reset_churn_guard_or_resolve_stop_attention() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr_url = "https://github.com/foo/bar/pull/261";
         let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 261);
         fail_revision_worker(&db, &rev.id);
@@ -1369,7 +1369,7 @@ mod tests {
 
     #[test]
     fn human_explicit_start_of_non_conflict_revision_does_not_reset_churn_guard_but_conflict_revision_does() {
-        let mut db = WorkDb::open(":memory:".into()).unwrap();
+        let mut db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         db.pr_state_checker = Arc::new(FakePrStateChecker::always(PrOpenState::Open));
         let pr_url = "https://github.com/foo/bar/pull/262";
         let (product_id, chore_id, stopped, conflict_rev) = seed_churn_stopped_pr(&db, pr_url, 262);
@@ -1524,7 +1524,7 @@ mod tests {
         // (a) Multi-Resume card (two Resume options + Park) must stay on restore-to-progression
         //     and must not mint an execution, flip autostart, or reset the churn guard.
         {
-            let db = WorkDb::open(":memory:".into()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
             let pr_url = "https://github.com/foo/bar/pull/263";
             let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 263);
             fail_revision_worker(&db, &rev.id);
@@ -1570,7 +1570,7 @@ mod tests {
         // (b) Criterion-3 (PolicyJudgment) card with Resume + Park must stay on restore-to-progression
         //     and must not start a worker or reset the churn guard.
         {
-            let db = WorkDb::open(":memory:".into()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
             let pr_url = "https://github.com/foo/bar/pull/264";
             let (product_id, chore_id, stopped, rev) = seed_churn_stopped_pr(&db, pr_url, 264);
             fail_revision_worker(&db, &rev.id);
@@ -1619,7 +1619,7 @@ mod tests {
         //     the prior terminal execution's workspace and both recovery flags rather than
         //     reading itself as the recovery source or minting a duplicate continuation.
         {
-            let db = WorkDb::open(":memory:".into()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
             let pr_url = "https://github.com/foo/bar/pull/265";
             let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 
@@ -1695,7 +1695,7 @@ mod tests {
         // (b) Already-created WaitingDependency continuation that already carries the same
         //     workspace preference but lacks allow_dirty/prefer_is_soft must receive both flags.
         {
-            let db = WorkDb::open(":memory:".into()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
             let pr_url = "https://github.com/foo/bar/pull/266";
             let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 
@@ -1773,7 +1773,7 @@ mod tests {
         // (c) Already-created Ready continuation with a conflicting workspace preference must
         //     keep its preference and must not receive recovery flags for the other workspace.
         {
-            let db = WorkDb::open(":memory:".into()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
             let pr_url = "https://github.com/foo/bar/pull/267";
             let (_product_id, _chore_id, _attempt, rev) = seed_conflicting_pr_with_revision(&db, pr_url);
 

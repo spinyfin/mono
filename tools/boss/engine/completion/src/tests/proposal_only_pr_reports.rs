@@ -183,7 +183,8 @@ async fn applied_report_survives_restart_duplicate_submission_and_declared_deliv
         drop(flags);
         // Recreate both the database connection pool and completion handler:
         // only persisted proposals and flags survive, never staging evidence.
-        let restored_db = Arc::new(WorkDb::open(_dir.path().join("boss.db")).unwrap());
+        let restored_db =
+            Arc::new(boss_work_db::test_support::open_with_cached_schema(_dir.path().join("boss.db")).unwrap());
         let verifier = StubBranchVerifier::ok(&expected_branch_name(&execution, &BranchNaming::BossExecPrefix, None));
         verifier.set_head_oid(Ok("published-head".into())).await;
         let detector = StubPrDetector::ok(None);

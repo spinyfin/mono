@@ -19,7 +19,7 @@ fn create_idea(db: &WorkDb, product_id: &str, name: &str, body: &str) -> Idea {
 #[test]
 fn create_list_get_idea_round_trip() {
     let path = temp_db_path("idea-roundtrip");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let i1 = create_idea(&db, &product.id, "First draft", "# One\n");
@@ -48,7 +48,7 @@ fn create_list_get_idea_round_trip() {
 #[test]
 fn list_ideas_filters_by_status() {
     let path = temp_db_path("idea-list-status");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let draft = create_idea(&db, &product.id, "Keep drafting", "body");
@@ -71,7 +71,7 @@ fn list_ideas_filters_by_status() {
 #[test]
 fn create_idea_rejects_empty_name() {
     let path = temp_db_path("idea-empty-name");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let err = db
         .create_idea(CreateIdeaInput::builder().product_id(&product.id).name("  ").build())
@@ -82,7 +82,7 @@ fn create_idea_rejects_empty_name() {
 #[test]
 fn update_idea_patches_name_and_body() {
     let path = temp_db_path("idea-update");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "Old", "old body");
 
@@ -97,7 +97,7 @@ fn update_idea_patches_name_and_body() {
 #[test]
 fn graduate_idea_to_chore_is_atomic() {
     let path = temp_db_path("idea-graduate-chore");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "A chore idea", "do the thing");
 
@@ -137,7 +137,7 @@ fn graduate_idea_to_chore_is_atomic() {
 #[test]
 fn graduate_idea_to_project_seeds_design_task_without_autostart() {
     let path = temp_db_path("idea-graduate-project");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let markdown = "# Proposal\n\nBuild the ideas layer.";
     let idea = create_idea(&db, &product.id, "Ideas layer", markdown);
@@ -163,7 +163,7 @@ fn graduate_idea_to_project_seeds_design_task_without_autostart() {
 #[test]
 fn graduate_idea_rejects_effort_on_project_without_creating_a_row() {
     let path = temp_db_path("idea-graduate-project-effort");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "Stay a draft", "body");
 
@@ -191,7 +191,7 @@ fn graduate_idea_rejects_effort_on_project_without_creating_a_row() {
 #[test]
 fn graduate_idea_rejects_archived_without_creating_a_chore() {
     let path = temp_db_path("idea-graduate-archived");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "Archived draft", "body");
     {
@@ -210,7 +210,7 @@ fn graduate_idea_rejects_archived_without_creating_a_chore() {
 #[test]
 fn delete_idea_does_not_touch_graduated_target() {
     let path = temp_db_path("idea-delete-graduated");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "To delete", "body");
     let (_, chore, _) = db
@@ -231,7 +231,7 @@ fn delete_idea_does_not_touch_graduated_target() {
 
 #[test]
 fn ideas_tables_present_on_fresh_db() {
-    let db = WorkDb::open(temp_db_path("idea-schema")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("idea-schema")).unwrap();
     let conn = db.connect().unwrap();
     assert!(table_exists(&conn, "ideas").unwrap());
     assert!(table_exists(&conn, "idea_short_id_sequences").unwrap());
@@ -241,7 +241,7 @@ fn ideas_tables_present_on_fresh_db() {
 #[test]
 fn work_tree_includes_ideas() {
     let path = temp_db_path("idea-worktree");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let idea = create_idea(&db, &product.id, "In the tree", "secret body");
     let tree = db.get_work_tree(&product.id).unwrap();

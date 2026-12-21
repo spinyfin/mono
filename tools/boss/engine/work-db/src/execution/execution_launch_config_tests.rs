@@ -94,7 +94,7 @@ fn allocation_model_migration_preserves_older_decisions() {
     .unwrap();
     drop(conn);
     // Reopening exercises the real registry upgrade path rather than a duplicate SQL copy.
-    let upgraded = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let decision = upgraded.get_execution_driver_decision(&execution.id).unwrap().unwrap();
     assert_eq!(decision.driver.as_deref(), Some("agy"));
     assert_eq!(decision.model, None);
@@ -415,7 +415,7 @@ fn experiment_arms_migration_upgrades_a_database_without_the_column() {
     drop(conn);
     drop(db);
     // Reopening runs the real registry upgrade, not a copy of its SQL.
-    let upgraded = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     assert_eq!(
         stored_arms_column(&upgraded, &execution.id),
         None,
@@ -724,7 +724,7 @@ fn effort_migration_upgrades_tables_and_backfills_review_guide_attempts() {
     drop(conn);
     drop(db);
 
-    let upgraded = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let conn = upgraded.connect().unwrap();
     for (table, column) in [
         ("work_executions", "effort_value"),

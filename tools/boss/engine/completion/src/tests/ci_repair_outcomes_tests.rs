@@ -23,7 +23,7 @@ fn ci_fix_fixture(
     head_sha_at_trigger: &str,
 ) -> (TempDir, Arc<WorkDb>, String, String, String, String) {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -332,7 +332,7 @@ async fn pure_rebase_exclusion_is_independent_of_reviewer_enqueue() {
 async fn pure_rebase_exclusion_applies_to_ci_remediation_executions() {
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()

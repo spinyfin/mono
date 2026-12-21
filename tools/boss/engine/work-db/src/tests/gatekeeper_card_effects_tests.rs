@@ -34,7 +34,7 @@ fn sql(db: &WorkDb, statement: &str, id: &str) {
 }
 
 fn stalled_review_fix() -> StalledReviewFix {
-    let db = WorkDb::open(temp_db_path("card-effects")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("card-effects")).unwrap();
     let product = make_revision_product(&db, "card-effects");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/42");
     let review_fix = revision(&db, &root, format!("{CREATED_VIA_PR_REVIEW_PREFIX}{}", next_id("exec"))).id;

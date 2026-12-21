@@ -241,7 +241,7 @@ fn yes_no_question(text: &str) -> OperatorQuestion {
 
 fn open_test_db() -> (tempfile::TempDir, WorkDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("work.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("work.db")).unwrap();
     (dir, db)
 }
 
@@ -259,7 +259,7 @@ fn promotion_notifications_upgrade_and_rollback_are_transactional() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = db
         .create_product(
             CreateProductInput::builder()

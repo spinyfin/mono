@@ -29,7 +29,7 @@ pub(super) fn check(db: &WorkDb, product: &str, model: &mut Option<Projection>, 
 
 #[test]
 fn merge_prose_is_rendered_on_responses_and_not_retained_in_the_cache() {
-    let db = WorkDb::open(temp_db_path("projection-merge-prose")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-merge-prose")).unwrap();
     let product = make_revision_product(&db, "merge-prose");
     let root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/42");
     let mut model = None;
@@ -86,7 +86,7 @@ fn merge_prose_is_rendered_on_responses_and_not_retained_in_the_cache() {
 
 #[test]
 fn board_projection_evicts_oversized_content_without_truncating_the_response() {
-    let db = WorkDb::open(temp_db_path("projection-size")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-size")).unwrap();
     let product = make_revision_product(&db, "size");
     let task = create_test_chore_manual(&db, product.clone(), "large card").id;
     let mut model = None;
@@ -127,7 +127,7 @@ fn board_projection_evicts_oversized_content_without_truncating_the_response() {
 
 #[test]
 fn board_projection_runtime_and_structural_sequence_matches_every_field() {
-    let db = WorkDb::open(temp_db_path("projection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection")).unwrap();
     let product = make_revision_product(&db, "projection");
     let other = make_revision_product(&db, "other");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/7");
@@ -230,7 +230,7 @@ fn board_projection_runtime_and_structural_sequence_matches_every_field() {
 
 #[test]
 fn board_projection_recovers_gaps_broad_changes_and_bounded_closures() {
-    let db = WorkDb::open(temp_db_path("projection-recovery")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-recovery")).unwrap();
     let product = make_revision_product(&db, "projection");
     let root = create_test_chore_manual(&db, product.clone(), "root").id;
     let mut model = None;
@@ -272,7 +272,7 @@ fn board_projection_recovers_gaps_broad_changes_and_bounded_closures() {
 #[test]
 fn board_projection_external_commit_and_rollback_are_snapshot_consistent() {
     let (_dir, path) = disk_db_path("projection-external");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = make_revision_product(&db, "projection");
     let task = create_test_chore_manual(&db, product.clone(), "before").id;
     let mut model = None;
@@ -297,7 +297,7 @@ fn board_projection_external_commit_and_rollback_are_snapshot_consistent() {
 
 #[test]
 fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inputs() {
-    let db = WorkDb::open(temp_db_path("projection-related")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-related")).unwrap();
     let product = make_revision_product(&db, "dependent");
     let other = make_revision_product(&db, "prerequisite");
     let dependent = create_test_chore_manual(&db, product.clone(), "dependent").id;
@@ -382,7 +382,7 @@ fn board_projection_cross_product_dependencies_and_chain_holds_follow_their_inpu
 
 #[test]
 fn board_projection_review_evidence_and_metadata_sequences_match_complete_projection() {
-    let db = WorkDb::open(temp_db_path("projection-evidence")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-evidence")).unwrap();
     let product = make_revision_product(&db, "evidence");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/7");
     let revision = insert_revision_row(&db, &product, &root);
@@ -479,7 +479,7 @@ fn board_projection_review_evidence_and_metadata_sequences_match_complete_projec
 
 #[test]
 fn board_projection_large_ready_backlog_stays_incremental() {
-    let db = WorkDb::open(temp_db_path("projection-ready-backlog")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-ready-backlog")).unwrap();
     let product = make_revision_product(&db, "backlog");
     for i in 0..=boss_board_projection::MAX_AFFECTED {
         let task = create_test_chore_manual(&db, product.clone(), format!("ready {i}")).id;
@@ -501,7 +501,7 @@ fn board_projection_large_ready_backlog_stays_incremental() {
 #[test]
 fn board_projection_review_guide_changes_are_card_scoped() {
     let (_dir, path) = disk_db_path("projection-guide");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = make_revision_product(&db, "guide");
     let other = make_revision_product(&db, "unrelated");
     let root = make_in_review_chore(&db, &product, "https://github.com/acme/widget/pull/9");
@@ -617,7 +617,7 @@ fn board_projection_review_guide_changes_are_card_scoped() {
 
 #[test]
 fn board_projection_task_updates_do_not_duplicate_journal_ids() {
-    let db = WorkDb::open(temp_db_path("projection-journal-ids")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-journal-ids")).unwrap();
     let product = make_revision_product(&db, "journal");
     let root = create_test_chore_manual(&db, product.clone(), "root").id;
     let child = insert_revision_row(&db, &product, &root);
@@ -639,7 +639,7 @@ fn board_projection_task_updates_do_not_duplicate_journal_ids() {
 
 #[test]
 fn board_projection_snapshot_preserves_cached_runtime_expiry() {
-    let db = WorkDb::open(temp_db_path("projection-cached-expiry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-cached-expiry")).unwrap();
     let product = make_revision_product(&db, "expiry");
     let root = create_test_chore_manual(&db, product.clone(), "ready").id;
     let execution = db
@@ -673,7 +673,7 @@ fn board_projection_snapshot_preserves_cached_runtime_expiry() {
 #[test]
 fn board_projection_upgrade_replaces_broad_triggers_and_preserves_watermark() {
     let (_dir, path) = disk_db_path("projection-trigger-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = make_revision_product(&db, "upgrade");
     let root = create_test_chore_manual(&db, product, "root").id;
     let conn = db.connect().unwrap();
@@ -694,7 +694,7 @@ fn board_projection_upgrade_replaces_broad_triggers_and_preserves_watermark() {
         .unwrap();
     drop(conn);
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     let after: u64 = conn
         .query_row("SELECT MAX(sequence) FROM board_changes", [], |row| row.get(0))
@@ -727,7 +727,7 @@ fn board_projection_upgrade_replaces_broad_triggers_and_preserves_watermark() {
 
 #[test]
 fn wait_inputs_refresh_the_board_after_attention_pause_parking_and_batch_writes() {
-    let db = WorkDb::open(temp_db_path("projection-waits")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-waits")).unwrap();
     let product = make_revision_product(&db, "waits");
     let item = create_test_chore_manual(&db, product.clone(), "idle").id;
     db.connect()
@@ -779,7 +779,7 @@ fn wait_inputs_refresh_the_board_after_attention_pause_parking_and_batch_writes(
 /// removing the pause changes both the card wait and its merge next step.
 #[test]
 fn queued_revision_dispatch_pause_has_an_action_that_clears_its_wait() {
-    let db = WorkDb::open(temp_db_path("projection-revision-paused")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("projection-revision-paused")).unwrap();
     let product = make_revision_product(&db, "revision-paused");
     let root = make_in_review_chore(&db, &product, "https://github.com/example/repo/pull/42");
     let revision = insert_revision_row(&db, &product, &root);

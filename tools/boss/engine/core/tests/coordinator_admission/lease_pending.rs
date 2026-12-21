@@ -43,7 +43,8 @@ fn interactive_cap_wait_reason_never_calls_lease_pending_working() {
 #[tokio::test]
 async fn lease_pending_does_not_block_admission_when_working_below_cap() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Ready while others lease");
@@ -97,7 +98,8 @@ async fn lease_pending_does_not_block_admission_when_working_below_cap() {
 #[tokio::test]
 async fn per_repo_lease_attempt_bound_holds_ready_rows() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chores: Vec<_> = (0..4)
@@ -177,7 +179,8 @@ async fn per_repo_lease_attempt_bound_holds_ready_rows() {
 #[tokio::test]
 async fn lease_timeout_backs_off_and_releases_the_slot() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Hung lease");
@@ -248,7 +251,8 @@ async fn lease_timeout_backs_off_and_releases_the_slot() {
 #[tokio::test]
 async fn cap_hold_text_names_working_and_lease_pending() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held by mixed occupancy");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -372,7 +376,8 @@ async fn wait_until_lease_calls(cube: &FakeCubeClient, n: usize) {
 #[tokio::test]
 async fn released_lease_permit_redrains_held_rows_without_an_external_kick() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 2, "Permit handoff");
 
@@ -421,7 +426,8 @@ async fn released_lease_permit_redrains_held_rows_without_an_external_kick() {
 #[tokio::test]
 async fn lease_permit_is_not_held_through_the_spawn_pipeline() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 1, "Spawn after lease");
 
@@ -457,7 +463,8 @@ async fn lease_permit_is_not_held_through_the_spawn_pipeline() {
 #[tokio::test]
 async fn cap_overshoot_is_bounded_by_the_per_repo_lease_bound() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 3, "Cap overshoot");
 
@@ -519,7 +526,8 @@ async fn cap_overshoot_is_bounded_by_the_per_repo_lease_bound() {
 #[tokio::test]
 async fn cap_one_with_two_pending_successful_leases_stays_within_the_bound() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 3, "Cap one");
 
@@ -564,7 +572,8 @@ async fn cap_one_with_two_pending_successful_leases_stays_within_the_bound() {
 #[tokio::test]
 async fn force_dispatch_respects_the_per_repo_lease_bound() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 2, "Forced during storm");
 
@@ -608,7 +617,8 @@ async fn force_dispatch_respects_the_per_repo_lease_bound() {
 #[tokio::test]
 async fn adapter_reported_lease_timeout_backs_off_without_a_second_attempt() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 1, "Transport timeout");
 
@@ -648,7 +658,8 @@ async fn adapter_reported_lease_timeout_backs_off_without_a_second_attempt() {
 #[tokio::test]
 async fn repeated_lease_timeouts_back_off_for_longer_each_time() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let execution_ids = seed_ready_chores(&db, 1, "Repeated timeout");
     let id = &execution_ids[0];

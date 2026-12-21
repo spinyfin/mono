@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn state_distinguishes_missing_present_and_unreadable() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         assert_eq!(db.coordinator_handoff_state(), HandoffState::Missing);
 
         let written = db.set_coordinator_handoff("- fact", "token-a", NOW).unwrap();

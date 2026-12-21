@@ -816,7 +816,7 @@ fn duration_window_query_seeks_expression_index_and_upgrades_existing_db() {
         .unwrap();
     }
     drop(db);
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     let restored: i64 = conn
         .query_row(

@@ -43,7 +43,7 @@ fn two_incomplete_project_tasks(db: &WorkDb) -> (String, Task, Task) {
 
 #[test]
 fn claim_execution_for_dispatch_is_a_ready_to_claimed_cas() {
-    let db = WorkDb::open(temp_db_path("claim-cas")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("claim-cas")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -64,7 +64,7 @@ fn claim_execution_for_dispatch_is_a_ready_to_claimed_cas() {
 
 #[test]
 fn claim_execution_for_dispatch_rejects_waiting_dependency() {
-    let db = WorkDb::open(temp_db_path("claim-reject-waiting")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("claim-reject-waiting")).unwrap();
     let (product_id, _, second) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&second.id)).unwrap()[0].id.clone();
@@ -80,7 +80,7 @@ fn claim_execution_for_dispatch_rejects_waiting_dependency() {
 
 #[test]
 fn release_dispatch_claim_reverts_claimed_to_ready() {
-    let db = WorkDb::open(temp_db_path("release-claim")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("release-claim")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -92,7 +92,7 @@ fn release_dispatch_claim_reverts_claimed_to_ready() {
 
 #[test]
 fn reconciler_does_not_overwrite_a_claimed_later_ordinal_project_task() {
-    let db = WorkDb::open(temp_db_path("reconcile-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reconcile-claimed")).unwrap();
     let (product_id, first, second) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
 
@@ -140,7 +140,7 @@ fn reconciler_does_not_overwrite_a_claimed_later_ordinal_project_task() {
 
 #[test]
 fn start_execution_run_accepts_claimed_and_still_rejects_waiting_dependency() {
-    let db = WorkDb::open(temp_db_path("start-from-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("start-from-claimed")).unwrap();
     let (product_id, first, second) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let claimed_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -163,7 +163,7 @@ fn start_execution_run_accepts_claimed_and_still_rejects_waiting_dependency() {
 
 #[test]
 fn record_pre_start_failure_from_claimed_retries_as_ready() {
-    let db = WorkDb::open(temp_db_path("pre-start-from-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("pre-start-from-claimed")).unwrap();
     let (product_id, first, second) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let claimed_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -201,7 +201,7 @@ fn record_pre_start_failure_from_claimed_retries_as_ready() {
 
 #[test]
 fn downgrade_ready_to_waiting_dependency_accepts_claimed() {
-    let db = WorkDb::open(temp_db_path("downgrade-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("downgrade-claimed")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -215,7 +215,7 @@ fn downgrade_ready_to_waiting_dependency_accepts_claimed() {
 
 #[test]
 fn request_execution_reuses_claimed_row_when_live_oracle_is_false() {
-    let db = WorkDb::open(temp_db_path("request-claimed-reuse")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("request-claimed-reuse")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -243,7 +243,7 @@ fn request_execution_reuses_claimed_row_when_live_oracle_is_false() {
 
 #[test]
 fn reconcile_does_not_create_duplicate_execution_for_claimed_revision() {
-    let db = WorkDb::open(temp_db_path("revision-no-dup-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-no-dup-claimed")).unwrap();
     let product_id = make_revision_product(&db, "no-dup-claimed");
     let pr_url = "https://github.com/spinyfin/mono/pull/2823";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -270,7 +270,7 @@ fn reconcile_does_not_create_duplicate_execution_for_claimed_revision() {
 
 #[test]
 fn merge_cancel_reconcile_does_not_mint_over_an_older_live_execution() {
-    let db = WorkDb::open(temp_db_path("merge-cancel-live-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merge-cancel-live-guard")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Continue merged review");
     {
@@ -324,7 +324,7 @@ fn merge_cancel_reconcile_does_not_mint_over_an_older_live_execution() {
 
 #[test]
 fn release_stale_claimed_executions_reverts_leftover_claimed_rows() {
-    let db = WorkDb::open(temp_db_path("stale-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stale-claimed")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();
@@ -338,7 +338,7 @@ fn release_stale_claimed_executions_reverts_leftover_claimed_rows() {
 
 #[test]
 fn board_restore_does_not_take_a_drains_claim() {
-    let db = WorkDb::open(temp_db_path("board-restore-claimed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("board-restore-claimed")).unwrap();
     let (product_id, first, _) = two_incomplete_project_tasks(&db);
     db.reconcile_product_executions(&product_id).unwrap();
     let execution_id = db.list_executions(Some(&first.id)).unwrap()[0].id.clone();

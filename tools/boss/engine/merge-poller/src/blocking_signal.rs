@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn unblock_for_revision_keeps_parent_in_review_for_both_kinds() {
         for kind in KINDS {
-            let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
             let pr = "https://github.com/foo/bar/pull/1";
             let (product, chore) = in_review_chore(&db, pr);
             block_parent(&db, kind, &chore, pr);
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn reconcile_blocked_parent_with_revision_for_both_kinds() {
         for kind in KINDS {
-            let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
             let pr = "https://github.com/foo/bar/pull/2";
             let (product, chore) = in_review_chore(&db, pr);
             block_parent(&db, kind, &chore, pr);
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn rearm_blocked_signal_distinguishes_blocked_from_in_review_for_both_kinds() {
         for kind in KINDS {
-            let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
             let pr = "https://github.com/foo/bar/pull/3";
             let (_product, chore) = in_review_chore(&db, pr);
 

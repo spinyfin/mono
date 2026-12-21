@@ -6,7 +6,7 @@ use super::*;
 #[tokio::test]
 async fn failed_trunk_check_on_clean_mergeable_pr_mints_a_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1508";
     let (_product, chore) = make_chore_in_review(&db, "C-trunk-check", pr);
 
@@ -41,7 +41,7 @@ async fn failed_trunk_check_on_clean_mergeable_pr_mints_a_revision() {
 #[tokio::test]
 async fn in_flight_checks_do_not_mint_on_a_failed_trunk_check() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1509";
     let (_product, chore) = make_chore_in_review(&db, "C-trunk-inflight", pr);
 
@@ -72,7 +72,7 @@ async fn in_flight_checks_do_not_mint_on_a_failed_trunk_check() {
 #[tokio::test]
 async fn failed_trunk_check_is_idempotent_across_sweeps() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1511";
     let (_product, chore) = make_chore_in_review(&db, "C-trunk-idem", pr);
 
@@ -106,7 +106,7 @@ async fn failed_trunk_check_is_idempotent_across_sweeps() {
 #[tokio::test]
 async fn trunk_queue_product_adopts_and_does_not_double_mint() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1512";
     let (product, chore) = make_chore_in_review(&db, "C-trunk-adopt", pr);
     db.set_product_merge_mechanism(&product, Some("trunk_queue")).unwrap();

@@ -500,7 +500,7 @@ fn the_migration_upgrades_an_older_database_and_is_idempotent() {
     }
     drop(db);
     for _ in 0..2 {
-        let upgraded = WorkDb::open(path.clone()).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(crate::table_exists(&conn, "utility_call_usage").unwrap());
         let applied: i64 = conn

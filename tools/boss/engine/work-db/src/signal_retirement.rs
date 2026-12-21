@@ -366,7 +366,7 @@ mod tests {
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus};
 
     fn db() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap()
     }
 
     fn pr_item(db: &WorkDb, product: &str, name: &str) -> (String, String) {

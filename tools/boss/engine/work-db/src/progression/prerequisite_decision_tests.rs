@@ -326,7 +326,7 @@ fn snapshot_migration_upgrades_existing_database() {
         )
         .unwrap();
     drop(db);
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     assert!(crate::schema_init::table_has_column(&conn, "progression_question_prior_state", "state_json").unwrap());
     let count: i64 = conn

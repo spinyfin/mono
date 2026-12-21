@@ -62,7 +62,7 @@ fn approve_two(db: &WorkDb, origin_id: &str, checker: &FakePrStateChecker) -> Ve
 
 #[test]
 fn followups_from_in_review_origin_without_a_bound_pr_each_wait_on_it() {
-    let db = WorkDb::open(temp_db_path("followup-gating-no-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-gating-no-pr")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
     // In flight, with no PR url recorded on the row.
@@ -98,7 +98,7 @@ fn followups_from_in_review_origin_without_a_bound_pr_each_wait_on_it() {
 
 #[test]
 fn followups_from_an_open_pr_origin_each_wait_on_it() {
-    let db = WorkDb::open(temp_db_path("followup-gating-open-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-gating-open-pr")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
     set_state(
@@ -118,7 +118,7 @@ fn followups_from_an_open_pr_origin_each_wait_on_it() {
 
 #[test]
 fn followups_from_a_merged_origin_are_not_gated() {
-    let db = WorkDb::open(temp_db_path("followup-gating-merged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-gating-merged")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
     set_state(
@@ -138,7 +138,7 @@ fn followups_from_a_merged_origin_are_not_gated() {
 
 #[test]
 fn unfinished_origin_dependency_walks_to_chain_root_and_gates_only_unfinished() {
-    let db = WorkDb::open(temp_db_path("followup-gating-origin-helper")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-gating-origin-helper")).unwrap();
     let product = create_test_product(&db);
     let open = origin_task(&db, &product.id, "Open origin");
     let done = origin_task(&db, &product.id, "Merged origin");
@@ -181,7 +181,7 @@ fn unfinished_origin_dependency_walks_to_chain_root_and_gates_only_unfinished() 
 
 #[test]
 fn revisions_get_no_dependency_edge() {
-    let db = WorkDb::open(temp_db_path("followup-gating-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-gating-revision")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
     set_state(
@@ -263,7 +263,7 @@ fn add_edge(db: &WorkDb, dependent: &str, prerequisite: &str) {
 
 #[test]
 fn matching_edge_answers_the_open_link_question() {
-    let db = WorkDb::open(temp_db_path("edge-closes-question")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-closes-question")).unwrap();
     let product = create_test_product(&db);
     let asking = origin_task(&db, &product.id, "Asking");
     let prerequisite = origin_task(&db, &product.id, "Prerequisite");
@@ -315,7 +315,7 @@ fn matching_edge_answers_the_open_link_question() {
 
 #[test]
 fn matching_edge_to_already_done_prerequisite_queues_ready_continuation() {
-    let db = WorkDb::open(temp_db_path("edge-done-prereq")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-done-prereq")).unwrap();
     let product = create_test_product(&db);
     let asking = origin_task(&db, &product.id, "Asking");
     let prerequisite = origin_task(&db, &product.id, "Already Done");
@@ -349,7 +349,7 @@ fn matching_edge_to_already_done_prerequisite_queues_ready_continuation() {
 
 #[test]
 fn non_matching_edge_leaves_the_link_question_open() {
-    let db = WorkDb::open(temp_db_path("edge-other-prereq")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-other-prereq")).unwrap();
     let product = create_test_product(&db);
     let asking = origin_task(&db, &product.id, "Asking");
     let named = origin_task(&db, &product.id, "Named prerequisite");
@@ -365,7 +365,7 @@ fn non_matching_edge_leaves_the_link_question_open() {
 
 #[test]
 fn matching_edge_leaves_other_question_kinds_open() {
-    let db = WorkDb::open(temp_db_path("edge-other-kind")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-other-kind")).unwrap();
     let product = create_test_product(&db);
     let asking = origin_task(&db, &product.id, "Asking");
     let prerequisite = origin_task(&db, &product.id, "Prerequisite");
@@ -403,7 +403,7 @@ fn file_deferred_scope(db: &WorkDb, execution_id: &str, summary: &str) -> WorkAt
 
 #[test]
 fn deferred_scope_create_task_from_in_review_origin_waits_for_triage_even_after_origin_done() {
-    let db = WorkDb::open(temp_db_path("deferred-scope-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-scope-in-review")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Origin chore");
     set_state(
@@ -439,7 +439,7 @@ fn deferred_scope_create_task_from_in_review_origin_waits_for_triage_even_after_
 
 #[test]
 fn deferred_scope_create_task_from_satisfied_origin_is_not_gated() {
-    let db = WorkDb::open(temp_db_path("deferred-scope-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-scope-done")).unwrap();
     let product = create_test_product(&db);
     let origin = origin_task(&db, &product.id, "Done origin");
     set_state(
@@ -458,7 +458,7 @@ fn deferred_scope_create_task_from_satisfied_origin_is_not_gated() {
 
 #[test]
 fn deferred_scope_create_task_from_revision_origin_gates_on_chain_root() {
-    let db = WorkDb::open(temp_db_path("deferred-scope-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-scope-revision")).unwrap();
     let product = create_test_product(&db);
     let root = origin_task(&db, &product.id, "Root PR chore");
     set_state(
@@ -529,7 +529,7 @@ fn find_task_by_created_via(db: &WorkDb, created_via: &str) -> Task {
 
 #[test]
 fn scope_gate_followup_from_in_review_root_waits_until_root_is_done() {
-    let db = WorkDb::open(temp_db_path("scope-gate-in-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("scope-gate-in-review")).unwrap();
     let product = create_test_product(&db);
     let root = origin_task(&db, &product.id, "Open PR root");
     let pr_url = "https://github.com/spinyfin/mono/pull/84";
@@ -573,7 +573,7 @@ fn scope_gate_followup_from_in_review_root_waits_until_root_is_done() {
 
 #[test]
 fn scope_gate_followup_from_merged_root_is_not_gated() {
-    let db = WorkDb::open(temp_db_path("scope-gate-merged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("scope-gate-merged")).unwrap();
     let product = create_test_product(&db);
     let root = origin_task(&db, &product.id, "Merged PR root");
     let pr_url = "https://github.com/spinyfin/mono/pull/85";
@@ -607,7 +607,7 @@ fn scope_gate_followup_from_merged_root_is_not_gated() {
 
 #[test]
 fn scope_gate_in_scope_revision_from_in_review_root_is_not_gated() {
-    let db = WorkDb::open(temp_db_path("scope-gate-in-scope-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("scope-gate-in-scope-revision")).unwrap();
     let product = create_test_product(&db);
     let root = origin_task(&db, &product.id, "Open PR root");
     let pr_url = "https://github.com/spinyfin/mono/pull/86";
@@ -638,7 +638,7 @@ fn scope_gate_in_scope_revision_from_in_review_root_is_not_gated() {
 #[test]
 fn edge_before_asking_completion_keeps_a_continuation() {
     for already_done in [false, true] {
-        let db = WorkDb::open(temp_db_path("edge-before-completion")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-before-completion")).unwrap();
         let product = create_test_product(&db);
         let asking = origin_task(&db, &product.id, "Asking");
         let prerequisite = origin_task(&db, &product.id, "Prerequisite");
@@ -677,7 +677,7 @@ fn edge_before_asking_completion_keeps_a_continuation() {
 #[test]
 fn edge_answers_linked_waiter_and_preserves_other_questions() {
     for (edge_on_owner, same_prerequisite) in [(false, true), (true, true), (true, false)] {
-        let db = WorkDb::open(temp_db_path("edge-linked-waiter")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("edge-linked-waiter")).unwrap();
         let product = create_test_product(&db);
         let owner = origin_task(&db, &product.id, "Owner");
         let waiter = origin_task(&db, &product.id, "Waiter");
@@ -753,7 +753,7 @@ fn edge_answers_linked_waiter_and_preserves_other_questions() {
 
 #[test]
 fn cli_add_dependency_records_human_for_link_resolve_and_engine_for_auto_block() {
-    let db = WorkDb::open(temp_db_path("cli-add-dep-actors")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cli-add-dep-actors")).unwrap();
     let product = create_test_product(&db);
 
     // Case 1: unfinished prerequisite — link resolution is attributed to human,

@@ -47,7 +47,7 @@ fn make_automation_task(
 
 #[test]
 fn list_open_automation_tasks_for_product_spans_automations() {
-    let db = WorkDb::open(temp_db_path("layer0-open-cross-auto")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("layer0-open-cross-auto")).unwrap();
     let product = create_test_product_named(&db, "Layer0 Co");
 
     let auto_a = make_test_automation(&db, &product.id, "Dedup sweep A");
@@ -74,7 +74,7 @@ fn list_open_automation_tasks_for_product_spans_automations() {
 
 #[test]
 fn list_recently_completed_automation_tasks_filters_by_window_and_pr() {
-    let db = WorkDb::open(temp_db_path("layer0-merged-window")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("layer0-merged-window")).unwrap();
     let product = create_test_product_named(&db, "Layer0 Merged Co");
     let auto = make_test_automation(&db, &product.id, "Dedup sweep");
 

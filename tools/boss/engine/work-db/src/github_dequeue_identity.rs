@@ -495,8 +495,8 @@ impl crate::WorkDb {
 
 #[cfg(test)]
 mod tests {
+    use crate::WorkItemPatch;
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
-    use crate::{WorkDb, WorkItemPatch};
 
     #[test]
     fn upgrade_leaves_existing_dequeue_head_unknown() {
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn queue_failure_is_bound_to_its_head_and_attempt() {
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let product = create_test_product_named(&db, "CI identity");
         let task = create_test_chore_manual(&db, product.id.clone(), "Recovered CI");
         let pr = "https://github.com/example/repo/pull/42";

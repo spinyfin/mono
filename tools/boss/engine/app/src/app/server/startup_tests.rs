@@ -369,7 +369,7 @@ mod unverified_local_worker_adoption_tests {
     use boss_engine_runtime::worker_registry::WorkerRegistry;
     use boss_protocol::{CreateChoreInput, CreateProductInput, ExecutionStatus, RequestExecutionInput};
     use boss_tmux::{CommandOutput, CommandRunner, Tmux};
-    use boss_work_db::{INTERRUPTED_SPAWN_REASON, WorkDb};
+    use boss_work_db::INTERRUPTED_SPAWN_REASON;
 
     use super::super::{ServeOverrides, serve_with_overrides};
 
@@ -447,7 +447,7 @@ mod unverified_local_worker_adoption_tests {
         let socket_path = temp.path().join("engine.sock");
         let tmux_socket_path = temp.path().join("tmux.sock");
         let db_path = temp.path().join("state.db");
-        let db = WorkDb::open(db_path.clone()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
         let product = db
             .create_product(
                 CreateProductInput::builder()

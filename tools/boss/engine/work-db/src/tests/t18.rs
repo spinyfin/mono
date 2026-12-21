@@ -20,7 +20,7 @@ use super::*;
 /// Stand up a fresh in-memory `WorkDb` plus a product-with-repo and a
 /// chore under it. Returns `(db, product_id, chore_id)`.
 fn seed_product_and_chore(label: &str) -> (WorkDb, String, String) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_with_repo(&db, label, Some("git@example.invalid:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), format!("Chore {label}"));
     (db, product.id, chore.id)
@@ -95,7 +95,7 @@ fn list_returns_freshest_first_and_respects_limit() {
 /// result to matching rows.
 #[test]
 fn list_filters_by_product_and_work_item() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let p1 = create_test_product_with_repo(&db, "list-p1", Some("git@example.invalid:foo/one.git"));
     let p2 = create_test_product_with_repo(&db, "list-p2", Some("git@example.invalid:foo/two.git"));
     let c1 = create_test_chore_manual(&db, p1.id.clone(), "c1");
@@ -256,7 +256,7 @@ fn set_rebase_status(db: &WorkDb, id: &str, status: &str) {
 /// `false` so the dispatch site reads identically before auto-rebase lands.
 #[test]
 fn has_active_rebase_is_false_without_side_table() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     assert!(
         !db.has_active_rebase_attempt_for_pr("https://github.com/foo/bar/pull/1")
             .unwrap()
@@ -267,7 +267,7 @@ fn has_active_rebase_is_false_without_side_table() {
 /// (`pending`/`running`/`escalated`); false once it reaches a terminal one.
 #[test]
 fn has_active_rebase_tracks_non_terminal_status() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9";
     create_rebase_attempt(&db, "reb_1", pr, "running");
     assert!(db.has_active_rebase_attempt_for_pr(pr).unwrap(), "running → active");
@@ -292,7 +292,7 @@ fn has_active_rebase_tracks_non_terminal_status() {
 /// An active attempt for one PR does not make an unrelated PR read active.
 #[test]
 fn has_active_rebase_is_per_pr() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let pr_a = "https://github.com/foo/bar/pull/10";
     let pr_b = "https://github.com/foo/bar/pull/11";
     create_rebase_attempt(&db, "reb_a", pr_a, "running");

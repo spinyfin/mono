@@ -1600,7 +1600,7 @@ mod tests {
     fn no_op_validation_upgrade_preserves_applied_proposals_without_authorizing_completion() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let (execution_id, work_item_id) = execution_for_new_chore(&db, "No-op upgrade");
         let proposal = submit(
             &db,
@@ -1620,7 +1620,7 @@ mod tests {
             )
             .unwrap();
         drop(db);
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(upgraded.get_worker_proposal(&proposal.id).unwrap(), proposal);
         assert!(upgraded.ready_no_op_declaration_id(&execution_id).unwrap().is_none());
         assert!(

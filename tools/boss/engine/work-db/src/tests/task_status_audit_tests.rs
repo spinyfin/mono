@@ -11,7 +11,7 @@ fn question() -> boss_protocol::OperatorQuestion {
 
 #[test]
 fn ledger_is_atomic_for_bulk_updates_and_failed_statements() {
-    let db = WorkDb::open(temp_db_path("audit-atomic")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-atomic")).unwrap();
     let product = create_test_product_named(&db, "Atomic");
     let a = create_test_chore_manual(&db, &product.id, "First");
     let b = create_test_chore_manual(&db, &product.id, "Second");
@@ -100,7 +100,7 @@ fn ledger_is_atomic_for_bulk_updates_and_failed_statements() {
 
 #[test]
 fn raw_sql_writes_are_recorded_and_unchanged_values_do_not_reset_age() {
-    let db = WorkDb::open(temp_db_path("audit-raw")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-raw")).unwrap();
     let product = create_test_product_named(&db, "Raw SQL");
     let task = create_test_chore_manual(&db, &product.id, "Raw write");
     let conn = db.connect().unwrap();
@@ -151,7 +151,7 @@ fn raw_sql_writes_are_recorded_and_unchanged_values_do_not_reset_age() {
 
 #[test]
 fn repeated_failure_and_clear_then_fail_do_not_reuse_old_provenance() {
-    let db = WorkDb::open(temp_db_path("audit-repeated")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-repeated")).unwrap();
     let product = create_test_product_named(&db, "Repeated failures");
     let task = create_test_chore_manual(&db, &product.id, "Retry");
     let conn = db.connect().unwrap();
@@ -225,7 +225,7 @@ fn legacy_backfill_recovers_current_evidence_and_keeps_unknown_failures_visible(
         "operator_no",
         "unknown_legacy",
     ] {
-        let db = WorkDb::open(temp_db_path(producer)).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(producer)).unwrap();
         let (_, id, execution) = make_waiting_human_chore(&db, producer);
         if producer == "operator_no" {
             let q = question();
@@ -316,7 +316,7 @@ fn legacy_backfill_recovers_current_evidence_and_keeps_unknown_failures_visible(
 
 #[test]
 fn legacy_backfill_does_not_reuse_an_older_execution_refusal() {
-    let db = WorkDb::open(temp_db_path("audit-old-refusal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-old-refusal")).unwrap();
     let (_, id, execution) = make_waiting_human_chore(&db, "Old refusal");
     let q = question();
     crate::pr_flow::insert_question(&db.connect().unwrap(), &execution, "proposal", &q).unwrap();
@@ -370,7 +370,7 @@ fn legacy_backfill_does_not_reuse_an_older_execution_refusal() {
 fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
     for version in [Some(58), Some(59), Some(60), None] {
         let (_dir, path) = disk_db_path("audit-upgrade");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product_named(&db, "Upgrade");
         let task = create_test_chore_manual(&db, &product.id, "Existing task");
         db.update_task_pr_poll_state(
@@ -453,7 +453,7 @@ fn upgrading_existing_tasks_backfills_once_and_preserves_known_dispatch_age() {
         drop(conn);
         drop(db);
         for _ in 0..2 {
-            let reopened = WorkDb::open(path.clone()).unwrap();
+            let reopened = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let conn = reopened.connect().unwrap();
             schema_init::assert_all_migrations_applied(&conn);
             let count: i64 = conn
@@ -526,7 +526,7 @@ fn history_row(
 
 #[test]
 fn creation_paths_record_both_flags_with_the_creating_actor_and_path() {
-    let db = WorkDb::open(temp_db_path("flag-audit-create")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-create")).unwrap();
     let product = create_test_product_named(&db, "Flag create");
     let chore = db
         .create_chore_as_actor(
@@ -582,7 +582,7 @@ fn creation_paths_record_both_flags_with_the_creating_actor_and_path() {
 
 #[test]
 fn patch_writes_record_the_callers_actor_and_named_or_default_basis() {
-    let db = WorkDb::open(temp_db_path("flag-audit-patch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-patch")).unwrap();
     let product = create_test_product_named(&db, "Flag patch");
     let chore = create_test_chore_manual(&db, &product.id, "Patched");
     let patch = |deferred: Option<bool>, autostart: Option<bool>| WorkItemPatch {
@@ -623,7 +623,7 @@ fn patch_writes_record_the_callers_actor_and_named_or_default_basis() {
 
 #[test]
 fn explicit_start_records_the_deferred_clear() {
-    let db = WorkDb::open(temp_db_path("flag-audit-start")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-start")).unwrap();
     let product = create_test_product_named(&db, "Flag start");
     let defer = |db: &WorkDb, id: &str| {
         db.update_work_item(
@@ -673,7 +673,7 @@ fn explicit_start_records_the_deferred_clear() {
 
 #[test]
 fn reconcile_active_dispatch_names_itself_when_clearing_deferred() {
-    let db = WorkDb::open(temp_db_path("flag-audit-reconcile-deferred")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-reconcile-deferred")).unwrap();
     let product = create_test_product_named(&db, "Flag reconcile deferred");
     let chore = create_test_chore(&db, &product.id, "Active and deferred");
     db.update_work_item(
@@ -701,7 +701,7 @@ fn reconcile_active_dispatch_names_itself_when_clearing_deferred() {
 
 #[test]
 fn engine_dispatch_paths_record_their_autostart_changes() {
-    let db = WorkDb::open(temp_db_path("flag-audit-engine")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-engine")).unwrap();
     let product = create_test_product_named(&db, "Flag engine");
 
     // A dispatch failure parks the item, then the recovery sweep re-arms it.
@@ -760,7 +760,7 @@ fn engine_dispatch_paths_record_their_autostart_changes() {
 
 #[test]
 fn a_write_that_bypasses_the_helper_is_still_recorded_as_unattributed() {
-    let db = WorkDb::open(temp_db_path("flag-audit-raw")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-raw")).unwrap();
     let product = create_test_product_named(&db, "Flag raw");
     let chore = create_test_chore_manual(&db, &product.id, "Raw");
     db.connect()
@@ -782,7 +782,7 @@ fn a_write_that_bypasses_the_helper_is_still_recorded_as_unattributed() {
 
 #[test]
 fn field_audit_listing_reports_flags_and_correlated_status_oldest_first() {
-    let db = WorkDb::open(temp_db_path("flag-audit-list")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("flag-audit-list")).unwrap();
     let product = create_test_product_named(&db, "Flag list");
     let chore = create_test_chore_manual(&db, &product.id, "Listed");
     db.update_work_item(
@@ -821,7 +821,7 @@ fn field_audit_listing_reports_flags_and_correlated_status_oldest_first() {
 fn upgrade_baselines_existing_items_and_starts_recording_deferred() {
     let (_dir, path) = disk_db_path("flag-audit-upgrade");
     let (deferred_id, plain_id) = {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product_named(&db, "Flag upgrade");
         let deferred = db
             .create_chore(
@@ -848,7 +848,7 @@ fn upgrade_baselines_existing_items_and_starts_recording_deferred() {
         (deferred.id, plain.id)
     };
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let baseline = |id: &str| {
             db.list_task_field_audit(id)
                 .unwrap()
@@ -866,7 +866,7 @@ fn upgrade_baselines_existing_items_and_starts_recording_deferred() {
             [(Some("0".to_owned()), "unknown_legacy".to_owned(), true)]
         );
     }
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     db.update_work_item_as_actor(
         &deferred_id,
         WorkItemPatch {
@@ -899,7 +899,7 @@ fn insert_trigger_rows(db: &WorkDb, id: &str) -> Vec<(String, Option<String>, St
 
 #[test]
 fn production_creates_record_insert_trigger_rows_with_creator_basis() {
-    let db = WorkDb::open(temp_db_path("audit-insert-creators")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("audit-insert-creators")).unwrap();
     let product = create_test_product_named(&db, "Insert creators");
     let project = db
         .create_project(
@@ -970,7 +970,7 @@ fn production_creates_record_insert_trigger_rows_with_creator_basis() {
 fn upgrade_refreshes_blocked_reason_trigger_for_repeated_dialog_failures() {
     let (_dir, path) = disk_db_path("dialog-audit-upgrade");
     let task_id = {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product_named(&db, "Dialog upgrade");
         let task = create_test_chore_manual(&db, &product.id, "Blocked worker");
         let conn = db.connect().unwrap();
@@ -998,7 +998,7 @@ fn upgrade_refreshes_blocked_reason_trigger_for_repeated_dialog_failures() {
         .unwrap();
         task.id
     };
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     let sql: String = conn
         .query_row(
@@ -1045,7 +1045,7 @@ fn upgrade_refreshes_blocked_reason_trigger_for_repeated_dialog_failures() {
 fn upgrade_refreshes_blocked_reason_trigger_for_repeated_merged_unsupported_base_failures() {
     let (_dir, path) = disk_db_path("merged-base-audit-upgrade");
     let task_id = {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product_named(&db, "Merged-base upgrade");
         let task = create_test_chore_manual(&db, &product.id, "Blocked worker");
         let conn = db.connect().unwrap();
@@ -1073,7 +1073,7 @@ fn upgrade_refreshes_blocked_reason_trigger_for_repeated_merged_unsupported_base
         .unwrap();
         task.id
     };
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     let sql: String = conn
         .query_row(
@@ -1158,7 +1158,7 @@ fn execution_with_status(db: &WorkDb, work_item_id: &str, status: ExecutionStatu
 
 #[test]
 fn redundant_duplicate_records_code_previous_status_and_never_ran_snapshots() {
-    let db = WorkDb::open(temp_db_path("abandon-redundant")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-redundant")).unwrap();
     let product = create_test_product_named(&db, "Abandon redundant");
     let chore = create_test_chore_manual(&db, &product.id, "Duplicate");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1176,7 +1176,7 @@ fn redundant_duplicate_records_code_previous_status_and_never_ran_snapshots() {
 
 #[test]
 fn ghost_active_heal_abandons_and_demotes_in_one_operation() {
-    let db = WorkDb::open(temp_db_path("abandon-ghost")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-ghost")).unwrap();
     let product = create_test_product_named(&db, "Abandon ghost");
     let chore = create_test_chore_manual(&db, &product.id, "Ghost");
     db.update_work_item_as_actor(
@@ -1212,7 +1212,7 @@ fn ghost_active_heal_abandons_and_demotes_in_one_operation() {
 
 #[test]
 fn stranded_execution_on_a_closed_item_is_attributed_to_the_sweep() {
-    let db = WorkDb::open(temp_db_path("abandon-stranded")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-stranded")).unwrap();
     let product = create_test_product_named(&db, "Abandon stranded");
     let chore = create_test_chore_manual(&db, &product.id, "Closed");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::WaitingDependency);
@@ -1228,7 +1228,7 @@ fn stranded_execution_on_a_closed_item_is_attributed_to_the_sweep() {
 
 #[test]
 fn stale_revision_retirement_abandons_and_moves_to_review_together() {
-    let db = WorkDb::open(temp_db_path("abandon-stale-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-stale-revision")).unwrap();
     let product = create_test_product_named(&db, "Abandon stale revision");
     let chore = create_test_chore_manual(&db, &product.id, "Stale");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1249,7 +1249,7 @@ fn stale_revision_retirement_abandons_and_moves_to_review_together() {
 
 #[test]
 fn stale_governing_execution_redispatch_is_attributed_and_knows_it_ran() {
-    let db = WorkDb::open(temp_db_path("abandon-redispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-redispatch")).unwrap();
     let product = create_test_product_named(&db, "Abandon redispatch");
     let chore = create_test_chore_manual(&db, &product.id, "Redispatch");
     let stale = execution_with_status(&db, &chore.id, ExecutionStatus::WaitingHuman);
@@ -1270,7 +1270,7 @@ fn stale_governing_execution_redispatch_is_attributed_and_knows_it_ran() {
 
 #[test]
 fn deferral_with_autostart_off_is_one_correlated_operation_by_the_callers_actor() {
-    let db = WorkDb::open(temp_db_path("abandon-deferral")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-deferral")).unwrap();
     let product = create_test_product_named(&db, "Abandon deferral");
     let chore = create_test_chore(&db, &product.id, "Defer me");
     // An autostart chore may already carry its pending execution.
@@ -1320,7 +1320,7 @@ fn deferral_with_autostart_off_is_one_correlated_operation_by_the_callers_actor(
 
 #[test]
 fn finishing_a_run_as_abandoned_is_recorded_with_the_run_snapshot() {
-    let db = WorkDb::open(temp_db_path("abandon-finish-run")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-finish-run")).unwrap();
     let product = create_test_product_named(&db, "Abandon finish");
     let chore = create_test_chore_manual(&db, &product.id, "Finish");
     let execution = request_manual_execution(&db, &chore.id);
@@ -1343,7 +1343,7 @@ fn finishing_a_run_as_abandoned_is_recorded_with_the_run_snapshot() {
 
 #[test]
 fn finishing_a_run_as_abandoned_parks_worker_failure_in_the_same_operation() {
-    let db = WorkDb::open(temp_db_path("abandon-finish-run-park")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-finish-run-park")).unwrap();
     let product = create_test_product_named(&db, "Abandon finish park");
     let chore = create_test_chore_manual(&db, &product.id, "Finish park");
     let execution = request_manual_execution(&db, &chore.id);
@@ -1375,7 +1375,7 @@ fn finishing_a_run_as_abandoned_parks_worker_failure_in_the_same_operation() {
 
 #[test]
 fn dispatch_failure_history_keeps_the_error_text_after_the_stamp_is_cleared() {
-    let db = WorkDb::open(temp_db_path("abandon-failure-error")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-failure-error")).unwrap();
     let product = create_test_product_named(&db, "Abandon failure error");
     let chore = create_test_chore(&db, &product.id, "Failed start");
     assert!(
@@ -1440,7 +1440,7 @@ fn dispatch_failure_history_keeps_the_error_text_after_the_stamp_is_cleared() {
 
 #[test]
 fn item_ever_ran_matches_execution_ever_ran_when_started_without_a_run_row() {
-    let db = WorkDb::open(temp_db_path("abandon-started-no-run")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-started-no-run")).unwrap();
     let product = create_test_product_named(&db, "Abandon started");
     let chore = create_test_chore_manual(&db, &product.id, "Started");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1458,7 +1458,7 @@ fn item_ever_ran_matches_execution_ever_ran_when_started_without_a_run_row() {
 
 #[test]
 fn dropping_an_operation_without_end_does_not_correlate_later_writes() {
-    let db = WorkDb::open(temp_db_path("abandon-drop-op")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-drop-op")).unwrap();
     let product = create_test_product_named(&db, "Abandon drop");
     let chore = create_test_chore_manual(&db, &product.id, "Drop");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1505,7 +1505,7 @@ fn dropping_an_operation_without_end_does_not_correlate_later_writes() {
 
 #[test]
 fn starting_a_run_records_status_and_autostart_in_one_operation() {
-    let db = WorkDb::open(temp_db_path("abandon-run-start-op")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-run-start-op")).unwrap();
     let product = create_test_product_named(&db, "Run start op");
     let chore = create_test_chore(&db, &product.id, "Start");
     let execution = db
@@ -1535,7 +1535,7 @@ fn starting_a_run_records_status_and_autostart_in_one_operation() {
 
 #[test]
 fn a_write_that_bypasses_the_helper_is_recorded_as_an_unattributed_abandonment() {
-    let db = WorkDb::open(temp_db_path("abandon-unattributed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-unattributed")).unwrap();
     let product = create_test_product_named(&db, "Abandon raw");
     let chore = create_test_chore_manual(&db, &product.id, "Raw");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1555,7 +1555,7 @@ fn a_write_that_bypasses_the_helper_is_recorded_as_an_unattributed_abandonment()
 
 #[test]
 fn abandon_history_rolls_back_with_its_transaction_and_leaves_no_context_behind() {
-    let db = WorkDb::open(temp_db_path("abandon-rollback")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-rollback")).unwrap();
     let product = create_test_product_named(&db, "Abandon rollback");
     let chore = create_test_chore_manual(&db, &product.id, "Rollback");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1599,7 +1599,7 @@ fn abandon_history_rolls_back_with_its_transaction_and_leaves_no_context_behind(
 
 #[test]
 fn abandon_history_survives_later_status_changes_and_pruning_of_the_execution() {
-    let db = WorkDb::open(temp_db_path("abandon-retained")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("abandon-retained")).unwrap();
     let product = create_test_product_named(&db, "Abandon retained");
     let chore = create_test_chore_manual(&db, &product.id, "Retained");
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
@@ -1629,7 +1629,7 @@ fn abandon_history_survives_later_status_changes_and_pruning_of_the_execution() 
 #[test]
 fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
     let (_dir, path) = disk_db_path("abandon-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_named(&db, "Abandon upgrade");
     let chore = create_test_chore_manual(&db, &product.id, "Upgrade");
     let conn = db.connect().unwrap();
@@ -1694,7 +1694,7 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
     drop(db);
 
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         schema_init::assert_all_migrations_applied(&db.connect().unwrap());
         let old = db
             .list_task_field_audit(&chore.id)
@@ -1717,7 +1717,7 @@ fn upgrading_keeps_old_ledger_rows_unattributed_and_records_new_abandonments() {
             "nothing is invented for a transition recorded before causes were captured"
         );
     }
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let execution = execution_with_status(&db, &chore.id, ExecutionStatus::Ready);
     db.mark_execution_redundant(&execution.id).unwrap();
     the_abandonment(&db, &chore.id, "redundant_duplicate");

@@ -15,7 +15,7 @@ fn dispatched_leaf_roles(db: &WorkDb, batch_id: &str) -> Vec<(ReviewBatchMemberR
 
 #[test]
 fn review_drivers_default_to_claude_and_codex_and_reject_invalid_pairs() {
-    let db = WorkDb::open(temp_db_path("review-drivers-validate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-drivers-validate")).unwrap();
     assert_eq!(db.get_review_drivers().unwrap(), ReviewDrivers::default());
     assert_eq!(
         db.get_metadata("review_drivers").unwrap(),
@@ -62,7 +62,11 @@ fn reviewer_pair_is_independent_of_the_authored_row_driver() {
             })
             .collect();
         for author in authors {
-            let db = WorkDb::open(temp_db_path(&format!("pair-{}-{}", pair.drivers[0], author))).unwrap();
+            let db = crate::test_support::open_with_cached_schema(temp_db_path(&format!(
+                "pair-{}-{}",
+                pair.drivers[0], author
+            )))
+            .unwrap();
             db.set_review_drivers(pair.clone()).unwrap();
             let product = create_test_product(&db);
             let root = create_test_chore_manual(&db, product.id, format!("{author} authored"));
@@ -95,7 +99,7 @@ fn reviewer_pair_is_independent_of_the_authored_row_driver() {
 
 #[test]
 fn changing_the_reviewer_pair_does_not_rewrite_a_running_batch() {
-    let db = WorkDb::open(temp_db_path("review-drivers-running-batch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-drivers-running-batch")).unwrap();
     let product = create_test_product(&db);
     let first = create_test_chore_manual(&db, product.id.clone(), "first");
     let ReviewBatchDispatch::Created { batch, .. } = db
@@ -139,7 +143,7 @@ fn changing_the_reviewer_pair_does_not_rewrite_a_running_batch() {
 
 #[test]
 fn agy_leaf_reports_and_supervisor_verdict_follow_the_same_path() {
-    let db = WorkDb::open(temp_db_path("agy-review-path")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("agy-review-path")).unwrap();
     db.set_review_drivers(ReviewDrivers::new("claude", "agy")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id, "agy review target");
@@ -258,7 +262,7 @@ fn rewind_member_table_to_old_shape(conn: &rusqlite::Connection) {
 fn agy_reviewer_role_migration_preserves_populated_rows_and_is_idempotent() {
     let (_dir, path) = disk_db_path("agy-role-migration");
     let (batch_id, batch_root_id, seeded) = {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product(&db);
         let root = create_test_chore_manual(&db, product.id, "migration target");
         let batch_root_id = root.id.clone();
@@ -351,7 +355,7 @@ fn agy_reviewer_role_migration_preserves_populated_rows_and_is_idempotent() {
     };
 
     // Reopening runs the migration through the registry over the populated old table.
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     let columns = "id, batch_id, attempt, created_at, provider_effort, requested_driver, resolved_model, role, \
                    status, updated_at, execution_id, report_proposal_id, terminal_at";
@@ -449,7 +453,7 @@ fn agy_reviewer_role_migration_preserves_populated_rows_and_is_idempotent() {
     drop(db);
 
     // A further reopen is a no-op.
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let conn = db.connect().unwrap();
     assert_eq!(
         count_schema_objects(&conn, "trigger", "board_changes_pr_review_batch_members_%"),
@@ -463,7 +467,7 @@ fn agy_reviewer_role_migration_preserves_populated_rows_and_is_idempotent() {
 
 #[test]
 fn light_single_reviewer_batch_ignores_stored_pair_and_invalid_metadata() {
-    let db = WorkDb::open(temp_db_path("review-drivers-light-ignores-pair")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-drivers-light-ignores-pair")).unwrap();
     let product = create_test_product(&db);
 
     // A non-default (codex, agy) pair must not affect a Light single-reviewer batch.

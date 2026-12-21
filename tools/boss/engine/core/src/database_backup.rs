@@ -305,7 +305,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn open_file_db(dir: &Path) -> WorkDb {
-        WorkDb::open(dir.join("state.db")).expect("open test db")
+        boss_work_db::test_support::open_with_cached_schema(dir.join("state.db")).expect("open test db")
     }
 
     // ── take_backup ───────────────────────────────────────────────
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn backup_fails_for_in_memory_db() {
         // WorkDb::open(":memory:") routes to an in-memory database.
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let tmp = TempDir::new().unwrap();
         let result = take_backup(&db, &tmp.path().join("out.db"));
         assert!(result.is_err(), "in-memory backup must fail with an error");
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn run_backup_skips_in_memory_db() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let tmp = TempDir::new().unwrap();
         run_backup(&db, tmp.path(), 24);
         // No backup file should have been created.

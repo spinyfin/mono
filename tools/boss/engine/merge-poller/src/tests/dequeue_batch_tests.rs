@@ -995,7 +995,7 @@ async fn on_demand_refresh_keeps_newer_green_when_older_failed_probe_finishes_la
 #[test]
 fn open_remediation_state_batches_repair_stopped_for_every_ci_row() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let mut ids = Vec::new();
     for n in [1i64, 2] {
         let pr = format!("https://github.com/foo/bar/pull/{n}");

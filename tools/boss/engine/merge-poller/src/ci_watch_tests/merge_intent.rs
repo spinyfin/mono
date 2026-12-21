@@ -12,7 +12,7 @@ async fn rebounce_decline_gates_end_the_owed_merge_request() {
         ("episode_insert", "already had a CI fix"),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/500";
         let (product, chore) = make_in_review(&db, gate, pr);
         let publisher = RecordingPublisher::default();

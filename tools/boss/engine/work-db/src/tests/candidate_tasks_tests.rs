@@ -19,7 +19,7 @@ fn created(outcome: CandidateIntakeOutcome) -> String {
 
 #[test]
 fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
-    let db = WorkDb::open(temp_db_path("candidate-owner-accept")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-accept")).unwrap();
     let product = create_test_product(&db);
     let first = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
     let second = create_test_chore_manual(&db, product.id.clone(), "Inspect records");
@@ -63,7 +63,7 @@ fn candidate_owner_acceptance_is_atomic_idempotent_and_linked() {
 #[test]
 fn candidate_owner_accepts_deferral_candidate_directly_and_gates_origin() {
     for classified_routing in [true, false] {
-        let db = WorkDb::open(temp_db_path("candidate-owner-deferred")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-deferred")).unwrap();
         let product = create_test_product(&db);
         let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
         let id = created(db.intake_candidate(&input(&origin, "deferred-scope:owner")).unwrap());
@@ -95,7 +95,7 @@ fn candidate_owner_accepts_deferral_candidate_directly_and_gates_origin() {
 
 #[test]
 fn candidate_owner_reject_restore_and_lapse_keep_history() {
-    let db = WorkDb::open(temp_db_path("candidate-owner-restore")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-restore")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
     let id = created(db.intake_candidate(&input(&origin, "restore")).unwrap());
@@ -145,7 +145,7 @@ fn candidate_owner_reject_restore_and_lapse_keep_history() {
 
 #[test]
 fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and_accepts() {
-    let db = WorkDb::open(temp_db_path("candidate-restore-kept-deferred")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-restore-kept-deferred")).unwrap();
     db.set_bg_coordinator_available(true).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
@@ -203,7 +203,7 @@ fn candidate_restore_preserves_kept_deferred_candidate_after_origin_deletion_and
 
 #[test]
 fn candidate_restore_allows_unreviewed_or_rejected_without_live_origin_and_accepts() {
-    let db = WorkDb::open(temp_db_path("candidate-restore-no-origin")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-restore-no-origin")).unwrap();
     let product = create_test_product(&db);
 
     // Unreviewed deferral candidate whose origin is deleted can be restored and accepted cleanly.
@@ -257,7 +257,7 @@ fn candidate_restore_allows_unreviewed_or_rejected_without_live_origin_and_accep
 
 #[test]
 fn candidate_accept_bypasses_recent_name_guard_for_done_or_origin_tasks() {
-    let db = WorkDb::open(temp_db_path("candidate-accept-recent-name")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-accept-recent-name")).unwrap();
     let product = create_test_product(&db);
     // Origin task with the exact same name as the candidate, created moments ago.
     let origin = create_test_chore_manual(&db, product.id.clone(), "Repair widget parser");
@@ -284,7 +284,7 @@ fn candidate_accept_bypasses_recent_name_guard_for_done_or_origin_tasks() {
 
 #[test]
 fn candidate_owner_checks_duplicates_again_before_accept_and_restore() {
-    let db = WorkDb::open(temp_db_path("candidate-owner-duplicate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-duplicate")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Inspect widget");
     let id = created(db.intake_candidate(&input(&origin, "duplicate-after-intake")).unwrap());
@@ -311,7 +311,7 @@ fn candidate_owner_checks_duplicates_again_before_accept_and_restore() {
 
 #[test]
 fn candidate_owner_accepts_postmortem_followups_into_their_project() {
-    let db = WorkDb::open(temp_db_path("candidate-owner-project")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-project")).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(
@@ -347,7 +347,7 @@ fn candidate_owner_accepts_postmortem_followups_into_their_project() {
 
 #[test]
 fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
-    let db = WorkDb::open(temp_db_path("candidate-owner-work-kind-chore")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-owner-work-kind-chore")).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(
@@ -408,7 +408,7 @@ fn candidate_owner_accept_respects_chore_work_kind_below_postmortem_override() {
 
 #[test]
 fn candidate_intake_merges_origins_without_creating_work() {
-    let db = WorkDb::open(temp_db_path("candidates")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidates")).unwrap();
     let product = create_test_product(&db);
     let first = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
 
@@ -462,7 +462,7 @@ fn candidate_intake_merges_origins_without_creating_work() {
 
 #[test]
 fn candidate_intake_suppresses_open_tasks_and_recent_rejections() {
-    let db = WorkDb::open(temp_db_path("candidate-suppression")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-suppression")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let duplicate = create_test_chore_manual(&db, product.id.clone(), "Repair widget parser");
@@ -498,7 +498,7 @@ fn candidate_intake_suppresses_open_tasks_and_recent_rejections() {
 #[test]
 fn candidate_proposal_flag_preserves_legacy_intake_when_off() {
     for enabled in [false, true] {
-        let db = WorkDb::open(temp_db_path("candidate-flag")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-flag")).unwrap();
         let product = create_test_product(&db);
         let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
         let execution = db
@@ -542,7 +542,7 @@ fn candidate_proposal_flag_preserves_legacy_intake_when_off() {
 #[test]
 fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
     let (_dir, path) = disk_db_path("candidate-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     db.connect()
@@ -556,7 +556,7 @@ fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
         ))
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let id = created(db.intake_candidate(&input(&origin, "upgraded")).unwrap());
     db.init().unwrap();
     assert!(!db.get_candidate(&id).unwrap().unwrap().owner_final);
@@ -565,7 +565,7 @@ fn candidate_schema_upgrades_existing_database_without_changing_tasks() {
 
 #[test]
 fn candidate_intake_and_acceptance_rollback_with_the_callers_transaction() {
-    let db = WorkDb::open(temp_db_path("candidate-atomic")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-atomic")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     {
@@ -599,7 +599,7 @@ fn candidate_intake_and_acceptance_rollback_with_the_callers_transaction() {
 
 #[test]
 fn candidate_origin_resolves_pr_bound_after_intake_and_preserves_snapshot() {
-    let db = WorkDb::open(temp_db_path("candidate-late-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-late-pr")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let id = created(db.intake_candidate(&input(&origin, "late")).unwrap());
@@ -632,7 +632,7 @@ fn candidate_origin_resolves_pr_bound_after_intake_and_preserves_snapshot() {
 
 #[test]
 fn candidate_closes_atomically_when_matching_task_is_created() {
-    let db = WorkDb::open(temp_db_path("candidate-task-closure")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-task-closure")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let id = created(db.intake_candidate(&input(&origin, "new")).unwrap());
@@ -671,7 +671,7 @@ fn candidate_closes_atomically_when_matching_task_is_created() {
 
 #[test]
 fn candidate_closes_only_after_all_origins_are_deleted() {
-    let db = WorkDb::open(temp_db_path("candidate-origin-closure")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-origin-closure")).unwrap();
     let product = create_test_product(&db);
     let first = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let second = create_test_chore_manual(&db, product.id.clone(), "Audit persistence");
@@ -688,7 +688,7 @@ fn candidate_closes_only_after_all_origins_are_deleted() {
 
 #[test]
 fn candidate_closes_when_product_is_archived_without_changing_rejections() {
-    let db = WorkDb::open(temp_db_path("candidate-archive-closure")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("candidate-archive-closure")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let rejected = created(db.intake_candidate(&input(&origin, "rejected")).unwrap());
@@ -719,7 +719,7 @@ fn candidate_closes_when_product_is_archived_without_changing_rejections() {
 #[test]
 fn candidate_closure_migration_preserves_existing_candidates() {
     let (_dir, path) = disk_db_path("candidate-closure-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let id = created(db.intake_candidate(&input(&origin, "existing")).unwrap());
@@ -737,7 +737,7 @@ fn candidate_closure_migration_preserves_existing_candidates() {
     .unwrap();
     drop(conn);
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(db.get_candidate(&id).unwrap().unwrap().state, "unreviewed");
     db.delete_work_item(&origin.id).unwrap();
     assert_eq!(
@@ -748,7 +748,7 @@ fn candidate_closure_migration_preserves_existing_candidates() {
 
 #[test]
 fn later_deferral_creates_candidate_and_kept_candidate_waits_for_unfinished_origin_chain() {
-    let db = WorkDb::open(temp_db_path("later-deferral-chain-gate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("later-deferral-chain-gate")).unwrap();
     db.set_bg_coordinator_available(true).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "Refactor parser.rs streaming");
@@ -894,7 +894,7 @@ fn later_deferral_creates_candidate_and_kept_candidate_waits_for_unfinished_orig
 
 #[test]
 fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating_tasks_or_candidates() {
-    let db = WorkDb::open(temp_db_path("blocked-deferral-gaps")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("blocked-deferral-gaps")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Verify restart flow");
     let execution = db
@@ -997,7 +997,7 @@ fn blocked_deferrals_record_capability_gaps_and_owner_decisions_without_creating
 
 #[test]
 fn classified_routing_off_records_an_audit_line_without_a_task_candidate_or_gap() {
-    let db = WorkDb::open(temp_db_path("classified-routing-off-audit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("classified-routing-off-audit")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Verify restart flow");
     let execution = db
@@ -1092,7 +1092,7 @@ fn classified_routing_off_records_an_audit_line_without_a_task_candidate_or_gap(
 
 #[test]
 fn classified_routing_off_accepts_an_unreviewed_deferral_candidate_without_origin_chain_edges() {
-    let db = WorkDb::open(temp_db_path("classified-routing-off-accept")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("classified-routing-off-accept")).unwrap();
     db.set_bg_coordinator_available(true).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "Refactor parser.rs streaming");
@@ -1191,7 +1191,7 @@ fn owner_gap_question(text: &str, explanation: &str, choices: &[&str]) -> boss_p
 
 #[test]
 fn retiring_an_open_owner_gap_promotes_the_next_pending_decision() {
-    let db = WorkDb::open(temp_db_path("retire-origin-gap-promote")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-origin-gap-promote")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let first_input = crate::origin_gaps::OriginGapIntake::builder()
@@ -1263,7 +1263,7 @@ fn retiring_an_open_owner_gap_promotes_the_next_pending_decision() {
 
 #[test]
 fn retiring_a_raised_candidate_withdraws_the_owner_card_and_records_dismissal() {
-    let db = WorkDb::open(temp_db_path("retire-raised-candidate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-raised-candidate")).unwrap();
     db.set_bg_coordinator_available(true).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
@@ -1371,7 +1371,7 @@ fn retiring_a_raised_candidate_withdraws_the_owner_card_and_records_dismissal() 
 
 #[test]
 fn retiring_an_accepted_candidate_leaves_it_in_place() {
-    let db = WorkDb::open(temp_db_path("retire-accepted-candidate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-accepted-candidate")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Investigate records");
     let candidate_id = created(db.intake_candidate(&input(&origin, "kept-then-accepted")).unwrap());
@@ -1405,7 +1405,7 @@ fn retiring_an_accepted_candidate_leaves_it_in_place() {
 
 #[test]
 fn classified_routing_off_preserves_the_major_deferral_owner_gate() {
-    let db = WorkDb::open(temp_db_path("routing-off-major-owner-gate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("routing-off-major-owner-gate")).unwrap();
     let product = create_test_product(&db);
     let origin = create_test_chore_manual(&db, product.id.clone(), "Verify comparison coverage");
     let execution = db

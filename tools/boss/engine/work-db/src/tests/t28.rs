@@ -103,7 +103,7 @@ fn status_patch(status: &str) -> WorkItemPatch {
 
 #[test]
 fn migration_creates_all_four_boothby_tables() {
-    let db = WorkDb::open(temp_db_path("boothby-schema")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-schema")).unwrap();
     let conn = db.connect().unwrap();
     for table in [
         "boothby_passes",
@@ -127,11 +127,11 @@ fn migration_creates_all_four_boothby_tables() {
 #[test]
 fn boothby_migration_is_idempotent_across_reopen() {
     let (_dir, path) = disk_db_path("boothby-idempotent");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     open_pass(&db, "bp_survives");
     drop(db);
 
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     let count: i64 = conn
         .query_row("SELECT count(*) FROM boothby_passes", [], |row| row.get(0))
@@ -143,7 +143,7 @@ fn boothby_migration_is_idempotent_across_reopen() {
 /// in-transaction" well-defined, so it has to actually bite.
 #[test]
 fn at_most_one_pass_can_be_open() {
-    let db = WorkDb::open(temp_db_path("boothby-one-pass")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-one-pass")).unwrap();
     open_pass(&db, "bp_1");
 
     let conn = db.connect().unwrap();
@@ -172,7 +172,7 @@ fn at_most_one_pass_can_be_open() {
 /// A pass is finished exactly when it has an outcome.
 #[test]
 fn pass_outcome_and_finished_at_must_agree() {
-    let db = WorkDb::open(temp_db_path("boothby-pass-check")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-pass-check")).unwrap();
     let conn = db.connect().unwrap();
 
     assert!(
@@ -200,7 +200,7 @@ fn pass_outcome_and_finished_at_must_agree() {
 /// CHECK-constrained to a closed set.
 #[test]
 fn pass_trigger_accepts_open_ended_event_names() {
-    let db = WorkDb::open(temp_db_path("boothby-trigger")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-trigger")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute(
         "INSERT INTO boothby_passes (id, trigger, started_at) VALUES ('bp_1', 'event:pr_merged', '1')",
@@ -222,7 +222,7 @@ fn pass_trigger_accepts_open_ended_event_names() {
 
 #[test]
 fn finding_fingerprint_is_unique_so_recurrences_dedup() {
-    let db = WorkDb::open(temp_db_path("boothby-finding-dedup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-finding-dedup")).unwrap();
     let conn = db.connect().unwrap();
     for id in ["bf_1", "bf_2"] {
         let inserted = conn.execute(
@@ -241,7 +241,7 @@ fn finding_fingerprint_is_unique_so_recurrences_dedup() {
 /// `(pass_id, seq)` is the journal's read order and must be unique.
 #[test]
 fn action_seq_is_unique_within_a_pass() {
-    let db = WorkDb::open(temp_db_path("boothby-seq")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-seq")).unwrap();
     open_pass(&db, "bp_1");
     let conn = db.connect().unwrap();
     let insert = |id: &str| {
@@ -260,7 +260,7 @@ fn action_seq_is_unique_within_a_pass() {
 
 #[test]
 fn human_task_update_journals_nothing() {
-    let db = WorkDb::open(temp_db_path("boothby-human-task")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-human-task")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -272,7 +272,7 @@ fn human_task_update_journals_nothing() {
 
 #[test]
 fn engine_and_boss_task_updates_journal_nothing() {
-    let db = WorkDb::open(temp_db_path("boothby-other-actors")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-other-actors")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     open_pass(&db, "bp_1");
 
@@ -299,7 +299,7 @@ fn engine_and_boss_task_updates_journal_nothing() {
 /// An armed context must not leak onto another actor's write.
 #[test]
 fn an_armed_context_does_not_journal_a_human_update() {
-    let db = WorkDb::open(temp_db_path("boothby-armed-human")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-armed-human")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -314,7 +314,7 @@ fn an_armed_context_does_not_journal_a_human_update() {
 /// route through the actor-aware body as `human` and journal nothing.
 #[test]
 fn actorless_delete_and_restore_wrappers_journal_nothing() {
-    let db = WorkDb::open(temp_db_path("boothby-wrapper-delete")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-wrapper-delete")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -331,7 +331,7 @@ fn actorless_delete_and_restore_wrappers_journal_nothing() {
 
 #[test]
 fn boothby_task_update_journals_only_the_touched_columns() {
-    let db = WorkDb::open(temp_db_path("boothby-task-journal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-task-journal")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a stale chore");
     open_pass(&db, "bp_1");
@@ -372,7 +372,7 @@ fn boothby_task_update_journals_only_the_touched_columns() {
 
 #[test]
 fn boothby_action_records_rationale_and_reversibility_from_the_context() {
-    let db = WorkDb::open(temp_db_path("boothby-ctx-fields")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-ctx-fields")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -409,7 +409,7 @@ fn boothby_action_records_rationale_and_reversibility_from_the_context() {
 /// restorable pre-image, per the design.
 #[test]
 fn an_irreversible_verb_journals_no_pre_image() {
-    let db = WorkDb::open(temp_db_path("boothby-irreversible")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-irreversible")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -433,7 +433,7 @@ fn an_irreversible_verb_journals_no_pre_image() {
 
 #[test]
 fn boothby_no_op_update_journals_nothing() {
-    let db = WorkDb::open(temp_db_path("boothby-noop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-noop")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -449,7 +449,7 @@ fn boothby_no_op_update_journals_nothing() {
 
 #[test]
 fn boothby_project_update_journals_the_status_move() {
-    let db = WorkDb::open(temp_db_path("boothby-project")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-project")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let project = db
         .create_project(
@@ -477,7 +477,7 @@ fn boothby_project_update_journals_the_status_move() {
 
 #[test]
 fn boothby_delete_journals_the_tombstone_as_the_undo_payload() {
-    let db = WorkDb::open(temp_db_path("boothby-delete")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-delete")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a duplicate chore");
     open_pass(&db, "bp_1");
@@ -497,7 +497,7 @@ fn boothby_delete_journals_the_tombstone_as_the_undo_payload() {
 
 #[test]
 fn boothby_restore_journals_clearing_the_tombstone() {
-    let db = WorkDb::open(temp_db_path("boothby-restore")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-restore")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     db.delete_work_item(&chore.id).unwrap();
@@ -515,7 +515,7 @@ fn boothby_restore_journals_clearing_the_tombstone() {
 
 #[test]
 fn boothby_attention_dismiss_journals_the_state_move() {
-    let db = WorkDb::open(temp_db_path("boothby-attention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-attention")).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     let (_attention, group) = db
         .create_attention(
@@ -550,7 +550,7 @@ fn boothby_attention_dismiss_journals_the_state_move() {
 /// returns early — it must not append a second action row.
 #[test]
 fn boothby_repeat_attention_dismiss_journals_once() {
-    let db = WorkDb::open(temp_db_path("boothby-attention-twice")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-attention-twice")).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     let (_attention, group) = db
         .create_attention(
@@ -580,7 +580,7 @@ fn boothby_repeat_attention_dismiss_journals_once() {
 /// member row itself, not the group.
 #[test]
 fn boothby_attention_member_dismiss_journals_the_answer_state_move() {
-    let db = WorkDb::open(temp_db_path("boothby-attention-member")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-attention-member")).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     let (attention, group) = db
         .create_attention(
@@ -617,7 +617,7 @@ fn boothby_attention_member_dismiss_journals_the_answer_state_move() {
 /// already had.
 #[test]
 fn boothby_attention_member_dismiss_refuses_without_an_armed_context() {
-    let db = WorkDb::open(temp_db_path("boothby-attention-member-unarmed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-attention-member-unarmed")).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     let (attention, _group) = db
         .create_attention(
@@ -642,7 +642,7 @@ fn boothby_attention_member_dismiss_refuses_without_an_armed_context() {
 
 #[test]
 fn seq_increments_across_actions_in_a_pass() {
-    let db = WorkDb::open(temp_db_path("boothby-seq-inc")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-seq-inc")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     open_pass(&db, "bp_1");
 
@@ -672,7 +672,7 @@ fn seq_increments_across_actions_in_a_pass() {
 /// the write is refused rather than escaping the audit trail.
 #[test]
 fn a_boothby_mutation_without_an_armed_context_is_refused() {
-    let db = WorkDb::open(temp_db_path("boothby-unarmed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-unarmed")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -690,7 +690,7 @@ fn a_boothby_mutation_without_an_armed_context_is_refused() {
 /// equally refused.
 #[test]
 fn a_boothby_mutation_without_an_open_pass_is_refused() {
-    let db = WorkDb::open(temp_db_path("boothby-no-pass")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-no-pass")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
 
@@ -705,7 +705,7 @@ fn a_boothby_mutation_without_an_open_pass_is_refused() {
 /// A finished pass does not collect actions raised after it closed.
 #[test]
 fn a_boothby_mutation_after_the_pass_closed_is_refused() {
-    let db = WorkDb::open(temp_db_path("boothby-closed-pass")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-closed-pass")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");
@@ -729,7 +729,7 @@ fn a_boothby_mutation_after_the_pass_closed_is_refused() {
 /// mutation and mislabel it.
 #[test]
 fn the_action_context_disarms_when_the_guard_drops() {
-    let db = WorkDb::open(temp_db_path("boothby-disarm")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-disarm")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let first = create_test_chore_manual(&db, &product.id, "first");
     let second = create_test_chore_manual(&db, &product.id, "second");
@@ -753,7 +753,7 @@ fn the_action_context_disarms_when_the_guard_drops() {
 /// refused mutation must leave no trace at all.
 #[test]
 fn a_refused_boothby_update_journals_nothing() {
-    let db = WorkDb::open(temp_db_path("boothby-refused")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-refused")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     db.delete_work_item(&chore.id).unwrap();
@@ -802,7 +802,7 @@ fn status_actor_round_trips_through_its_string_form() {
 /// `only_engine_counts_as_an_engine_cascade`.
 #[test]
 fn dep_sweep_leaves_a_boothby_blocked_task_alone() {
-    let db = WorkDb::open(temp_db_path("boothby-dep-sweep")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("boothby-dep-sweep")).unwrap();
     let product = create_test_product_named(&db, "Boss");
     let chore = create_test_chore_manual(&db, &product.id, "a chore");
     open_pass(&db, "bp_1");

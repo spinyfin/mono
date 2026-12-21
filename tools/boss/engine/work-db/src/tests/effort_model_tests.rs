@@ -12,7 +12,7 @@ use super::*;
 #[test]
 fn effort_and_model_default_to_null_on_fresh_rows() {
     let path = temp_db_path("effort-fresh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
     assert!(product.default_model.is_none());
     let chore = create_test_chore(&db, product.id.clone(), "Trivial fix");
@@ -27,7 +27,7 @@ fn effort_and_model_default_to_null_on_fresh_rows() {
 #[test]
 fn effort_and_model_roundtrip_through_create_and_query() {
     let path = temp_db_path("effort-roundtrip");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
     let chore = db
         .create_chore(
@@ -50,7 +50,7 @@ fn effort_and_model_roundtrip_through_create_and_query() {
 #[test]
 fn update_chore_sets_and_clears_effort_and_model() {
     let path = temp_db_path("effort-update");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore(&db, product.id.clone(), "Some work");
 
@@ -98,7 +98,7 @@ fn update_chore_sets_and_clears_effort_and_model() {
 #[test]
 fn update_chore_rejects_invalid_effort_level() {
     let path = temp_db_path("effort-invalid");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore(&db, product.id.clone(), "Some work");
 
@@ -140,7 +140,7 @@ fn update_chore_rejects_invalid_effort_level() {
 #[test]
 fn product_default_model_set_and_clear() {
     let path = temp_db_path("default-model");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", None);
     assert!(product.default_model.is_none());
 
@@ -171,7 +171,7 @@ fn product_default_model_set_and_clear() {
 #[test]
 fn plain_chore_and_task_seed_standard_reasoning() {
     let path = temp_db_path("reasoning-seed-standard");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
 
     let chore = create_test_chore(&db, product.id.clone(), "Rename a symbol");
@@ -202,7 +202,7 @@ fn plain_chore_and_task_seed_standard_reasoning() {
 #[test]
 fn small_chore_can_be_created_as_investigation_without_touching_effort() {
     let path = temp_db_path("reasoning-small-investigation");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
 
     let chore = db
@@ -226,7 +226,7 @@ fn small_chore_can_be_created_as_investigation_without_touching_effort() {
 #[test]
 fn investigation_kind_seeds_investigation_and_explicit_choice_wins() {
     let path = temp_db_path("reasoning-kind-default");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
 
     let derived = db
@@ -256,7 +256,7 @@ fn investigation_kind_seeds_investigation_and_explicit_choice_wins() {
 #[test]
 fn coordinator_design_xhigh_roundtrips_only_for_design_rows() {
     let path = temp_db_path("design-reasoning-effort-xhigh");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
     let project = db
         .create_project(
@@ -339,7 +339,7 @@ fn coordinator_design_xhigh_roundtrips_only_for_design_rows() {
 #[test]
 fn effort_max_seeds_investigation_reasoning() {
     let path = temp_db_path("reasoning-max");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
 
     let chore = db
@@ -362,7 +362,7 @@ fn effort_max_seeds_investigation_reasoning() {
 #[test]
 fn update_sets_clears_and_validates_reasoning() {
     let path = temp_db_path("reasoning-update");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore(&db, product.id.clone(), "Some work");
     assert_eq!(chore.reasoning, Some(ReasoningMode::Standard));
@@ -424,7 +424,7 @@ fn update_sets_clears_and_validates_reasoning() {
 #[test]
 fn effort_provenance_roundtrips_and_lifts_legacy_tag() {
     let path = temp_db_path("effort-provenance");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@github.com:test/repo.git"));
 
     let explicit = db

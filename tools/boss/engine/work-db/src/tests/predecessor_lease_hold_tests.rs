@@ -17,7 +17,7 @@ fn finished_predecessor_and_successor(db: &WorkDb, label: &str) -> (WorkExecutio
 
 #[test]
 fn successor_waits_while_a_finished_predecessor_still_records_its_lease() {
-    let db = WorkDb::open(temp_db_path("predecessor-lease-hold")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("predecessor-lease-hold")).unwrap();
     let (prior, next) = finished_predecessor_and_successor(&db, "held");
 
     let held = db
@@ -35,7 +35,7 @@ fn successor_waits_while_a_finished_predecessor_still_records_its_lease() {
 
 #[test]
 fn an_old_lease_still_holds_the_successor_and_is_retried_by_the_release_sweep() {
-    let db = WorkDb::open(temp_db_path("predecessor-lease-window")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("predecessor-lease-window")).unwrap();
     let (prior, next) = finished_predecessor_and_successor(&db, "stale");
     let ended = boss_engine_utils::epoch_time::now_epoch_secs() - 86_400 - 60;
     db.connect()
@@ -58,7 +58,7 @@ fn an_old_lease_still_holds_the_successor_and_is_retried_by_the_release_sweep() 
 
 #[test]
 fn a_successor_that_recovers_from_its_own_preserved_tip_does_not_wait() {
-    let db = WorkDb::open(temp_db_path("predecessor-lease-own-tip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("predecessor-lease-own-tip")).unwrap();
     let (_, next) = finished_predecessor_and_successor(&db, "own-tip");
     db.record_preserved_tip(
         &next.id,
@@ -75,7 +75,7 @@ fn a_successor_that_recovers_from_its_own_preserved_tip_does_not_wait() {
 
 #[test]
 fn a_predecessor_that_is_still_live_is_not_waited_for() {
-    let db = WorkDb::open(temp_db_path("predecessor-lease-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("predecessor-lease-live")).unwrap();
     let (_, task, id) = make_waiting_human_chore(&db, "live");
     assert!(!db.get_execution(&id).unwrap().status.is_terminal());
     let next = db
@@ -94,7 +94,7 @@ fn a_predecessor_that_is_still_live_is_not_waited_for() {
 
 #[test]
 fn a_successor_with_no_predecessor_does_not_wait() {
-    let db = WorkDb::open(temp_db_path("predecessor-lease-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("predecessor-lease-none")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "First run");
     let first = db
@@ -112,7 +112,7 @@ fn a_successor_with_no_predecessor_does_not_wait() {
 
 #[test]
 fn a_resume_row_names_no_workspace() {
-    let db = WorkDb::open(temp_db_path("resume-row-shape")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-row-shape")).unwrap();
     let (_, task, id) = make_waiting_human_chore(&db, "resume");
     db.force_transient_failure_count_for_test(&id, 1).unwrap();
 
@@ -135,7 +135,7 @@ fn a_resume_row_names_no_workspace() {
 
 #[test]
 fn resume_reuses_a_successor_inserted_during_teardown() {
-    let db = WorkDb::open(temp_db_path("resume-insertion-race")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-insertion-race")).unwrap();
     let (prior, next) = finished_predecessor_and_successor(&db, "concurrent resume");
     let resumed = db
         .request_resume_execution(&prior.id, 1, 0, "retry")
@@ -147,7 +147,7 @@ fn resume_reuses_a_successor_inserted_during_teardown() {
 
 #[test]
 fn resume_reuse_raises_the_adopted_successors_retry_count_and_backoff() {
-    let db = WorkDb::open(temp_db_path("resume-reuse-count")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-reuse-count")).unwrap();
     let (prior, next) = finished_predecessor_and_successor(&db, "reuse count");
     assert_eq!(next.transient_failure_count, 0);
     let resumed = db
@@ -164,7 +164,7 @@ fn resume_reuse_raises_the_adopted_successors_retry_count_and_backoff() {
 
 #[test]
 fn resume_does_not_reuse_a_terminal_later_execution() {
-    let db = WorkDb::open(temp_db_path("resume-no-reuse-terminal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-no-reuse-terminal")).unwrap();
     let (_, _, id) = make_waiting_human_chore(&db, "terminal later");
     db.mark_execution_orphaned(&id, "worker stopped").unwrap();
     let prior = db.get_execution(&id).unwrap();
@@ -188,7 +188,7 @@ fn resume_does_not_reuse_a_terminal_later_execution() {
 
 #[test]
 fn resume_does_not_adopt_a_sibling_of_a_read_only_kind() {
-    let db = WorkDb::open(temp_db_path("resume-no-reuse-sibling")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-no-reuse-sibling")).unwrap();
     let (_, task, _) = make_waiting_human_chore(&db, "sibling");
     let make = |status| {
         db.create_execution(
@@ -211,7 +211,7 @@ fn resume_does_not_adopt_a_sibling_of_a_read_only_kind() {
 
 #[test]
 fn resume_inserts_nothing_for_a_predecessor_cancelled_during_preservation() {
-    let db = WorkDb::open(temp_db_path("resume-cancelled")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("resume-cancelled")).unwrap();
     let (_, task, id) = make_waiting_human_chore(&db, "cancelled");
     db.cancel_running_execution(&id).unwrap();
     assert_eq!(db.get_execution(&id).unwrap().status, ExecutionStatus::Cancelled);

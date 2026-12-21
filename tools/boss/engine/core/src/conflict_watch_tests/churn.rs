@@ -10,7 +10,7 @@ async fn churn_guard_pre_abandons_fourth_attempt_in_window() {
     // doesn't need to thread through a full worker-spawn cycle.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/700";
     let (product, chore) = make_in_review(&db, "C-churn", pr);
     // Move parent into blocked so the insert path's task-side
@@ -98,7 +98,7 @@ async fn churn_guard_does_not_count_attempts_older_than_window() {
     // to > 1h ago and a brand-new fourth must go live.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/701";
     let (product, chore) = make_in_review(&db, "C-churn-rollover", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
@@ -133,7 +133,7 @@ async fn churn_abandoned_attempt_spawns_no_revision() {
     // churn guard; the producer's `status == 'pending'` guard means it
     // gets no revision (the cap is enforced before create).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/32";
     let (product, chore) = make_in_review(&db, "C-rev-churn", pr);
 
@@ -195,7 +195,7 @@ async fn conflict_watch_does_not_supersede_or_churn_abandon_revision_resumed_by_
     use serde_json::json;
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/255";
     let (product, chore) = make_in_review(&db, "C-resumed-rev", pr);
 
@@ -388,7 +388,7 @@ async fn conflict_watch_does_not_supersede_or_churn_abandon_revision_resumed_by_
 #[tokio::test]
 async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_needs_human() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/258";
     let (product, chore) = make_in_review(&db, "C-dead-stop-card", pr);
     db.connect()
@@ -596,7 +596,7 @@ async fn conflict_watch_rearms_waived_failed_attempt_after_real_operator_answer(
     use serde_json::json;
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/259";
     let (product, chore) = make_in_review(&db, "C-waived-failed-rearm", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();

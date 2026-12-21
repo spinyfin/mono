@@ -292,7 +292,7 @@ fn coordinator_threads_tags_survive_raw_pruning_reopen_and_updates_across_sessio
     std::fs::remove_dir_all(&raw).unwrap();
     let path = db.path().to_path_buf();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let page = db.fetch_coordinator_history_page(None, None, 10).unwrap();
     assert_eq!(page.session_dividers.len(), 2);
     assert_eq!(
@@ -482,7 +482,7 @@ fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
     .unwrap();
     drop(conn);
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let t = db.save_coordinator_thread(&thread("thr_upgrade", &a.id)).unwrap();
     db.tag_coordinator_thread_turn(&t.id, "existing:turn", "engine_backfill", 200)
         .unwrap();
@@ -494,7 +494,7 @@ fn coordinator_threads_upgrade_preserves_history_and_reopens_idempotently() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     assert_eq!(db.get_coordinator_thread(&t.id).unwrap(), Some(t));
     assert_eq!(db.coordinator_chat_item_thread_tags(&ids).unwrap().len(), 2);
     let conn = db.connect().unwrap();

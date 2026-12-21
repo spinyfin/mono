@@ -312,7 +312,7 @@ mod tests {
         let _serial = GLOBAL_TEST.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = crate::WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let holder = db.connect_new().unwrap();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
         db.connect().unwrap().busy_timeout(Duration::from_millis(30)).unwrap();

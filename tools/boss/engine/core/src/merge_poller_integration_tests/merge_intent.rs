@@ -98,7 +98,7 @@ async fn experiment_focus_and_following_ci_repair_keep_the_original_request() {
 }
 
 async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
-    let db = WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let pr_url = format!("https://github.com/foo/bar/pull/{number}");
     let pr = pr_url.as_str();
     let (product_id, id) = make_chore_in_review(&db, "Keep merge requested", pr);
@@ -411,7 +411,7 @@ async fn run_repair_sequence(number: i64, ci_fix: bool, ai_review: bool) {
 
 #[tokio::test]
 async fn conflict_cleared_automatically_and_head_advances_leaves_resolving_conflicts_when_review_stale() {
-    let db = WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4261";
     let (product_id, id) = make_chore_in_review(&db, "PR 4261", pr);
     let queue = Arc::new(Queue::default());
@@ -559,7 +559,7 @@ impl RequestedMerge {
         // applied last, so fixtures in one process need PRs of their own.
         static NEXT_PR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5055);
         let number = NEXT_PR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let db = WorkDb::open(":memory:".into()).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         let pr = format!("https://github.com/requested/merge/pull/{number}");
         let (product_id, id) = make_chore_in_review(&db, "Merge requested", &pr);
         let request_id = db.record_merge_intent(&id, &pr, Some(REJECTED)).unwrap().id;

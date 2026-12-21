@@ -49,7 +49,8 @@ fn slot_busy_occupant_is_none_for_unrelated_errors() {
 #[tokio::test]
 async fn higher_priority_executions_run_first() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let early = create_test_chore(&db, product.id.clone(), "Old");
@@ -109,7 +110,8 @@ async fn higher_priority_executions_run_first() {
 #[tokio::test]
 async fn merge_conflict_revision_outranks_older_ready_chore_for_a_single_free_slot() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = db
         .create_product(
@@ -192,7 +194,8 @@ async fn merge_conflict_revision_outranks_older_ready_chore_for_a_single_free_sl
 #[tokio::test]
 async fn running_worker_is_never_preempted_by_a_higher_dispatch_class_arrival() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()
@@ -278,7 +281,8 @@ async fn running_worker_is_never_preempted_by_a_higher_dispatch_class_arrival() 
 #[tokio::test]
 async fn scheduler_records_actual_lease_affinity_without_pinning_the_workspace() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -320,7 +324,8 @@ async fn scheduler_records_actual_lease_affinity_without_pinning_the_workspace()
 #[tokio::test]
 async fn coordinator_publishes_execution_topic_events() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -373,7 +378,8 @@ async fn coordinator_publishes_execution_topic_events() {
 #[tokio::test]
 async fn coordinator_publishes_work_item_changed_on_execution_start() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -423,7 +429,8 @@ async fn coordinator_publishes_work_item_changed_on_execution_start() {
 #[tokio::test]
 async fn scheduler_respects_worker_pool_capacity() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let first_project = db
         .create_project(CreateProjectInput {
@@ -536,7 +543,8 @@ async fn scheduler_respects_worker_pool_capacity() {
 #[tokio::test]
 async fn pool_exhaustion_does_not_ghost_activate_chores() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let mut chore_ids = Vec::new();
@@ -630,7 +638,8 @@ async fn pool_exhaustion_does_not_ghost_activate_chores() {
 #[tokio::test]
 async fn pool_exhaustion_recovers_automatically_when_slot_frees_without_manual_intervention() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let winner = create_test_chore(&db, product.id.clone(), "Winner");
@@ -738,7 +747,8 @@ async fn pool_exhaustion_recovers_automatically_when_slot_frees_without_manual_i
 #[tokio::test]
 async fn heal_ghost_active_demotes_chores_without_run_history() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     // Ghost A: dragged to Doing but no execution exists at all.
@@ -842,7 +852,8 @@ async fn heal_ghost_active_demotes_chores_without_run_history() {
 #[tokio::test]
 async fn default_pool_dispatches_five_concurrent_autostart_chores() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     // Five autostart chores — the same shape `boss chore create`
@@ -903,7 +914,8 @@ async fn default_pool_dispatches_five_concurrent_autostart_chores() {
 async fn raised_cap_dispatches_thirty_two_concurrent_main_workers() {
     const TOTAL: usize = 32;
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     for index in 0..=TOTAL {
         create_test_chore(&db, product.id.clone(), format!("Chore {index}"));
@@ -965,7 +977,8 @@ async fn raised_cap_dispatches_thirty_two_concurrent_main_workers() {
 #[tokio::test]
 async fn force_dispatch_bypasses_configured_pool_cap() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let busy = create_test_chore(&db, product.id.clone(), "Already running");
     // A second chore that will sit in `ready` because the
@@ -1055,7 +1068,8 @@ async fn force_dispatch_bypasses_configured_pool_cap() {
 #[tokio::test]
 async fn worker_release_redispatches_active_chore_with_terminal_execution() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     // Warm-up chore: gets a normal `ready` execution so the
@@ -1123,7 +1137,8 @@ async fn worker_release_redispatches_active_chore_with_terminal_execution() {
 #[tokio::test]
 async fn worker_release_skips_no_autostart_active_chore() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let warm = create_test_chore(&db, product.id.clone(), "Warm-up");
@@ -1183,7 +1198,8 @@ async fn worker_release_skips_no_autostart_active_chore() {
 #[tokio::test]
 async fn force_dispatch_errors_at_hard_cap() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Wait for capacity");
@@ -1225,7 +1241,8 @@ async fn force_dispatch_errors_at_hard_cap() {
 #[tokio::test]
 async fn force_dispatch_refuses_a_failed_startup_preflight() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db,
         WorkerPool::new(1),
@@ -1249,7 +1266,8 @@ async fn force_dispatch_refuses_a_failed_startup_preflight() {
 #[tokio::test]
 async fn local_capability_discovery_pending_holds_dispatch_until_cleared() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db,
         WorkerPool::new(1),
@@ -1298,7 +1316,8 @@ async fn local_capability_discovery_pending_holds_dispatch_until_cleared() {
 #[tokio::test]
 async fn startup_recovery_pending_holds_dispatch_after_discovery_completes() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held behind recovery");
@@ -1387,7 +1406,8 @@ async fn claim_worker_force_grows_review_pool_with_review_prefix_and_own_hard_ca
 #[tokio::test]
 async fn force_dispatch_pr_review_claims_review_pool_worker_and_preserves_reviewer_policy() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/99";
     let (_, chore_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -1448,7 +1468,8 @@ async fn force_dispatch_automation_sourced_task_claims_automation_pool_worker() 
     use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let automation = db
@@ -1523,7 +1544,8 @@ async fn agents_launch_force_path_routes_automation_sourced_chore_to_automation_
     use boss_engine_runtime::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let automation = db
@@ -1616,7 +1638,8 @@ async fn agents_launch_force_path_routes_automation_sourced_chore_to_automation_
 #[tokio::test]
 async fn kick_during_active_scheduler_latches_pending_wakeup() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db,
@@ -1649,7 +1672,8 @@ async fn kick_during_active_scheduler_latches_pending_wakeup() {
 #[tokio::test]
 async fn ready_row_added_during_active_window_still_dispatches() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stranded by lost wakeup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1712,7 +1736,8 @@ async fn ready_row_added_during_active_window_still_dispatches() {
 #[tokio::test]
 async fn dispatch_ready_event_during_active_scheduler_latches_pending_wakeup() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let mut coordinator =
         ExecutionCoordinator::new(db, WorkerPool::new(1), cube, Arc::new(FakeExecutionRunner::default()));
@@ -1764,7 +1789,8 @@ async fn dispatch_ready_event_during_active_scheduler_latches_pending_wakeup() {
 #[tokio::test]
 async fn spawn_dispatch_ready_subscriber_is_noop_when_flag_off() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db,
@@ -1793,7 +1819,8 @@ async fn spawn_dispatch_ready_subscriber_is_noop_when_flag_off() {
 #[tokio::test]
 async fn spawn_dispatch_ready_subscriber_delivers_kick_without_hand_call() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let mut coordinator =
         ExecutionCoordinator::new(db, WorkerPool::new(1), cube, Arc::new(FakeExecutionRunner::default()));
@@ -1929,7 +1956,8 @@ async fn heartbeat_guard_renews_lease_until_dropped() {
 #[tokio::test]
 async fn heartbeat_rekicks_when_ready_row_was_orphaned_by_a_dropped_kick() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stranded by lost wakeup");
     // Inserts a `ready` execution row but does NOT call `kick()`.
@@ -1975,7 +2003,8 @@ async fn heartbeat_rekicks_when_ready_row_was_orphaned_by_a_dropped_kick() {
 #[tokio::test]
 async fn stranded_ready_executions_only_returns_rows_past_the_threshold() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Age boundary");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -2011,7 +2040,8 @@ async fn stranded_ready_executions_only_returns_rows_past_the_threshold() {
 #[test]
 fn overdue_ready_answer_agent_files_one_question_specific_attention() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let comment = db
         .create_comment(CreateCommentInput {
             artifact_kind: "pr_doc".to_owned(),
@@ -2105,7 +2135,8 @@ fn overdue_ready_answer_agent_files_one_question_specific_attention() {
 #[tokio::test]
 async fn answer_agent_start_records_queue_wait_metric_and_dispatch_event() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = db
         .create_product(
@@ -2253,7 +2284,8 @@ fn ready_chore_execution(db: &WorkDb, product_id: &str, name: &str, repo_remote_
 #[tokio::test]
 async fn fast_items_dispatch_without_waiting_behind_a_slow_one() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     const SLOW_REPO: &str = "git@github.com:spinyfin/slow.git";
@@ -2309,7 +2341,8 @@ async fn fast_items_dispatch_without_waiting_behind_a_slow_one() {
 #[tokio::test]
 async fn a_dispatch_in_flight_is_not_dispatched_again_by_a_later_kick() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     const SLOW_REPO: &str = "git@github.com:spinyfin/slow.git";
@@ -2369,7 +2402,8 @@ async fn a_dispatch_in_flight_is_not_dispatched_again_by_a_later_kick() {
 #[tokio::test]
 async fn duplicate_ready_rows_for_one_work_item_do_not_both_abandon() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Duplicated");
 
@@ -2459,7 +2493,8 @@ async fn duplicate_ready_rows_for_one_work_item_do_not_both_abandon() {
 #[tokio::test]
 async fn a_chain_sibling_defers_behind_a_dispatch_still_in_flight() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     const SLOW_REPO: &str = "git@github.com:spinyfin/slow.git";
     let pr_url = "https://github.com/spinyfin/mono/pull/1467";

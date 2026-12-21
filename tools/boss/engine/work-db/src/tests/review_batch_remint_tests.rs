@@ -64,7 +64,7 @@ fn submit_review_report(
 /// precisely what the guard exists to stop.
 #[test]
 fn admissible_concurrent_review_batch_pair_spans_batches_of_one_cycle_root_only() {
-    let db = WorkDb::open(temp_db_path("review-batch-cross-batch-admission")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-cross-batch-admission")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -185,7 +185,7 @@ fn admissible_concurrent_review_batch_pair_spans_batches_of_one_cycle_root_only(
 /// attention standing rather than looping reviewers.
 #[test]
 fn failed_batch_without_a_report_is_automatically_reminted_once() {
-    let db = WorkDb::open(temp_db_path("review-batch-auto-remint")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-auto-remint")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let repo = "https://github.com/example/repo";
@@ -249,7 +249,8 @@ fn failed_batch_without_a_report_is_automatically_reminted_once() {
 /// generation 2 at the same target.
 #[test]
 fn batch_reaped_after_a_partial_leaf_report_is_automatically_reminted() {
-    let db = WorkDb::open(temp_db_path("review-batch-remint-after-partial-report")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("review-batch-remint-after-partial-report")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let repo = "https://github.com/example/repo";
@@ -320,7 +321,7 @@ fn batch_reaped_after_a_partial_leaf_report_is_automatically_reminted() {
 /// the deferred-admission sweep simply retries on its next pass.
 #[test]
 fn automatic_remint_waits_for_the_failed_generation_to_settle() {
-    let db = WorkDb::open(temp_db_path("review-batch-remint-waits")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-remint-waits")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let repo = "https://github.com/example/repo";
@@ -406,7 +407,7 @@ fn fail_batch_as_reaped(db: &WorkDb, batch_id: &str, executions: &[WorkExecution
 
 #[test]
 fn legacy_dispatch_restore_refuses_live_batch_and_remints_failed_batch_with_members() {
-    let db = WorkDb::open(temp_db_path("review-dispatch-restore"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-dispatch-restore"))
         .unwrap()
         .with_pr_state_checker(std::sync::Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
     let product = create_test_product(&db);
@@ -488,7 +489,7 @@ fn legacy_dispatch_restore_refuses_live_batch_and_remints_failed_batch_with_memb
 
 #[test]
 fn refused_board_launch_keeps_the_admitted_batch_with_the_item_in_review() {
-    let db = WorkDb::open(temp_db_path("review-batch-board-refusal"))
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-board-refusal"))
         .unwrap()
         .with_pr_state_checker(std::sync::Arc::new(FakePrStateChecker::always(PrOpenState::Open)));
     let root = create_test_chore_manual(&db, create_test_product(&db).id, "batch board refusal");

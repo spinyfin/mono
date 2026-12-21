@@ -48,7 +48,7 @@ fn soft_delete(db: &WorkDb, id: &str) {
 /// `completed_at`, and the returned `Task` reflects the new state.
 #[test]
 fn closed_unmerged_transitions_in_review_chore_to_done() {
-    let db = WorkDb::open(temp_db_path("closed-unmerged-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-unmerged-done")).unwrap();
     let product_id = make_revision_product(&db, "closed-done");
     let pr_url = "https://github.com/spinyfin/mono/pull/700";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -77,7 +77,7 @@ fn closed_unmerged_transitions_in_review_chore_to_done() {
 /// idempotent for late-arriving / duplicate close events.
 #[test]
 fn closed_unmerged_is_noop_for_already_terminal_task() {
-    let db = WorkDb::open(temp_db_path("closed-unmerged-terminal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-unmerged-terminal")).unwrap();
     let product_id = make_revision_product(&db, "closed-terminal");
     let pr_url = "https://github.com/spinyfin/mono/pull/701";
 
@@ -103,7 +103,7 @@ fn closed_unmerged_is_noop_for_already_terminal_task() {
 /// A soft-deleted chore is invisible to the close path: `None`, no change.
 #[test]
 fn closed_unmerged_is_noop_for_deleted_task() {
-    let db = WorkDb::open(temp_db_path("closed-unmerged-deleted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-unmerged-deleted")).unwrap();
     let product_id = make_revision_product(&db, "closed-deleted");
     let pr_url = "https://github.com/spinyfin/mono/pull/702";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -127,7 +127,7 @@ fn closed_unmerged_is_noop_for_deleted_task() {
 /// stale/misrouted close must not retire the wrong PR's task.
 #[test]
 fn closed_unmerged_pr_url_mismatch_does_not_transition() {
-    let db = WorkDb::open(temp_db_path("closed-unmerged-mismatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-unmerged-mismatch")).unwrap();
     let product_id = make_revision_product(&db, "closed-mismatch");
     let bound_pr = "https://github.com/spinyfin/mono/pull/703";
     let other_pr = "https://github.com/spinyfin/mono/pull/999";
@@ -156,7 +156,7 @@ fn closed_unmerged_pr_url_mismatch_does_not_transition() {
 /// immediately undo that reopen.
 #[test]
 fn closed_unmerged_leaves_in_revision_comments_untouched() {
-    let db = WorkDb::open(temp_db_path("closed-unmerged-comments")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-unmerged-comments")).unwrap();
     let product_id = make_revision_product(&db, "closed-comments");
     let pr_url = "https://github.com/spinyfin/mono/pull/704";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -207,7 +207,7 @@ fn closed_unmerged_leaves_in_revision_comments_untouched() {
 /// cascade are covered in t09/t12/t20; here we pin the plain return value.)
 #[test]
 fn merged_transitions_in_review_chore_to_done() {
-    let db = WorkDb::open(temp_db_path("merged-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-done")).unwrap();
     let product_id = make_revision_product(&db, "merged-done");
     let pr_url = "https://github.com/spinyfin/mono/pull/800";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -229,7 +229,7 @@ fn merged_is_noop_for_terminal_or_deleted_task() {
     let pr_url = "https://github.com/spinyfin/mono/pull/801";
 
     // Already done.
-    let db = WorkDb::open(temp_db_path("merged-noop-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-noop-done")).unwrap();
     let done_id = make_done_chore(&db, &make_revision_product(&db, "merged-done2"), pr_url);
     assert!(db.mark_chore_pr_merged(&done_id, pr_url).unwrap().is_none());
 
@@ -262,7 +262,7 @@ fn merged_is_noop_for_terminal_or_deleted_task() {
 fn merged_clears_stale_merge_queue_state_on_already_terminal_task() {
     let pr_url = "https://github.com/spinyfin/mono/pull/802";
 
-    let db = WorkDb::open(temp_db_path("merged-noop-clears-queue-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-noop-clears-queue-done")).unwrap();
     let done_id = make_done_chore(&db, &make_revision_product(&db, "merged-done-queue"), pr_url);
     db.connect()
         .unwrap()
@@ -336,7 +336,7 @@ fn active_chore_with_pr(db: &WorkDb, label: &str, pr_url: &str) -> String {
 /// from its latest review moves to `in_review` and reports `true`.
 #[test]
 fn advance_moves_active_task_with_pr_to_in_review() {
-    let db = WorkDb::open(temp_db_path("advance-basic")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-basic")).unwrap();
     let chore_id = active_chore_with_pr(&db, "advance-basic", "https://github.com/spinyfin/mono/pull/900");
     let execution = db
         .create_execution(
@@ -369,7 +369,7 @@ fn advance_moves_active_task_with_pr_to_in_review() {
 /// still advance the card rather than leave it in Doing for re-fire.
 #[test]
 fn advance_moves_dropped_duplicate_head_to_in_review() {
-    let db = WorkDb::open(temp_db_path("advance-dropped-dup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-dropped-dup")).unwrap();
     let chore_id = active_chore_with_pr(&db, "advance-dropped-dup", "https://github.com/spinyfin/mono/pull/904");
     let execution = db
         .create_execution(
@@ -401,7 +401,7 @@ fn advance_moves_dropped_duplicate_head_to_in_review() {
 /// A terminal reviewer with no result must not move the row out of Doing.
 #[test]
 fn advance_refuses_without_review_result() {
-    let db = WorkDb::open(temp_db_path("advance-no-result")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-no-result")).unwrap();
     let chore_id = active_chore_with_pr(&db, "advance-no-result", "https://github.com/spinyfin/mono/pull/903");
     db.create_execution(
         CreateExecutionInput::builder()
@@ -420,7 +420,7 @@ fn advance_refuses_without_review_result() {
 /// `false` and is left unchanged — a second fallback sweep is harmless.
 #[test]
 fn advance_is_idempotent_when_already_in_review() {
-    let db = WorkDb::open(temp_db_path("advance-idempotent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-idempotent")).unwrap();
     let product_id = make_revision_product(&db, "advance-idem");
     // make_in_review_chore leaves the task in `in_review`.
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/901");
@@ -435,7 +435,7 @@ fn advance_is_idempotent_when_already_in_review() {
 #[test]
 fn advance_refuses_without_pr_or_when_deleted() {
     // No pr_url: an active task with an empty pr_url must not advance.
-    let db = WorkDb::open(temp_db_path("advance-no-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-no-pr")).unwrap();
     let no_pr = active_chore_with_pr(&db, "advance-no-pr", "");
     assert!(
         !db.advance_pending_review_task_to_in_review(&no_pr).unwrap(),
@@ -459,7 +459,7 @@ fn advance_refuses_without_pr_or_when_deleted() {
 /// cycle root as the verdict source finds it.
 #[test]
 fn advance_with_verdict_source_finds_a_verdict_keyed_by_the_cycle_root() {
-    let db = WorkDb::open(temp_db_path("advance-verdict-source-cycle-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("advance-verdict-source-cycle-root")).unwrap();
     let root_id = active_chore_with_pr(&db, "advance-verdict-root", "https://github.com/spinyfin/mono/pull/905");
     // Simulate a revision task distinct from its cycle root: a second
     // active row with a pr_url, whose review verdict lives on `root_id`.

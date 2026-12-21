@@ -513,7 +513,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn chore_fixture(workspace: &Path) -> (WorkDb, WorkExecution, WorkItem) {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product(&db);
         let mut task = crate::test_support::create_test_chore(&db, &product.id, "Widget import");
         task.driver = Some("claude".into());
@@ -686,7 +686,7 @@ mod tests {
     #[tokio::test]
     async fn paused_review_never_prepares_a_remote_launch() {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product(&db);
         let project = db
             .create_project(

@@ -534,7 +534,7 @@ mod tests {
     const PR: &str = "https://github.com/example/repo/pull/42";
 
     fn in_review_chore() -> (WorkDb, String) {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Handoff");
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Standing request");
         db.update_work_item(

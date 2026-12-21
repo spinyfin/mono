@@ -1319,7 +1319,7 @@ pub(super) mod tests {
     const PR: &str = "https://github.com/example/repo/pull/42";
 
     pub(crate) fn fixture(requested: bool) -> (WorkDb, String, String, String) {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Merging");
         let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Resolve and merge");
         db.update_work_item(
@@ -2145,7 +2145,7 @@ pub(super) mod tests {
 
     #[test]
     fn observed_github_auto_merge_is_disarmed_when_resolution_stops() {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Observed arm");
         let task = crate::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
         db.update_work_item(

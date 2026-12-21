@@ -249,7 +249,7 @@ mod tests {
             }
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let ready_stats: i64 = conn
             .query_row(
@@ -284,7 +284,7 @@ mod tests {
         }
         drop(db);
 
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let plan_of = |sql: &str| -> Vec<String> {
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

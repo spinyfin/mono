@@ -8,7 +8,7 @@ use super::*;
 /// under the owner) even after `list_tasks` became flavor-complete.
 #[test]
 fn find_by_pr_finds_chore_backed_pr() {
-    let db = WorkDb::open(temp_db_path("by-pr-chore")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-chore")).unwrap();
     let product_id = make_revision_product(&db, "by-pr-chore");
     let pr_url = "https://github.com/spinyfin/mono/pull/959";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -24,7 +24,7 @@ fn find_by_pr_finds_chore_backed_pr() {
 /// merge poller tolerates.
 #[test]
 fn find_by_pr_tolerates_url_suffixes() {
-    let db = WorkDb::open(temp_db_path("by-pr-suffix")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-suffix")).unwrap();
     let product_id = make_revision_product(&db, "by-pr-suffix");
     let pr_url = "https://github.com/spinyfin/mono/pull/77?foo=bar#discussion";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -36,7 +36,7 @@ fn find_by_pr_tolerates_url_suffixes() {
 
 #[test]
 fn find_by_pr_returns_empty_when_unbound() {
-    let db = WorkDb::open(temp_db_path("by-pr-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-none")).unwrap();
     let product_id = make_revision_product(&db, "by-pr-none");
     make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/1");
 
@@ -49,7 +49,7 @@ fn find_by_pr_returns_empty_when_unbound() {
 /// owner's PR projected onto `revision_parent_pr_url`.
 #[test]
 fn find_by_pr_surfaces_chain_revisions() {
-    let db = WorkDb::open(temp_db_path("by-pr-revisions")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-revisions")).unwrap();
     let product_id = make_revision_product(&db, "by-pr-revisions");
     let pr_url = "https://github.com/spinyfin/mono/pull/200";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -81,7 +81,7 @@ fn find_by_pr_surfaces_chain_revisions() {
 
 #[test]
 fn find_by_pr_excludes_soft_deleted_owner() {
-    let db = WorkDb::open(temp_db_path("by-pr-deleted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-deleted")).unwrap();
     let product_id = make_revision_product(&db, "by-pr-deleted");
     let pr_url = "https://github.com/spinyfin/mono/pull/300";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -95,7 +95,7 @@ fn find_by_pr_excludes_soft_deleted_owner() {
 /// returns every owner; the CLI displays all of them.
 #[test]
 fn find_by_pr_returns_multiple_when_number_shared_across_repos() {
-    let db = WorkDb::open(temp_db_path("by-pr-ambiguous")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-ambiguous")).unwrap();
     let product_a = make_revision_product(&db, "ambig-a");
     let product_b = make_revision_product(&db, "ambig-b");
     make_in_review_chore(&db, &product_a, "https://github.com/spinyfin/mono/pull/500");
@@ -111,7 +111,7 @@ fn find_by_pr_returns_multiple_when_number_shared_across_repos() {
 /// The CLI must display all of them rather than erroring.
 #[test]
 fn find_by_pr_returns_multiple_for_same_repo_same_pr() {
-    let db = WorkDb::open(temp_db_path("by-pr-same-repo-multi")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("by-pr-same-repo-multi")).unwrap();
     let product_id = make_revision_product(&db, "same-repo-multi");
     let pr_url = "https://github.com/spinyfin/mono/pull/1475";
 
@@ -156,7 +156,7 @@ fn make_schedule_trigger() -> AutomationTrigger {
 
 #[test]
 fn create_automation_round_trips() {
-    let db = WorkDb::open(temp_db_path("auto-create")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-create")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let input = CreateAutomationInput {
@@ -193,7 +193,7 @@ fn create_automation_round_trips() {
 
 #[test]
 fn list_automations_returns_empty_for_new_product() {
-    let db = WorkDb::open(temp_db_path("auto-list-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-list-empty")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let list = db.list_automations(&product.id).unwrap();
@@ -202,7 +202,7 @@ fn list_automations_returns_empty_for_new_product() {
 
 #[test]
 fn list_automations_returns_all_for_product() {
-    let db = WorkDb::open(temp_db_path("auto-list")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-list")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let a1 = db
@@ -245,14 +245,14 @@ fn list_automations_returns_all_for_product() {
 
 #[test]
 fn get_automation_returns_none_for_unknown_id() {
-    let db = WorkDb::open(temp_db_path("auto-get-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-get-none")).unwrap();
     let result = db.get_automation("auto_unknown_000").unwrap();
     assert!(result.is_none());
 }
 
 #[test]
 fn get_automation_returns_row_by_id() {
-    let db = WorkDb::open(temp_db_path("auto-get")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-get")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let created = db
@@ -276,7 +276,7 @@ fn get_automation_returns_row_by_id() {
 
 #[test]
 fn update_automation_applies_patch() {
-    let db = WorkDb::open(temp_db_path("auto-update")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-update")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -313,7 +313,7 @@ fn update_automation_applies_patch() {
 
 #[test]
 fn enable_disable_automation() {
-    let db = WorkDb::open(temp_db_path("auto-enable-disable")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-enable-disable")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -339,7 +339,7 @@ fn enable_disable_automation() {
 
 #[test]
 fn delete_automation_removes_row() {
-    let db = WorkDb::open(temp_db_path("auto-delete")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-delete")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -367,7 +367,7 @@ fn delete_automation_removes_row() {
 
 #[test]
 fn count_open_tasks_for_automation_zero_when_none() {
-    let db = WorkDb::open(temp_db_path("auto-count-zero")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-count-zero")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -390,7 +390,7 @@ fn count_open_tasks_for_automation_zero_when_none() {
 
 #[test]
 fn count_open_tasks_counts_only_open_statuses() {
-    let db = WorkDb::open(temp_db_path("auto-count-open")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-count-open")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -440,7 +440,7 @@ fn count_open_tasks_counts_only_open_statuses() {
 /// display and the cap gate both reflect work that is in flight.
 #[test]
 fn count_open_tasks_counts_active_as_open() {
-    let db = WorkDb::open(temp_db_path("auto-count-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-count-active")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     let auto = db
@@ -487,7 +487,7 @@ fn count_open_tasks_counts_active_as_open() {
 
 #[test]
 fn short_ids_are_allocated_per_product() {
-    let db = WorkDb::open(temp_db_path("auto-short-ids")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-short-ids")).unwrap();
     let p1 = create_test_product_named(&db, "Automation Test Co");
     let p2 = create_test_product_with_repo(&db, "Second Product", None);
 
@@ -537,7 +537,7 @@ fn make_automation(db: &WorkDb, product_id: &str, limit: i64) -> boss_protocol::
 /// second create once the open-task cap is reached.
 #[test]
 fn create_automation_task_stamps_provenance_and_enforces_cap() {
-    let db = WorkDb::open(temp_db_path("auto-task-cap")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-task-cap")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
 
@@ -573,7 +573,7 @@ fn create_automation_task_stamps_provenance_and_enforces_cap() {
 /// A higher cap permits more concurrent produced tasks.
 #[test]
 fn create_automation_task_respects_higher_cap() {
-    let db = WorkDb::open(temp_db_path("auto-task-cap-2")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-task-cap-2")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 2);
 
@@ -589,7 +589,7 @@ fn create_automation_task_respects_higher_cap() {
 /// in the `automation_triage` kind with the supplied repo.
 #[test]
 fn create_automation_triage_execution_binds_to_automation() {
-    let db = WorkDb::open(temp_db_path("auto-triage-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-triage-exec")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
 
@@ -607,7 +607,7 @@ fn create_automation_triage_execution_binds_to_automation() {
 /// NOT rewind `next_due_at` (the scheduler already advanced it at fire time).
 #[test]
 fn finalize_automation_triage_run_records_outcome_without_rewinding_schedule() {
-    let db = WorkDb::open(temp_db_path("auto-triage-finalize")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-triage-finalize")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
     let exec = db
@@ -683,7 +683,7 @@ fn finalize_automation_triage_run_records_outcome_without_rewinding_schedule() {
 /// Returns None when the automation has no tasks at all.
 #[test]
 fn find_most_recent_open_task_returns_none_when_no_tasks() {
-    let db = WorkDb::open(temp_db_path("auto-find-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-none")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
     assert!(
@@ -696,7 +696,7 @@ fn find_most_recent_open_task_returns_none_when_no_tasks() {
 /// Returns the single open task when exactly one exists.
 #[test]
 fn find_most_recent_open_task_returns_open_task() {
-    let db = WorkDb::open(temp_db_path("auto-find-one")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-one")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 2);
 
@@ -715,7 +715,7 @@ fn find_most_recent_open_task_returns_open_task() {
 /// Returns None when all tasks are in terminal states.
 #[test]
 fn find_most_recent_open_task_ignores_done_tasks() {
-    let db = WorkDb::open(temp_db_path("auto-find-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-done")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 2);
 
@@ -744,7 +744,7 @@ fn find_most_recent_open_task_ignores_done_tasks() {
 /// created task is returned.
 #[test]
 fn find_most_recent_open_task_returns_most_recently_created_when_multiple_open() {
-    let db = WorkDb::open(temp_db_path("auto-find-recent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-recent")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
 
@@ -785,7 +785,7 @@ fn find_most_recent_open_task_returns_most_recently_created_when_multiple_open()
 /// Does not surface a soft-deleted task.
 #[test]
 fn find_most_recent_open_task_ignores_deleted_tasks() {
-    let db = WorkDb::open(temp_db_path("auto-find-deleted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-deleted")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 2);
 
@@ -807,7 +807,7 @@ fn find_most_recent_open_task_ignores_deleted_tasks() {
 /// misattributed to the run being finalized now.
 #[test]
 fn find_most_recent_open_task_respects_not_before_epoch_bound() {
-    let db = WorkDb::open(temp_db_path("auto-find-not-before")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-find-not-before")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 2);
 
@@ -852,7 +852,7 @@ fn find_most_recent_open_task_respects_not_before_epoch_bound() {
 /// row is recorded.
 #[test]
 fn create_automation_task_gate_suppresses_subset_file_duplicate_across_automations() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-gate-hit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-gate-hit")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation_a = make_automation(&db, &product.id, 3);
     let automation_b = make_automation(&db, &product.id, 3);
@@ -927,7 +927,7 @@ fn create_automation_task_gate_suppresses_subset_file_duplicate_across_automatio
 /// high-precision signal.
 #[test]
 fn create_automation_task_gate_passes_through_non_subset_files() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-gate-miss-files")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-gate-miss-files")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation_a = make_automation(&db, &product.id, 3);
     let automation_b = make_automation(&db, &product.id, 3);
@@ -962,7 +962,7 @@ fn create_automation_task_gate_passes_through_non_subset_files() {
 /// exists precisely to let this case through.
 #[test]
 fn create_automation_task_gate_passes_through_same_file_different_work() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-gate-miss-tokens")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-gate-miss-tokens")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation_a = make_automation(&db, &product.id, 3);
     let automation_b = make_automation(&db, &product.id, 3);
@@ -994,7 +994,7 @@ fn create_automation_task_gate_passes_through_same_file_different_work() {
 /// row with declared targets.
 #[test]
 fn create_automation_task_gate_never_fires_on_undeclared_candidate() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-gate-undeclared")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-gate-undeclared")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation_a = make_automation(&db, &product.id, 3);
     let automation_b = make_automation(&db, &product.id, 3);
@@ -1076,7 +1076,7 @@ fn insert_raw_automation(
 /// non-schedule, and not-yet-due rows are all excluded.
 #[test]
 fn list_due_automations_filters_to_enabled_schedule_and_due() {
-    let db = WorkDb::open(temp_db_path("auto-due-filter")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-due-filter")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let now = 1_700_000_000i64;
 
@@ -1108,7 +1108,7 @@ fn list_due_automations_filters_to_enabled_schedule_and_due() {
 /// by created_at ascending.
 #[test]
 fn list_due_automations_orders_by_created_at_ascending() {
-    let db = WorkDb::open(temp_db_path("auto-due-order")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-due-order")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let now = 1_700_000_000i64;
 
@@ -1131,7 +1131,7 @@ fn list_due_automations_orders_by_created_at_ascending() {
 /// returns `(None, false)`: no minimum, and no uninitialised rows.
 #[test]
 fn list_min_next_due_returns_none_false_when_empty() {
-    let db = WorkDb::open(temp_db_path("auto-min-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-min-empty")).unwrap();
     let (min_next_due, has_uninitialized) = db.list_min_future_next_due_at_for_scheduler(0).unwrap();
     assert_eq!(min_next_due, None);
     assert!(!has_uninitialized);
@@ -1144,7 +1144,7 @@ fn list_min_next_due_returns_none_false_when_empty() {
 /// and the flag.
 #[test]
 fn list_min_next_due_computes_min_and_uninitialized_flag() {
-    let db = WorkDb::open(temp_db_path("auto-min-flag")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-min-flag")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     // Enabled schedule rows with initialised next_due_at — the minimum is 300.
@@ -1166,7 +1166,7 @@ fn list_min_next_due_computes_min_and_uninitialized_flag() {
 /// non-NULL `next_due_at`, even though non-schedule / disabled NULL rows exist.
 #[test]
 fn list_min_next_due_flag_false_when_all_schedule_rows_initialized() {
-    let db = WorkDb::open(temp_db_path("auto-min-flag-false")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-min-flag-false")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     insert_raw_automation(&db, &product.id, true, "schedule", Some(700), "1700000001");
@@ -1185,7 +1185,7 @@ fn list_min_next_due_flag_false_when_all_schedule_rows_initialized() {
 /// spinning the loop at 1 Hz for the life of the blocker.
 #[test]
 fn list_min_next_due_excludes_occurrences_at_or_before_now() {
-    let db = WorkDb::open(temp_db_path("auto-min-future-only")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-min-future-only")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
 
     // 300 is held in the past, 900 is genuinely upcoming.
@@ -1209,7 +1209,7 @@ fn list_min_next_due_excludes_occurrences_at_or_before_now() {
 /// columns first, then assert only `next_due_at` moved.
 #[test]
 fn initialize_automation_next_due_at_parks_without_touching_bookkeeping() {
-    let db = WorkDb::open(temp_db_path("auto-init-due")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-init-due")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
 
@@ -1253,7 +1253,7 @@ fn initialize_automation_next_due_at_parks_without_touching_bookkeeping() {
 /// `None` for an `(automation_id, scheduled_for)` pair that never fired.
 #[test]
 fn automation_run_for_occurrence_returns_row_only_for_fired_pair() {
-    let db = WorkDb::open(temp_db_path("auto-run-occurrence")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-run-occurrence")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
     let scheduled_for = 1_700_000_000i64;
@@ -1299,7 +1299,7 @@ fn automation_run_for_occurrence_returns_row_only_for_fired_pair() {
 /// and advances `next_due_at` when `record.next_due_at` is `Some`.
 #[test]
 fn record_run_inserts_fresh_occurrence_and_advances_schedule() {
-    let db = WorkDb::open(temp_db_path("auto-record-fresh")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-record-fresh")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
     let scheduled_for = 1_700_000_000i64;
@@ -1343,7 +1343,7 @@ fn record_run_inserts_fresh_occurrence_and_advances_schedule() {
 /// `last_fired_at` / `last_outcome` to mirror the latest decision.
 #[test]
 fn record_run_upserts_same_occurrence_and_refreshes_bookkeeping() {
-    let db = WorkDb::open(temp_db_path("auto-record-upsert")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-record-upsert")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
     let scheduled_for = 1_700_000_000i64;
@@ -1411,7 +1411,7 @@ fn record_run_upserts_same_occurrence_and_refreshes_bookkeeping() {
 /// `last_outcome` still update.
 #[test]
 fn record_run_holds_schedule_when_next_due_is_none() {
-    let db = WorkDb::open(temp_db_path("auto-record-hold")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-record-hold")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
     let scheduled_for = 1_700_000_000i64;
@@ -1460,7 +1460,7 @@ fn record_run_holds_schedule_when_next_due_is_none() {
 /// surviving task so the triage agent can cite it in a skip marker.
 #[test]
 fn dedup_gate_suppresses_a_paraphrased_duplicate() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-paraphrase")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-paraphrase")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     // Cap of 3 so the open-task cap cannot be what rejects the second
     // create — this test must exercise the dedup gate, not the backstop.
@@ -1514,7 +1514,7 @@ fn dedup_gate_suppresses_a_paraphrased_duplicate() {
 /// surviving task, and keeps the rejected title verbatim.
 #[test]
 fn dedup_gate_records_a_suppression_trace() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-trace")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-trace")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
 
@@ -1544,7 +1544,7 @@ fn dedup_gate_records_a_suppression_trace() {
 /// findings about different files, and the gate must not collapse them.
 #[test]
 fn dedup_gate_allows_genuinely_different_targets() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-distinct")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-distinct")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
 
@@ -1590,7 +1590,7 @@ fn dedup_gate_allows_genuinely_different_targets() {
 /// explicitly allowed — the gate is keyed on `source_automation_id`.
 #[test]
 fn dedup_gate_does_not_suppress_across_automations() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-cross")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-cross")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let first = make_automation(&db, &product.id, 3);
     let second = make_automation(&db, &product.id, 3);
@@ -1611,7 +1611,7 @@ fn dedup_gate_does_not_suppress_across_automations() {
 /// judgement, not a hard block.
 #[test]
 fn dedup_gate_ignores_resolved_siblings() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-resolved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-resolved")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
 
@@ -1637,7 +1637,7 @@ fn dedup_gate_ignores_resolved_siblings() {
 /// may not even be the reason.
 #[test]
 fn dedup_gate_does_not_mask_the_open_task_cap() {
-    let db = WorkDb::open(temp_db_path("auto-dedup-cap-order")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-dedup-cap-order")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
 
@@ -1664,7 +1664,7 @@ fn dedup_gate_does_not_mask_the_open_task_cap() {
 /// the PR url when a worker has already opened one.
 #[test]
 fn sibling_list_reports_open_and_recently_resolved_tasks() {
-    let db = WorkDb::open(temp_db_path("auto-siblings")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-siblings")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 3);
 
@@ -1711,7 +1711,7 @@ fn sibling_list_reports_open_and_recently_resolved_tasks() {
 /// another automation's work would push the agent toward wrong skips.
 #[test]
 fn sibling_list_is_scoped_to_one_automation() {
-    let db = WorkDb::open(temp_db_path("auto-siblings-scope")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-siblings-scope")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let mine = make_automation(&db, &product.id, 3);
     let theirs = make_automation(&db, &product.id, 3);
@@ -1733,7 +1733,7 @@ fn sibling_list_is_scoped_to_one_automation() {
 /// relative to a pile of recently-resolved rows.
 #[test]
 fn sibling_list_keeps_open_tasks_ahead_of_resolved_ones_under_the_limit() {
-    let db = WorkDb::open(temp_db_path("auto-siblings-truncation")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-siblings-truncation")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 30);
 
@@ -1784,7 +1784,7 @@ fn sibling_list_keeps_open_tasks_ahead_of_resolved_ones_under_the_limit() {
 /// "already tracked" section at all in this case.
 #[test]
 fn sibling_list_is_empty_for_a_fresh_automation() {
-    let db = WorkDb::open(temp_db_path("auto-siblings-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-siblings-empty")).unwrap();
     let product = create_test_product_named(&db, "Automation Test Co");
     let automation = make_automation(&db, &product.id, 1);
 

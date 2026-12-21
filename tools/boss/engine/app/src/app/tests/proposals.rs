@@ -173,7 +173,7 @@ async fn question_summary_survives_upgrade_of_existing_projection() {
             .run_summary
             .is_none()
     );
-    let reopened = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+    let reopened = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let boss_work_db::WorkItem::Task(task) = reopened.get_work_item(&task_id).unwrap() else {
         panic!("expected task");
     };

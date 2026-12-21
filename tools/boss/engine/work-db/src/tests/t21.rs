@@ -27,7 +27,7 @@ use super::*;
 
 #[test]
 fn revision_no_op_preserves_specific_attention_with_stamped_pr() {
-    let db = WorkDb::open(temp_db_path("revision-stamped-noop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-stamped-noop")).unwrap();
     let (_, task_id, exec_id) = make_waiting_human_chore(&db, "revision-stamped-noop");
     db.connect()
         .unwrap()
@@ -60,7 +60,7 @@ fn revision_no_op_preserves_specific_attention_with_stamped_pr() {
 
 #[test]
 fn delivered_chore_waiting_for_review_cannot_receive_another_implementation() {
-    let db = WorkDb::open(temp_db_path("delivered-dispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("delivered-dispatch")).unwrap();
     let (_, chore_id, exec_id) = make_waiting_human_chore(&db, "delivered-dispatch");
     db.record_worker_pr_completion(
         &exec_id,
@@ -95,7 +95,7 @@ fn delivered_chore_waiting_for_review_cannot_receive_another_implementation() {
 
 #[test]
 fn bound_pr_completion_does_not_commit_without_its_attention() {
-    let db = WorkDb::open(temp_db_path("bound-pr-attention-atomic")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bound-pr-attention-atomic")).unwrap();
     let (_, chore_id, exec_id) = make_waiting_human_chore(&db, "bound-pr-attention-atomic");
     {
         let conn = db.connect().unwrap();
@@ -127,7 +127,7 @@ fn bound_pr_completion_does_not_commit_without_its_attention() {
 /// and returns `Some(Task)` carrying the merged status and the PR url.
 #[test]
 fn mark_chore_pr_merged_advances_in_review_to_done_and_binds_pr() {
-    let db = WorkDb::open(temp_db_path("merged-advance-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-advance-done")).unwrap();
     let product_id = make_revision_product(&db, "merged-advance");
     let pr_url = "https://github.com/spinyfin/mono/pull/4001";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -160,7 +160,7 @@ fn mark_chore_pr_merged_advances_in_review_to_done_and_binds_pr() {
 /// wait forever.
 #[test]
 fn mark_chore_pr_merged_lowers_a_review_phase_positioning_hold() {
-    let db = WorkDb::open(temp_db_path("merged-clears-positioning-hold")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-clears-positioning-hold")).unwrap();
     let product_id = make_revision_product(&db, "merged-hold");
     let pr_url = "https://github.com/spinyfin/mono/pull/4008";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -218,7 +218,7 @@ fn mark_chore_pr_merged_lowers_a_review_phase_positioning_hold() {
 /// re-run against a late-arriving merge event.
 #[test]
 fn mark_chore_pr_merged_noop_when_already_done() {
-    let db = WorkDb::open(temp_db_path("merged-noop-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-noop-done")).unwrap();
     let product_id = make_revision_product(&db, "merged-noop");
     let pr_url = "https://github.com/spinyfin/mono/pull/4002";
     let chore_id = make_done_chore(&db, &product_id, pr_url);
@@ -234,7 +234,7 @@ fn mark_chore_pr_merged_noop_when_already_done() {
 /// A missing work item is a no-op, not an error — the poller may race a delete.
 #[test]
 fn mark_chore_pr_merged_noop_when_task_missing() {
-    let db = WorkDb::open(temp_db_path("merged-noop-missing")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-noop-missing")).unwrap();
     let returned = db
         .mark_chore_pr_merged("chr_does_not_exist", "https://github.com/spinyfin/mono/pull/4003")
         .unwrap();
@@ -247,7 +247,7 @@ fn mark_chore_pr_merged_noop_when_task_missing() {
 /// merging advances to `done` and returns `Some(Task)`.
 #[test]
 fn mark_chore_pr_closed_unmerged_advances_in_review_to_done() {
-    let db = WorkDb::open(temp_db_path("closed-advance-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-advance-done")).unwrap();
     let product_id = make_revision_product(&db, "closed-advance");
     let pr_url = "https://github.com/spinyfin/mono/pull/4010";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -275,7 +275,7 @@ fn mark_chore_pr_closed_unmerged_advances_in_review_to_done() {
 /// kanban's "Merging" section forever.
 #[test]
 fn mark_chore_pr_closed_unmerged_clears_stale_merge_queue_state() {
-    let db = WorkDb::open(temp_db_path("closed-clears-queue-state")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-clears-queue-state")).unwrap();
     let product_id = make_revision_product(&db, "closed-queue-state");
     let pr_url = "https://github.com/spinyfin/mono/pull/4012";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -321,7 +321,7 @@ fn mark_chore_pr_closed_unmerged_clears_stale_merge_queue_state() {
 /// no-op returning `None`.
 #[test]
 fn mark_chore_pr_closed_unmerged_noop_when_already_terminal() {
-    let db = WorkDb::open(temp_db_path("closed-noop-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-noop-done")).unwrap();
     let product_id = make_revision_product(&db, "closed-noop");
     let pr_url = "https://github.com/spinyfin/mono/pull/4011";
     let chore_id = make_done_chore(&db, &product_id, pr_url);
@@ -370,7 +370,7 @@ fn in_revision_comment(db: &WorkDb, artifact_id: &str, revise_task_id: &str, exa
 /// so this path must not pre-resolve them).
 #[test]
 fn merged_resolves_comments_while_closed_unmerged_leaves_them_in_revision() {
-    let db = WorkDb::open(temp_db_path("merged-vs-closed-comments")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("merged-vs-closed-comments")).unwrap();
     // Distinct products so the two chores don't trip the duplicate-name guard
     // (`make_in_review_chore` uses a fixed chore name).
     let merged_product = make_revision_product(&db, "merged-vs-closed-a");
@@ -414,7 +414,7 @@ fn merged_resolves_comments_while_closed_unmerged_leaves_them_in_revision() {
 /// with `pr_url` bound and its cube lease retained for teardown.
 #[test]
 fn record_worker_pr_completion_binds_pr_and_advances_to_in_review() {
-    let db = WorkDb::open(temp_db_path("rwpc-inreview-bind")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-inreview-bind")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-inreview");
     let pr_url = "https://github.com/spinyfin/mono/pull/4030";
     let pr_head_after = "0123456789abcdef0123456789abcdef01234567";
@@ -467,7 +467,7 @@ fn record_worker_pr_completion_binds_pr_and_advances_to_in_review() {
 /// and correctly refused to fabricate a PR), and finalises the execution.
 #[test]
 fn record_worker_no_op_completion_closes_done_without_pr() {
-    let db = WorkDb::open(temp_db_path("rwnc-noop-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwnc-noop-done")).unwrap();
     let (_product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwnc-noop");
 
     let completion = db
@@ -502,7 +502,7 @@ fn record_worker_no_op_completion_closes_done_without_pr() {
 /// executions makes the divergence explicit.
 #[test]
 fn pr_completion_and_no_op_completion_differ_in_status_and_pr_binding() {
-    let db = WorkDb::open(temp_db_path("rwpc-vs-noop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-vs-noop")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/4040";
 
     let (_pa, pr_chore, pr_exec) = make_waiting_human_chore(&db, "pr-path");
@@ -537,7 +537,7 @@ fn pr_completion_and_no_op_completion_differ_in_status_and_pr_binding() {
 /// Stop hook that fires more than once.
 #[test]
 fn record_worker_pr_completion_noop_when_execution_terminal() {
-    let db = WorkDb::open(temp_db_path("rwpc-terminal-noop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-terminal-noop")).unwrap();
     let (_product_id, _chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-terminal");
     let pr_url = "https://github.com/spinyfin/mono/pull/4050";
 
@@ -642,7 +642,7 @@ fn ci_head(db: &WorkDb, attempt_id: &str) -> Option<String> {
 /// were.
 #[test]
 fn revision_pr_completion_copies_produced_commit_onto_ended_attempts() {
-    let db = WorkDb::open(temp_db_path("rwpc-copy-ended")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-copy-ended")).unwrap();
     let (product_id, revision_id, exec_id) = make_waiting_human_chore(&db, "rwpc-copy-ended");
     flip_to_revision(&db, &revision_id);
 
@@ -763,7 +763,7 @@ fn revision_pr_completion_copies_produced_commit_onto_ended_attempts() {
 /// attempts, even when those rows happen to name the chore as their revision.
 #[test]
 fn chore_pr_completion_does_not_copy_produced_commit_onto_attempts() {
-    let db = WorkDb::open(temp_db_path("rwpc-chore-no-copy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rwpc-chore-no-copy")).unwrap();
     let (product_id, chore_id, exec_id) = make_waiting_human_chore(&db, "rwpc-chore-no-copy");
 
     let conflict = plant_conflict_attempt(&db, &product_id, &chore_id, &chore_id, "base-chore");

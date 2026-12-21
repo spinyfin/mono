@@ -919,7 +919,7 @@ fn upgrade_replaces_old_metadata_triggers_and_uses_indexed_history_lookups() {
         .unwrap();
     }
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     for sql in [
         "INSERT INTO metadata(key, value) VALUES ('work_item_provenance', 'false')",
@@ -1748,7 +1748,7 @@ fn incremental_provenance_tracks_non_parent_sources_and_gatekeeper_events() {
         )
         .unwrap();
     drop(db);
-    let db = WorkDb::open(_dir.path().join("state.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(_dir.path().join("state.db")).unwrap();
     let mut model = None;
     for sql in [
         "UPDATE tasks SET name = name WHERE id = ?1",

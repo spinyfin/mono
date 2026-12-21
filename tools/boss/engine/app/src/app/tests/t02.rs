@@ -1956,7 +1956,7 @@ fn constant_time_eq_true_for_two_empty_slices() {
 fn make_work_db_with_chore() -> (tempfile::TempDir, Arc<WorkDb>, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_with_repo(&db, "Test", Some("git@github.com:test/test.git"));
     let chore = create_test_chore(&db, product.id.clone(), "In-review reap test");
     (dir, db, product.id, chore.id)
@@ -2044,7 +2044,7 @@ fn in_review_chore_execution_returns_execution_id_when_in_review() {
 fn in_review_chore_execution_returns_none_for_product() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product_item = create_test_product_with_repo(&db, "Prod", None);
     let item = WorkItem::Product(product_item);
     assert!(
@@ -2151,7 +2151,7 @@ fn active_to_todo_execution_returns_execution_id() {
 fn active_to_todo_execution_returns_none_for_product() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product_item = create_test_product_with_repo(&db, "Prod", None);
     let item = WorkItem::Product(product_item);
     assert!(
@@ -2271,7 +2271,7 @@ fn live_execution_for_task_id_returns_none_for_product() {
     use boss_work_db::CreateExecutionInput;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_with_repo(&db, "Prod", Some("https://github.com/test/repo"));
     db.create_execution(
         CreateExecutionInput::builder()

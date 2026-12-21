@@ -21,7 +21,7 @@ fn create_decision(db: &WorkDb, product_id: &str, kind: DecisionKind, title: &st
 #[test]
 fn create_list_get_decision_round_trip() {
     let path = temp_db_path("decision-roundtrip");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let d1 = create_decision(
@@ -65,7 +65,7 @@ fn create_list_get_decision_round_trip() {
 #[test]
 fn list_decisions_hides_inactive_unless_requested() {
     let path = temp_db_path("decision-list-inactive");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let active = create_decision(&db, &product.id, DecisionKind::Decided, "Keep", "keep body");
@@ -83,7 +83,7 @@ fn list_decisions_hides_inactive_unless_requested() {
 #[test]
 fn revoke_decision_is_idempotent_and_blocks_superseded() {
     let path = temp_db_path("decision-revoke");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let d = create_decision(&db, &product.id, DecisionKind::Wontfix, "Title", "Body");
@@ -105,7 +105,7 @@ fn revoke_decision_is_idempotent_and_blocks_superseded() {
 #[test]
 fn supersede_decision_links_successor_and_validates() {
     let path = temp_db_path("decision-supersede");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let other = create_test_product_with_repo(&db, "Flunge", Some("git@example.com:flunge.git"));
 
@@ -130,7 +130,7 @@ fn supersede_decision_links_successor_and_validates() {
 #[test]
 fn create_decision_rejects_empty_fields_and_unknown_related() {
     let path = temp_db_path("decision-validate");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
 
     let empty_title = db.create_decision(
@@ -163,7 +163,7 @@ fn create_decision_rejects_empty_fields_and_unknown_related() {
 #[test]
 fn product_decisions_table_present_on_fresh_and_migrated_db() {
     let path = temp_db_path("decision-schema");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     {
         let conn = db.connect().unwrap();
         let exists: bool = conn
@@ -195,7 +195,7 @@ fn product_decisions_table_present_on_fresh_and_migrated_db() {
         .unwrap();
     }
     drop(db);
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     let exists: bool = conn
         .query_row(

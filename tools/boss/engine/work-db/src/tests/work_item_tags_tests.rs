@@ -7,7 +7,7 @@ use boss_protocol::{WORK_ITEM_TAG_MAX_COUNT, WORK_ITEM_TAG_MAX_LEN};
 #[test]
 fn tags_default_empty_on_fresh_task() {
     let path = temp_db_path("tags-default-empty");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "No tags yet");
 
@@ -31,7 +31,7 @@ fn tags_default_empty_on_fresh_task() {
 #[test]
 fn set_tags_round_trips_through_show_and_work_tree() {
     let path = temp_db_path("tags-set-roundtrip");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Tagged chore");
 
@@ -69,7 +69,7 @@ fn set_tags_round_trips_through_show_and_work_tree() {
 #[test]
 fn add_and_remove_tags_are_deduped_and_ordered() {
     let path = temp_db_path("tags-add-remove");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Add/remove");
 
@@ -132,7 +132,7 @@ fn add_and_remove_tags_are_deduped_and_ordered() {
 #[test]
 fn tag_longer_than_max_len_is_rejected() {
     let path = temp_db_path("tags-too-long");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Long tag");
 
@@ -165,7 +165,7 @@ fn tag_longer_than_max_len_is_rejected() {
 #[test]
 fn more_than_max_count_tags_is_rejected() {
     let path = temp_db_path("tags-too-many");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Many tags");
 
@@ -200,7 +200,7 @@ fn more_than_max_count_tags_is_rejected() {
 #[test]
 fn max_count_tags_at_limit_succeeds() {
     let path = temp_db_path("tags-at-limit");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "At limit");
 
@@ -255,7 +255,7 @@ fn apply_tag_patch_set_then_add_then_remove() {
 #[test]
 fn list_tasks_chores_and_revisions_project_tags_like_show() {
     let path = temp_db_path("tags-list-projection");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(CreateProjectInput {
@@ -415,7 +415,7 @@ fn list_tasks_chores_and_revisions_project_tags_like_show() {
 #[test]
 fn list_tasks_projects_parent_task_id_like_show() {
     let path = temp_db_path("parent-list-projection");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
     let orphan = create_test_chore_manual(&db, product.id.clone(), "Orphan chore");

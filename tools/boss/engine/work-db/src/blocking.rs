@@ -2782,7 +2782,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn mem_db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
     }
 
     /// A retired `verified_requeue` attempt created at `created`, with an

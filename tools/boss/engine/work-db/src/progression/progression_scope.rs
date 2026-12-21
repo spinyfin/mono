@@ -73,7 +73,7 @@ mod tests {
     fn scope_is_a_durable_one_hop_snapshot_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scope.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product(&db);
         let item = create_test_chore_manual(&db, &product.id, "Item");
         let revision = create_test_chore_manual(&db, &product.id, "Revision");
@@ -128,7 +128,7 @@ mod tests {
         drop(conn);
         db.capture_progression_neighbourhood(&execution.id).unwrap();
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         db.check_progression_scope(&execution.id, &dependent.id).unwrap();
         assert!(db.check_progression_scope(&execution.id, &outside.id).is_err());
         assert!(db.check_progression_scope("missing", &item.id).is_err());
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn dependency_sweep_preserves_a_progression_block() {
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         let product = create_test_product(&db);
         let item = create_test_chore_manual(&db, &product.id, "Deliberately blocked");
         db.update_work_item_as_actor(

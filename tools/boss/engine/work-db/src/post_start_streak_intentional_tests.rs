@@ -174,11 +174,11 @@ fn named_upgrade_removes_previously_counted_provider_requeues() {
         DELETE FROM schema_migrations WHERE id = '20261215_1200_post_start_streak_intentional_outcomes'",
     );
     drop(fx);
-    let upgraded = WorkDb::open(path.clone()).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert!(upgraded.active_post_start_failure_streaks().unwrap().is_empty());
     drop(upgraded);
     assert!(
-        WorkDb::open(path)
+        crate::test_support::open_with_cached_schema(path)
             .unwrap()
             .active_post_start_failure_streaks()
             .unwrap()

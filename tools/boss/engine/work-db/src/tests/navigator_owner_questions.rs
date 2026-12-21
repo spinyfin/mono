@@ -4,7 +4,7 @@ use boss_protocol::{GatekeeperResolution, OperatorQuestion, OperatorQuestionProv
 
 #[test]
 fn owner_question_survives_a_sibling_waiting_for_its_answer() {
-    let db = WorkDb::open(temp_db_path("owner-question-waiting-sibling")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("owner-question-waiting-sibling")).unwrap();
     let product = make_revision_product(&db, "owner-question-waiting-sibling");
     let root = make_in_review_chore(&db, &product, PR);
     let asked = insert_revision_row(&db, &product, &root);
@@ -89,7 +89,7 @@ fn capture(model: &Model, name: &str, ids: &[&str]) {
 
 #[test]
 fn forwarded_owner_questions_reproject_on_runtime_toggle_and_clear() {
-    let db = WorkDb::open(temp_db_path("forwarded-owner-question-placement")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("forwarded-owner-question-placement")).unwrap();
     let product = make_revision_product(&db, "forwarded-owner-question-placement");
     let root = make_in_review_chore(&db, &product, PR);
     let asked = insert_revision_row(&db, &product, &root);

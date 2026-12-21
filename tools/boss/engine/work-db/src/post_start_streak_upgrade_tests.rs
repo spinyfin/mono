@@ -26,7 +26,7 @@ fn upgrade(forgotten: &[&str], seed: impl FnOnce(&Fx)) -> (tempfile::TempDir, Wo
          END;",
     );
     drop(fx);
-    (dir, WorkDb::open(path).unwrap())
+    (dir, crate::test_support::open_with_cached_schema(path).unwrap())
 }
 
 fn count(db: &WorkDb, sql: &str) -> i64 {

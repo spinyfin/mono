@@ -1233,7 +1233,7 @@ mod tests {
 
     /// Per-test named shared-cache in-memory db (see `work::tests`).
     fn mem_db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
     }
 
     fn input(artifact_id: &str, exact: &str, prefix: &str, suffix: &str) -> CreateCommentInput {

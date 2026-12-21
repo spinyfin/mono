@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn sync_project_design_doc_from_detector_populates_when_null() {
     let path = temp_db_path("detector-sync-empty");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let wrote = db
@@ -37,7 +37,7 @@ fn sync_project_design_doc_from_detector_populates_when_null() {
 #[test]
 fn sync_project_design_doc_from_detector_skips_when_pointer_set() {
     let path = temp_db_path("detector-sync-skip");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(set_design_doc_input(&project.id, "tools/boss/docs/designs/manual.md"))
@@ -65,7 +65,7 @@ fn sync_project_design_doc_from_detector_skips_when_pointer_set() {
 #[test]
 fn sync_project_design_doc_from_detector_validates_path() {
     let path = temp_db_path("detector-sync-bad-path");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let err = db
@@ -80,7 +80,7 @@ fn sync_project_design_doc_from_detector_validates_path() {
 #[test]
 fn audit_records_first_set_as_old_null_new_value() {
     let path = temp_db_path("audit-first-set");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(set_design_doc_input(&project.id, "tools/boss/docs/designs/foo.md"))
@@ -104,7 +104,7 @@ fn audit_records_first_set_as_old_null_new_value() {
 #[test]
 fn audit_records_one_row_per_changed_column() {
     let path = temp_db_path("audit-three-cols");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -129,7 +129,7 @@ fn audit_records_one_row_per_changed_column() {
 #[test]
 fn audit_no_op_writes_emit_no_extra_rows() {
     let path = temp_db_path("audit-noop");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let input = SetProjectDesignDocInput {
@@ -154,7 +154,7 @@ fn audit_no_op_writes_emit_no_extra_rows() {
 #[test]
 fn audit_records_unset_as_old_value_new_null() {
     let path = temp_db_path("audit-unset");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     db.set_project_design_doc(SetProjectDesignDocInput {
@@ -191,7 +191,7 @@ fn audit_records_unset_as_old_value_new_null() {
 #[test]
 fn audit_records_detector_actor_on_sync() {
     let path = temp_db_path("audit-detector-actor");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
 
     let wrote = db
@@ -221,7 +221,7 @@ fn audit_records_detector_actor_on_sync() {
 #[test]
 fn surface_design_doc_conflict_on_approve_no_pointer_is_no_op() {
     let path = temp_db_path("approve-conflict-no-pointer");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, project) = seed_project_for_design_doc(&db);
     let execution = seed_execution_for(&db, &product.id, &project.id);
 
@@ -243,7 +243,7 @@ fn surface_design_doc_conflict_on_approve_no_pointer_is_no_op() {
 #[test]
 fn surface_design_doc_conflict_on_approve_silent_when_pointer_matches() {
     let path = temp_db_path("approve-conflict-match");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, project) = seed_project_for_design_doc(&db);
     let execution = seed_execution_for(&db, &product.id, &project.id);
 
@@ -269,7 +269,7 @@ fn surface_design_doc_conflict_on_approve_silent_when_pointer_matches() {
 #[test]
 fn surface_design_doc_conflict_on_approve_emits_attention_item_when_pointer_differs() {
     let path = temp_db_path("approve-conflict-emits");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let (product, project) = seed_project_for_design_doc(&db);
     let execution = seed_execution_for(&db, &product.id, &project.id);
 
@@ -322,7 +322,7 @@ fn surface_design_doc_conflict_on_approve_emits_attention_item_when_pointer_diff
 
 #[test]
 fn sync_task_doc_pointer_from_detector_populates_when_null() {
-    let db = WorkDb::open(temp_db_path("task-doc-sync-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-sync-empty")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
 
     let wrote = db
@@ -342,7 +342,7 @@ fn sync_task_doc_pointer_from_detector_populates_when_null() {
 
 #[test]
 fn sync_task_doc_pointer_from_detector_skips_when_set() {
-    let db = WorkDb::open(temp_db_path("task-doc-sync-skip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-sync-skip")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
 
     db.set_task_doc_pointer(&task.id, None, Some("main"), Some("docs/investigations/manual.md"))
@@ -359,7 +359,7 @@ fn sync_task_doc_pointer_from_detector_skips_when_set() {
 
 #[test]
 fn sync_task_doc_pointer_validates_path() {
-    let db = WorkDb::open(temp_db_path("task-doc-bad-path")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-bad-path")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
     let err = db
         .sync_task_doc_pointer_from_detector(&task.id, None, None, "/absolute/path.md")
@@ -371,7 +371,7 @@ fn sync_task_doc_pointer_validates_path() {
 #[test]
 fn set_task_doc_pointer_branch_only_keeps_path() {
     // path = None updates only the branch (the merged-after-set path).
-    let db = WorkDb::open(temp_db_path("task-doc-branch-only")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-branch-only")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
     db.set_task_doc_pointer(
         &task.id,
@@ -404,7 +404,7 @@ fn set_task_doc_pointer_branch_only_keeps_path() {
 /// detector uses (`set_task_doc_pointer`) under a structured input.
 #[test]
 fn set_task_doc_round_trip_exposes_doc_link_in_work_tree() {
-    let db = WorkDb::open(temp_db_path("task-doc-cli-roundtrip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-cli-roundtrip")).unwrap();
     let (product, task) = seed_investigation_for_doc(&db);
 
     let updated = db
@@ -613,7 +613,7 @@ fn leaf_task(item: WorkItem) -> Task {
 /// rather than by someone remembering to extend an allowlist.
 #[test]
 fn detector_populates_per_task_doc_for_every_kind() {
-    let db = WorkDb::open(temp_db_path("task-doc-every-kind")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-every-kind")).unwrap();
     let product = create_test_product(&db);
     for kind in TaskKind::ALL {
         let task = seed_work_item_of_kind(&db, &product, kind);
@@ -660,7 +660,7 @@ fn detector_populates_per_task_doc_for_every_kind() {
 /// write/read contract for any kind.
 #[test]
 fn set_doc_then_show_round_trips_for_chore_and_investigation() {
-    let db = WorkDb::open(temp_db_path("task-doc-set-show-kinds")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-set-show-kinds")).unwrap();
     let product = create_test_product(&db);
     for kind in [TaskKind::Chore, TaskKind::Investigation] {
         let task = seed_work_item_of_kind(&db, &product, &kind);
@@ -719,7 +719,7 @@ fn set_doc_then_show_round_trips_for_chore_and_investigation() {
 /// off the other.
 #[test]
 fn design_with_project_still_surfaces_per_task_doc_pointer() {
-    let db = WorkDb::open(temp_db_path("task-doc-design-with-project")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-design-with-project")).unwrap();
     let (_product, project) = seed_project_for_design_doc(&db);
     let tree = db.get_work_tree(&project.product_id).unwrap();
     let design = tree
@@ -747,7 +747,7 @@ fn design_with_project_still_surfaces_per_task_doc_pointer() {
 
 #[test]
 fn resolve_task_doc_pointer_none_when_unset() {
-    let db = WorkDb::open(temp_db_path("task-doc-resolve-unset")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-resolve-unset")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
     let conn = db.connect().unwrap();
     let mut queries = 0u64;
@@ -757,7 +757,7 @@ fn resolve_task_doc_pointer_none_when_unset() {
 
 #[test]
 fn resolve_task_doc_pointer_builds_same_product_urls() {
-    let db = WorkDb::open(temp_db_path("task-doc-resolve")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("task-doc-resolve")).unwrap();
     let (_product, task) = seed_investigation_for_doc(&db);
     db.sync_task_doc_pointer_from_detector(&task.id, None, Some("boss/exec_abc_1"), "docs/investigations/foo.md")
         .unwrap();

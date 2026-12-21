@@ -22,7 +22,7 @@ fn attention_reconcile_releases_connection_between_kinds() {
         }
     }
 
-    let db = WorkDb::open(temp_db_path("attention-kind-holds")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attention-kind-holds")).unwrap();
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(
@@ -63,7 +63,7 @@ fn attention_reconcile_releases_connection_between_kinds() {
 
 #[test]
 fn narrow_workspace_scan_filters_and_keeps_the_first_lease() {
-    let db = WorkDb::open(temp_db_path("workspace-scan")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("workspace-scan")).unwrap();
     db.connect().unwrap().execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
          INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at,cube_lease_id,workspace_path)
@@ -82,7 +82,7 @@ fn narrow_workspace_scan_filters_and_keeps_the_first_lease() {
 
 #[test]
 fn in_flight_plan_avoids_terminal_history_and_sort() {
-    let db = WorkDb::open(temp_db_path("in-flight-plan")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("in-flight-plan")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
@@ -156,7 +156,7 @@ mod scale {
     #[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
     fn sixty_one_concurrent_resolvers_allow_writes_and_release_before_workspace_lookup() {
         let (_dir, path) = disk_db_path("design-doc-contention");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = create_test_product(&db);
         let project = project(&db, &product.id);
         let index_sql: String = {
@@ -248,7 +248,7 @@ mod scale {
 #[test]
 fn open_kind_probe_uses_partial_index_over_large_resolved_history() {
     let (_dir, path) = disk_db_path("attention-open-kind-plan");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
@@ -278,7 +278,7 @@ fn open_kind_probe_uses_partial_index_over_large_resolved_history() {
 
 #[test]
 fn retired_question_resume_warning_clears_when_that_resume_starts() {
-    let db = WorkDb::open(temp_db_path("retired-question-resume-warning")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retired-question-resume-warning")).unwrap();
     let conn = db.connect().unwrap();
     conn.execute_batch(
         "INSERT INTO work_executions(id,work_item_id,kind,status,repo_remote_url,created_at)

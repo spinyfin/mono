@@ -162,7 +162,7 @@ async fn validated_no_op_survives_restart_and_finishes_without_another_worker_ev
     // Reopen the database and recreate the handler: no retained-input cache survives.
     let path = db.path().to_owned();
     drop(db);
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     db.connect().unwrap().execute_batch("DROP TRIGGER fail_no_op").unwrap();
     let harness = recovery_handler(db.clone(), workspace.path()).await;
     let pending_execution = db.get_execution(&execution_id).unwrap();

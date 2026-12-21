@@ -104,7 +104,8 @@ fn ready_pr_review_execution(db: &WorkDb, work_item_id: &str) -> WorkExecution {
 #[tokio::test]
 async fn breaker_pause_holds_every_enqueue_entry_point_then_drains_on_resume() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let (coordinator, cube, runner, _events) = paused_dispatch_fixture(db.clone());
@@ -224,7 +225,8 @@ async fn breaker_pause_holds_every_enqueue_entry_point_then_drains_on_resume() {
 #[tokio::test]
 async fn schedule_execution_refuses_a_queued_row_when_a_pause_lands_after_the_claim() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Racing the pause");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -281,7 +283,8 @@ async fn schedule_execution_refuses_a_queued_row_when_a_pause_lands_after_the_cl
 #[tokio::test]
 async fn operator_pause_still_admits_a_review_at_the_chokepoint() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_, chore_id) = make_pr_review_fixture(&db, None);
     let execution = ready_pr_review_execution(&db, &chore_id);
 
@@ -498,7 +501,8 @@ async fn force_dispatch_without_operator_intent_is_still_held() {
 #[tokio::test]
 async fn pause_bypass_override_is_admitted_under_an_operator_pause() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "operator forced while paused");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -533,7 +537,8 @@ async fn pause_bypass_override_is_admitted_under_an_operator_pause() {
 #[tokio::test]
 async fn pause_bypass_override_is_held_under_a_breaker_pause() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "not forceable through breaker");
     db.reconcile_product_executions(&product.id).unwrap();

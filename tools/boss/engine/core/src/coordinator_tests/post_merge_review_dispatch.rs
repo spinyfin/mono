@@ -67,7 +67,7 @@ fn make_post_merge_review_execution(db: &WorkDb, merge_sha: &str) -> WorkExecuti
 #[tokio::test]
 async fn post_merge_review_batch_member_positions_via_goto_revision_not_pr() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let merge_sha = "merge-sha-abc123";
@@ -127,7 +127,7 @@ async fn post_merge_review_batch_member_positions_via_goto_revision_not_pr() {
 #[tokio::test]
 async fn review_guide_positions_at_frozen_comparison_head() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product_named(&db, "GuideProduct");
     let root = create_test_chore_manual(&db, product.id, "guide target");

@@ -7,7 +7,7 @@ use boss_protocol::{
 };
 
 fn open() -> WorkDb {
-    WorkDb::open(temp_db_path("operator-disposition")).unwrap()
+    crate::test_support::open_with_cached_schema(temp_db_path("operator-disposition")).unwrap()
 }
 
 fn card(options: Vec<OperatorChoiceOption>) -> OperatorQuestion {

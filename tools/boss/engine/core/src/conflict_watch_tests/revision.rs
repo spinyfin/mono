@@ -9,7 +9,7 @@ async fn detection_spawns_revision_and_stamps_attempt() {
     // `revision_task_id`, creates NO bespoke conflict_resolution execution,
     // and leaves the parent in `in_review` (new-model parent-state).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/30";
     let (product, chore) = make_in_review(&db, "C-rev-spawn", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -66,7 +66,7 @@ async fn detection_spawns_revision_and_stamps_attempt() {
 #[tokio::test]
 async fn spawned_revision_inherits_critical_priority_from_chain_root() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/31";
     let (product, chore) = make_in_review(&db, "C-rev-critical", pr);
     db.connect()
@@ -112,7 +112,7 @@ async fn detection_idempotent_does_not_double_spawn_revision() {
     // Re-firing on the same base sha reuses the existing attempt (whose
     // revision_task_id is already set) and spawns no second revision.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/31";
     let (product, chore) = make_in_review(&db, "C-rev-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -159,7 +159,7 @@ async fn spawned_revision_pins_standard_reasoning_regardless_of_chain_root() {
     // root's `reasoning`. Give the chain root `investigation` and confirm
     // the spawned revision still comes back `standard`.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/34";
     let (product, chore) = make_in_review(&db, "C-rev-reasoning", pr);
     db.connect()
@@ -199,7 +199,7 @@ async fn create_revision_failure_abandons_attempt() {
     // the producer marks the ledger row `abandoned` so it never strands
     // as a pending attempt with no fix vehicle, and spawns no revision.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/33";
     let (product, chore) = make_in_review(&db, "C-rev-fail", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -245,7 +245,7 @@ async fn create_revision_failure_abandons_attempt() {
 #[tokio::test]
 async fn detection_mints_runnable_revision_when_in_review_siblings_exist() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1508";
     let (product, chore) = make_in_review(&db, "C-open-revs", pr);
     let checker = open_checker();
@@ -307,7 +307,7 @@ async fn a_requested_merge_keeps_its_paused_label_through_the_revision_handoff_u
     // in review but the card must keep saying why the merge stopped; the label
     // goes only when the conflict is really retired through `on_resolved`.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/32";
     let (product, chore) = make_in_review(&db, "C-rev-label", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

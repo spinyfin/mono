@@ -52,7 +52,7 @@ fn row_state(row: &EngineAttemptListEntry) -> (&str, &str) {
 #[tokio::test]
 async fn force_push_from_red_head_to_green_head_clears_the_card() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3852";
     let (product, chore) = make_in_review(&db, "C-force-push-green", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -98,7 +98,7 @@ async fn force_push_from_red_head_to_green_head_clears_the_card() {
 #[tokio::test]
 async fn failing_current_head_still_shows_failing_after_a_force_push() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3853";
     let (product, chore) = make_in_review(&db, "C-force-push-red", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -135,7 +135,7 @@ async fn failing_current_head_still_shows_failing_after_a_force_push() {
 #[tokio::test]
 async fn stale_attempt_without_a_blocking_signal_is_still_reported() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3854";
     let (product, chore) = make_in_review(&db, "C-force-push-no-signal", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

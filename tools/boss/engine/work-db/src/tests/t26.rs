@@ -18,7 +18,7 @@ use super::*;
 /// unmet prereq is moved back to `waiting_dependency` and reports `true`.
 #[test]
 fn downgrade_ready_to_waiting_dependency_moves_a_ready_execution_back() {
-    let db = WorkDb::open(temp_db_path("downgrade-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("downgrade-happy")).unwrap();
     let product = create_test_product_named(&db, "Boss-downgrade-happy");
     let chore = create_test_chore(&db, product.id.clone(), "downgrade-happy");
     let exec = create_ready_chore_execution(&db, chore.id.clone());
@@ -40,7 +40,7 @@ fn downgrade_ready_to_waiting_dependency_moves_a_ready_execution_back() {
 /// already-downgraded row keeps its state.
 #[test]
 fn downgrade_ready_to_waiting_dependency_no_ops_on_non_ready_and_unknown() {
-    let db = WorkDb::open(temp_db_path("downgrade-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("downgrade-guard")).unwrap();
     let product = create_test_product_named(&db, "Boss-downgrade-guard");
     let chore = create_test_chore(&db, product.id.clone(), "downgrade-guard");
     let exec = create_ready_chore_execution(&db, chore.id.clone());
@@ -68,7 +68,7 @@ fn downgrade_ready_to_waiting_dependency_no_ops_on_non_ready_and_unknown() {
 /// `ready` execution on another work item is untouched.
 #[test]
 fn downgrade_ready_to_waiting_dependency_leaves_other_executions_alone() {
-    let db = WorkDb::open(temp_db_path("downgrade-scope")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("downgrade-scope")).unwrap();
     let product = create_test_product_named(&db, "Boss-downgrade-scope");
     let target_chore = create_test_chore(&db, product.id.clone(), "downgrade-target");
     let other_chore = create_test_chore(&db, product.id.clone(), "downgrade-other");
@@ -111,7 +111,7 @@ fn seed_ready_revision(db: &WorkDb, label: &str) -> (String, String) {
 /// successful revision reaches. Reports `true` because the task transitioned.
 #[test]
 fn retire_stale_revision_before_dispatch_abandons_execution_and_advances_task() {
-    let db = WorkDb::open(temp_db_path("retire-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-happy")).unwrap();
     let (revision, exec_id) = seed_ready_revision(&db, "retire-happy");
 
     assert!(
@@ -135,7 +135,7 @@ fn retire_stale_revision_before_dispatch_abandons_execution_and_advances_task() 
 /// is still retired.
 #[test]
 fn retire_stale_revision_before_dispatch_accepts_an_active_revision() {
-    let db = WorkDb::open(temp_db_path("retire-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-active")).unwrap();
     let (revision, exec_id) = seed_ready_revision(&db, "retire-active");
     db.update_work_item(
         &revision,
@@ -158,7 +158,7 @@ fn retire_stale_revision_before_dispatch_accepts_an_active_revision() {
 /// reports `false` and the task keeps its status.
 #[test]
 fn retire_stale_revision_before_dispatch_leaves_a_non_stale_revision_alone() {
-    let db = WorkDb::open(temp_db_path("retire-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-guard")).unwrap();
     let (revision, exec_id) = seed_ready_revision(&db, "retire-guard");
     db.update_work_item(
         &revision,
@@ -184,7 +184,7 @@ fn retire_stale_revision_before_dispatch_leaves_a_non_stale_revision_alone() {
 /// first call moved the task to `in_review`, so the guard now misses.
 #[test]
 fn retire_stale_revision_before_dispatch_is_idempotent() {
-    let db = WorkDb::open(temp_db_path("retire-idem")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("retire-idem")).unwrap();
     let (revision, exec_id) = seed_ready_revision(&db, "retire-idem");
 
     assert!(db.retire_stale_revision_before_dispatch(&exec_id, &revision).unwrap());
@@ -230,7 +230,7 @@ fn queued_member_ids(db: &WorkDb, product_id: &str) -> Vec<String> {
 /// `merge_queue_detail` blob the poller stamped, and nothing else.
 #[test]
 fn list_queued_merge_queue_members_returns_queued_members_with_detail() {
-    let db = WorkDb::open(temp_db_path("mq-list-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-list-happy")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-happy");
     let first = create_test_chore(&db, product.id.clone(), "mq-first").id;
     let second = create_test_chore(&db, product.id.clone(), "mq-second").id;
@@ -255,7 +255,7 @@ fn list_queued_merge_queue_members_returns_queued_members_with_detail() {
 /// the poller observed leaving it (`merge_queue_state` back to NULL).
 #[test]
 fn list_queued_merge_queue_members_excludes_non_queued_tasks() {
-    let db = WorkDb::open(temp_db_path("mq-list-nonqueued")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-list-nonqueued")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-nonqueued");
     let queued = create_test_chore(&db, product.id.clone(), "mq-queued").id;
     let never_queued = create_test_chore(&db, product.id.clone(), "mq-never").id;
@@ -288,7 +288,7 @@ fn list_queued_merge_queue_members_excludes_non_queued_tasks() {
 /// leaks into this product's renumbering pass.
 #[test]
 fn list_queued_merge_queue_members_excludes_other_products() {
-    let db = WorkDb::open(temp_db_path("mq-list-scope")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-list-scope")).unwrap();
     let mine = create_test_product_named(&db, "Boss-mq-mine");
     let theirs = create_test_product_named(&db, "Boss-mq-theirs");
     let my_task = create_test_chore(&db, mine.id.clone(), "mq-mine").id;
@@ -312,7 +312,7 @@ fn list_queued_merge_queue_members_excludes_other_products() {
 /// members (rather than erroring), as does an unknown product id.
 #[test]
 fn list_queued_merge_queue_members_is_empty_when_nothing_is_queued() {
-    let db = WorkDb::open(temp_db_path("mq-list-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-list-empty")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-empty");
     create_test_chore(&db, product.id.clone(), "mq-idle");
 
@@ -345,7 +345,7 @@ fn queued_detail(db: &WorkDb, product_id: &str, task_id: &str) -> Option<String>
 /// caller knows to emit a change event.
 #[test]
 fn update_task_merge_queue_detail_persists_the_new_detail() {
-    let db = WorkDb::open(temp_db_path("mq-detail-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-detail-happy")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-detail-happy");
     let task = create_test_chore(&db, product.id.clone(), "mq-detail").id;
     enqueue_in_merge_queue(&db, &task, "{\"position\":3}");
@@ -366,7 +366,7 @@ fn update_task_merge_queue_detail_persists_the_new_detail() {
 /// matches no row and likewise reports `false`.
 #[test]
 fn update_task_merge_queue_detail_reports_false_when_unchanged_or_unknown() {
-    let db = WorkDb::open(temp_db_path("mq-detail-noop")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-detail-noop")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-detail-noop");
     let task = create_test_chore(&db, product.id.clone(), "mq-detail-noop").id;
     enqueue_in_merge_queue(&db, &task, "{\"position\":1}");
@@ -395,7 +395,7 @@ fn update_task_merge_queue_detail_reports_false_when_unchanged_or_unknown() {
 /// a poll observed it leave before the recomputed position was written back.
 #[test]
 fn update_task_merge_queue_detail_skips_a_row_that_left_the_queue() {
-    let db = WorkDb::open(temp_db_path("mq-detail-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-detail-guard")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-detail-guard");
     let task = create_test_chore(&db, product.id.clone(), "mq-detail-guard").id;
     enqueue_in_merge_queue(&db, &task, "{\"position\":2}");
@@ -425,7 +425,7 @@ fn update_task_merge_queue_detail_skips_a_row_that_left_the_queue() {
 /// position onto an unrelated task.
 #[test]
 fn update_task_merge_queue_detail_skips_a_never_queued_task() {
-    let db = WorkDb::open(temp_db_path("mq-detail-never")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mq-detail-never")).unwrap();
     let product = create_test_product_named(&db, "Boss-mq-detail-never");
     let task = create_test_chore(&db, product.id.clone(), "mq-detail-never").id;
 
@@ -456,7 +456,7 @@ fn pair_merge_order(db: &WorkDb, later: &str, first: &str) {
 /// (`done`) sibling, carrying the PR url the forward-port brief names.
 #[test]
 fn merge_order_merged_siblings_returns_merged_siblings_with_pr_urls() {
-    let db = WorkDb::open(temp_db_path("mo-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mo-happy")).unwrap();
     let product = make_revision_product(&db, "mo-happy");
     let merged_pr = "https://github.com/spinyfin/mono/pull/701";
     let merged = make_done_chore(&db, &product, merged_pr);
@@ -477,7 +477,7 @@ fn merge_order_merged_siblings_returns_merged_siblings_with_pr_urls() {
 /// edge, so the "first" side of a pair also sees a merged "later" partner.
 #[test]
 fn merge_order_merged_siblings_resolves_the_pair_from_either_side() {
-    let db = WorkDb::open(temp_db_path("mo-direction")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mo-direction")).unwrap();
     let product = make_revision_product(&db, "mo-direction");
     let merged_pr = "https://github.com/spinyfin/mono/pull/702";
     // The *dependent* ("later") side is the one that merged first in practice.
@@ -494,7 +494,7 @@ fn merge_order_merged_siblings_resolves_the_pair_from_either_side() {
 /// has not landed yet is not a preservation constraint and is filtered out.
 #[test]
 fn merge_order_merged_siblings_excludes_unmerged_siblings() {
-    let db = WorkDb::open(temp_db_path("mo-unmerged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mo-unmerged")).unwrap();
     let product = make_revision_product(&db, "mo-unmerged");
     let merged_pr = "https://github.com/spinyfin/mono/pull/703";
     let merged = make_done_chore(&db, &product, merged_pr);
@@ -528,7 +528,7 @@ fn merge_order_merged_siblings_excludes_unmerged_siblings() {
 /// leak into the soft merge-sequencing read.
 #[test]
 fn merge_order_merged_siblings_ignores_blocks_edges() {
-    let db = WorkDb::open(temp_db_path("mo-blocks")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mo-blocks")).unwrap();
     let product = make_revision_product(&db, "mo-blocks");
     let merged = make_done_chore(&db, &product, "https://github.com/spinyfin/mono/pull/705");
     let later = create_test_chore(&db, product.clone(), "mo-later-blocks").id;
@@ -549,7 +549,7 @@ fn merge_order_merged_siblings_ignores_blocks_edges() {
 /// siblings, so the brief composer stamps no preservation clause.
 #[test]
 fn merge_order_merged_siblings_is_empty_without_a_chain() {
-    let db = WorkDb::open(temp_db_path("mo-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mo-empty")).unwrap();
     let product = make_revision_product(&db, "mo-empty");
     let lonely = create_test_chore(&db, product.clone(), "mo-lonely").id;
 
@@ -586,7 +586,7 @@ fn has_ready_execution(db: &WorkDb, work_item_id: &str) -> bool {
 /// and its id reported.
 #[test]
 fn promote_todo_autostart_stuck_executions_promotes_a_stuck_item() {
-    let db = WorkDb::open(temp_db_path("promote-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("promote-happy")).unwrap();
     let product = create_test_product_named(&db, "Boss-promote-happy");
     let chore = create_test_chore(&db, product.id.clone(), "promote-happy");
     create_waiting_dependency_execution(&db, &chore.id);
@@ -604,7 +604,7 @@ fn promote_todo_autostart_stuck_executions_promotes_a_stuck_item() {
 /// human's call.
 #[test]
 fn promote_todo_autostart_stuck_executions_skips_non_autostart_items() {
-    let db = WorkDb::open(temp_db_path("promote-manual")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("promote-manual")).unwrap();
     let product = create_test_product_named(&db, "Boss-promote-manual");
     let chore = create_test_chore_manual(&db, product.id.clone(), "promote-manual");
     create_waiting_dependency_execution(&db, &chore.id);
@@ -623,7 +623,7 @@ fn promote_todo_autostart_stuck_executions_skips_non_autostart_items() {
 /// `ready` — needs no promotion and is not reported.
 #[test]
 fn promote_todo_autostart_stuck_executions_skips_already_ready_items() {
-    let db = WorkDb::open(temp_db_path("promote-ready")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("promote-ready")).unwrap();
     let product = create_test_product_named(&db, "Boss-promote-ready");
     let chore = create_test_chore(&db, product.id.clone(), "promote-ready");
     create_ready_chore_execution(&db, chore.id.clone());
@@ -648,7 +648,7 @@ fn promote_todo_autostart_stuck_executions_skips_already_ready_items() {
 /// status filter and never exercise `gating_prereqs_for` at all.
 #[test]
 fn promote_todo_autostart_stuck_executions_skips_items_with_unmet_prereqs() {
-    let db = WorkDb::open(temp_db_path("promote-gated")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("promote-gated")).unwrap();
     let product = create_test_product_named(&db, "Boss-promote-gated");
     let gate = create_test_chore(&db, product.id.clone(), "promote-gate");
     let gated = create_test_chore(&db, product.id.clone(), "promote-gated");
@@ -686,7 +686,7 @@ fn promote_todo_autostart_stuck_executions_skips_items_with_unmet_prereqs() {
 /// left to promote — the first pass already moved the item to `ready`.
 #[test]
 fn promote_todo_autostart_stuck_executions_is_idempotent() {
-    let db = WorkDb::open(temp_db_path("promote-idem")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("promote-idem")).unwrap();
     let product = create_test_product_named(&db, "Boss-promote-idem");
     let chore = create_test_chore(&db, product.id.clone(), "promote-idem");
     create_waiting_dependency_execution(&db, &chore.id);
@@ -726,7 +726,7 @@ fn has_active_signal(db: &WorkDb, work_item_id: &str, reason: &str) -> bool {
 /// PR url, and the engine as the status actor.
 #[test]
 fn mark_chore_blocked_deletion_signoff_flips_a_merge_conflict_chore() {
-    let db = WorkDb::open(temp_db_path("signoff-happy")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("signoff-happy")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/801";
     let chore = seed_chore_blocked_on_merge_conflict(&db, "signoff-happy", pr_url);
 
@@ -764,7 +764,7 @@ fn mark_chore_blocked_deletion_signoff_flips_a_merge_conflict_chore() {
 /// keep the chore in the merge-conflict sweep's candidate set.
 #[test]
 fn mark_chore_blocked_deletion_signoff_clears_the_merge_conflict_signal() {
-    let db = WorkDb::open(temp_db_path("signoff-signal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("signoff-signal")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/802";
     let chore = seed_chore_blocked_on_merge_conflict(&db, "signoff-signal", pr_url);
     assert!(
@@ -788,7 +788,7 @@ fn mark_chore_blocked_deletion_signoff_clears_the_merge_conflict_signal() {
 /// alone and the call returns `Ok(None)`.
 #[test]
 fn mark_chore_blocked_deletion_signoff_no_ops_on_an_unmarkable_chore() {
-    let db = WorkDb::open(temp_db_path("signoff-guard")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("signoff-guard")).unwrap();
     let product = make_revision_product(&db, "signoff-guard");
     let pr_url = "https://github.com/spinyfin/mono/pull/803";
     let chore = make_in_review_chore(&db, &product, pr_url);
@@ -812,7 +812,7 @@ fn mark_chore_blocked_deletion_signoff_no_ops_on_an_unmarkable_chore() {
 /// blocked chore is not indiscriminately re-pointed at the signoff halt.
 #[test]
 fn mark_chore_blocked_deletion_signoff_no_ops_on_a_differently_blocked_chore() {
-    let db = WorkDb::open(temp_db_path("signoff-other-reason")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("signoff-other-reason")).unwrap();
     let product = make_revision_product(&db, "signoff-other-reason");
     let pr_url = "https://github.com/spinyfin/mono/pull/804";
     let chore = make_in_review_chore(&db, &product, pr_url);
@@ -838,7 +838,7 @@ fn mark_chore_blocked_deletion_signoff_no_ops_on_a_differently_blocked_chore() {
 /// without disturbing the halt.
 #[test]
 fn mark_chore_blocked_deletion_signoff_is_idempotent() {
-    let db = WorkDb::open(temp_db_path("signoff-idem")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("signoff-idem")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/805";
     let chore = seed_chore_blocked_on_merge_conflict(&db, "signoff-idem", pr_url);
 

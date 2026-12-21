@@ -51,7 +51,7 @@ fn attempts(db: &WorkDb, chore: &str) -> Vec<crate::work::ConflictResolution> {
 #[tokio::test]
 async fn an_eviction_on_a_mergeable_pr_spawns_one_conflict_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2082";
     let (product, chore) = make_in_review(&db, "C-queue-evict", pr);
     let publisher = RecordingPublisher::default();
@@ -87,7 +87,7 @@ async fn a_mergeable_probe_does_not_close_the_revision_before_it_has_run() {
     // the very next sweep sees a "clean" PR. That must not be taken as the
     // conflict having gone away.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2083";
     let (product, chore) = make_in_review(&db, "C-queue-evict-clean-sweep", pr);
     let publisher = RecordingPublisher::default();
@@ -127,7 +127,7 @@ async fn a_mergeable_probe_does_not_close_the_revision_before_it_has_run() {
 #[tokio::test]
 async fn a_repeat_eviction_adds_nothing_while_the_revision_is_live() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2084";
     let (product, chore) = make_in_review(&db, "C-queue-evict-repeat", pr);
     let publisher = RecordingPublisher::default();
@@ -150,7 +150,7 @@ async fn an_eviction_defers_to_a_conflict_revision_github_already_started() {
     // GitHub saw the conflict first and conflict watch is already fixing it:
     // the queue's eviction of the same PR must not mint a competitor.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2085";
     let (product, chore) = make_in_review(&db, "C-queue-evict-existing", pr);
     let publisher = RecordingPublisher::default();
@@ -182,7 +182,7 @@ async fn a_second_eviction_of_the_same_head_gets_a_fresh_revision_once_the_first
     // still queued, not merged), so the head is unchanged when the queue
     // evicts it again. The finished attempt must not block a new one.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2086";
     let (product, chore) = make_in_review(&db, "C-queue-evict-again", pr);
     let publisher = RecordingPublisher::default();
@@ -232,7 +232,7 @@ async fn a_second_eviction_of_the_same_head_gets_a_fresh_revision_once_the_first
 async fn an_eviction_starts_nothing_when_pr_maintenance_is_turned_off() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/2087";
     let (product, chore) = make_in_review(&db, "C-queue-evict-opt-out", pr);
     set_product_auto_pr_maintenance(&db_path, &product, false);
@@ -251,7 +251,7 @@ async fn an_eviction_starts_nothing_when_pr_maintenance_is_turned_off() {
 #[tokio::test]
 async fn a_sibling_conflict_eviction_names_the_colliding_pr_in_the_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2088";
     let (product, chore) = make_in_review(&db, "C-queue-evict-sibling", pr);
     let publisher = RecordingPublisher::default();
@@ -286,7 +286,7 @@ impl crate::work::PrStateChecker for FailingPrChecker {
 #[tokio::test]
 async fn a_transient_spawn_failure_returns_retryable_and_succeeds_on_retry() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2089";
     let (product, chore) = make_in_review(&db, "C-queue-evict-retryable", pr);
     let publisher = RecordingPublisher::default();
@@ -340,7 +340,7 @@ async fn repeated_transient_spawn_failures_do_not_exhaust_the_churn_budget() {
     use crate::work::{TRUNK_INTENT_SUPERSEDED_BY_CONFLICT, TrunkMergeIntentInsertInput};
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2091";
     let (product, chore) = make_in_review(&db, "C-queue-evict-repeat-fail", pr);
     db.insert_trunk_merge_intent(
@@ -412,7 +412,7 @@ async fn the_request_resolution_limit_is_not_reported_as_an_hourly_one() {
     use crate::work::{MERGE_REQUEST_LIMIT_REASON, TrunkMergeIntentInsertInput};
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2092";
     let (product, chore) = make_in_review(&db, "C-queue-evict-limit", pr);
     db.insert_trunk_merge_intent(
@@ -472,7 +472,7 @@ async fn the_request_resolution_limit_is_not_reported_as_an_hourly_one() {
 #[tokio::test]
 async fn a_transient_failure_that_never_clears_is_reported_after_a_bounded_number_of_tries() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2094";
     let (product, chore) = make_in_review(&db, "C-queue-evict-transient-cap", pr);
     let publisher = RecordingPublisher::default();
@@ -500,7 +500,7 @@ async fn a_transient_failure_that_never_clears_is_reported_after_a_bounded_numbe
 #[tokio::test]
 async fn a_durable_gate_refusal_is_reported_once_and_adds_no_rows_on_later_sweeps() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2095";
     let (product, chore) = make_in_review(&db, "C-queue-evict-gate-refusal", pr);
     db.update_work_item(
@@ -543,7 +543,7 @@ async fn a_durable_gate_refusal_is_reported_once_and_adds_no_rows_on_later_sweep
 #[tokio::test]
 async fn a_database_error_while_freeing_a_key_holder_is_retried_not_reported_as_durable() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2096";
     let (product, chore) = make_in_review(&db, "C-queue-evict-free-error", pr);
     let publisher = RecordingPublisher::default();
@@ -595,7 +595,7 @@ async fn a_database_error_while_freeing_a_key_holder_is_retried_not_reported_as_
 #[tokio::test]
 async fn a_failed_attempt_holding_the_head_key_is_cleared_for_one_fresh_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2093";
     let (product, chore) = make_in_review(&db, "C-queue-evict-failed-key", pr);
     let publisher = RecordingPublisher::default();
@@ -646,7 +646,7 @@ async fn a_rested_queue_evicted_revision_is_retired_and_requeues_the_pr_on_a_cle
     };
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2090";
     let (product, chore) = make_in_review(&db, "C-queue-evict-e2e-requeue", pr);
     db.insert_trunk_merge_intent(

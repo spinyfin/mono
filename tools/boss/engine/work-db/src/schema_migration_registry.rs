@@ -1556,7 +1556,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let db = crate::WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(db.pr_head_observation_generation(&task.id).unwrap(), 0);
         for expected in 1..=2 {
             db.set_pr_status_observation(&task.id, "mergeable", None, Some("head-a"), "123")
@@ -1648,7 +1648,7 @@ mod tests {
             }
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         for column in COLUMNS {
             assert!(
@@ -1709,7 +1709,7 @@ mod tests {
             );
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(
             super::super::table_has_column(&conn, "work_runs", "tool_calls_json").unwrap(),
@@ -1753,7 +1753,7 @@ mod tests {
             );
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(
             super::super::table_has_column(&conn, "work_executions", "force_launched").unwrap(),
@@ -1794,7 +1794,7 @@ mod tests {
             assert!(!super::super::table_has_column(&conn, "pr_review_batches", "delta_rereview_arm").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::super::table_has_column(&conn, "pr_review_batches", "single_reviewer").unwrap());
         assert!(super::super::table_has_column(&conn, "pr_review_batches", "delta_rereview_arm").unwrap());
@@ -1827,7 +1827,7 @@ mod tests {
             assert!(!super::super::table_exists(&conn, "pr_review_scope_decisions").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(
             super::super::table_exists(&conn, "pr_review_scope_decisions").unwrap(),
@@ -1865,7 +1865,7 @@ mod tests {
             assert!(!super::super::table_has_column(&conn, "work_executions", "last_failed_command").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::super::table_has_column(&conn, "conflict_resolutions", "observed_base_sha").unwrap());
         assert!(super::super::table_has_column(&conn, "conflict_resolutions", "declared_blocker").unwrap());
@@ -1907,7 +1907,7 @@ mod tests {
             assert!(!super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_until").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_reason").unwrap());
         assert!(super::super::table_has_column(&conn, "pr_review_batches", "quota_parked_until").unwrap());
@@ -1940,7 +1940,7 @@ mod tests {
             assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "launch_options").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payload").unwrap());
         assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "launch_options").unwrap());
@@ -1973,7 +1973,7 @@ mod tests {
             assert!(!super::table_has_column(&conn, "operator_questions", "ci_rerun_json").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::table_has_column(&conn, "operator_questions", "ci_rerun_json").unwrap());
         let applied: i64 = conn
@@ -2008,7 +2008,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let exists: i64 = conn
             .query_row(
@@ -2051,7 +2051,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let exists: i64 = conn
             .query_row(
@@ -2093,7 +2093,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let exists: i64 = conn
             .query_row(
@@ -2143,7 +2143,7 @@ mod tests {
             assert!(!super::super::table_has_column(&conn, "worker_launch_evidence", "experiment_directives").unwrap());
         }
         drop(db);
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "instruction_payloads").unwrap());
         assert!(super::super::table_has_column(&conn, "worker_launch_evidence", "experiment_directives").unwrap());
@@ -2271,7 +2271,7 @@ mod tests {
         }
         drop(db);
 
-        let upgraded = crate::WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let still_open = upgraded.get_attention_item(&bad_attention.id).unwrap();
         assert_eq!(still_open.status, "open");
         assert!(still_open.converted_task_id.is_none());
@@ -2456,7 +2456,7 @@ mod tests {
         }
         drop(db);
 
-        let upgraded = crate::WorkDb::open(path.clone()).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         {
             let conn = upgraded.connect().unwrap();
             assert!(
@@ -2485,7 +2485,7 @@ mod tests {
         drop(upgraded);
 
         // Re-opening must be idempotent and keep the recorded ledger entry.
-        let reopened = crate::WorkDb::open(path).unwrap();
+        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = reopened.connect().unwrap();
         assert!(super::super::table_exists(&conn, "route_decisions").unwrap());
         let applied: i64 = conn

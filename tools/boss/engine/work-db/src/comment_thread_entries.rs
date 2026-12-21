@@ -315,7 +315,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn mem_db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
     }
 
     fn make_comment(db: &WorkDb, artifact_id: &str) -> String {

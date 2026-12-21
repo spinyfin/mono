@@ -174,7 +174,7 @@ fn reset_boundary_upgrade_scale_measurement() {
     forget_upgrade(&fx);
     drop(fx);
     let started = Instant::now();
-    let (db, measured) = measure(|| WorkDb::open(path.clone()).unwrap());
+    let (db, measured) = measure(|| crate::test_support::open_with_cached_schema(path.clone()).unwrap());
     eprintln!(
         "reset boundary scale: WorkDb::init {:?}, {} pages, {} statements, {} full-scan steps",
         started.elapsed(),
@@ -205,7 +205,7 @@ fn reset_boundary_upgrade_scale_measurement() {
     // Every later start, with the upgrade already recorded.
     drop(db);
     let started = Instant::now();
-    let (_db, measured) = measure(|| WorkDb::open(path).unwrap());
+    let (_db, measured) = measure(|| crate::test_support::open_with_cached_schema(path).unwrap());
     eprintln!(
         "reset boundary scale: ordinary WorkDb::init {:?}, {} pages",
         started.elapsed(),

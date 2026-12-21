@@ -8,7 +8,7 @@ use super::*;
 #[tokio::test]
 async fn merged_pr_redispatches_live_review_revision_as_followup_and_records_cancel() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/1501";
     let (product_id, parent_id) = make_chore_in_review(&db, "merged-review-followup", pr);
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
@@ -125,7 +125,7 @@ async fn merged_pr_redispatches_live_review_revision_as_followup_and_records_can
 #[tokio::test]
 async fn run_one_pass_recovers_late_pr_for_abandoned_execution() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let (_, chore_id, _exec_id) = make_abandoned_chore_with_workspace(&db, "late-pr-sweep-chore");
 
     let probe = StubProbe::new();
@@ -177,7 +177,7 @@ async fn run_one_pass_recovers_late_pr_for_abandoned_execution() {
 #[tokio::test]
 async fn ci_resolved_stops_live_worker_and_keeps_task_in_review() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/898";
     let (_product_id, chore, exec_id) = make_blocked_ci_chore_with_live_worker(&db, "C-898-stop", pr);
 
@@ -247,7 +247,7 @@ async fn ci_resolved_stops_live_worker_and_keeps_task_in_review() {
 async fn cross_flow_conflict_then_ci_fires_in_order() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/941";
     let (_product_id, chore) = make_chore_in_review(&db, "C-cross", pr);
 
@@ -352,7 +352,7 @@ async fn cross_flow_conflict_then_ci_fires_in_order() {
 #[tokio::test]
 async fn drift_guard_clears_blocked_task_when_signals_empty_but_pr_clean() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/912";
     let (product, chore) = make_chore_in_review(&db, "C-drift-clean", pr);
 
@@ -422,7 +422,7 @@ async fn drift_guard_clears_blocked_task_when_signals_empty_but_pr_clean() {
 #[tokio::test]
 async fn merge_poller_recovers_conflict_resolution_when_signal_missed() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/700";
     let (product, chore) = make_chore_in_review(&db, "C-signal-missed", pr);
     let probe = StubProbe::new();
@@ -498,7 +498,7 @@ async fn merge_poller_recovers_conflict_resolution_when_signal_missed() {
 #[tokio::test]
 async fn polymorphic_clear_routes_merge_conflict_signal() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/910";
     let (_product_id, chore) = make_chore_in_review(&db, "C-mc-only", pr);
 
@@ -548,7 +548,7 @@ async fn polymorphic_clear_routes_merge_conflict_signal() {
 #[tokio::test]
 async fn rebounce_settles_then_conflicting_base_rebuckets_via_sweep() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1861";
     let (product_id, chore) = make_chore_in_review(&db, "C-t2381-sweep", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -660,7 +660,7 @@ async fn rebounce_settles_then_conflicting_base_rebuckets_via_sweep() {
 #[tokio::test]
 async fn stale_base_succeeded_crz_rearmed_on_conflicting_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/910";
     let (product, chore) = make_chore_in_review(&db, "C-t230", pr);
 
@@ -789,7 +789,7 @@ async fn startup_sweep_picks_up_offline_conflict_transition() {
     // and the parent stays in_review (not blocked). The conflict_flagged
     // counter still increments (something happened).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/800";
     let (_product, chore) = make_chore_in_review(&db, "C-offline-conflict", pr);
     let probe = StubProbe::new();
@@ -818,7 +818,7 @@ async fn startup_sweep_resolves_offline_clean_transition() {
     // before shutdown, whose PR is mergeable again at restart,
     // must retire on the first startup sweep.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/801";
     let (_product, chore) = make_chore_in_review(&db, "C-offline-clean", pr);
     // Put the row into blocked: merge_conflict directly so the
@@ -860,7 +860,7 @@ async fn stranded_blocked_parent_with_dirty_pr_regains_signal_and_respawns_revis
     for kind in [StrandKind::Conflict, StrandKind::Ci] {
         let reason = kind.reason();
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/1077";
         let (_product, chore) = make_chore_in_review(&db, "Strand", pr);
         let probe = StubProbe::new();
@@ -1039,7 +1039,7 @@ async fn stranded_recovery_skips_dependency_gated_parent() {
     // re-canonicalising it could lose the genuine dependency block when the
     // conflict later resolves. The remediation pass must not touch it.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2077";
     let (product, chore) = make_chore_in_review(&db, "Gated", pr);
     let probe = StubProbe::new();
@@ -1111,7 +1111,7 @@ async fn sweep_drives_full_conflict_resolve_cycle() {
     // fix vehicle is in flight. The poller picks the row up from the
     // in_review slice on every pass; blocked-conflict slice is empty.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/500";
     let (product, chore) = make_chore_in_review(&db, "Ccycle", pr);
     let probe = StubProbe::new();
@@ -1181,7 +1181,7 @@ async fn sweep_with_attempt_runs_retire_path_end_to_end() {
     // ConflictResolutionSucceeded event lands on the product
     // topic.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/600";
     let (product, chore) = make_chore_in_review(&db, "C-attempt-cycle", pr);
     let probe = StubProbe::new();
@@ -1258,7 +1258,7 @@ async fn sweep_promotes_merged_pr_even_when_row_was_in_review_with_conflict() {
     // parent stays in_review (not blocked) while the revision is in Doing.
     // The Merged branch of the dispatch runs from the in_review candidate list.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/501";
     let (_product, chore) = make_chore_in_review(&db, "C-force-merged", pr);
     let probe = StubProbe::new();
@@ -1307,7 +1307,7 @@ async fn opt_out_label_blocks_conflict_flip_through_sweep() {
     // reporting CONFLICTING leaves the chore in `in_review` and
     // records no transition.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/802";
     let (_product, chore) = make_chore_in_review(&db, "C-optout-sweep", pr);
     let probe = StubProbe::new();
@@ -1334,7 +1334,7 @@ async fn opt_out_label_blocks_conflict_flip_through_sweep() {
 #[tokio::test]
 async fn failed_crz_is_not_rearmed_on_conflicting_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/911";
     let (product, chore) = make_chore_in_review(&db, "C-failed-norearm", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
@@ -1385,7 +1385,7 @@ async fn failed_crz_is_not_rearmed_on_conflicting_pr() {
 #[tokio::test]
 async fn unknown_mergeability_does_not_retire_merge_conflict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/912";
     let (_product_id, chore) = make_chore_in_review(&db, "C-unknown-mc", pr);
 
@@ -1456,7 +1456,7 @@ async fn unknown_mergeability_does_not_retire_merge_conflict() {
 async fn polymorphic_clear_each_signal_independent_when_both_active() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/912";
     let (_product_id, chore) = make_chore_in_review(&db, "C-both", pr);
 

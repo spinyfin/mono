@@ -31,7 +31,10 @@ struct Cycle {
 /// `launched` says whether the revision was started with `bossctl agents
 /// launch`, the only thing that can put it in scope here.
 fn cycle(label: &str, launched: bool) -> Cycle {
-    cycle_in(WorkDb::open(temp_db_path(label)).unwrap(), launched)
+    cycle_in(
+        crate::test_support::open_with_cached_schema(temp_db_path(label)).unwrap(),
+        launched,
+    )
 }
 
 fn cycle_in(db: WorkDb, launched: bool) -> Cycle {
@@ -348,7 +351,10 @@ fn the_review_guide_follows_the_review_of_the_head_it_describes() {
     for (reviewed_head, in_scope) in [("head-a", true), ("head-b", false)] {
         // Guide source packets are stored beside the database file.
         let dir = tempfile::tempdir().unwrap();
-        let cycle = cycle_in(WorkDb::open(dir.path().join("boss.db")).unwrap(), true);
+        let cycle = cycle_in(
+            crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap(),
+            true,
+        );
         let db = &cycle.db;
         let (_, comparison) =
             crate::test_support::seed_review_guide_series_for_pr(db, &cycle.root_id, PR_URL, "base", "head-a");

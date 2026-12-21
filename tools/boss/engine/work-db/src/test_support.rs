@@ -2,6 +2,13 @@
 use super::{CiRemediation, WorkDb};
 use boss_protocol::QueueCiEvidence;
 
+/// Open a test fixture with the cached migrated schema when eligible.
+/// Existing databases, journals, and cache fallbacks retain normal migration.
+#[doc(hidden)]
+pub fn open_with_cached_schema(path: std::path::PathBuf) -> anyhow::Result<WorkDb> {
+    WorkDb::open(path)
+}
+
 #[path = "test_resources.rs"]
 mod resources;
 pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_rss};

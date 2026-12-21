@@ -36,7 +36,8 @@ fn config_for(server: &MockServer) -> DeviceFlowConfig {
 }
 
 fn github_product_db(org: &str) -> (WorkDb, String) {
-    let db = WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory WorkDb");
+    let db =
+        boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory WorkDb");
     let product = create_test_product_named(&db, "Test Product");
     let config = serde_json::json!({
         "org": org,
@@ -141,7 +142,8 @@ async fn probe_org_state_ok_resolves_stale_attention() {
 #[tokio::test]
 async fn probe_org_state_unknown_without_github_products() {
     let server = MockServer::start().await;
-    let db = WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory WorkDb");
+    let db =
+        boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory WorkDb");
     let flow = DeviceFlow::new(config_for(&server), test_client());
 
     let state = probe_and_record_org_state(&WorkDbOrgStateSink::new(&db), &flow, "gho_tok").await;

@@ -237,7 +237,7 @@ mod tests {
     fn fresh_start_upgrade_rearms_all_recovery_failures_but_keeps_human_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("upgrade.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = product(&db);
         let recovery = insert_blocked(
             &db,
@@ -266,7 +266,7 @@ mod tests {
             )
             .unwrap();
         drop(db);
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert_eq!(state(&db, &recovery), ("todo".into(), None, None, 1));
         assert_eq!(state(&db, &human).0, "blocked");
         assert_eq!(state(&db, &deleted).0, "blocked");
@@ -279,7 +279,7 @@ mod tests {
             "damaged pointers",
         );
         drop(db);
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert_eq!(
             db.list_executions(Some(&recovery)).unwrap().len(),
             executions.len(),
@@ -341,7 +341,7 @@ mod tests {
             let path = dir.path().join("work.db");
             let pr_url = "https://github.com/example/repo/pull/42";
             let (product_id, id, failed_id, prerequisite) = {
-                let db = WorkDb::open(path.clone()).unwrap();
+                let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
                 let product_id = product(&db);
                 let stale = format!("{NOT_DESCENDED_MESSAGE} boss-base/exec_failed");
                 let id = insert_blocked(&db, &product_id, "wedged", "execution_recovery_failed", &stale);
@@ -398,7 +398,7 @@ mod tests {
                 db.connect().unwrap().execute_batch(RESET_TO_38).unwrap();
                 (product_id, id, failed.id, prerequisite)
             };
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let queued = query_latest_execution_for_work_item(&db.connect().unwrap(), &id)
                 .unwrap()
                 .unwrap();
@@ -424,7 +424,7 @@ mod tests {
                 .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&prerequisite])
                 .unwrap();
             drop(db);
-            let db = WorkDb::open(path).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path).unwrap();
             db.reconcile_product_executions(&product_id).unwrap();
             let conn = db.connect().unwrap();
             let fresh = query_latest_execution_for_work_item(&conn, &id).unwrap().unwrap();
@@ -446,7 +446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.db");
         let (product_id, id, pending_id, failed_id, prerequisite) = {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product_id = product(&db);
             let stale = format!("{NOT_DESCENDED_MESSAGE} boss-base/exec_failed");
             let id = insert_blocked(&db, &product_id, "wedged", "execution_recovery_failed", &stale);
@@ -479,7 +479,7 @@ mod tests {
             db.connect().unwrap().execute_batch(RESET_TO_38).unwrap();
             (product_id, id, pending.id, failed.id, prerequisite)
         };
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let live = |db: &WorkDb| -> Vec<(String, ExecutionStatus)> {
             let conn = db.connect().unwrap();
             let mut statement = conn
@@ -533,20 +533,20 @@ mod tests {
         let path = dir.path().join("work.db");
         let stale = format!("{NOT_DESCENDED_MESSAGE} boss-base/exec_18dd050856e97880_290");
         let (product_id, wedged) = {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product_id = product(&db);
             let wedged = insert_blocked(&db, &product_id, "wedged", "execution_recovery_failed", &stale);
             db.connect().unwrap().execute_batch(RESET_TO_38).unwrap();
             (product_id, wedged)
         };
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert_eq!(state(&db, &wedged), ("todo".to_owned(), None, None, 1));
 
         // The migration is stamped done: a later block with the same text (a
         // pointer that genuinely does not descend) stays blocked across restarts.
         let real = insert_blocked(&db, &product_id, "genuine", "execution_recovery_failed", &stale);
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(state(&db, &real).0, "blocked");
     }
 
@@ -634,7 +634,7 @@ mod tests {
         let id = "exec_18dd8e49b9602c50_16a";
         let missing = format!("recovery bookmark boss-base/{id} {UNRESOLVED_MESSAGE}; found 0");
         let (product_id, wedged, diverged) = {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product_id = product(&db);
             let wedged = insert_blocked(
                 &db,
@@ -653,7 +653,7 @@ mod tests {
             db.connect().unwrap().execute_batch(RESET_TO_42).unwrap();
             (product_id, wedged, diverged)
         };
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert_eq!(state(&db, &wedged), ("todo".to_owned(), None, None, 1));
         assert_eq!(state(&db, &diverged), ("todo".to_owned(), None, None, 1));
         // The columns the same step adds are present afterwards.
@@ -666,7 +666,7 @@ mod tests {
         // Stamped done: a later block with the same text stays blocked.
         let real = insert_blocked(&db, &product_id, "genuine", "execution_recovery_failed", &missing);
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(state(&db, &real).0, "blocked");
     }
 
@@ -708,7 +708,7 @@ mod tests {
         let path = dir.path().join("work.db");
         let stale = format!("{NOT_DESCENDED_MESSAGE} boss-base/exec_18dd050856e97880_290");
         let wedged = {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product_id = product(&db);
             let wedged = insert_blocked(&db, &product_id, "wedged", "execution_recovery_failed", &stale);
             let conn = db.connect().unwrap();
@@ -716,7 +716,7 @@ mod tests {
             conn.execute_batch(RESET_TO_38).unwrap();
             wedged
         };
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(state(&db, &wedged), ("todo".to_owned(), None, None, 1));
         crate::schema_init::assert_all_migrations_applied(&db.connect().unwrap());
     }

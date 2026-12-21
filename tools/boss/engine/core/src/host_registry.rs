@@ -191,7 +191,7 @@ mod tests {
     use crate::test_support::insert_host_capability;
 
     fn open_db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory work db")
+        boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory work db")
     }
 
     #[test]

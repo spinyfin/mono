@@ -53,7 +53,7 @@ fn soft_delete(db: &WorkDb, task_id: &str) {
 /// (1) A chore with no children at all → false. Nothing can be in flight.
 #[test]
 fn has_in_flight_ci_fix_revision_false_without_children() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-no-children");
     let chore = make_chore_root(&db, &product_id, "childless");
 
@@ -67,7 +67,7 @@ fn has_in_flight_ci_fix_revision_false_without_children() {
 /// statuses (`todo`, `active`, `blocked`) the predicate accepts.
 #[test]
 fn has_in_flight_ci_fix_revision_true_for_each_live_status() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-live");
     let chore = make_chore_root(&db, &product_id, "with-revision");
     // `insert_ci_fix_revision_row` plants a `kind='revision'`,
@@ -88,7 +88,7 @@ fn has_in_flight_ci_fix_revision_true_for_each_live_status() {
 /// point: once the worker has pushed and moved on, a fresh attempt may proceed.
 #[test]
 fn has_in_flight_ci_fix_revision_false_for_terminal_status() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-terminal");
     let chore = make_chore_root(&db, &product_id, "terminal-rev");
     let revision = insert_ci_fix_revision_row(&db, &product_id, &chore, "rem_2");
@@ -107,7 +107,7 @@ fn has_in_flight_ci_fix_revision_false_for_terminal_status() {
 /// engine-triggered CI-fix revisions only.
 #[test]
 fn has_in_flight_ci_fix_revision_false_for_non_cifix_provenance() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-provenance");
     let chore = make_chore_root(&db, &product_id, "attention-rev");
     // A live `kind='revision'` child that matches every filter except
@@ -130,7 +130,7 @@ fn has_in_flight_ci_fix_revision_false_for_non_cifix_provenance() {
 /// false: soft-deleted rows are not in flight.
 #[test]
 fn has_in_flight_ci_fix_revision_false_when_soft_deleted() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-deleted");
     let chore = make_chore_root(&db, &product_id, "deleted-rev");
     let revision = insert_ci_fix_revision_row(&db, &product_id, &chore, "rem_4");
@@ -149,7 +149,7 @@ fn has_in_flight_ci_fix_revision_false_when_soft_deleted() {
 /// `kind='revision'` → false: the predicate is scoped to revision children.
 #[test]
 fn has_in_flight_ci_fix_revision_false_for_non_revision_kind() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-kind");
     let chore = make_chore_root(&db, &product_id, "non-revision-child");
     // Start from a matching CI-fix revision, then flip only its kind so the
@@ -172,7 +172,7 @@ fn has_in_flight_ci_fix_revision_false_for_non_revision_kind() {
 /// holds a non-terminal execution remains in flight.
 #[test]
 fn has_in_flight_ci_fix_revision_false_for_dead_halt_without_live_execution() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-dead-halt");
     let chore = make_chore_root(&db, &product_id, "dead-halt-rev");
     let revision = insert_ci_fix_revision_row(&db, &product_id, &chore, "rem_dead");
@@ -209,7 +209,7 @@ fn has_in_flight_ci_fix_revision_false_for_dead_halt_without_live_execution() {
 /// after that ledger row is already terminal.
 #[test]
 fn in_flight_ci_fix_revision_returns_terminal_ledger_id() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-ids");
     let chore = make_chore_root(&db, &product_id, "ids-rev");
     let (rem_id, revision_id) =
@@ -229,7 +229,7 @@ fn in_flight_ci_fix_revision_returns_terminal_ledger_id() {
 /// A live CI-fix revision with no `ci_remediations` row reports no ledger id.
 #[test]
 fn in_flight_ci_fix_revision_none_ledger_when_no_row() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product_id = make_revision_product(&db, "cifix-no-ledger");
     let chore = make_chore_root(&db, &product_id, "no-ledger-rev");
     let revision = insert_ci_fix_revision_row(&db, &product_id, &chore, "rem_missing");

@@ -36,7 +36,8 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db).id;
     Fixture { db, product, _dir: dir }

@@ -138,7 +138,7 @@ fn position(history: &[(String, Option<String>, Option<String>)], event: &str) -
 #[tokio::test]
 async fn merge_resumes_once_only_after_the_requested_resolution_finishes() {
     for fail in [false, true] {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = boss_work_db::test_support::create_test_product_named(&db, "Merge continuation");
         let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
         let candidate = PendingMergeCheck {
@@ -240,7 +240,7 @@ async fn merge_resumes_once_only_after_the_requested_resolution_finishes() {
 
 #[tokio::test]
 async fn a_stopped_armed_merge_is_disarmed_on_github_once() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Disarm");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -277,7 +277,7 @@ async fn a_stopped_armed_merge_is_disarmed_on_github_once() {
 
 #[tokio::test]
 async fn a_confirmed_open_revision_does_not_stop_the_continuation() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Confirmed revision");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let candidate = PendingMergeCheck {
@@ -375,7 +375,7 @@ impl DirectMergeExecutor for StopDuringMerge<'_> {
 
 #[tokio::test]
 async fn an_unrecorded_continuation_retries_disarm_after_a_failure() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Unrecorded");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let candidate = PendingMergeCheck {
@@ -462,7 +462,7 @@ impl DirectMergeExecutor for FreshRequestDuringExecute<'_> {
 
 #[tokio::test]
 async fn a_newer_request_made_during_the_continuation_is_never_disarmed() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Newer request");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let candidate = PendingMergeCheck {
@@ -543,7 +543,7 @@ impl DirectMergeExecutor for RearmFails<'_> {
 
 #[tokio::test]
 async fn a_failed_rearm_after_a_disarm_retires_the_request_and_says_so() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Rearm");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -619,7 +619,7 @@ impl DirectMergeExecutor for RearmSucceeds<'_> {
 
 #[tokio::test]
 async fn a_successful_rearm_after_a_disarm_is_recorded_as_an_attempt_and_its_outcome() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Rearm ok");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -681,7 +681,7 @@ async fn auto_merge_that_is_already_off_completes_the_disarm() {
             Ok(false)
         }
     }
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Already off");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -853,7 +853,7 @@ async fn a_rate_limited_disarm_pauses_other_prs_until_cooldown_ends() {
 }
 
 fn pending_disarm_fixture() -> (WorkDb, String, PendingMergeCheck) {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Disarm");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -985,7 +985,7 @@ impl DirectMergeExecutor for RearmFailsAfterReplacement<'_> {
 #[tokio::test]
 async fn a_late_rearm_failure_does_not_retire_a_newer_successful_request() {
     for waiting in [false, true] {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = boss_work_db::test_support::create_test_product_named(&db, "Late rearm");
         let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
         let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -1060,7 +1060,7 @@ fn merge_action_trunk_already_enqueued_as_str() {
 
 #[tokio::test]
 async fn a_waiting_rearm_preserves_the_new_request() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Rearm");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr_url = "https://github.com/example/repo/pull/42".to_owned();
@@ -1137,7 +1137,7 @@ async fn overlapping_disarm_callers_recheck_the_obligation_after_serializing() {
             Ok(())
         }
     }
-    let db = WorkDb::open(":memory:".into()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Concurrent disarm");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let pr = "https://github.com/example/disarm/pull/71";

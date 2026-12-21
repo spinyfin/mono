@@ -10,7 +10,7 @@ use super::helpers::*;
 async fn trunk_eviction_flips_in_review_to_blocked_ci_failure() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1007";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-detect", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -76,7 +76,7 @@ async fn trunk_eviction_flips_in_review_to_blocked_ci_failure() {
 #[tokio::test]
 async fn trunk_eviction_stores_failing_checks_from_failures_slice() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1008";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-checks", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -120,7 +120,7 @@ async fn trunk_eviction_stores_failing_checks_from_failures_slice() {
 async fn trunk_eviction_detection_idempotent_on_same_episode() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1009";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -168,7 +168,7 @@ async fn trunk_eviction_detection_idempotent_on_same_episode() {
 async fn trunk_eviction_new_state_changed_at_on_same_entry_id_is_a_new_episode() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1010";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-reepisode", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -216,7 +216,7 @@ async fn trunk_eviction_new_state_changed_at_on_same_entry_id_is_a_new_episode()
 async fn trunk_eviction_lands_exhausted_when_budget_is_zero() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1011";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-exhausted", pr);
     let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -249,7 +249,7 @@ async fn trunk_eviction_lands_exhausted_when_budget_is_zero() {
 async fn trunk_eviction_honors_manual_suppression() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1012";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-suppressed", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -285,7 +285,7 @@ async fn trunk_eviction_honors_manual_suppression() {
 #[tokio::test]
 async fn trunk_eviction_block_is_not_cleared_by_head_branch_ci() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1013";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-noclear", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -395,7 +395,7 @@ fn set_revision_status(db: &WorkDb, revision_id: &str, status: &str) {
 #[tokio::test]
 async fn trunk_eviction_block_clears_once_the_revision_comes_to_rest() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pub_ = Arc::new(RecordingPublisher::default());
     let (chore, cand, attempt, revision_id) = evicted_with_a_fix_revision(
         &db,
@@ -459,7 +459,7 @@ async fn trunk_eviction_block_clears_once_the_revision_comes_to_rest() {
 #[tokio::test]
 async fn trunk_eviction_resubmit_does_not_require_the_unreachable_done_status() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pub_ = Arc::new(RecordingPublisher::default());
     let (chore, cand, _attempt, revision_id) = evicted_with_a_fix_revision(
         &db,
@@ -500,7 +500,7 @@ async fn trunk_eviction_resubmit_does_not_require_the_unreachable_done_status() 
 #[tokio::test]
 async fn trunk_eviction_resubmit_declines_for_an_archived_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pub_ = Arc::new(RecordingPublisher::default());
     let (chore, cand, _attempt, revision_id) = evicted_with_a_fix_revision(
         &db,
@@ -536,7 +536,7 @@ async fn trunk_eviction_resubmit_declines_for_an_archived_revision() {
 #[tokio::test]
 async fn trunk_eviction_budget_exhaustion_retires_the_intent() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1015";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-exhaust", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -604,7 +604,7 @@ async fn trunk_eviction_budget_exhaustion_retires_the_intent() {
 #[tokio::test]
 async fn trunk_eviction_clears_merge_queue_state_when_spawning_a_fix_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1181";
     let (product, chore) = make_in_review(&db, "C-trunk-evict-clears-queue", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -671,7 +671,7 @@ async fn trunk_eviction_clears_merge_queue_state_when_spawning_a_fix_revision() 
 async fn a_trunk_episode_with_no_failing_checks_still_mints_a_revision() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/1137";
     let (product, chore) = make_in_review(&db, "C-queue-side-no-checks", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -747,7 +747,7 @@ fn head_check_probe(pr: &str, ci: OpenPrCiStatus) -> PrLifecycleProbe {
 #[tokio::test]
 async fn head_check_eviction_mints_for_a_direct_product() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1508";
     let (product, chore) = make_in_review(&db, "C-head-check", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -783,7 +783,7 @@ async fn head_check_eviction_mints_for_a_direct_product() {
 #[tokio::test]
 async fn head_check_eviction_honors_pr_labels_opt_out() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1510";
     let (product, chore) = make_in_review(&db, "C-head-check-opt-out", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -806,7 +806,7 @@ async fn head_check_eviction_honors_pr_labels_opt_out() {
 #[tokio::test]
 async fn head_check_eviction_skips_when_required_checks_are_in_flight() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1509";
     let (product, chore) = make_in_review(&db, "C-head-check-wait", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

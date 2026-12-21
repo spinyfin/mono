@@ -138,7 +138,7 @@ fn rejection_reason(proposal: &boss_protocol::WorkerProposal) -> String {
 
 #[test]
 fn legacy_report_ids_are_not_backfilled_during_verdict_validation() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-legacy-report")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-legacy-report")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     let member = db
         .review_batch_members(&batch)
@@ -177,7 +177,7 @@ fn legacy_report_ids_are_not_backfilled_during_verdict_validation() {
 
 #[test]
 fn a_verdict_accounting_for_every_leaf_finding_is_accepted() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-accounted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-accounted")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     let proposal = submit_verdict(
         &db,
@@ -192,7 +192,7 @@ fn a_verdict_accounting_for_every_leaf_finding_is_accepted() {
 
 #[test]
 fn a_verdict_citing_an_unknown_leaf_finding_id_is_rejected_loudly() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-unknown")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-unknown")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     // `claude-3` does not exist, and the model-picked id on claude's first
     // finding was never adopted.
@@ -215,7 +215,7 @@ fn a_verdict_citing_an_unknown_leaf_finding_id_is_rejected_loudly() {
 
 #[test]
 fn a_verdict_rejecting_an_unknown_leaf_finding_id_is_rejected_loudly() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-unknown-rejected")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-unknown-rejected")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     let proposal = submit_verdict(
         &db,
@@ -230,7 +230,7 @@ fn a_verdict_rejecting_an_unknown_leaf_finding_id_is_rejected_loudly() {
 
 #[test]
 fn a_verdict_leaving_a_leaf_finding_unaccounted_is_rejected_not_auto_rejected() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-unaccounted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-unaccounted")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     // `claude-2` is neither merged into a finding nor listed in `rejected`.
     let proposal = submit_verdict(
@@ -260,7 +260,7 @@ fn a_verdict_leaving_a_leaf_finding_unaccounted_is_rejected_not_auto_rejected() 
 
 #[test]
 fn duplicate_consolidated_ids_are_rejected_before_staging() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-duplicate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-duplicate")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     let proposal = submit_verdict(
         &db,
@@ -282,7 +282,7 @@ fn duplicate_consolidated_ids_are_rejected_before_staging() {
 
 #[test]
 fn a_leaf_finding_cannot_be_both_cited_and_rejected() {
-    let db = WorkDb::open(temp_db_path("verdict-ids-both")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("verdict-ids-both")).unwrap();
     let (root, batch, supervisor) = supervising_batch(&db);
     let proposal = submit_verdict(
         &db,

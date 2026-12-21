@@ -782,7 +782,7 @@ mod tests {
     #[test]
     fn prior_infra_retry_matches_job_lineage_only() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
         let chore = create_test_chore_manual(&db, product.id.clone(), "PR chore");
         seed_row(&db, &chore.id, &product.id, "job-a", "retried", Some("job-a-retry"));
@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn update_classification_reconciles_retry_host_and_clears_outstanding_queue() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
         let chore = create_test_chore_manual(&db, product.id.clone(), "PR chore");
         seed_row(&db, &chore.id, &product.id, "job-1", "retried", Some("job-2"));
@@ -881,7 +881,7 @@ mod tests {
         for verdict in ["deterministic", "indeterminate", "infra"] {
             for link_by_source in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
-                let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+                let db = crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
                 let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
                 let chore = create_test_chore_manual(&db, product.id.clone(), "Open PR");
                 db.connect().unwrap().execute(
@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn active_ci_infra_classifications_appear_and_expire_on_green_head_or_close() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product_with_repo(&db, "mono", Some("git@github.com:spinyfin/mono.git"));
         let chore = create_test_chore_manual(&db, product.id.clone(), "Open PR chore");
         {

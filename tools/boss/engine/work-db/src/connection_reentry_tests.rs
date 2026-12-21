@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn reentry_reports_both_call_sites_and_leaves_the_holder_usable() {
-    let db = crate::WorkDb::open(":memory:".into()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let clone = db.clone();
     let held_line = line!() + 1;
     let held = db.connect().unwrap();
@@ -20,8 +20,8 @@ fn reentry_reports_both_call_sites_and_leaves_the_holder_usable() {
 
 #[test]
 fn independent_connections_can_be_held_and_released_out_of_order() {
-    let first = crate::WorkDb::open(":memory:".into()).unwrap();
-    let second = crate::WorkDb::open(":memory:".into()).unwrap();
+    let first = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
+    let second = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let first_guard = first.connect().unwrap();
     let second_guard = second.connect().unwrap();
     drop(first_guard);
@@ -33,7 +33,7 @@ fn independent_connections_can_be_held_and_released_out_of_order() {
 
 #[test]
 fn another_thread_can_acquire_after_the_holder_releases() {
-    let db = crate::WorkDb::open(":memory:".into()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let held = db.connect().unwrap();
     let id = super::mutex_id(db.conn.as_ref());
     assert!(super::held_by_this_thread(id).is_some(), "the holder records itself");

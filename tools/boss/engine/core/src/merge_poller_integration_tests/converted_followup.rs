@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn merged_pr_redispatches_leaseless_review_revision_converted_in_place() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/1502";
     let (product_id, parent_id) = make_chore_in_review(&db, "leaseless-review-followup", pr);
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);

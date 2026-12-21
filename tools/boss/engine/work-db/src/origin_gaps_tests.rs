@@ -528,7 +528,7 @@ fn origin_gaps_migration_creates_the_table_on_upgrade() {
     }
     drop(db);
 
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     assert!(crate::schema_init::table_exists(&conn, "origin_gaps").unwrap());
     let applied: i64 = conn

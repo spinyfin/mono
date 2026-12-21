@@ -5,7 +5,7 @@ use boss_engine_offsite_backup::BACKUP_FILE_PREFIX;
 use std::time::Duration;
 use tempfile::TempDir;
 fn open_file_db(dir: &Path) -> WorkDb {
-    WorkDb::open(dir.join("state.db")).unwrap()
+    boss_work_db::test_support::open_with_cached_schema(dir.join("state.db")).unwrap()
 }
 // ── off-machine copies ────────────────────────────────────────
 

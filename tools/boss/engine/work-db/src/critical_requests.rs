@@ -137,7 +137,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, WorkDb, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product(&db);
         let ids = (0..2)
             .map(|i| {

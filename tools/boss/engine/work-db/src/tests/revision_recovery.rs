@@ -66,7 +66,7 @@ fn completed_revision_is_not_redispatched_while_new_head_review_is_running() {
 fn upgrade_rearms_legacy_pr_anchor_failure_once_without_releasing_the_chain() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("work.db");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = make_revision_product(&db, "upgrade");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/42");
     let revision = insert_revision_row(&db, &product, &root);
@@ -85,7 +85,7 @@ fn upgrade_rearms_legacy_pr_anchor_failure_once_without_releasing_the_chain() {
     .unwrap();
     drop(conn);
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert_eq!(task_status(&db, &revision), "todo");
     let after = executions_for(&db, &revision);
     assert_eq!(after.len(), 2);
@@ -96,13 +96,13 @@ fn upgrade_rearms_legacy_pr_anchor_failure_once_without_releasing_the_chain() {
     );
     assert!(after.iter().any(|(_, status)| status == "waiting_dependency"));
     drop(db);
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     assert_eq!(executions_for(&db, &revision).len(), 2);
 }
 
 #[test]
 fn completed_revision_is_not_redispatched_while_completion_is_being_consumed() {
-    let db = WorkDb::open(temp_db_path("revision-completed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-completed")).unwrap();
     let product = make_revision_product(&db, "completed");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/42");
     let revision = insert_revision_row(&db, &product, &root);
@@ -151,7 +151,7 @@ fn completed_revision_is_not_redispatched_while_completion_is_being_consumed() {
 
 #[test]
 fn archived_revision_records_an_informational_note_without_blocking_the_chain() {
-    let db = WorkDb::open(temp_db_path("revision-recovery-note")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-recovery-note")).unwrap();
     let product = make_revision_product(&db, "archive");
     let root = make_in_review_chore(&db, &product, "https://github.com/spinyfin/mono/pull/42");
     let revision = insert_revision_row(&db, &product, &root);

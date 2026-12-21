@@ -7,7 +7,7 @@ use super::*;
 /// revision must both display that verdict when it covers the current head.
 #[test]
 fn ai_review_state_rolls_up_from_last_completed_revision_on_chain_root() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-rollup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-rollup")).unwrap();
     let product_id = make_revision_product(&db, "rollup");
     let pr_url = "https://github.com/spinyfin/mono/pull/5001";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -99,7 +99,7 @@ fn ai_review_state_rolls_up_from_last_completed_revision_on_chain_root() {
 /// verdict covering the same current head.
 #[test]
 fn ai_review_state_uses_current_head_root_verdict_when_terminal_revision_has_none() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-fallback")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-fallback")).unwrap();
     let product_id = make_revision_product(&db, "fallback");
     let pr_url = "https://github.com/spinyfin/mono/pull/5101";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -177,7 +177,7 @@ fn ai_review_state_uses_current_head_root_verdict_when_terminal_revision_has_non
 /// a duplicated kind list.
 #[test]
 fn ai_review_state_is_review_not_required_for_kind_excluded_investigation() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-kind-excluded")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-kind-excluded")).unwrap();
     let product = create_test_product(&db);
     let investigation = db
         .create_investigation(
@@ -218,7 +218,7 @@ fn ai_review_state_is_review_not_required_for_kind_excluded_investigation() {
 /// stale attention says.
 #[test]
 fn ai_review_state_ignores_a_stale_open_pr_review_died_attention() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-stale-attention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-stale-attention")).unwrap();
     let product_id = make_revision_product(&db, "stale-attention");
     let pr_url = "https://github.com/spinyfin/mono/pull/7001";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -285,7 +285,7 @@ fn ai_review_state_ignores_a_stale_open_pr_review_died_attention() {
 /// must never be promoted to "reviewed all clear."
 #[test]
 fn ai_review_state_is_not_reviewed_when_no_verdict_exists_for_the_current_head() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-no-verdict")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-no-verdict")).unwrap();
     let product_id = make_revision_product(&db, "no-verdict");
     let pr_url = "https://github.com/spinyfin/mono/pull/8001";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -305,7 +305,8 @@ fn ai_review_state_is_not_reviewed_when_no_verdict_exists_for_the_current_head()
 /// completed review from the board.
 #[test]
 fn ai_review_state_shows_completed_review_after_an_earlier_failed_attempt() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-failed-then-completed")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-failed-then-completed")).unwrap();
     let product_id = make_revision_product(&db, "failed-then-completed");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/8101");
 
@@ -367,7 +368,7 @@ fn ai_review_state_shows_completed_review_after_an_earlier_failed_attempt() {
 /// card remains not reviewed until a reviewer produces an informative verdict.
 #[test]
 fn ai_review_state_is_not_reviewed_when_every_review_attempt_failed() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-only-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-only-failed")).unwrap();
     let product_id = make_revision_product(&db, "only-failed");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/8102");
 
@@ -401,7 +402,7 @@ fn ai_review_state_is_not_reviewed_when_every_review_attempt_failed() {
 /// — this is a thin remap, not a second independent computation.
 #[test]
 fn ai_review_state_reviewing_matches_ai_reviewing_flag() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-reviewing")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-reviewing")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Has PR under review");
     {
@@ -442,7 +443,7 @@ fn ai_review_state_reviewing_matches_ai_reviewing_flag() {
 
 #[test]
 fn ai_review_state_marks_a_queued_reviewer_distinctly() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-queued")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-queued")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Queued AI review");
     db.update_work_item(
@@ -473,7 +474,7 @@ fn ai_review_state_marks_a_queued_reviewer_distinctly() {
 /// remain not reviewed rather than being treated as clean.
 #[test]
 fn ai_review_state_treats_gave_up_verdict_as_not_reviewed() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-gave-up")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-gave-up")).unwrap();
     let product_id = make_revision_product(&db, "gave-up");
     let pr_url = "https://github.com/spinyfin/mono/pull/9201";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -529,7 +530,7 @@ fn ai_review_state_treats_gave_up_verdict_as_not_reviewed() {
 /// `pr_review` workers ran against its parent).
 #[test]
 fn ai_reviewing_attributes_cycle_root_running_review_to_held_revision() {
-    let db = WorkDb::open(temp_db_path("ai-reviewing-held-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-reviewing-held-revision")).unwrap();
     let product_id = make_revision_product(&db, "held-revision");
     let pr_url = "https://github.com/spinyfin/mono/pull/6001";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -585,7 +586,7 @@ fn ai_reviewing_attributes_cycle_root_running_review_to_held_revision() {
 /// must light the same badge even when the cycle root has no reviewer.
 #[test]
 fn ai_reviewing_attributes_own_running_review_to_held_revision() {
-    let db = WorkDb::open(temp_db_path("ai-reviewing-own-held-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-reviewing-own-held-revision")).unwrap();
     let product_id = make_revision_product(&db, "own-held-revision");
     let pr_url = "https://github.com/spinyfin/mono/pull/6003";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -631,7 +632,7 @@ fn ai_reviewing_attributes_own_running_review_to_held_revision() {
 /// "reviewing" signal even while the root's reviewer is actually running.
 #[test]
 fn ai_reviewing_attributes_cycle_root_running_review_to_nested_held_revision() {
-    let db = WorkDb::open(temp_db_path("ai-reviewing-nested-held-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-reviewing-nested-held-revision")).unwrap();
     let product_id = make_revision_product(&db, "nested-held-revision");
     let pr_url = "https://github.com/spinyfin/mono/pull/6002";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -693,7 +694,8 @@ fn ai_reviewing_attributes_cycle_root_running_review_to_nested_held_revision() {
 /// (see the `Active` arm's "any older verdict is ignored" rule).
 #[test]
 fn ai_review_state_prefers_live_reviewing_over_stale_verdict_when_in_review() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-in-review-live-over-stale")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-in-review-live-over-stale"))
+        .unwrap();
     let product_id = make_revision_product(&db, "in-review-live-over-stale");
     let pr_url = "https://github.com/spinyfin/mono/pull/6101";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -772,7 +774,7 @@ fn observe_badge_head(db: &WorkDb, root: &str, sha: &str) {
 
 #[test]
 fn ai_review_state_is_review_not_required_for_human_push_without_boss_producer() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-human-push")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-human-push")).unwrap();
     let product_id = make_revision_product(&db, "human-push");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/9301");
     let first = db
@@ -813,7 +815,8 @@ fn ai_review_state_is_review_not_required_for_human_push_without_boss_producer()
 
 #[test]
 fn ai_review_state_treats_gave_up_as_due_only_while_recovery_will_refire_it() {
-    let db = WorkDb::open(temp_db_path("ai-review-state-fresh-vs-exhausted-gave-up")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("ai-review-state-fresh-vs-exhausted-gave-up"))
+        .unwrap();
     let product_id = make_revision_product(&db, "fresh-vs-exhausted-gave-up");
     let chore_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/9302");
     observe_badge_head(&db, &chore_id, "sha-gave-up");
@@ -874,7 +877,7 @@ fn ai_review_state_treats_gave_up_as_due_only_while_recovery_will_refire_it() {
 
 #[test]
 fn mixed_board_with_empty_head_and_headless_owners_does_not_abort_fetch() {
-    let db = WorkDb::open(temp_db_path("mixed-board-headless-empty")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mixed-board-headless-empty")).unwrap();
     let product_id = make_revision_product(&db, "mixed-board");
     let normal_owner = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/9303");
     observe_badge_head(&db, &normal_owner, "sha-normal");

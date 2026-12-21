@@ -143,7 +143,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, WorkDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("history.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("history.db")).unwrap();
         let conn = db.connect().unwrap();
         conn.execute_batch(
             "INSERT INTO products(id,name,slug,status,created_at,updated_at,repo_remote_url)

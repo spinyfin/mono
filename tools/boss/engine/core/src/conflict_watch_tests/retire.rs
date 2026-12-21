@@ -8,7 +8,7 @@ async fn retire_with_running_attempt_releases_lease_and_emits_typed_event() {
     // Parent was in_review the whole time (from on_conflict_detected which
     // spawned a revision), so no "merge_conflict_resolved" event fires.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/20";
     let (product, chore) = make_in_review(&db, "C-retire", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -91,7 +91,7 @@ async fn retire_with_running_attempt_releases_lease_and_emits_typed_event() {
 #[tokio::test]
 async fn retire_with_running_attempt_emits_resolved_when_parent_was_blocked() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/20b";
     let (product, chore) = make_in_review(&db, "C-retire-b", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -141,7 +141,7 @@ async fn typed_events_arrive_in_started_then_succeeded_order() {
     // ConflictResolutionStarted; on_resolved emits Succeeded; both
     // events carry the same attempt_id.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/25";
     let (product, chore) = make_in_review(&db, "C-evt-order", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -215,7 +215,7 @@ async fn retire_is_idempotent_on_repeated_probes_with_active_attempt() {
     // a running attempt as the lone active crz. First on_resolved retires
     // that attempt; second finds no active crz → clean no-op.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/21";
     let (product, chore) = make_in_review(&db, "C-retire-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -282,7 +282,7 @@ async fn retire_tolerates_lease_release_failure() {
     // database transitions — the attempt is succeeded, the parent
     // is in_review, and we log + move on.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/22";
     let (product, chore) = make_in_review(&db, "C-retire-leasefail", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

@@ -1697,7 +1697,7 @@ async fn detector_failure_does_not_probe_worker() {
 async fn unknown_execution_is_a_noop() {
     let detector = StubPrDetector::ok(Some("https://github.com/x/y/pull/1"));
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let TestHarness {
         handler,
         cube,
@@ -2228,7 +2228,7 @@ async fn stale_stop_from_superseded_workspace_occupant_is_ignored() {
     let ws = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
 
     let ws_path = ws.path().to_str().unwrap();
@@ -2478,7 +2478,7 @@ async fn chore_with_pr_references_in_description_stays_active_when_worker_exits_
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let description_with_pr_refs = "\
 This is a follow-up to PR #379 (the auto-bind safety net work). \
@@ -2567,7 +2567,7 @@ async fn chore_with_pr_references_in_description_binds_to_worker_created_pr_not_
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     // Description points at PR #379 repeatedly as prior art. The
     // worker is going to actually create PR #500.

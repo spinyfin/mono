@@ -122,7 +122,7 @@ fn acknowledge(db: &WorkDb, id: &str, through: i64) -> Task {
 
 #[test]
 fn an_abandoned_never_started_execution_with_no_replacement_raises_the_notice() {
-    let db = WorkDb::open(temp_db_path("auto-stop-abandon")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-abandon")).unwrap();
     let product = create_test_product_named(&db, "Auto stop abandon");
     let (item, execution) = ghost_demoted(&db, &product.id, "Ghost");
 
@@ -152,7 +152,7 @@ fn an_abandoned_never_started_execution_with_no_replacement_raises_the_notice() 
 
 #[test]
 fn a_combined_abandon_and_autostart_off_is_one_notice_naming_both() {
-    let db = WorkDb::open(temp_db_path("auto-stop-combined")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-combined")).unwrap();
     let product = create_test_product_named(&db, "Auto stop combined");
     let chore = create_test_chore(&db, &product.id, "Armed");
     let execution = db
@@ -206,7 +206,7 @@ fn a_combined_abandon_and_autostart_off_is_one_notice_naming_both() {
 
 #[test]
 fn a_dispatch_failure_bounce_raises_the_notice_until_autostart_is_rearmed() {
-    let db = WorkDb::open(temp_db_path("auto-stop-bounce")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-bounce")).unwrap();
     let product = create_test_product_named(&db, "Auto stop bounce");
     let chore = create_test_chore(&db, &product.id, "Bounced");
     assert!(
@@ -228,7 +228,7 @@ fn a_dispatch_failure_bounce_raises_the_notice_until_autostart_is_rearmed() {
 
 #[test]
 fn a_queued_execution_clears_an_autostart_off_notice_without_rearming() {
-    let db = WorkDb::open(temp_db_path("auto-stop-queue-clears")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-queue-clears")).unwrap();
     let product = create_test_product_named(&db, "Auto stop queue");
     let chore = create_test_chore(&db, &product.id, "Queued");
     assert!(
@@ -248,7 +248,7 @@ fn a_queued_execution_clears_an_autostart_off_notice_without_rearming() {
 
 #[test]
 fn an_abandoned_never_started_execution_raises_the_notice_while_autostart_is_on() {
-    let db = WorkDb::open(temp_db_path("auto-stop-abandon-autostart-on")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-abandon-autostart-on")).unwrap();
     let product = create_test_product_named(&db, "Auto stop autostart on");
     let (item, _) = ghost_demoted_with_autostart(&db, &product.id, "Ghost armed", true);
     assert!(card(&db, &item).autostart);
@@ -258,7 +258,7 @@ fn an_abandoned_never_started_execution_raises_the_notice_while_autostart_is_on(
 
 #[test]
 fn a_previous_run_does_not_hide_an_engine_autostart_off() {
-    let db = WorkDb::open(temp_db_path("auto-stop-after-run-bounce")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-after-run-bounce")).unwrap();
     let product = create_test_product_named(&db, "Auto stop after run bounce");
     let acked = create_test_chore(&db, &product.id, "Acked");
     let started = create_test_chore(&db, &product.id, "Started");
@@ -295,7 +295,7 @@ fn a_previous_run_does_not_hide_an_engine_autostart_off() {
 
 #[test]
 fn a_previous_run_does_not_hide_an_unreplaced_abandonment() {
-    let db = WorkDb::open(temp_db_path("auto-stop-after-run-abandon")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-after-run-abandon")).unwrap();
     let product = create_test_product_named(&db, "Auto stop after run abandon");
     let acked = create_test_chore(&db, &product.id, "Acked");
     let started = create_test_chore(&db, &product.id, "Started");
@@ -317,7 +317,7 @@ fn a_previous_run_does_not_hide_an_unreplaced_abandonment() {
 
 #[test]
 fn normal_run_start_consumption_of_autostart_is_not_a_stop() {
-    let db = WorkDb::open(temp_db_path("auto-stop-run-start")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-run-start")).unwrap();
     let product = create_test_product_named(&db, "Auto stop run start");
     let chore = create_test_chore(&db, &product.id, "Started");
     let execution = db
@@ -339,7 +339,7 @@ fn normal_run_start_consumption_of_autostart_is_not_a_stop() {
 
 #[test]
 fn starting_a_run_clears_a_notice_by_itself() {
-    let db = WorkDb::open(temp_db_path("auto-stop-clears-on-start")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-clears-on-start")).unwrap();
     let product = create_test_product_named(&db, "Auto stop clears");
     let (item, _) = ghost_demoted(&db, &product.id, "Ghost");
     assert!(stop_notice(&db, &item).is_some());
@@ -351,7 +351,7 @@ fn starting_a_run_clears_a_notice_by_itself() {
 
 #[test]
 fn an_abandoned_attempt_that_was_replaced_is_not_a_stop() {
-    let db = WorkDb::open(temp_db_path("auto-stop-replaced")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-replaced")).unwrap();
     let product = create_test_product_named(&db, "Auto stop replaced");
     let (item, _) = ghost_demoted(&db, &product.id, "Ghost");
     assert!(stop_notice(&db, &item).is_some());
@@ -365,7 +365,7 @@ fn an_abandoned_attempt_that_was_replaced_is_not_a_stop() {
 
 #[test]
 fn a_withdrawal_that_is_the_intended_outcome_is_not_a_stop() {
-    let db = WorkDb::open(temp_db_path("auto-stop-benign")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-benign")).unwrap();
     let product = create_test_product_named(&db, "Auto stop benign");
     let chore = create_test_chore_manual(&db, &product.id, "Duplicate");
     let execution = ready_execution(&db, &chore.id);
@@ -382,7 +382,7 @@ fn a_withdrawal_that_is_the_intended_outcome_is_not_a_stop() {
 
 #[test]
 fn a_human_stop_and_a_deliberate_deferral_are_not_engine_stops() {
-    let db = WorkDb::open(temp_db_path("auto-stop-human")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-human")).unwrap();
     let product = create_test_product_named(&db, "Auto stop human");
     let chore = create_test_chore(&db, &product.id, "Switched off");
     db.update_work_item_as_actor(
@@ -412,7 +412,7 @@ fn a_human_stop_and_a_deliberate_deferral_are_not_engine_stops() {
 
 #[test]
 fn the_notice_survives_status_changes_until_acknowledged() {
-    let db = WorkDb::open(temp_db_path("auto-stop-persists")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-persists")).unwrap();
     let product = create_test_product_named(&db, "Auto stop persists");
     let (item, _) = ghost_demoted(&db, &product.id, "Ghost");
     let first = stop_notice(&db, &item).unwrap();
@@ -436,7 +436,7 @@ fn the_notice_survives_status_changes_until_acknowledged() {
 
 #[test]
 fn acknowledging_never_dismisses_a_newer_or_future_stop() {
-    let db = WorkDb::open(temp_db_path("auto-stop-ack")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-ack")).unwrap();
     let product = create_test_product_named(&db, "Auto stop ack");
     let (item, _) = ghost_demoted(&db, &product.id, "Ghost");
     let first = stop_notice(&db, &item).unwrap();
@@ -462,7 +462,7 @@ fn acknowledging_never_dismisses_a_newer_or_future_stop() {
 
 #[test]
 fn board_reads_agree_with_a_full_rebuild_across_every_transition() {
-    let db = WorkDb::open(temp_db_path("auto-stop-board")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-board")).unwrap();
     let product = create_test_product_named(&db, "Auto stop board");
     let mut model = None;
     check(&db, &product.id, &mut model, 100);
@@ -508,7 +508,7 @@ fn board_reads_agree_with_a_full_rebuild_across_every_transition() {
 
 #[test]
 fn a_bypass_of_the_ledger_helpers_still_raises_the_notice() {
-    let db = WorkDb::open(temp_db_path("auto-stop-unattributed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-unattributed")).unwrap();
     let product = create_test_product_named(&db, "Auto stop unattributed");
     let chore = create_test_chore_manual(&db, &product.id, "Raw");
     let execution = ready_execution(&db, &chore.id);
@@ -519,7 +519,7 @@ fn a_bypass_of_the_ledger_helpers_still_raises_the_notice() {
 
 #[test]
 fn a_pre_enrichment_autostart_off_derives_its_reason_from_basis() {
-    let db = WorkDb::open(temp_db_path("auto-stop-legacy-autostart")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-legacy-autostart")).unwrap();
     let product = create_test_product_named(&db, "Auto stop legacy autostart");
     let bounced = create_test_chore_manual(&db, &product.id, "Bounced");
     let consumed = create_test_chore_manual(&db, &product.id, "Consumed");
@@ -552,7 +552,7 @@ fn a_pre_enrichment_autostart_off_derives_its_reason_from_basis() {
 
 #[test]
 fn candidate_query_uses_item_property_index_instead_of_scanning_audit_table() {
-    let db = WorkDb::open(temp_db_path("auto-stop-index-plan")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("auto-stop-index-plan")).unwrap();
     let product = create_test_product_named(&db, "Auto stop index plan");
     let target = create_test_chore_manual(&db, &product.id, "Target");
     let other = create_test_chore_manual(&db, &product.id, "Noise");

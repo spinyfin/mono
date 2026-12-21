@@ -342,7 +342,7 @@ fn permanent_start_failure_adds_one_attempt_after_retry_events() {
 #[test]
 fn upgrade_classifies_existing_deadlines_and_installs_attempt_storage() {
     let (_dir, path) = disk_db_path("dispatch-failure-upgrade");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let (item, execution) = ready_chore(&db, &product.id, "legacy park");
     let (retry_item, retry) = ready_chore(&db, &product.id, "legacy retry");
@@ -377,7 +377,7 @@ fn upgrade_classifies_existing_deadlines_and_installs_attempt_storage() {
     .unwrap();
     drop(conn);
     drop(db);
-    let upgraded = WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let legacy = wait_of(&upgraded, &product.id, &retry_item.id);
     assert_eq!(legacy.dispatch_failures.len(), 1);
     assert_eq!(legacy.dispatch_failures[0].error_text, "preserved legacy failure");

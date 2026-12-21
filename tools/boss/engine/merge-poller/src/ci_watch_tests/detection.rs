@@ -3,7 +3,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn detection_flips_in_review_to_blocked_ci_failure() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/10";
     let (product, chore) = make_in_review(&db, "C-detect", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -42,7 +42,7 @@ async fn detection_flips_in_review_to_blocked_ci_failure() {
 #[tokio::test]
 async fn detection_is_idempotent_on_repeated_probes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/11";
     let (product, chore) = make_in_review(&db, "C-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -113,7 +113,7 @@ async fn detection_defers_when_live_conflict_resolution_exists() {
     // §Q7 composed ordering: a genuinely live conflict attempt (a worker
     // holds the lease) pre-empts the CI flow even on a mergeable PR.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/12";
     let (product, chore) = make_in_review(&db, "C-defer-cr", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();
@@ -157,7 +157,7 @@ async fn stale_pending_conflict_on_mergeable_pr_does_not_suppress_ci_fix() {
     // red. The leftover row must be retired and a CI-fix revision created.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, chore) = make_in_review(&db, "C-stale-pending-ci", pr);
 
@@ -219,7 +219,7 @@ async fn stale_pending_conflict_on_mergeable_pr_does_not_suppress_ci_fix() {
 #[tokio::test]
 async fn detection_defers_when_active_rebase_attempt_exists() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/13";
     let (product, chore) = make_in_review(&db, "C-defer-rebase", pr);
     // Stand up the auto-rebase side table directly so the deferral
@@ -278,7 +278,7 @@ fn insert_rebase_row(db_path: &std::path::Path, id: &str, pr: &str, status: &str
 async fn pending_rebase_on_clean_pr_does_not_preempt_ci() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/43";
     let (product, chore) = make_in_review(&db, "C-pending-rebase-clean", pr);
     insert_rebase_row(&db_path, "reb_pending", pr, "pending");
@@ -302,7 +302,7 @@ async fn pending_rebase_on_clean_pr_does_not_preempt_ci() {
 #[tokio::test]
 async fn pending_conflict_on_unknown_mergeability_still_defers() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/44";
     let (product, chore) = make_in_review(&db, "C-pending-unknown", pr);
     let attempt = insert_conflict_attempt(&db, &product, &chore, pr, 44, "base-1", "head-1");
@@ -357,7 +357,7 @@ fn attach_dead_conflict_revision(db: &WorkDb, chore: &str, attempt_id: &str) -> 
 async fn superseded_pending_conflict_on_unknown_mergeability_does_not_suppress_ci_fix() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/45";
     let (product, chore) = make_in_review(&db, "C-superseded-unknown", pr);
 
@@ -388,7 +388,7 @@ async fn superseded_pending_conflict_on_unknown_mergeability_does_not_suppress_c
 #[tokio::test]
 async fn superseded_pending_with_dead_revision_on_unknown_mergeability_does_not_suppress_ci_fix() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/49";
     let (product, chore) = make_in_review(&db, "C-dead-rev-unknown", pr);
 
@@ -429,7 +429,7 @@ async fn superseded_pending_with_dead_revision_on_unknown_mergeability_does_not_
 #[tokio::test]
 async fn older_mechanical_rung_preempts_ci_when_newer_pending_revision_is_dead() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/50";
     let (product, chore) = make_in_review(&db, "C-older-mech-dead-rev", pr);
 
@@ -473,7 +473,7 @@ async fn older_mechanical_rung_preempts_ci_when_newer_pending_revision_is_dead()
 #[tokio::test]
 async fn mechanical_rung_conflict_preempts_ci_on_mergeable_pr() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/46";
     let (product, chore) = make_in_review(&db, "C-mech-rung", pr);
     let attempt = insert_conflict_attempt(&db, &product, &chore, pr, 46, "base-1", "head-1");
@@ -502,7 +502,7 @@ async fn mechanical_rung_conflict_preempts_ci_on_mergeable_pr() {
 #[tokio::test]
 async fn pending_conflict_with_queued_revision_preempts_ci() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/47";
     let (product, chore) = make_in_review(&db, "C-queued-rev", pr);
     let attempt = insert_conflict_attempt(&db, &product, &chore, pr, 47, "base-1", "head-1");
@@ -546,7 +546,7 @@ async fn pending_conflict_with_queued_revision_preempts_ci() {
 async fn in_flight_ci_fix_revision_logs_blocking_attempt_id() {
     let logs = log_capture::install();
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/48";
     let (product, chore) = make_in_review(&db, "C-inflight-log", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -601,7 +601,7 @@ async fn in_flight_ci_fix_revision_logs_blocking_attempt_id() {
 async fn in_flight_ci_fix_revision_logs_when_no_ledger_row() {
     let logs = log_capture::install();
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/49";
     let (product, chore) = make_in_review(&db, "C-inflight-no-ledger", pr);
     let conn = db.connect().unwrap();
@@ -650,7 +650,7 @@ async fn in_flight_ci_fix_revision_logs_when_no_ledger_row() {
 async fn detection_lands_exhausted_when_budget_is_zero() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/14";
     let (product, chore) = make_in_review(&db, "C-exh", pr);
     // Set the per-product budget to 0 ("notify only").
@@ -687,7 +687,7 @@ async fn detection_lands_exhausted_when_budget_is_zero() {
 #[tokio::test]
 async fn detection_skipped_when_pr_has_opt_out_label() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/15";
     let (product, chore) = make_in_review(&db, "C-optout", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -709,7 +709,7 @@ async fn detection_requires_head_ref_oid() {
     // Without `headRefOid` the engine can't key the attempt row,
     // so we leave the parent alone and wait for the next probe.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/16";
     let (product, chore) = make_in_review(&db, "C-no-head", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -735,7 +735,7 @@ async fn full_cycle_detect_then_retire() {
     // Probe → attempt → push (simulated) → next probe Clean → retire.
     // Idempotency: a second Clean probe is a no-op.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/17";
     let (product, chore) = make_in_review(&db, "C-cycle", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -818,7 +818,7 @@ async fn full_cycle_detect_then_retire() {
 async fn retire_skipped_when_product_opt_out_flag_disabled() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/18";
     let (product, chore) = make_in_review(&db, "C-optout-retire", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -859,7 +859,7 @@ async fn retire_skipped_when_product_opt_out_flag_disabled() {
 async fn retire_without_active_attempt_emits_ci_failure_cleared() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/19";
     let (product, chore) = make_in_review(&db, "C-no-active-attempt", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -920,7 +920,7 @@ async fn retire_without_active_attempt_emits_ci_failure_cleared() {
 #[tokio::test]
 async fn in_flight_supersedes_stale_ci_failure() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/901";
     let (product, chore) = make_in_review(&db, "C-supersede", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -984,7 +984,7 @@ async fn in_flight_supersedes_stale_ci_failure() {
 #[tokio::test]
 async fn in_flight_supersede_skips_when_active_remediation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/902";
     let (product, chore) = make_in_review(&db, "C-active-rem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1026,7 +1026,7 @@ async fn in_flight_supersede_skips_when_active_remediation() {
 #[tokio::test]
 async fn in_flight_supersede_noop_when_in_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/903";
     let (product, chore) = make_in_review(&db, "C-noop", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1046,7 +1046,7 @@ async fn in_flight_supersede_noop_when_in_review() {
 #[tokio::test]
 async fn in_flight_supersede_skipped_when_pr_has_opt_out_label() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/904";
     let (product, chore) = make_in_review(&db, "C-supersede-optout", pr);
     db.mark_chore_blocked_ci_failure(&chore, pr, None).unwrap();
@@ -1077,7 +1077,7 @@ async fn in_flight_supersede_skipped_when_pr_has_opt_out_label() {
 async fn never_starts_alert_crosses_warn_then_alert() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/30";
     let (product, chore) = make_in_review(&db, "C-never-starts", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1157,7 +1157,7 @@ async fn never_starts_alert_crosses_warn_then_alert() {
 async fn never_starts_alert_resets_on_new_head_sha() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/31";
     let (product, chore) = make_in_review(&db, "C-new-head", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1198,7 +1198,7 @@ async fn never_starts_alert_resets_on_new_head_sha() {
 async fn detection_clears_inflight_observation() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/32";
     let (product, chore) = make_in_review(&db, "C-clear-on-detect", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1267,7 +1267,7 @@ fn rewind_inflight_observation(db_path: &std::path::Path, work_item_id: &str, he
 #[tokio::test]
 async fn new_commit_all_inflight_abandons_stale_remediation_and_clears_badge() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1160";
     let (product, chore) = make_in_review(&db, "C-stale-badge", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -1394,7 +1394,7 @@ async fn new_commit_all_inflight_abandons_stale_remediation_and_clears_badge() {
 #[tokio::test]
 async fn in_flight_supersede_closes_the_stale_remediations_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1161";
     let (product, chore) = make_in_review(&db, "C-stale-revision", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

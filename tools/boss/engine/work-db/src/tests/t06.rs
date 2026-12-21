@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn list_engine_attempts_zero_limit_does_not_query_attempt_tables() {
     let (_dir, path) = disk_db_path("zero-limit-engine-attempts");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     db.connect()
         .unwrap()
         .execute_batch(
@@ -27,7 +27,7 @@ fn list_engine_attempts_zero_limit_does_not_query_attempt_tables() {
 #[test]
 fn retry_ci_remediation_resets_counter_and_unblocks_exhausted_parent() {
     let (_dir, path) = disk_db_path("ci-retry-resets");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-retry");
     let pr_url = "https://github.com/foo/bar/pull/200".to_owned();
@@ -104,7 +104,7 @@ fn retry_ci_remediation_resets_counter_and_unblocks_exhausted_parent() {
 #[test]
 fn list_engine_attempts_unions_three_subsystems_with_kind_filter() {
     let (_dir, path) = disk_db_path("list-engine-attempts");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:foo/bar.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "chore-attempts");
     let pr_url = "https://github.com/foo/bar/pull/300".to_owned();
@@ -189,7 +189,7 @@ fn list_engine_attempts_unions_three_subsystems_with_kind_filter() {
 #[test]
 fn unblock_via_update_clears_blocked_reason_and_attempt_id() {
     let path = temp_db_path("unblock-clears-blocked-fields");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -242,7 +242,7 @@ fn unblock_via_update_clears_blocked_reason_and_attempt_id() {
 #[test]
 fn blocked_reason_over_length_limit_is_rejected() {
     let path = temp_db_path("blocked-reason-over-limit");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -294,7 +294,7 @@ fn blocked_reason_over_length_limit_is_rejected() {
 #[test]
 fn blocked_reason_short_custom_tag_with_emoji_succeeds() {
     let path = temp_db_path("blocked-reason-emoji-tag");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -324,7 +324,7 @@ fn blocked_reason_short_custom_tag_with_emoji_succeeds() {
 #[test]
 fn updating_unrelated_field_succeeds_despite_preexisting_over_long_blocked_reason() {
     let path = temp_db_path("blocked-reason-preexisting-over-limit");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
     let too_long = "FUTURE — deferred scope per design doc; requires explicit operator approval to start";
@@ -369,7 +369,7 @@ fn updating_unrelated_field_succeeds_despite_preexisting_over_long_blocked_reaso
 #[test]
 fn blocked_detail_without_blocked_reason_is_rejected() {
     let path = temp_db_path("blocked-detail-no-reason");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -399,7 +399,7 @@ fn blocked_detail_without_blocked_reason_is_rejected() {
 #[test]
 fn blocked_detail_cleared_when_blocked_reason_cleared() {
     let path = temp_db_path("blocked-detail-cleared-with-reason");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
 
@@ -439,7 +439,7 @@ fn blocked_detail_cleared_when_blocked_reason_cleared() {
 #[test]
 fn blocked_detail_round_trips_verbatim_with_blocked_reason() {
     let path = temp_db_path("blocked-detail-round-trip");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "P", Some("git@github.com:example/repo.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "C");
     let detail = "deferred scope per design doc; requires explicit operator approval (pr_created, review_verdict)";
@@ -476,7 +476,7 @@ fn blocked_detail_round_trips_verbatim_with_blocked_reason() {
 
 #[test]
 fn get_live_execution_returns_waiting_human_execution_for_work_item() {
-    let db = WorkDb::open(temp_db_path("live-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("live-exec")).unwrap();
     let (_, chore_id, exec_a_id) = make_waiting_human_chore(&db, "live-exec");
 
     // A second ready execution for the same chore (as would be created by
@@ -500,7 +500,7 @@ fn get_live_execution_returns_waiting_human_execution_for_work_item() {
 
 #[test]
 fn get_live_execution_excludes_specified_id() {
-    let db = WorkDb::open(temp_db_path("live-exec-exclude")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("live-exec-exclude")).unwrap();
     let (_, chore_id, exec_a_id) = make_waiting_human_chore(&db, "live-exec-exclude");
 
     // Querying with exec_a as the exclude_id should return None.
@@ -510,7 +510,7 @@ fn get_live_execution_excludes_specified_id() {
 
 #[test]
 fn get_live_execution_returns_none_when_all_executions_are_terminal() {
-    let db = WorkDb::open(temp_db_path("live-exec-terminal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("live-exec-terminal")).unwrap();
     let (_, chore_id, exec_a_id) = make_waiting_human_chore(&db, "live-exec-terminal");
 
     // Manually abandon exec_a.
@@ -536,7 +536,7 @@ fn get_live_execution_returns_none_when_all_executions_are_terminal() {
 
 #[test]
 fn mark_execution_redundant_sets_status_abandoned() {
-    let db = WorkDb::open(temp_db_path("mark-redundant")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("mark-redundant")).unwrap();
     let (_, _, exec_a_id) = make_waiting_human_chore(&db, "mark-redundant");
 
     db.mark_execution_redundant(&exec_a_id).unwrap();
@@ -548,7 +548,7 @@ fn mark_execution_redundant_sets_status_abandoned() {
 
 #[test]
 fn list_recently_terminal_finds_abandoned_exec_for_active_chore() {
-    let db = WorkDb::open(temp_db_path("late-pr-list")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("late-pr-list")).unwrap();
     let (_, chore_id, exec_id) = make_abandoned_chore_with_workspace(&db, "late-pr-list");
 
     let candidates = db.list_recently_terminal_executions_pending_pr_detection(3600).unwrap();
@@ -559,7 +559,7 @@ fn list_recently_terminal_finds_abandoned_exec_for_active_chore() {
 
 #[test]
 fn list_recently_terminal_excludes_chore_with_pr_url_already_set() {
-    let db = WorkDb::open(temp_db_path("late-pr-list-has-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("late-pr-list-has-pr")).unwrap();
     let (_, chore_id, _) = make_abandoned_chore_with_workspace(&db, "late-pr-list-has-pr");
 
     // Manually bind a pr_url to the task.
@@ -582,7 +582,7 @@ fn list_recently_terminal_excludes_chore_with_pr_url_already_set() {
 
 #[test]
 fn bind_pr_to_active_task_transitions_to_in_review() {
-    let db = WorkDb::open(temp_db_path("bind-pr-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-active")).unwrap();
     let (_, chore_id, exec_id) = make_abandoned_chore_with_workspace(&db, "bind-pr-active");
 
     let updated = db
@@ -604,7 +604,7 @@ fn bind_pr_to_active_task_transitions_to_in_review() {
 
 #[test]
 fn bind_pr_to_active_task_is_idempotent_when_already_in_review() {
-    let db = WorkDb::open(temp_db_path("bind-pr-idempotent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("bind-pr-idempotent")).unwrap();
     let (_, chore_id, _) = make_abandoned_chore_with_workspace(&db, "bind-pr-idempotent");
 
     let first = db
@@ -620,7 +620,7 @@ fn bind_pr_to_active_task_is_idempotent_when_already_in_review() {
 
 #[test]
 fn fresh_db_has_parent_task_id_column_and_index() {
-    let db = WorkDb::open(temp_db_path("revision-schema-fresh")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-schema-fresh")).unwrap();
     let conn = db.connect().unwrap();
 
     let cols: Vec<String> = {
@@ -661,7 +661,7 @@ fn fresh_db_has_parent_task_id_column_and_index() {
 
 #[test]
 fn fresh_db_has_prefer_is_soft_column() {
-    let db = WorkDb::open(temp_db_path("revision-schema-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-schema-exec")).unwrap();
     let conn = db.connect().unwrap();
 
     let cols: Vec<String> = {
@@ -679,7 +679,7 @@ fn fresh_db_has_prefer_is_soft_column() {
 
 #[test]
 fn chain_root_returns_self_for_non_revision_task() {
-    let db = WorkDb::open(temp_db_path("chain-root-self")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-root-self")).unwrap();
     let product_id = make_revision_product(&db, "chain-root-self");
     let chore_id = make_chore_root(&db, &product_id, "self");
     let conn = db.connect().unwrap();
@@ -689,7 +689,7 @@ fn chain_root_returns_self_for_non_revision_task() {
 
 #[test]
 fn chain_root_walks_single_link() {
-    let db = WorkDb::open(temp_db_path("chain-root-single")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-root-single")).unwrap();
     let product_id = make_revision_product(&db, "chain-root-single");
     let chore_id = make_chore_root(&db, &product_id, "root");
     let revision_id = insert_revision_row(&db, &product_id, &chore_id);
@@ -704,7 +704,7 @@ fn chain_root_walks_single_link() {
 
 #[test]
 fn chain_root_walks_multi_link_chain() {
-    let db = WorkDb::open(temp_db_path("chain-root-multi")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-root-multi")).unwrap();
     let product_id = make_revision_product(&db, "chain-root-multi");
     let chore_id = make_chore_root(&db, &product_id, "root");
     // R1 → chore
@@ -728,7 +728,7 @@ fn chain_root_walks_multi_link_chain() {
 
 #[test]
 fn review_cycle_root_id_returns_self_for_non_revision_task() {
-    let db = WorkDb::open(temp_db_path("cycle-root-self")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cycle-root-self")).unwrap();
     let product_id = make_revision_product(&db, "cycle-root-self");
     let chore_id = make_chore_root(&db, &product_id, "self");
     assert_eq!(
@@ -740,7 +740,7 @@ fn review_cycle_root_id_returns_self_for_non_revision_task() {
 
 #[test]
 fn review_cycle_root_id_walks_revision_chain_to_chore() {
-    let db = WorkDb::open(temp_db_path("cycle-root-single")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cycle-root-single")).unwrap();
     let product_id = make_revision_product(&db, "cycle-root-single");
     let chore_id = make_chore_root(&db, &product_id, "root");
     let revision_id = insert_revision_row(&db, &product_id, &chore_id);
@@ -758,7 +758,7 @@ fn review_cycle_root_id_walks_revision_chain_to_chore() {
 /// cycle-bound and no-op-skip gates once revisions can trigger reviews.
 #[test]
 fn review_cycle_root_id_is_stable_across_a_revision_stack() {
-    let db = WorkDb::open(temp_db_path("cycle-root-stack")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cycle-root-stack")).unwrap();
     let product_id = make_revision_product(&db, "cycle-root-stack");
     let chore_id = make_chore_root(&db, &product_id, "root");
     let r1_id = insert_revision_row(&db, &product_id, &chore_id);
@@ -789,7 +789,7 @@ fn review_cycle_root_id_is_stable_across_a_revision_stack() {
 
 #[test]
 fn review_cycle_root_id_falls_back_to_self_on_broken_chain() {
-    let db = WorkDb::open(temp_db_path("cycle-root-broken")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cycle-root-broken")).unwrap();
     let product_id = make_revision_product(&db, "cycle-root-broken");
     // R2 points at a parent id that does not exist (broken link).
     let conn = db.connect().unwrap();
@@ -812,7 +812,7 @@ fn review_cycle_root_id_falls_back_to_self_on_broken_chain() {
 
 #[test]
 fn chain_root_handles_broken_parent_gracefully() {
-    let db = WorkDb::open(temp_db_path("chain-root-broken")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("chain-root-broken")).unwrap();
     let product_id = make_revision_product(&db, "chain-root-broken");
     let chore_id = make_chore_root(&db, &product_id, "root");
     // R1 points at a real chore (so it has a valid root).
@@ -864,7 +864,7 @@ fn chain_root_handles_broken_parent_gracefully() {
 
 #[test]
 fn create_revision_succeeds_for_open_pr() {
-    let db = WorkDb::open(temp_db_path("revision-create-open")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-open")).unwrap();
     let product_id = make_revision_product(&db, "open");
     let pr_url = "https://github.com/spinyfin/mono/pull/42";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -881,7 +881,7 @@ fn create_revision_succeeds_for_open_pr() {
 
 #[test]
 fn create_revision_with_depends_on_is_born_blocked() {
-    let db = WorkDb::open(temp_db_path("revision-create-depends-on")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-depends-on")).unwrap();
     let product_id = make_revision_product(&db, "depends-on");
     let pr_url = "https://github.com/spinyfin/mono/pull/43";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -923,7 +923,7 @@ fn create_revision_with_depends_on_is_born_blocked() {
 
 #[test]
 fn create_revision_errors_when_parent_has_no_pr() {
-    let db = WorkDb::open(temp_db_path("revision-create-no-pr")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-no-pr")).unwrap();
     let product_id = make_revision_product(&db, "nopr");
     let parent_id = make_chore_root(&db, &product_id, "no-pr");
 
@@ -936,7 +936,7 @@ fn create_revision_errors_when_parent_has_no_pr() {
 
 #[test]
 fn create_revision_errors_when_parent_pr_merged_via_cached_status() {
-    let db = WorkDb::open(temp_db_path("revision-create-merged-cached")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-merged-cached")).unwrap();
     let product_id = make_revision_product(&db, "merged-cached");
     let pr_url = "https://github.com/spinyfin/mono/pull/99";
     let parent_id = make_done_chore(&db, &product_id, pr_url);
@@ -952,7 +952,7 @@ fn create_revision_errors_when_parent_pr_merged_via_cached_status() {
 
 #[test]
 fn create_revision_errors_when_pr_merged_via_live_probe() {
-    let db = WorkDb::open(temp_db_path("revision-create-merged-probe")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-merged-probe")).unwrap();
     let product_id = make_revision_product(&db, "merged-probe");
     let pr_url = "https://github.com/spinyfin/mono/pull/101";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -967,7 +967,7 @@ fn create_revision_errors_when_pr_merged_via_live_probe() {
 
 #[test]
 fn create_revision_errors_when_pr_closed_unmerged() {
-    let db = WorkDb::open(temp_db_path("revision-create-closed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-create-closed")).unwrap();
     let product_id = make_revision_product(&db, "closed");
     let pr_url = "https://github.com/spinyfin/mono/pull/77";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -986,7 +986,7 @@ fn create_revision_errors_when_pr_closed_unmerged() {
 
 #[test]
 fn create_revision_of_revision_gates_against_chain_root() {
-    let db = WorkDb::open(temp_db_path("revision-of-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-of-revision")).unwrap();
     let product_id = make_revision_product(&db, "ror");
     let pr_url = "https://github.com/spinyfin/mono/pull/55";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1023,7 +1023,7 @@ fn create_revision_of_revision_gates_against_chain_root() {
 
 #[test]
 fn create_revision_inherits_product_and_project_from_root() {
-    let db = WorkDb::open(temp_db_path("revision-inherit")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-inherit")).unwrap();
     let product_id = make_revision_product(&db, "inherit");
     let pr_url = "https://github.com/spinyfin/mono/pull/200";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1056,7 +1056,7 @@ fn create_revision_without_explicit_reasoning_still_inherits_from_root() {
     // `--reasoning`) must keep inheriting the chain root's `reasoning`
     // unchanged — only the engine's own automatic producers (conflict_watch,
     // ci_watch, pr_review finalize) pin `standard` for their own shape.
-    let db = WorkDb::open(temp_db_path("revision-inherit-reasoning")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-inherit-reasoning")).unwrap();
     let product_id = make_revision_product(&db, "inherit-reasoning");
     let pr_url = "https://github.com/spinyfin/mono/pull/201";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1085,7 +1085,7 @@ fn create_revision_inherits_repo_remote_url_from_root() {
     // revision must inherit that override; otherwise
     // `resolve_repo_for_work_item` returns None and the autostarted
     // execution dies pre-start with no workspace to lease.
-    let db = WorkDb::open(temp_db_path("revision-inherit-repo")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-inherit-repo")).unwrap();
     // Multi-repo product: no product-level repo.
     let product_id = create_test_product_with_repo(&db, "Boss-multirepo", None).id;
     let root_repo = "git@github.com:linkedin-multiproduct/dev-infra.git";
@@ -1141,7 +1141,7 @@ fn create_revision_of_revision_inherits_repo_from_chain_root() {
     // the immediate parent is itself a revision that inherited the repo,
     // and `insert_revision_in_tx` copies from `root` (the non-revision
     // ancestor that owns the PR), so the whole chain stays repo-aligned.
-    let db = WorkDb::open(temp_db_path("revision-of-revision-repo")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-of-revision-repo")).unwrap();
     let product_id = create_test_product_with_repo(&db, "Boss-multirepo-chain", None).id;
     let root_repo = "git@github.com:linkedin-multiproduct/dev-infra.git";
     let root_chore = db
@@ -1183,7 +1183,7 @@ fn task_show_projection_includes_parent_task_id_for_revision() {
     // could not confirm a revision's parent linkage even though
     // `create-revision --json` had returned it. Both the primary-id and
     // the short-id lookup must now surface `parent_task_id`.
-    let db = WorkDb::open(temp_db_path("revision-show-parent")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-show-parent")).unwrap();
     let product_id = make_revision_product(&db, "show-parent");
     let pr_url = "https://github.com/spinyfin/mono/pull/250";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1259,7 +1259,7 @@ fn revision_name_from_description_crlf_lines() {
 
 #[test]
 fn create_revision_uses_explicit_name_over_description_fallback() {
-    let db = WorkDb::open(temp_db_path("revision-explicit-name")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-explicit-name")).unwrap();
     let product_id = make_revision_product(&db, "explicit-name");
     let pr_url = "https://github.com/spinyfin/mono/pull/99";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1284,7 +1284,7 @@ fn create_revision_uses_explicit_name_over_description_fallback() {
 
 #[test]
 fn create_revision_with_autostart_false_stores_zero() {
-    let db = WorkDb::open(temp_db_path("revision-autostart-false")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-autostart-false")).unwrap();
     let product_id = make_revision_product(&db, "noauto");
     let pr_url = "https://github.com/spinyfin/mono/pull/77";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1359,7 +1359,7 @@ fn attach_revision_projections_non_revision_tasks_unaffected() {
 #[test]
 fn get_work_tree_includes_revision_seq_and_pr_url() {
     // End-to-end: get_work_tree must populate revision projections.
-    let db = WorkDb::open(temp_db_path("revision-projections-work-tree")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-projections-work-tree")).unwrap();
     let product_id = make_revision_product(&db, "proj-rev");
     let pr_url = "https://github.com/spinyfin/mono/pull/99";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1385,7 +1385,7 @@ fn get_work_tree_includes_revision_seq_and_pr_url() {
 
 #[test]
 fn get_work_tree_two_revisions_get_distinct_seqs() {
-    let db = WorkDb::open(temp_db_path("revision-two-seqs")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-two-seqs")).unwrap();
     let product_id = make_revision_product(&db, "two-revs");
     let pr_url = "https://github.com/spinyfin/mono/pull/100";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1592,7 +1592,7 @@ fn make_named_in_review_chore(db: &WorkDb, product_id: &str, name: &str, pr_url:
 
 #[test]
 fn in_progress_ci_fix_flag_rejects_unrelated_human_and_non_human_revisions() {
-    let db = WorkDb::open(":memory:".into()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-unrelated");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
 
@@ -1657,7 +1657,7 @@ fn in_progress_ci_fix_flag_rejects_unrelated_human_and_non_human_revisions() {
 
 #[test]
 fn in_progress_ci_fix_flag_matches_human_and_engine_targets_and_rejects_mismatches() {
-    let db = WorkDb::open(":memory:".into()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
     let product_id = make_revision_product(&db, "ci-fix-targets");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
 
@@ -1865,7 +1865,7 @@ fn in_progress_ci_fix_flag_matches_human_and_engine_targets_and_rejects_mismatch
 #[test]
 fn get_work_tree_has_in_progress_revision() {
     // End-to-end: a todo revision causes the chain root chore to carry the flag.
-    let db = WorkDb::open(temp_db_path("in-progress-rev-flag")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("in-progress-rev-flag")).unwrap();
     let product_id = make_revision_product(&db, "flag-e2e");
     let pr_url = "https://github.com/spinyfin/mono/pull/500";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1891,7 +1891,7 @@ fn get_work_item_has_in_progress_revision() {
     // Single-row read must match get_work_tree for derived projections —
     // WorkItemUpdated (same-column drop, SetStatus) is this path, and the
     // macOS client treats the payload as a complete row.
-    let db = WorkDb::open(temp_db_path("get-work-item-in-progress-rev-flag")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("get-work-item-in-progress-rev-flag")).unwrap();
     let product_id = make_revision_product(&db, "flag-item");
     let pr_url = "https://github.com/spinyfin/mono/pull/502";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2021,7 +2021,7 @@ fn get_work_item_has_in_progress_revision() {
 #[test]
 fn get_work_tree_flag_cleared_when_revision_in_review() {
     // A revision that moves to in_review no longer triggers the flag.
-    let db = WorkDb::open(temp_db_path("in-progress-rev-cleared")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("in-progress-rev-cleared")).unwrap();
     let product_id = make_revision_product(&db, "flag-cleared");
     let pr_url = "https://github.com/spinyfin/mono/pull/501";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2055,7 +2055,7 @@ fn get_work_tree_flag_cleared_when_revision_in_review() {
 /// First revision on a PR has no prior sibling → no dependency edge.
 #[test]
 fn create_revision_first_has_no_auto_dep() {
-    let db = WorkDb::open(temp_db_path("rev-auto-dep-first")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-auto-dep-first")).unwrap();
     let product_id = make_revision_product(&db, "auto-dep-first");
     let pr_url = "https://github.com/spinyfin/mono/pull/900";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2079,7 +2079,7 @@ fn create_revision_first_has_no_auto_dep() {
 /// Second revision on the same PR must be auto-gated on the first.
 #[test]
 fn create_revision_second_auto_blocks_on_first() {
-    let db = WorkDb::open(temp_db_path("rev-auto-dep-second")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-auto-dep-second")).unwrap();
     let product_id = make_revision_product(&db, "auto-dep-second");
     let pr_url = "https://github.com/spinyfin/mono/pull/901";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2106,7 +2106,7 @@ fn create_revision_second_auto_blocks_on_first() {
 /// tail), not the first.
 #[test]
 fn create_revision_third_auto_blocks_on_second() {
-    let db = WorkDb::open(temp_db_path("rev-auto-dep-third")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-auto-dep-third")).unwrap();
     let product_id = make_revision_product(&db, "auto-dep-third");
     let pr_url = "https://github.com/spinyfin/mono/pull/902";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2134,7 +2134,7 @@ fn create_revision_third_auto_blocks_on_second() {
 /// cannot race with the new one).
 #[test]
 fn create_revision_skips_done_revision_as_tail() {
-    let db = WorkDb::open(temp_db_path("rev-auto-dep-done-skip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-auto-dep-done-skip")).unwrap();
     let product_id = make_revision_product(&db, "auto-dep-done-skip");
     let pr_url = "https://github.com/spinyfin/mono/pull/903";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2169,7 +2169,7 @@ fn create_revision_skips_done_revision_as_tail() {
 /// `parent_task_id` as the chain root and surface under the root listing.
 #[test]
 fn create_revision_from_revision_parents_to_chain_root() {
-    let db = WorkDb::open(temp_db_path("rev-flat-manual")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-flat-manual")).unwrap();
     let product_id = make_revision_product(&db, "flat-manual");
     let pr_url = "https://github.com/spinyfin/mono/pull/4703";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2219,7 +2219,7 @@ fn create_revision_from_revision_parents_to_chain_root() {
 /// land flat under the chain root.
 #[test]
 fn create_revision_pr_review_against_revision_parents_to_chain_root() {
-    let db = WorkDb::open(temp_db_path("rev-flat-pr-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("rev-flat-pr-review")).unwrap();
     let product_id = make_revision_product(&db, "flat-pr-review");
     let pr_url = "https://github.com/spinyfin/mono/pull/3704";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2261,7 +2261,7 @@ fn create_revision_pr_review_against_revision_parents_to_chain_root() {
 /// insert. The execution-keyed provenance, not title text, is the dedup key.
 #[test]
 fn create_revision_is_idempotent_per_pr_review_execution() {
-    let db = WorkDb::open(temp_db_path("revision-review-idempotency")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-review-idempotency")).unwrap();
     let product_id = make_revision_product(&db, "review-idempotency");
     let pr_url = "https://github.com/spinyfin/mono/pull/3710";
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2318,7 +2318,7 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
     // Blocked from both projection paths. If review_section were attached
     // before its inputs, or dropped when the single-row projection is copied
     // back, the card would fall through to Pending.
-    let db = WorkDb::open(temp_db_path("review-section-projection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-section-projection")).unwrap();
     let product_id = make_revision_product(&db, "review-section");
     let pr_url = "https://github.com/spinyfin/mono/pull/503";
     let chore_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -2385,7 +2385,7 @@ fn review_section_is_attached_on_tree_and_single_row_reads() {
 
 #[test]
 fn create_revision_inherits_priority_from_chain_root_including_critical() {
-    let db = WorkDb::open(temp_db_path("revision-inherit-priority")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-inherit-priority")).unwrap();
     let product_id = make_revision_product(&db, "inherit-priority");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
 
@@ -2443,7 +2443,7 @@ fn create_revision_inherits_priority_from_chain_root_including_critical() {
 
 #[test]
 fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
-    let db = WorkDb::open(temp_db_path("revision-explicit-priority")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-explicit-priority")).unwrap();
     let product_id = make_revision_product(&db, "explicit-priority");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
 
@@ -2518,7 +2518,7 @@ fn create_revision_explicit_priority_overrides_inherited_and_gates_critical() {
 
 #[test]
 fn parent_priority_change_propagates_to_open_revisions_only() {
-    let db = WorkDb::open(temp_db_path("revision-priority-cascade")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-priority-cascade")).unwrap();
     let product_id = make_revision_product(&db, "priority-cascade");
     let checker = FakePrStateChecker::always(PrOpenState::Open);
     let parent = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/604");

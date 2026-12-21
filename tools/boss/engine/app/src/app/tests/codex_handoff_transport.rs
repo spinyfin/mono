@@ -75,7 +75,8 @@ async fn qualified_codex_persists_handoff_and_rejects_invalid_credential() {
                 assert_eq!(after["handoff"]["body"], body.trim());
                 assert_eq!(after["handoff"]["writer_spawn_token"], "test-token");
                 assert_eq!(after["handoff"]["written_by_current_session"], true);
-                let reopened = boss_work_db::WorkDb::open(dir.path().join("state.db")).unwrap();
+                let reopened =
+                    boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
                 let stored: serde_json::Value = serde_json::from_str(
                     &reopened
                         .get_metadata(boss_work_db::HANDOFF_METADATA_KEY)

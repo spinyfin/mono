@@ -59,7 +59,7 @@ fn ids(cleanups: &[PreservedCleanup]) -> Vec<String> {
 
 #[test]
 fn a_published_successor_supersedes_every_restaged_predecessor_in_its_lineage() {
-    let db = WorkDb::open(temp_db_path("superseded-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("superseded-preserved")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "restaged twice");
     let first = preserved_execution(&db, &chore.id, 10);
@@ -102,7 +102,7 @@ fn a_published_successor_supersedes_every_restaged_predecessor_in_its_lineage() 
 
 #[test]
 fn a_successor_that_did_not_restage_the_work_supersedes_nothing() {
-    let db = WorkDb::open(temp_db_path("unrelated-published")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("unrelated-published")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "fresh start");
     let abandoned = preserved_execution(&db, &chore.id, 10);
@@ -114,7 +114,7 @@ fn a_successor_that_did_not_restage_the_work_supersedes_nothing() {
 
 #[test]
 fn a_restage_cycle_in_the_record_cannot_loop_the_listing() {
-    let db = WorkDb::open(temp_db_path("restage-cycle")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("restage-cycle")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "corrupt lineage");
     let a = preserved_execution(&db, &chore.id, 10);
@@ -128,7 +128,7 @@ fn a_restage_cycle_in_the_record_cannot_loop_the_listing() {
 
 #[test]
 fn a_closed_chain_lists_its_tip_only_after_the_retention_period() {
-    let db = WorkDb::open(temp_db_path("closed-chain-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-chain-preserved")).unwrap();
     let product = create_test_product(&db);
     let open = create_test_chore_manual(&db, product.id.clone(), "still open");
     let recent = create_test_chore_manual(&db, product.id.clone(), "closed recently");
@@ -186,7 +186,7 @@ fn a_closed_chain_lists_its_tip_only_after_the_retention_period() {
 
 #[test]
 fn a_revision_is_judged_by_its_chain_root() {
-    let db = WorkDb::open(temp_db_path("closed-chain-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-chain-revision")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "root");
     let revision = create_test_chore_manual(&db, product.id, "revision");
@@ -217,7 +217,7 @@ fn a_revision_is_judged_by_its_chain_root() {
 #[test]
 fn an_open_inspection_request_keeps_the_archives_but_not_the_tip() {
     use boss_engine_storage_values::attention_kinds::PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND;
-    let db = WorkDb::open(temp_db_path("closed-chain-inspection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("closed-chain-inspection")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "needs inspection");
     let tip = preserved_execution(&db, &chore.id, 100 * DAY);
@@ -261,7 +261,7 @@ fn listed_with_archive_retention(db: &WorkDb) -> Vec<(String, PreservedScope)> {
 
 #[test]
 fn archive_retention_outlives_an_inspection_item_only_for_closed_work() {
-    let db = WorkDb::open(temp_db_path("archive-retention")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("archive-retention")).unwrap();
     let product = create_test_product(&db);
     let expired = closed_inspection(&db, &product.id, 31);
     let recent = closed_inspection(&db, &product.id, 20);
@@ -286,7 +286,7 @@ fn archive_retention_outlives_an_inspection_item_only_for_closed_work() {
 
 #[test]
 fn an_open_revision_keeps_its_archives_under_a_closed_root() {
-    let db = WorkDb::open(temp_db_path("archive-retention-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("archive-retention-revision")).unwrap();
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "root");
     let revision = create_test_chore_manual(&db, product.id, "revision");
@@ -309,7 +309,7 @@ fn finishing_a_cleanup_clears_the_tip_and_resolves_only_the_named_attention() {
     use boss_engine_storage_values::attention_kinds::{
         ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND, PRESERVED_WORK_NEEDS_INSPECTION_ATTENTION_KIND,
     };
-    let db = WorkDb::open(temp_db_path("finish-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("finish-preserved")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "finish");
     let tip = preserved_execution(&db, &chore.id, DAY);
@@ -380,7 +380,7 @@ fn retiring_the_prune_state_drops_its_columns_and_resolves_its_open_items() {
 
 #[test]
 fn a_metadata_only_successor_keeps_its_predecessors_tip() {
-    let db = WorkDb::open(temp_db_path("metadata-only-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("metadata-only-preserved")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "metadata only");
     let prior = preserved_execution(&db, &chore.id, DAY);
@@ -408,7 +408,7 @@ fn a_metadata_only_successor_keeps_its_predecessors_tip() {
 
 #[test]
 fn a_successor_without_a_head_baseline_does_not_count_as_published() {
-    let db = WorkDb::open(temp_db_path("null-baseline-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("null-baseline-preserved")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "no baseline");
     let prior = preserved_execution(&db, &chore.id, DAY);
@@ -425,7 +425,7 @@ fn a_successor_without_a_head_baseline_does_not_count_as_published() {
 
 #[test]
 fn superseded_listing_resumes_after_the_cursor() {
-    let db = WorkDb::open(temp_db_path("superseded-cursor")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("superseded-cursor")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id, "cursor");
     let first = preserved_execution(&db, &chore.id, 10);

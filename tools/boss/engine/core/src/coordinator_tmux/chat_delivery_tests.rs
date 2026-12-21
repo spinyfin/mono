@@ -20,7 +20,6 @@ use crate::coordinator_tmux::{
     inbox::HandoffDelivery,
     reset_handoff::{DELIVERY_FAILED_PREFIX, HandoffRequest, is_request_pending_for, request_and_wait},
 };
-use crate::work::WorkDb;
 
 fn session_established_records() -> Vec<WireRecord> {
     boss_engine_coordinator_chat_mock_host::session_established_records("sess-chat-test")
@@ -262,7 +261,7 @@ async fn timed_out_reset_mid_turn_is_withdrawn_and_never_delivered_late() {
         .unwrap();
     let first = host.wait_for_prompt_count(1).await;
 
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     db.record_coordinator_tmux_spawn_intent_with_backend(
         COORDINATOR_SESSION_NAME,
         "tok-timeout",
@@ -688,7 +687,7 @@ fn prompt_change_nudge_on_chat_backend_is_queued_and_delivered_at_turn_boundary(
             .unwrap();
         let first = host.wait_for_prompt_count(1).await;
 
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_backend(
             COORDINATOR_SESSION_NAME,
             "tok-nudge",

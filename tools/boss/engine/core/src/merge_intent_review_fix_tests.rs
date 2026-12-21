@@ -118,7 +118,7 @@ struct ReviewFixScene {
 
 impl ReviewFixScene {
     fn new() -> Self {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Review fix merge");
         db.connect()
             .unwrap()

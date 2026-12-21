@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn prepare_session_start_brief_writes_gatekeeper_digest_into_handoff_brief() {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     db.record_coordinator_tmux_spawn_intent("boss-coordinator", "brief-token", "opus", None)
         .unwrap();
     let product = crate::test_support::create_product(&db);
@@ -127,7 +127,7 @@ async fn coordinator_spawn_passes_current_app_pid_and_refreshes_on_reattach() {
 
 #[tokio::test]
 async fn freshly_created_session_is_not_nudged() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -149,7 +149,7 @@ async fn freshly_created_session_is_not_nudged() {
 
 #[tokio::test]
 async fn unchanged_prompt_across_restart_produces_no_nudge() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -175,7 +175,7 @@ async fn unchanged_prompt_across_restart_produces_no_nudge() {
 
 #[tokio::test]
 async fn absent_baseline_on_adoption_seeds_without_nudging() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     db.record_coordinator_tmux_spawn_intent(COORDINATOR_SESSION_NAME, "token", "opus", None)
@@ -201,7 +201,7 @@ async fn absent_baseline_on_adoption_seeds_without_nudging() {
 
 #[tokio::test]
 async fn prompt_change_produces_exactly_one_nudge() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -240,7 +240,7 @@ async fn prompt_change_produces_exactly_one_nudge() {
 
 #[tokio::test]
 async fn second_restart_with_no_further_change_produces_no_additional_nudge() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -276,7 +276,7 @@ async fn second_restart_with_no_further_change_produces_no_additional_nudge() {
 
 #[tokio::test]
 async fn failed_delivery_leaves_hash_unadvanced_for_retry() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -329,7 +329,7 @@ async fn failed_delivery_leaves_hash_unadvanced_for_retry() {
 
 #[tokio::test]
 async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));

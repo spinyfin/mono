@@ -1029,7 +1029,7 @@ async fn a_progression_short_rate_limit_stop_does_not_record_exhaustion() {
 async fn provider_limit_on_a_batch_member_tears_the_worker_down() {
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let root = create_test_chore_manual(&db, product.id.clone(), "batch member quota stop");
     let crate::work::ReviewBatchDispatch::Created { batch, .. } = db

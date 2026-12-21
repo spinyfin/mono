@@ -338,7 +338,7 @@ fn item_snapshot(db: &WorkDb, id: &str) -> Vec<Option<String>> {
 /// A stuck item carrying dispatch-failure evidence, with a started
 /// `progression` execution bound to it.
 fn stuck_item_with_started_progression(dir: &Path) -> (Arc<WorkDb>, String, crate::work::WorkExecution) {
-    let db = Arc::new(WorkDb::open(dir.join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.join("boss.db")).unwrap());
     let product = db
         .create_product(
             CreateProductInput::builder()

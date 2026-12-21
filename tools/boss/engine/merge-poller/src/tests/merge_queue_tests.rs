@@ -182,7 +182,7 @@ fn walk_batch_response_locates_timeline_items_per_pr() {
 #[tokio::test]
 async fn unchanged_pr_head_keeps_queue_failure_active_and_visible() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2692";
     let (product_id, chore) = make_chore_in_review(&db, "C-queue-squash", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -243,7 +243,7 @@ async fn unchanged_pr_head_keeps_queue_failure_active_and_visible() {
 #[tokio::test]
 async fn legacy_queue_attempt_with_live_revision_stays_pending_when_head_advances() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/legacy-reaper";
     let (product_id, chore) = make_chore_in_review(&db, "C-legacy-reaper", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -309,7 +309,7 @@ async fn legacy_queue_attempt_with_live_revision_stays_pending_when_head_advance
 #[tokio::test]
 async fn legacy_queue_attempt_with_concluded_revision_retires_and_unpins() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/legacy-concluded";
     let (product_id, chore) = make_chore_in_review(&db, "C-legacy-concluded", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -376,7 +376,7 @@ async fn legacy_queue_attempt_with_concluded_revision_retires_and_unpins() {
 #[tokio::test]
 async fn rebounce_at_a_head_with_branch_ci_remediation_still_mints_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/rebounce-collision";
     let (product_id, chore) = make_chore_in_review(&db, "C-rebounce-collision", pr);
     db.insert_ci_remediation(crate::work::CiRemediationInsertInput {
@@ -436,7 +436,7 @@ async fn dequeue_event_head_gate_skips_superseded_and_admits_current_head() {
     assert!(!dequeue_event_is_for_current_pr_head(&stale, Some("head-2")));
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/current-head-gate";
     let (product_id, chore) = make_chore_in_review(&db, "C-current-head-gate", pr);
     assert_eq!(db.get_ci_attempts_used(&chore).unwrap(), 0);
@@ -497,7 +497,7 @@ async fn dequeue_event_head_gate_skips_superseded_and_admits_current_head() {
 #[tokio::test]
 async fn queue_failure_detail_falls_back_when_failed_checks_empty() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/empty-checks";
     let (product_id, chore) = make_chore_in_review(&db, "C-empty-checks", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -558,7 +558,7 @@ async fn queue_failure_detail_falls_back_when_failed_checks_empty() {
 #[tokio::test]
 async fn advanced_pr_head_with_clean_rollup_unpins_ci_required_state() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/2650-unpin";
     let (product_id, chore) = make_chore_in_review(&db, "C-queue-unpin", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -635,7 +635,7 @@ async fn advanced_pr_head_with_clean_rollup_unpins_ci_required_state() {
 #[test]
 fn merge_queue_episode_dedup_matches_legacy_synthetic_key() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/dedup-legacy";
     let (product_id, chore) = make_chore_in_review(&db, "C-dedup-legacy", pr);
     db.insert_ci_remediation(crate::work::CiRemediationInsertInput {
@@ -1903,7 +1903,7 @@ use boss_protocol::{ProposalKind, ProposalState, QueueCiEvidence, QueueCiRun, Ru
 #[tokio::test]
 async fn verified_same_head_requeue_allows_a_later_queue_failure() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/3156";
     let (product_id, chore) = make_chore_in_review(&db, "verified-requeue", pr);
     let publisher = Arc::new(RecordingPublisher::default());
@@ -2729,7 +2729,7 @@ fn force_push_after_dequeue_attributes_pre_rebase_head_even_when_commit_pruned_o
 #[tokio::test]
 async fn replayed_force_push_timeline_reconciles_null_dequeue_head_and_clears_stale_card_failure() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4181";
     let (product_id, chore) = make_chore_in_review(&db, "C-4181-replay", pr);
     let publisher = Arc::new(RecordingPublisher::default());

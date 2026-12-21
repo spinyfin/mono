@@ -61,7 +61,7 @@ impl Stalled {
         let dir = tempdir().unwrap();
         let repo = JjRepo::new(dir.path());
         super::recovery::configure_recovery_origin(&repo.repo);
-        let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
         seed_local_claude_driver(&db);
         let product = create_test_product(&db);
         let chore = create_test_chore_manual(&db, product.id.clone(), "Stalled chore");

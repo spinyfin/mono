@@ -18,7 +18,7 @@ async fn default_factory_is_noop_so_excerpt_stays_absent() {
     ci_log_reader_hooks::reset();
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9001";
     let (product, chore) = make_in_review(&db, "C-log-noop", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -61,7 +61,7 @@ async fn injected_factory_stores_log_excerpt_on_attempt() {
     ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9002";
     let (product, chore) = make_in_review(&db, "C-log-inject", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -105,7 +105,7 @@ async fn injected_factory_parses_bazel_targets_into_failure_detail() {
     ci_log_reader_hooks::set_factory(Some(bazel_reader));
 
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9003";
     let (product, chore) = make_in_review(&db, "C-log-bazel", pr);
     let pub_ = Arc::new(TreatedPublisher);
@@ -171,7 +171,7 @@ impl boss_execution_contracts::ExecutionPublisher for FailingTestLinesPublisher 
 async fn excerpt_for_buried_failure(flag_on: bool, pr: &str) -> String {
     ci_log_reader_hooks::set_factory(Some(buried_failure_reader));
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let (product, chore) = make_in_review(&db, "C-log-buried", pr);
 
     on_ci_failure_detected(
@@ -323,7 +323,7 @@ async fn enrichment_failures_persist_fallback_and_still_mint_revision() {
     ] {
         ci_log_reader_hooks::set_factory(Some(factory));
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/9004";
         let (product, chore) = make_in_review(&db, "enrichment-failure", pr);
         assert!(
@@ -380,7 +380,7 @@ async fn treated_path_fetches_failing_log_once_and_degrades_missing_host_metadat
 
     ci_log_reader_hooks::set_factory(Some(counting_host_failure));
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9006";
     let (product, chore) = make_in_review(&db, "single-fetch-host-degrade", pr);
     assert!(
@@ -442,7 +442,7 @@ async fn launch_retry_cannot_overwrite_minted_target_history() {
     }
     ci_log_reader_hooks::set_factory(Some(history_reader));
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9005";
     let (product, chore) = make_in_review(&db, "C-log-history", pr);
     assert!(
@@ -501,7 +501,7 @@ async fn lifecycle_flag_controls_log_excerpt_ordering() {
     for enabled in [true, false] {
         ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/9006";
         let (product, chore) = make_in_review(&db, "C-log-order", pr);
         let checker = ObservingChecker {
@@ -534,7 +534,7 @@ async fn lifecycle_flag_controls_log_excerpt_ordering() {
 async fn pre_populated_attempt_log_excerpt_is_not_overwritten() {
     ci_log_reader_hooks::set_factory(Some(canned_reader_factory));
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9007";
     let (product, chore) = make_in_review(&db, "C-log-preserve", pr);
     let failures = one_failure();
@@ -607,7 +607,7 @@ async fn cancelled_log_read_still_leaves_a_revision_for_the_attempt() {
     }
     ci_log_reader_hooks::set_factory(Some(hanging));
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/9010";
     let (product, chore) = make_in_review(&db, "cancelled-log-read", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -660,7 +660,7 @@ async fn flag_off_cancellation_preserves_legacy_creation_order() {
     for detailed in [false, true] {
         ci_log_reader_hooks::set_factory(Some(hanging));
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/9011";
         let (product, chore) = make_in_review(&db, "legacy-cancellation", pr);
         let publisher = LegacyLifecyclePublisher(detailed);

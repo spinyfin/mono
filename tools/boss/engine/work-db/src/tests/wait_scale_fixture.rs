@@ -208,7 +208,7 @@ DROP TABLE seed_n;
 /// copy from [`open_seeded`] and never write to this file.
 static SEEDED: LazyLock<(tempfile::TempDir, PathBuf)> = LazyLock::new(|| {
     let (dir, path) = disk_db_path("wait-scale-fixture");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(FIXTURE_PRAGMAS).unwrap();

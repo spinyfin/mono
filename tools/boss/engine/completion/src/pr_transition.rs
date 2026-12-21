@@ -2128,7 +2128,7 @@ mod already_reviewed_at_head_tests {
     #[test]
     fn matches_a_legacy_verdict_keyed_by_the_task() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product(&db);
         let task = create_test_chore_manual(&db, product.id, "already-reviewed-legacy");
         insert_verdict(&db, &task.id, "head-sha", REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
@@ -2145,7 +2145,7 @@ mod already_reviewed_at_head_tests {
     #[test]
     fn matches_a_batch_leaf_verdict_keyed_by_the_cycle_root() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product(&db);
         let root = create_test_chore_manual(&db, product.id, "cycle-root");
         insert_verdict(&db, &root.id, "head-sha", REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
@@ -2158,7 +2158,7 @@ mod already_reviewed_at_head_tests {
     #[test]
     fn does_not_match_a_non_informative_verdict() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let product = create_test_product(&db);
         let task = create_test_chore_manual(&db, product.id, "gave-up");
         insert_verdict(&db, &task.id, "head-sha", REVIEW_GATE_OUTCOME_GAVE_UP);
@@ -2621,7 +2621,7 @@ mod observation_seam_tests {
         use boss_protocol::execution_completion_source as cs;
 
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(WorkDb::open(dir.path().join("state.db")).unwrap());
+        let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap());
         let product = db
             .create_product(
                 crate::work::CreateProductInput::builder()

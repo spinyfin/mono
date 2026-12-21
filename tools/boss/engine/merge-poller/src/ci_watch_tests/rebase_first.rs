@@ -5,7 +5,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn rebase_only_success_refunds_budget_slot() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/200";
     let (product, chore) = make_in_review(&db, "C-rebase", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

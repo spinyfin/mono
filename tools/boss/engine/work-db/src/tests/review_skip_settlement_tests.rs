@@ -1,7 +1,7 @@
 use super::*;
 
 fn fixture() -> (WorkDb, String, String, String) {
-    let db = WorkDb::open(temp_db_path("skip-settlement")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("skip-settlement")).unwrap();
     let product = create_test_product(&db);
     let task = create_test_chore(&db, &product.id, "Skipped review");
     db.connect()

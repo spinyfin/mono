@@ -232,7 +232,7 @@ fn the_coalescing_window_batches_forward_only() {
 #[tokio::test]
 async fn reconcile_batch_probes_the_due_set_in_one_round_trip() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr1 = "https://github.com/foo/bar/pull/401";
     let pr2 = "https://github.com/foo/bar/pull/402";
     let pr3 = "https://github.com/foo/bar/pull/403";
@@ -282,7 +282,7 @@ async fn reconcile_batch_probes_the_due_set_in_one_round_trip() {
 #[tokio::test]
 async fn reconcile_batch_observes_every_requested_url() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let live = "https://github.com/foo/bar/pull/501";
     let gone = "https://github.com/foo/bar/pull/502";
     make_chore_in_review(&db, "C501", live);
@@ -311,7 +311,7 @@ async fn reconcile_batch_observes_every_requested_url() {
 #[tokio::test]
 async fn reconcile_batch_with_no_live_candidates_makes_no_calls() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let probe = CountingProbe::new();
     let publisher = Arc::new(RecordingPublisher::default());
 

@@ -128,7 +128,7 @@ fn batches_for(db: &WorkDb, root_id: &str) -> Vec<(i64, String, String)> {
 #[tokio::test]
 async fn standing_merge_request_without_review_history_does_not_create_review_obligation() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root = in_review_root(&db);
     db.record_merge_intent(&root, PR_URL, Some("original")).unwrap();
     db.connect()
@@ -147,7 +147,7 @@ async fn standing_merge_request_without_review_history_does_not_create_review_ob
 #[tokio::test]
 async fn standing_merge_request_admits_a_head_published_after_a_successful_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root = in_review_root(&db);
     let (batch, executions) = settled_batch(&db, &root, "original");
     let conn = db.connect().unwrap();
@@ -334,7 +334,7 @@ async fn run_one_pass_routes_deferred_admission_through_completion_handler() {
         ("round2_repeat", 1, Some("head-0"), true, 1),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (root_id, reaped_id) = seed_reaped_candidate(&db, review_cycle, last_sha);
         let probe = StubProbe::new();
         probe.set(PR_URL, PrLifecycleState::Open(OpenPrStatus::clean()));
@@ -384,7 +384,7 @@ async fn reconcile_batch_routes_deferred_admission_through_completion_handler() 
         ("round2_repeat", 1, Some("head-0"), true, 1),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let (root_id, reaped_id) = seed_reaped_candidate(&db, review_cycle, last_sha);
         let probe = StubProbe::new();
         probe.set(PR_URL, PrLifecycleState::Open(OpenPrStatus::clean()));
@@ -425,7 +425,7 @@ async fn reconcile_batch_routes_deferred_admission_through_completion_handler() 
 #[tokio::test]
 async fn sweep_remints_a_reaped_batch_for_an_in_review_root() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     let (batch, _) = settled_batch(&db, &root_id, "head-a");
     {
@@ -466,7 +466,7 @@ async fn sweep_remints_a_reaped_batch_for_an_in_review_root() {
 #[tokio::test]
 async fn sweep_admits_the_new_head_after_a_stale_head_verdict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     let (batch, executions) = settled_batch(&db, &root_id, "head-a");
     {
@@ -523,7 +523,7 @@ impl ReviewBatchEnqueuer for PanicEnqueuer {
 #[tokio::test]
 async fn sweep_skips_enqueue_for_roots_held_by_focus() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     db.file_admission_deferred_attention(&root_id, PR_URL).unwrap();
     let mut focus = boss_protocol::DispatchFocus::default();
@@ -555,7 +555,7 @@ async fn sweep_skips_enqueue_for_roots_held_by_focus() {
 async fn focus_held_settled_review_advances_and_resolves_deferred_attention() {
     for keep_batch in [true, false] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let root_id = in_review_root(&db);
         let (batch, executions) = settled_batch(&db, &root_id, "head-a");
         // A completed batch owns one aggregate verdict, attached to its
@@ -691,7 +691,7 @@ fn open_deferred_markers(db: &WorkDb) -> Vec<String> {
 async fn sweep_admits_the_review_of_a_launched_revisions_push_through_focus() {
     for launched in [true, false] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let root_id = in_review_root(&db);
         let revision_id = held_revision(&db, &root_id, launched);
         let focus = focus_elsewhere(&db);
@@ -746,7 +746,7 @@ async fn sweep_admits_the_review_of_a_launched_revisions_push_through_focus() {
 #[tokio::test]
 async fn sweep_releases_a_revision_whose_head_was_reviewed_under_its_root() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     let revision_id = held_revision(&db, &root_id, false);
     let (batch, executions) = settled_batch(&db, &root_id, "head-a");
@@ -801,7 +801,7 @@ async fn sweep_releases_a_revision_whose_head_was_reviewed_under_its_root() {
 #[tokio::test]
 async fn sweep_releases_a_revision_whose_heads_batch_failed_without_a_verdict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     let revision_id = held_revision(&db, &root_id, false);
     let (batch, _) = settled_batch(&db, &root_id, "head-a");
@@ -843,7 +843,7 @@ async fn sweep_releases_a_revision_whose_heads_batch_failed_without_a_verdict() 
 #[tokio::test(start_paused = true)]
 async fn review_pool_sampling_survives_yield_before_upkeep() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root = in_review_root(&db);
     db.create_pre_merge_review_batch(batch_input(root, PR_URL, "head"), "https://github.com/example/repo")
         .unwrap();
@@ -894,7 +894,7 @@ fn contributed_head(db: &WorkDb, revision_id: &str) -> Option<String> {
 #[tokio::test]
 async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root_id = in_review_root(&db);
     let revision_id = held_revision(&db, &root_id, false);
     assert_eq!(contributed_head(&db, &revision_id), None);
@@ -1043,7 +1043,7 @@ async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
 #[tokio::test]
 async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_stale_head_verdict() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let root = in_review_root(&db);
     db.connect()
         .unwrap()

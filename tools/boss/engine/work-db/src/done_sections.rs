@@ -750,7 +750,7 @@ mod tests {
 
     fn open_test_db() -> (tempfile::TempDir, WorkDb) {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("test.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("test.db")).unwrap();
         (dir, db)
     }
 

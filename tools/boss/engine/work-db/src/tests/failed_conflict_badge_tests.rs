@@ -33,7 +33,7 @@ fn parent_card(f: &Fixture) -> Task {
 /// the current head, a review-findings revision is `in_review`, and the
 /// newest conflict attempt failed with its revision parked by the engine.
 fn failed_attempt_fixture(open_question_on_parked_fix: bool) -> Fixture {
-    let db = WorkDb::open(temp_db_path("failed-conflict-badges")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("failed-conflict-badges")).unwrap();
     let product_id = make_revision_product(&db, "failed-conflict-badges");
     let chore_id = make_in_review_chore(&db, &product_id, PR);
     sql(

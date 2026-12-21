@@ -10,7 +10,7 @@ use boss_protocol::{
 use std::path::PathBuf;
 
 fn test_db() -> WorkDb {
-    WorkDb::open(PathBuf::from(":memory:")).unwrap()
+    crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap()
 }
 
 fn card() -> Task {

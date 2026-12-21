@@ -14,7 +14,7 @@ use super::helpers::*;
 async fn rebounce_flips_in_review_to_blocked_ci_failure() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/500";
     let (product, chore) = make_in_review(&db, "C-rebounce-detect", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -94,7 +94,7 @@ async fn rebounce_flips_in_review_to_blocked_ci_failure() {
 async fn rebounce_with_legacy_status_context_failures_flips_the_row() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     // Matches the observed mono PR #2391 shape: Buildkite posts only
     // legacy commit statuses on the synthetic queue commit.
     let status_body = br#"{
@@ -166,7 +166,7 @@ async fn rebounce_with_legacy_status_context_failures_flips_the_row() {
 async fn rebounce_with_empty_failures_still_flips_with_generic_directive() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/2399";
     let (product, chore) = make_in_review(&db, "C-rebounce-empty-fail", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -227,7 +227,7 @@ async fn rebounce_with_empty_failures_still_flips_with_generic_directive() {
 #[tokio::test]
 async fn rebounce_stores_failing_checks_from_failures_slice() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/999";
     let (product, chore) = make_in_review(&db, "C-rebounce-checks", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -288,7 +288,7 @@ async fn rebounce_stores_failing_checks_from_failures_slice() {
 #[tokio::test]
 async fn rebounce_block_not_cleared_by_clean_head_branch_ci() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/501";
     let (product, chore) = make_in_review(&db, "C-rebounce-noclr", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -340,7 +340,7 @@ async fn rebounce_block_not_cleared_by_clean_head_branch_ci() {
 #[tokio::test]
 async fn rebounce_block_not_cleared_by_inflight_head_branch_ci() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/504";
     let (product, chore) = make_in_review(&db, "C-rebounce-inflight", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -401,7 +401,7 @@ async fn rebounce_block_not_cleared_by_inflight_head_branch_ci() {
 #[tokio::test]
 async fn rebounce_does_not_flap_across_repeated_sweeps() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/505";
     let (product, chore) = make_in_review(&db, "C-rebounce-noflap", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -456,7 +456,7 @@ async fn rebounce_does_not_flap_across_repeated_sweeps() {
 async fn rebounce_detection_idempotent_on_same_sha() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/502";
     let (product, chore) = make_in_review(&db, "C-rebounce-idem", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -522,7 +522,7 @@ async fn rebounce_detection_idempotent_on_same_sha() {
 #[tokio::test]
 async fn rebounce_block_clears_after_worker_succeeds() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/503";
     let (product, chore) = make_in_review(&db, "C-rebounce-retire", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

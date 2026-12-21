@@ -181,7 +181,7 @@ fn find_quorum_failed_attention(db: &WorkDb, work_item_id: &str) -> Option<boss_
 /// `pr_review` execution are created, and the batch moves to `supervising`.
 #[test]
 fn quorum_dispatches_supervisor_once_all_three_leaves_report() {
-    let db = WorkDb::open(temp_db_path("quorum-all-reported")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-all-reported")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let executions: Vec<_> = (0..3)
@@ -245,7 +245,7 @@ fn quorum_dispatches_supervisor_once_all_three_leaves_report() {
 /// the named two-of-three case: same dispatch as all three reporting.
 #[test]
 fn quorum_dispatches_supervisor_on_two_of_three_with_one_exhausted() {
-    let db = WorkDb::open(temp_db_path("quorum-two-of-three")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-two-of-three")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let executions: Vec<_> = (0..3)
@@ -301,7 +301,7 @@ fn quorum_dispatches_supervisor_on_two_of_three_with_one_exhausted() {
 /// reported" as somehow different from "not enough reporters".
 #[test]
 fn quorum_fails_the_batch_when_zero_leaves_report() {
-    let db = WorkDb::open(temp_db_path("quorum-zero-reported")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-zero-reported")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let executions: Vec<_> = (0..3)
@@ -370,7 +370,7 @@ fn quorum_fails_the_batch_when_zero_leaves_report() {
 /// no-op, no supervisor member created.
 #[test]
 fn quorum_is_a_noop_while_a_leaf_is_still_in_flight() {
-    let db = WorkDb::open(temp_db_path("quorum-in-flight")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-in-flight")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let executions: Vec<_> = (0..3)
@@ -430,7 +430,7 @@ fn quorum_is_a_noop_while_a_leaf_is_still_in_flight() {
 /// second supervisor member — the doc comment's claimed idempotency.
 #[test]
 fn quorum_dispatch_is_idempotent_across_redundant_calls() {
-    let db = WorkDb::open(temp_db_path("quorum-idempotent-dispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-idempotent-dispatch")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let executions: Vec<_> = (0..3)
@@ -494,7 +494,7 @@ fn quorum_dispatch_is_idempotent_across_redundant_calls() {
 /// fail the batch the moment the first attempt dies.
 #[test]
 fn quorum_is_a_noop_when_supervisor_attempt_one_fails() {
-    let db = WorkDb::open(temp_db_path("quorum-supervisor-attempt-1-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-supervisor-attempt-1-failed")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -532,7 +532,7 @@ fn quorum_is_a_noop_when_supervisor_attempt_one_fails() {
 /// fails the batch with the `pr_review_quorum_failed` attention variant.
 #[test]
 fn quorum_fails_the_batch_when_the_supervisor_retry_is_exhausted() {
-    let db = WorkDb::open(temp_db_path("quorum-supervisor-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("quorum-supervisor-failed")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -573,7 +573,7 @@ fn quorum_fails_the_batch_when_the_supervisor_retry_is_exhausted() {
 /// per-member model/effort rather than referring back to mutable task policy.
 #[test]
 fn legacy_three_leaf_batch_round_trips_classification_and_member_policy() {
-    let db = WorkDb::open(temp_db_path("review-batch-roundtrip")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-roundtrip")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -628,7 +628,7 @@ fn legacy_three_leaf_batch_round_trips_classification_and_member_policy() {
 /// phase, and one explicit retry number for each member role in a batch.
 #[test]
 fn review_batch_uniqueness_rules_are_enforced_by_sqlite() {
-    let db = WorkDb::open(temp_db_path("review-batch-unique")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-unique")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
 
@@ -675,7 +675,7 @@ fn review_batch_uniqueness_rules_are_enforced_by_sqlite() {
 
 #[test]
 fn review_batch_rejects_a_role_not_allowed_in_its_phase() {
-    let db = WorkDb::open(temp_db_path("review-batch-role-phase")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-role-phase")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = ReviewBatchCreateInput::builder()
@@ -697,7 +697,7 @@ fn review_batch_rejects_a_role_not_allowed_in_its_phase() {
 
 #[test]
 fn review_batch_rejects_invalid_phase_merge_sha_combinations_and_empty_members() {
-    let db = WorkDb::open(temp_db_path("review-batch-invariants")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-invariants")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
 
@@ -739,7 +739,7 @@ fn review_batch_rejects_invalid_phase_merge_sha_combinations_and_empty_members()
 
 #[test]
 fn review_report_is_accepted_only_into_its_own_batch_member() {
-    let db = WorkDb::open(temp_db_path("review-report-proposal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-report-proposal")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -775,7 +775,7 @@ fn review_report_is_accepted_only_into_its_own_batch_member() {
 
 #[test]
 fn review_report_rejections_preserve_batch_members() {
-    let db = WorkDb::open(temp_db_path("review-report-rejections")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-report-rejections")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let owner = db
@@ -918,7 +918,7 @@ fn review_report_rejections_preserve_batch_members() {
 
 #[test]
 fn missing_review_report_marks_only_its_member_failed() {
-    let db = WorkDb::open(temp_db_path("missing-review-report")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("missing-review-report")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -954,7 +954,7 @@ fn missing_review_report_marks_only_its_member_failed() {
 
 #[test]
 fn review_verdict_stages_proposed_and_moves_the_batch_to_applying() {
-    let db = WorkDb::open(temp_db_path("review-verdict-proposal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-verdict-proposal")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1010,7 +1010,7 @@ fn review_verdict_stages_proposed_and_moves_the_batch_to_applying() {
 /// can be used for the batch.
 #[test]
 fn a_second_review_verdict_from_the_same_supervisor_is_rejected() {
-    let db = WorkDb::open(temp_db_path("review-verdict-correction")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-verdict-correction")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1077,7 +1077,8 @@ fn a_second_review_verdict_from_the_same_supervisor_is_rejected() {
 /// on the batch being `completed`.
 #[test]
 fn a_review_verdict_from_a_different_execution_is_rejected_even_after_completion() {
-    let db = WorkDb::open(temp_db_path("review-verdict-foreign-after-completion")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("review-verdict-foreign-after-completion")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1157,7 +1158,7 @@ fn a_review_verdict_from_a_different_execution_is_rejected_even_after_completion
 /// one.
 #[test]
 fn review_verdict_is_rejected_while_batch_is_not_supervising() {
-    let db = WorkDb::open(temp_db_path("review-verdict-wrong-status")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-verdict-wrong-status")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1206,7 +1207,7 @@ fn review_verdict_is_rejected_while_batch_is_not_supervising() {
 
 #[test]
 fn leaf_dispatch_creates_two_atomic_role_pinned_executions() {
-    let db = WorkDb::open(temp_db_path("review-batch-leaf-dispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-leaf-dispatch")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = batch_input(cycle_root.id.clone(), "head-sha", ReviewBatchPhase::PreMerge);
@@ -1267,7 +1268,7 @@ fn leaf_dispatch_creates_two_atomic_role_pinned_executions() {
 /// the supervisor, rather than by hand-writing a member row.
 #[test]
 fn admissible_concurrent_review_batch_pair_admits_supervisor_leaf_pairs() {
-    let db = WorkDb::open(temp_db_path("review-batch-supervisor-admission")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-supervisor-admission")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let (batch, executions) = match db
@@ -1317,7 +1318,8 @@ fn admissible_concurrent_review_batch_pair_admits_supervisor_leaf_pairs() {
 /// seam regresses or its teardown fails after the report becomes durable.
 #[test]
 fn reported_live_leaf_is_graced_then_files_attention_from_both_recovery_paths() {
-    let db = WorkDb::open(temp_db_path("review-batch-reported-live-attention")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("review-batch-reported-live-attention")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1390,7 +1392,7 @@ fn reported_live_leaf_is_graced_then_files_attention_from_both_recovery_paths() 
 /// a healthy consolidator has for the brief span before
 /// `finalize_accepted_review_batch_member` reaps its pane.
 fn reported_live_supervisor() -> (WorkDb, String, String, String) {
-    let db = WorkDb::open(temp_db_path("review-batch-supervisor-grace")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-supervisor-grace")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -1535,7 +1537,8 @@ fn backdate_supervisor_terminal_at(db: &WorkDb, batch_id: &str, grace_secs_past:
 /// quorum is still pending.
 #[test]
 fn create_pre_merge_review_batch_prefers_existing_batch_over_a_partial_verdict() {
-    let db = WorkDb::open(temp_db_path("review-batch-existing-over-already-reviewed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-existing-over-already-reviewed"))
+        .unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = batch_input(cycle_root.id.clone(), "head-sha", ReviewBatchPhase::PreMerge);
@@ -1592,7 +1595,7 @@ fn create_pre_merge_review_batch_prefers_existing_batch_over_a_partial_verdict()
 /// "Dispatch three executions, not one execution with subagents".)
 #[test]
 fn create_pre_merge_review_batch_defers_to_a_genuine_legacy_execution() {
-    let db = WorkDb::open(temp_db_path("review-batch-legacy-execution")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-legacy-execution")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
 
@@ -1622,7 +1625,7 @@ fn create_pre_merge_review_batch_defers_to_a_genuine_legacy_execution() {
 
 #[test]
 fn dead_leaf_retries_only_its_own_role_once() {
-    let db = WorkDb::open(temp_db_path("review-batch-role-retry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-role-retry")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let (batch, executions) = match db
@@ -1733,7 +1736,7 @@ fn create_supervising_batch(
 /// supervisor role the leaf path previously skipped.
 #[test]
 fn dead_supervisor_retries_once_then_fails_the_batch() {
-    let db = WorkDb::open(temp_db_path("dead-supervisor-retry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-supervisor-retry")).unwrap();
     let (cycle_root_id, batch, dead_id) = create_supervising_batch(&db, 1, ReviewBatchMemberStatus::Pending);
     stamp_execution_status(&db, &dead_id, "orphaned");
 
@@ -1787,7 +1790,7 @@ fn dead_supervisor_retries_once_then_fails_the_batch() {
 /// forever.
 #[test]
 fn pending_supervisor_attempt_two_orphan_is_a_candidate_and_fails_the_batch() {
-    let db = WorkDb::open(temp_db_path("dead-supervisor-attempt-2")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-supervisor-attempt-2")).unwrap();
     let (cycle_root_id, batch, dead_id) = create_supervising_batch(&db, 2, ReviewBatchMemberStatus::Pending);
     stamp_execution_status(&db, &dead_id, "orphaned");
 
@@ -1814,7 +1817,7 @@ fn pending_supervisor_attempt_two_orphan_is_a_candidate_and_fails_the_batch() {
 /// not steal an in-flight collation.
 #[test]
 fn live_supervisor_is_not_a_dead_member_candidate() {
-    let db = WorkDb::open(temp_db_path("live-supervisor-not-candidate")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("live-supervisor-not-candidate")).unwrap();
     let (_cycle_root_id, _batch, execution_id) = create_supervising_batch(&db, 1, ReviewBatchMemberStatus::Running);
     let candidates = db.list_dead_review_batch_member_candidates().unwrap();
     assert!(
@@ -1828,7 +1831,7 @@ fn live_supervisor_is_not_a_dead_member_candidate() {
 /// a review of stale code as covering the current PR.
 #[test]
 fn moved_head_fails_the_supervising_batch_instead_of_retrying() {
-    let db = WorkDb::open(temp_db_path("supervisor-moved-head")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("supervisor-moved-head")).unwrap();
     let (cycle_root_id, batch, dead_id) = create_supervising_batch(&db, 1, ReviewBatchMemberStatus::Pending);
     stamp_execution_status(&db, &dead_id, "orphaned");
 
@@ -1862,7 +1865,7 @@ fn moved_head_fails_the_supervising_batch_instead_of_retrying() {
 /// occupying every slot just as earlier batches become ready to collate.
 #[test]
 fn can_admit_review_batch_allows_four_concurrent_pre_merge_batches_and_denies_a_fifth() {
-    let db = WorkDb::open(temp_db_path("review-pool-admission-pre-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-admission-pre-merge")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -1893,7 +1896,7 @@ fn can_admit_review_batch_allows_four_concurrent_pre_merge_batches_and_denies_a_
 /// design's "pre-merge work has priority over post-merge safety-net work".
 #[test]
 fn pre_merge_admission_ignores_post_merge_reservations_giving_it_priority() {
-    let db = WorkDb::open(temp_db_path("review-pool-admission-priority")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-admission-priority")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -1921,7 +1924,7 @@ fn pre_merge_admission_ignores_post_merge_reservations_giving_it_priority() {
 /// open pre-merge batch's block.
 #[test]
 fn post_merge_admission_accounts_for_pre_merge_reservations() {
-    let db = WorkDb::open(temp_db_path("review-pool-admission-post-merge")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-admission-post-merge")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -1948,7 +1951,7 @@ fn post_merge_admission_accounts_for_pre_merge_reservations() {
 /// once its leaves have reported.
 #[test]
 fn a_completed_batch_releases_its_reservation() {
-    let db = WorkDb::open(temp_db_path("review-pool-admission-release")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-admission-release")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -1988,7 +1991,7 @@ fn a_completed_batch_releases_its_reservation() {
 /// acting rather than reporting.
 #[test]
 fn list_live_review_batches_excludes_terminal_batches_and_respects_limit() {
-    let db = WorkDb::open(temp_db_path("review-batches-list-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batches-list-live")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
 
@@ -2062,7 +2065,8 @@ fn list_live_review_batches_excludes_terminal_batches_and_respects_limit() {
 /// batch or member execution rows behind.
 #[test]
 fn create_pre_merge_review_batch_defers_when_the_pool_is_at_capacity() {
-    let db = WorkDb::open(temp_db_path("review-pool-admission-deferred-dispatch")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("review-pool-admission-deferred-dispatch")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -2106,7 +2110,7 @@ fn create_pre_merge_review_batch_defers_when_the_pool_is_at_capacity() {
 /// batch and denies a second, so leaves cannot starve their supervisor.
 #[test]
 fn admission_capacity_follows_the_configured_review_pool_size() {
-    let db = WorkDb::open(temp_db_path("review-pool-configured-size")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-configured-size")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 
@@ -2132,7 +2136,7 @@ fn admission_capacity_follows_the_configured_review_pool_size() {
 /// pool is.
 #[test]
 fn admission_capacity_is_floored_so_a_small_pool_still_admits_on_an_empty_pool() {
-    let db = WorkDb::open(temp_db_path("review-pool-small-configured-size")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-small-configured-size")).unwrap();
     for pool_size in [1_usize, 2, 3] {
         assert!(
             db.can_admit_review_batch_for_pool(ReviewBatchPhase::PreMerge, pool_size)
@@ -2146,7 +2150,7 @@ fn admission_capacity_is_floored_so_a_small_pool_still_admits_on_an_empty_pool()
 /// reservation, so it cannot block every other product's pre-merge review.
 #[test]
 fn reserved_count_excludes_batches_whose_cycle_root_is_gone() {
-    let db = WorkDb::open(temp_db_path("review-pool-dead-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-dead-root")).unwrap();
     let product = create_test_product(&db);
     let mut occupying = Vec::new();
     for i in 0..4 {
@@ -2182,7 +2186,7 @@ fn reserved_count_excludes_batches_whose_cycle_root_is_gone() {
 /// itself stops occupying the pool, and files an operator-visible item.
 #[test]
 fn reap_inert_review_batches_fails_batches_with_a_deleted_cycle_root() {
-    let db = WorkDb::open(temp_db_path("review-pool-reap-deleted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-reap-deleted")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "gone");
     let (batch, _) = db
@@ -2216,7 +2220,8 @@ fn reap_inert_review_batches_fails_batches_with_a_deleted_cycle_root() {
 /// batch.
 #[tokio::test]
 async fn reap_inert_review_batches_terminalizes_running_members_of_a_deleted_cycle_root() {
-    let db = WorkDb::open(temp_db_path("review-pool-reap-deleted-frees-slots")).unwrap();
+    let db =
+        crate::test_support::open_with_cached_schema(temp_db_path("review-pool-reap-deleted-frees-slots")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "gone-but-leaves-running");
     let running_execution = db
@@ -2288,7 +2293,7 @@ async fn reap_inert_review_batches_terminalizes_running_members_of_a_deleted_cyc
 /// wedged batch is reaped.
 #[test]
 fn reap_inert_review_batches_files_attention_on_a_done_cycle_root() {
-    let db = WorkDb::open(temp_db_path("review-pool-reap-done")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-pool-reap-done")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "done");
     let (batch, _) = db
@@ -2324,7 +2329,7 @@ fn reap_inert_review_batches_files_attention_on_a_done_cycle_root() {
 /// against.
 #[test]
 fn reap_inert_review_batches_does_not_reap_a_post_merge_batch_on_a_done_cycle_root() {
-    let db = WorkDb::open(temp_db_path("post-merge-reap-done-root-exempt")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-reap-done-root-exempt")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -2367,7 +2372,7 @@ fn reap_inert_review_batches_does_not_reap_a_post_merge_batch_on_a_done_cycle_ro
 /// same as it does for a pre-merge one.
 #[test]
 fn reap_inert_review_batches_still_reaps_a_post_merge_batch_with_a_deleted_cycle_root() {
-    let db = WorkDb::open(temp_db_path("post-merge-reap-deleted-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-reap-deleted-root")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let (batch, _) = db
@@ -2398,7 +2403,7 @@ fn reap_inert_review_batches_still_reaps_a_post_merge_batch_with_a_deleted_cycle
 /// execution and the batch itself has gone stale.
 #[test]
 fn reap_inert_review_batches_reaps_a_stale_post_merge_batch_with_no_non_terminal_member() {
-    let db = WorkDb::open(temp_db_path("post-merge-reap-stale")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-reap-stale")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -2469,7 +2474,7 @@ fn solo_pre_merge_member_uses_shared_role_defaults() {
 /// shared PostMerge row even when the stored classification is Light.
 #[test]
 fn create_post_merge_review_batch_dispatches_the_sole_member_and_is_idempotent() {
-    let db = WorkDb::open(temp_db_path("post-merge-batch-dispatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-batch-dispatch")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = post_merge_batch_input(cycle_root.id.clone(), "merge-sha-1");
@@ -2527,7 +2532,7 @@ fn create_post_merge_review_batch_dispatches_the_sole_member_and_is_idempotent()
 /// [`WorkDb::create_pre_merge_review_batch`], not a superset.
 #[test]
 fn create_post_merge_review_batch_rejects_pre_merge_phase() {
-    let db = WorkDb::open(temp_db_path("post-merge-batch-wrong-phase")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-batch-wrong-phase")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = batch_input(cycle_root.id, "head-sha", ReviewBatchPhase::PreMerge);
@@ -2544,7 +2549,7 @@ fn create_post_merge_review_batch_rejects_pre_merge_phase() {
 /// not silently accepted.
 #[test]
 fn create_post_merge_review_batch_rejects_target_sha_merge_sha_mismatch() {
-    let db = WorkDb::open(temp_db_path("post-merge-batch-sha-mismatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-batch-sha-mismatch")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let input = ReviewBatchCreateInput::builder()
@@ -2574,7 +2579,7 @@ fn create_post_merge_review_batch_rejects_target_sha_merge_sha_mismatch() {
 /// `collecting` to `applying` on it, unlike the two-of-three leaf gate.
 #[test]
 fn post_merge_verdict_stages_proposed_and_moves_the_batch_straight_to_applying() {
-    let db = WorkDb::open(temp_db_path("post-merge-verdict-proposal")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-verdict-proposal")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -2632,7 +2637,7 @@ fn post_merge_verdict_stages_proposed_and_moves_the_batch_straight_to_applying()
 /// merely on `ProposalKind::ReviewVerdict`.
 #[test]
 fn post_merge_verdict_is_rejected_from_a_role_not_entitled_to_submit_one() {
-    let db = WorkDb::open(temp_db_path("post-merge-verdict-wrong-role")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("post-merge-verdict-wrong-role")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -2687,7 +2692,7 @@ fn post_merge_verdict_is_rejected_from_a_role_not_entitled_to_submit_one() {
 /// which explicitly excludes `done`/`archived` tasks).
 #[test]
 fn dead_post_merge_reviewer_retries_once_then_fails_the_batch() {
-    let db = WorkDb::open(temp_db_path("dead-post-merge-reviewer-retry")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-post-merge-reviewer-retry")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id, "review target");
     let execution = db
@@ -2770,7 +2775,7 @@ fn dead_post_merge_reviewer_retries_once_then_fails_the_batch() {
 /// chain's batch history, instead of silently reading back empty.
 #[test]
 fn resolve_review_cycle_root_walks_a_revision_to_its_chain_root() {
-    let db = WorkDb::open(temp_db_path("review-batch-chain-root")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("review-batch-chain-root")).unwrap();
     let product = create_test_product(&db);
     let cycle_root = create_test_chore_manual(&db, product.id.clone(), "review target");
 

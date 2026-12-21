@@ -180,7 +180,7 @@ fn assert_retry_dispatched_once(db: &WorkDb, stopped: &StoppedConflictRevision, 
 #[test]
 fn gatekeeper_answer_on_retired_conflict_revision_dispatches_the_retry_once() {
     for value in [true, false] {
-        let db = WorkDb::open(temp_db_path("crz-decision-answer")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-decision-answer")).unwrap();
         let stopped = stopped_conflict_revision(&db, 4594, true);
         // A reconcile tick while the question is pending leaves the row alone.
         db.reconcile_product_executions(&stopped.product_id).unwrap();
@@ -201,7 +201,7 @@ fn gatekeeper_answer_on_retired_conflict_revision_dispatches_the_retry_once() {
 
 #[test]
 fn gatekeeper_rebrief_on_retired_conflict_revision_dispatches_the_retry_once() {
-    let db = WorkDb::open(temp_db_path("crz-decision-rebrief")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-decision-rebrief")).unwrap();
     let stopped = stopped_conflict_revision(&db, 4572, true);
     let binding = claim_gatekeeper_event(&db, &stopped.revision_id);
     db.resolve_gatekeeper_event(
@@ -220,7 +220,7 @@ fn gatekeeper_rebrief_on_retired_conflict_revision_dispatches_the_retry_once() {
 /// Neither re-opens the attempt or dispatches a retry.
 #[test]
 fn retired_conflict_revision_without_a_decision_stays_blocked() {
-    let db = WorkDb::open(temp_db_path("crz-decision-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-decision-none")).unwrap();
     let asked = stopped_conflict_revision(&db, 4604, true);
     for _ in 0..2 {
         db.reconcile_product_executions(&asked.product_id).unwrap();
@@ -236,7 +236,7 @@ fn retired_conflict_revision_without_a_decision_stays_blocked() {
         "failed"
     );
 
-    let db = WorkDb::open(temp_db_path("crz-decision-none-unasked")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("crz-decision-none-unasked")).unwrap();
     let unasked = stopped_conflict_revision(&db, 4565, false);
     for _ in 0..2 {
         db.reconcile_product_executions(&unasked.product_id).unwrap();

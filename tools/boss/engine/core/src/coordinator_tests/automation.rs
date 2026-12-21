@@ -13,7 +13,7 @@ async fn automation_produced_task_routes_to_automation_pool() {
     use crate::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -117,7 +117,7 @@ async fn automation_dispatch_worker_id_maps_to_automation_pool_slot() {
     use crate::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
 
@@ -197,7 +197,7 @@ async fn automation_pool_exhaustion_does_not_block_main_pool() {
     use crate::work::CreateAutomationInput;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     let automation = db
@@ -404,7 +404,7 @@ impl AutomationPreemptor for FakePreemptor {
 #[tokio::test]
 async fn automation_does_not_spill_while_its_own_pool_has_room() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     create_automation_chores(&db, &product.id, 2);
     db.reconcile_product_executions(&product.id).unwrap();
@@ -443,7 +443,7 @@ async fn automation_does_not_spill_while_its_own_pool_has_room() {
 #[tokio::test]
 async fn automation_spills_into_lower_decks_and_never_bridge_crew() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let auto_chores = create_automation_chores(&db, &product.id, 2);
     db.reconcile_product_executions(&product.id).unwrap();
@@ -500,7 +500,7 @@ async fn mainline_beats_queued_spilled_automation_regardless_of_arrival_order() 
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 1; // 8 Bridge Crew + 1 Lower Decks
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     // Automation first → earlier `created_at` → sorts ahead.
@@ -565,7 +565,7 @@ async fn mainline_beats_queued_spilled_automation_regardless_of_arrival_order() 
 #[tokio::test]
 async fn preemption_does_not_fire_while_an_interactive_slot_is_free() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     create_automation_chores(&db, &product.id, 2);
     create_test_chore(&db, product.id.clone(), "Regular chore");
@@ -607,7 +607,7 @@ async fn mainline_preempts_spilled_automation_when_every_interactive_slot_is_bus
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 1; // 8 Bridge Crew + 1 Lower Decks
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let auto_chores = create_automation_chores(&db, &product.id, 2);
     for n in 0..WORKER_PAGE_SIZE {
@@ -723,7 +723,7 @@ async fn mainline_preempts_spilled_automation_when_held_by_cap_with_idle_slots()
     const CAP: usize = WORKER_PAGE_SIZE * 2; // 16 live workers
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let auto_chores = create_automation_chores(&db, &product.id, CAP + 1);
     db.reconcile_product_executions(&product.id).unwrap();
@@ -814,7 +814,7 @@ async fn saturated_repo_lease_bound_defers_preemption_until_a_permit_frees() {
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 1; // 8 Bridge Crew + 1 Lower Decks
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let auto_chores = create_automation_chores(&db, &product.id, 2);
     for n in 0..WORKER_PAGE_SIZE {
@@ -919,7 +919,7 @@ async fn single_mainline_arrival_preempts_at_most_one_automation_run() {
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 2; // 8 Bridge Crew + 2 Lower Decks
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     create_automation_chores(&db, &product.id, 3);
     for n in 0..WORKER_PAGE_SIZE {
@@ -998,7 +998,7 @@ async fn spilled_automation_does_not_exceed_the_interactive_concurrency_cap() {
     const CAP: usize = WORKER_PAGE_SIZE; // cap == Bridge Crew size: no spill room at all
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
 
     // Fill every Bridge Crew slot with mainline work, so busy_count()
@@ -1054,7 +1054,7 @@ async fn preempted_automation_work_redispatches_once_capacity_frees() {
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 1;
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     create_automation_chores(&db, &product.id, 2);
@@ -1183,7 +1183,7 @@ async fn critical_waits_without_preempting_spilled_automation() {
     const MAIN_POOL: usize = WORKER_PAGE_SIZE + 1; // 8 Bridge Crew + 1 Lower Decks
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let auto_chores = create_automation_chores(&db, &product.id, 2);
     for n in 0..WORKER_PAGE_SIZE {

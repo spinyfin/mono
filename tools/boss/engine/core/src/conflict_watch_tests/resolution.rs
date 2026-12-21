@@ -6,7 +6,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn resolution_retires_attempt_when_parent_was_in_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/12";
     let (product, chore) = make_in_review(&db, "C-resolve", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -59,7 +59,7 @@ async fn resolution_retires_attempt_when_parent_was_in_review() {
 #[tokio::test]
 async fn resolution_closes_the_revision_task_it_spawned() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/13";
     let (product, chore) = make_in_review(&db, "C-close-revision", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -103,7 +103,7 @@ async fn resolution_closes_the_revision_task_it_spawned() {
 #[tokio::test]
 async fn resolution_leaves_a_live_revision_task_alone() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/14";
     let (product, chore) = make_in_review(&db, "C-live-revision", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -160,7 +160,7 @@ async fn resolution_leaves_a_live_revision_task_alone() {
 #[tokio::test]
 async fn resolution_leaves_an_in_review_revision_task_alone() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/15";
     let (product, chore) = make_in_review(&db, "C-in-review-revision", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -213,7 +213,7 @@ async fn resolution_leaves_an_in_review_revision_task_alone() {
 #[tokio::test]
 async fn resolution_flips_blocked_parent_back_to_in_review() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/12b";
     let (product, chore) = make_in_review(&db, "C-resolve-blocked", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -255,7 +255,7 @@ async fn resolution_flips_blocked_parent_back_to_in_review() {
 #[tokio::test]
 async fn resolution_is_idempotent_on_repeated_clean_probes() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/13";
     let (product, chore) = make_in_review(&db, "C-clean-noop", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -289,7 +289,7 @@ async fn cycle_conflict_resolve_conflict() {
     // conflict again (same base sha → UNIQUE collision, crz was succeeded,
     // no new active crz → parent flips to blocked this time).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/14";
     let (product, chore) = make_in_review(&db, "C-cycle", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -370,7 +370,7 @@ fn open_lockfile_attention_count(db: &WorkDb, work_item_id: &str) -> usize {
 #[tokio::test]
 async fn resolving_the_conflict_clears_lockfile_regeneration_attention() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/83";
     let (product, chore) = make_in_review(&db, "C-lockfile-attn-clear", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -401,7 +401,7 @@ async fn resolving_the_conflict_clears_lockfile_regeneration_attention() {
 #[tokio::test]
 async fn retrying_a_failed_attempt_clears_lockfile_regeneration_attention() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/84";
     let (product, chore) = make_in_review(&db, "C-lockfile-attn-retry", pr);
     db.mark_chore_blocked_merge_conflict(&chore, pr).unwrap();

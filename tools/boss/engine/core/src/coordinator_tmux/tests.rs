@@ -243,7 +243,12 @@ fn fixture(server: FakeTmux) -> (WorkDb, Tmux, Arc<FakeTmux>, tempfile::TempDir)
     let server = Arc::new(server);
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", server.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    (WorkDb::open(PathBuf::from(":memory:")).unwrap(), tmux, server, dir)
+    (
+        boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap(),
+        tmux,
+        server,
+        dir,
+    )
 }
 
 fn tmux_for(server: FakeTmux) -> (Tmux, Arc<FakeTmux>) {
@@ -1037,7 +1042,7 @@ async fn operator_reset_surfaces_a_failure_to_create_the_replacement() {
 
 #[tokio::test]
 async fn fresh_session_launches_with_the_start_brief_as_its_initial_prompt() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
 
@@ -1115,7 +1120,7 @@ async fn fresh_session_launches_with_the_start_brief_as_its_initial_prompt() {
 
 #[tokio::test]
 async fn restart_after_a_dead_pane_briefs_the_handoff_the_ended_session_wrote() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
@@ -1153,7 +1158,7 @@ async fn restart_after_a_dead_pane_briefs_the_handoff_the_ended_session_wrote() 
 
 #[tokio::test]
 async fn restart_with_no_handoff_ever_written_is_loud_about_it() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
@@ -1177,7 +1182,7 @@ async fn restart_with_no_handoff_ever_written_is_loud_about_it() {
 
 #[tokio::test]
 async fn restart_flags_a_handoff_from_an_earlier_session_as_stale() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));
@@ -1206,7 +1211,7 @@ async fn restart_flags_a_handoff_from_an_earlier_session_as_stale() {
 
 #[tokio::test]
 async fn operator_reset_brief_names_the_reset_and_an_unreadable_handoff() {
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(RENDERED_PROMPT_FILENAME), "prompt v1").unwrap();
     let (tmux, _server) = tmux_for(FakeTmux::new(vec![], None, "0"));

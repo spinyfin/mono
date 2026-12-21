@@ -44,7 +44,7 @@ fn assert_closed(db: &WorkDb, revision: &str) {
 #[tokio::test]
 async fn retriggered_attempt_then_green_closes_blocked_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/700";
     let (product, chore) = make_in_review(&db, "C-stale-retriggered", pr);
     let (attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -68,7 +68,7 @@ async fn retriggered_attempt_then_green_closes_blocked_revision() {
 #[tokio::test]
 async fn failed_attempt_then_green_closes_blocked_revision() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/701";
     let (product, chore) = make_in_review(&db, "C-stale-failed", pr);
     let (attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -88,7 +88,7 @@ async fn failed_attempt_then_green_closes_blocked_revision() {
 #[tokio::test]
 async fn head_moved_then_green_closes_revision_of_the_old_head() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/702";
     let (product, chore) = make_in_review(&db, "C-stale-head-moved", pr);
     let (attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -110,7 +110,7 @@ async fn head_moved_then_green_closes_revision_of_the_old_head() {
 #[tokio::test]
 async fn sweep_leaves_revision_alone_while_ci_is_not_green() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/703";
     let (product, chore) = make_in_review(&db, "C-stale-inflight", pr);
     let (attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -137,7 +137,7 @@ async fn sweep_leaves_revision_alone_while_ci_is_not_green() {
 #[tokio::test]
 async fn revision_of_a_still_active_attempt_is_not_closed() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/704";
     let (product, chore) = make_in_review(&db, "C-stale-active", pr);
     let (_attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -152,7 +152,7 @@ async fn revision_of_a_still_active_attempt_is_not_closed() {
 #[tokio::test]
 async fn human_filed_revision_is_untouched() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/705";
     let (product, chore) = make_in_review(&db, "C-stale-human", pr);
     let (attempt, ci_revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;
@@ -218,7 +218,7 @@ async fn queue_side_abandoned_attempt_revision_is_closed_when_head_is_green() {
         ("C-stale-queue-side-rebounce", "merge_queue_rebounce"),
     ] {
         let dir = tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
         let pr = "https://github.com/foo/bar/pull/706";
         let (product, chore) = make_in_review(&db, label, pr);
         let (attempt, revision) = spawn_ci_fix(&db, &product, &chore, pr, "head-1").await;

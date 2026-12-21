@@ -14,7 +14,7 @@ use super::*;
 /// Build a product with one project and one task; return the project and
 /// task ids alongside the database.
 fn fixture() -> (WorkDb, String, String) {
-    let db = WorkDb::open(temp_db_path("attention-closure-reasons")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("attention-closure-reasons")).unwrap();
     let product = create_test_product(&db);
     let project = db
         .create_project(

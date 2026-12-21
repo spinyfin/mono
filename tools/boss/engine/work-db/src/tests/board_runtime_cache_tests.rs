@@ -10,7 +10,8 @@ const FAR_FUTURE: &str = "4102444800";
 
 #[test]
 fn review_wait_statements_are_counted_on_runtime_cache_hits() {
-    let board = Board::new(WorkDb::open(temp_db_path("review-wait-query-count")).unwrap());
+    let board =
+        Board::new(crate::test_support::open_with_cached_schema(temp_db_path("review-wait-query-count")).unwrap());
     let id = board.chore("waiting for merge");
     board.sql(
         "UPDATE tasks SET status = 'in_review', review_required_state = 'unknown',
@@ -170,7 +171,7 @@ impl Board {
 }
 
 fn board() -> Board {
-    Board::new(WorkDb::open(temp_db_path("board-runtime-cache")).unwrap())
+    Board::new(crate::test_support::open_with_cached_schema(temp_db_path("board-runtime-cache")).unwrap())
 }
 
 #[test]
@@ -615,7 +616,7 @@ fn a_future_deadline_expires_the_entry_when_the_clock_passes_it() {
 #[test]
 fn a_write_from_another_connection_is_seen_by_a_fresh_reader() {
     let (_dir, path) = disk_db_path("board-runtime-cache");
-    let board = Board::new(WorkDb::open(path.clone()).unwrap());
+    let board = Board::new(crate::test_support::open_with_cached_schema(path.clone()).unwrap());
     let item = board.chore("A");
     let exec = board.execution(&item, ExecutionStatus::Ready);
     // Production loads on an independent read-only connection every time.
@@ -714,7 +715,7 @@ fn queued_relative_time_and_previous_finish_time_invalidate_cached_display() {
 
 #[test]
 fn review_annotation_preserves_an_existing_runtime_deadline() {
-    let board = Board::new(WorkDb::open(temp_db_path("review-wait-deadline")).unwrap());
+    let board = Board::new(crate::test_support::open_with_cached_schema(temp_db_path("review-wait-deadline")).unwrap());
     let id = board.chore("waiting for checks");
     board.sql(
         "UPDATE tasks SET status = 'in_review', ci_required_state = 'pending',

@@ -184,7 +184,7 @@ fn ask(db: &WorkDb, task: &str, execution: &str) {
 
 #[test]
 fn finished_revision_question_places_family_in_needs_attention() {
-    let db = WorkDb::open(temp_db_path("navigator-revision-question")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-revision-question")).unwrap();
     let product = make_revision_product(&db, "navigator-revision-question");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -294,7 +294,7 @@ fn finished_revision_question_places_family_in_needs_attention() {
 
 #[test]
 fn rollback_keeps_root_question_behind_queued_revision_writer() {
-    let db = WorkDb::open(temp_db_path("navigator-root-question-writer")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-root-question-writer")).unwrap();
     db.set_owner_question_placement(false).unwrap();
     let product = make_revision_product(&db, "navigator-root-question-writer");
     let root = make_in_review_chore(&db, &product, PR);
@@ -320,7 +320,7 @@ fn rollback_keeps_root_question_behind_queued_revision_writer() {
 
 #[test]
 fn queued_revision_writer_suppresses_attention_group_question_until_finished() {
-    let db = WorkDb::open(temp_db_path("navigator-revision-group-question")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-revision-group-question")).unwrap();
     let product = make_revision_product(&db, "navigator-revision-group-question");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -360,7 +360,7 @@ fn waiting_human_revision_writer_keeps_owner_question_in_needs_attention() {
     // A blocked revision whose writer is waiting_human is already the owner's
     // turn. That status must not be treated as a pending writer that hides
     // the question from Navigator or Kanban.
-    let db = WorkDb::open(temp_db_path("navigator-waiting-human-question")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-waiting-human-question")).unwrap();
     let product = make_revision_product(&db, "navigator-waiting-human-question");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -393,7 +393,7 @@ fn waiting_human_revision_writer_keeps_owner_question_in_needs_attention() {
 
 #[test]
 fn open_question_placement_tracks_answers_across_prior_lanes() {
-    let db = WorkDb::open(temp_db_path("question-placement")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("question-placement")).unwrap();
     let product = make_revision_product(&db, "question-placement");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -437,7 +437,7 @@ fn open_question_placement_tracks_answers_across_prior_lanes() {
 
 #[test]
 fn requested_changes_need_attention_even_with_green_ci_and_a_mergeable_pr() {
-    let db = WorkDb::open(temp_db_path("navigator-requested-changes")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-requested-changes")).unwrap();
     let product = make_revision_product(&db, "navigator-requested-changes");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -464,7 +464,7 @@ fn requested_changes_need_attention_even_with_green_ci_and_a_mergeable_pr() {
 
 #[test]
 fn a_family_moves_through_review_revision_question_and_merge_without_changing_rows() {
-    let db = WorkDb::open(temp_db_path("navigator-family")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-family")).unwrap();
     let product = make_revision_product(&db, "navigator-family");
     let root = make_in_review_chore(&db, &product, PR);
     let mut model = None;
@@ -644,7 +644,7 @@ fn a_family_moves_through_review_revision_question_and_merge_without_changing_ro
 
 #[test]
 fn relationship_changes_reproject_every_family_they_touch() {
-    let db = WorkDb::open(temp_db_path("navigator-relationships")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-relationships")).unwrap();
     let product = make_revision_product(&db, "navigator-relationships");
     let first = make_in_review_chore(&db, &product, PR);
     let second = create_test_chore_manual(&db, product.clone(), "second family").id;
@@ -708,7 +708,7 @@ fn relationship_changes_reproject_every_family_they_touch() {
 
 #[test]
 fn holds_and_deferred_conflicts_are_backlog_waits_with_engine_labels() {
-    let db = WorkDb::open(temp_db_path("navigator-waits")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-waits")).unwrap();
     let product = make_revision_product(&db, "navigator-waits");
     let held = create_test_chore_manual(&db, product.clone(), "held").id;
     let conflicted = make_in_review_chore(&db, &product, PR);
@@ -776,7 +776,7 @@ fn holds_and_deferred_conflicts_are_backlog_waits_with_engine_labels() {
 
 #[test]
 fn engine_order_is_priority_then_start_time_and_automation_work_is_excluded() {
-    let db = WorkDb::open(temp_db_path("navigator-order")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-order")).unwrap();
     let product = make_revision_product(&db, "navigator-order");
     let mut ids = Vec::new();
     for (name, priority, started) in [
@@ -824,7 +824,7 @@ fn engine_order_is_priority_then_start_time_and_automation_work_is_excluded() {
 
 #[test]
 fn typed_question_attentions_reach_the_owning_family_until_actioned_or_dismissed() {
-    let db = WorkDb::open(temp_db_path("navigator-attentions")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-attentions")).unwrap();
     let product = make_revision_product(&db, "navigator-attentions");
     let root = make_in_review_chore(&db, &product, PR);
     let revision = insert_revision_row(&db, &product, &root);
@@ -879,7 +879,7 @@ fn typed_question_attentions_reach_the_owning_family_until_actioned_or_dismissed
 
 #[test]
 fn typed_followup_attentions_reach_the_owning_family_until_actioned_or_dismissed() {
-    let db = WorkDb::open(temp_db_path("navigator-followups")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-followups")).unwrap();
     let product = make_revision_product(&db, "navigator-followups");
     let root = make_in_review_chore(&db, &product, PR);
     let revision = insert_revision_row(&db, &product, &root);
@@ -969,7 +969,7 @@ fn spawn_live(db: &WorkDb, work_item_id: &str, kind: ExecutionKind) -> String {
 
 #[test]
 fn a_completed_dispatch_run_under_a_live_execution_is_working_then_waiting_then_gone() {
-    let db = WorkDb::open(temp_db_path("navigator-live-run")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-live-run")).unwrap();
     let product = make_revision_product(&db, "navigator-live-run");
     let root = create_test_chore(&db, product.clone(), "live worker").id;
     let mut model = None;
@@ -1002,7 +1002,7 @@ fn a_completed_dispatch_run_under_a_live_execution_is_working_then_waiting_then_
 
 #[test]
 fn archived_family_members_stay_with_their_owner_and_unresolved_chains_fall_back() {
-    let db = WorkDb::open(temp_db_path("navigator-archive")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-archive")).unwrap();
     let product = make_revision_product(&db, "navigator-archive");
     let root = make_in_review_chore(&db, &product, PR);
     let archived_child = insert_revision_row(&db, &product, &root);
@@ -1105,7 +1105,7 @@ fn archived_family_members_stay_with_their_owner_and_unresolved_chains_fall_back
 #[test]
 fn archived_broken_ancestor_keeps_visible_revision_fallback() {
     for deleted in [false, true] {
-        let db = WorkDb::open(temp_db_path("navigator-archived-broken")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-archived-broken")).unwrap();
         let product = make_revision_product(&db, "navigator-archived-broken");
         let owner = make_in_review_chore(&db, &product, PR);
         let ancestor = insert_revision_row(&db, &product, &owner);
@@ -1135,7 +1135,7 @@ fn archived_broken_ancestor_keeps_visible_revision_fallback() {
 
 #[test]
 fn active_spawn_and_readopted_runs_are_working() {
-    let db = WorkDb::open(temp_db_path("navigator-spawn-readopt")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-spawn-readopt")).unwrap();
     let product = make_revision_product(&db, "navigator-spawn-readopt");
     let task = create_test_chore(&db, &product, "live worker").id;
     let execution = db
@@ -1169,7 +1169,7 @@ fn active_spawn_and_readopted_runs_are_working() {
 
 #[test]
 fn project_worker_question_reaches_task_but_design_question_does_not() {
-    let db = WorkDb::open(temp_db_path("navigator-project-question")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-project-question")).unwrap();
     let product = make_revision_product(&db, "navigator-project-question");
     let project = db
         .create_project(CreateProjectInput {
@@ -1237,7 +1237,7 @@ fn project_worker_question_reaches_task_but_design_question_does_not() {
 /// except an open question keeps the row in Needs attention.
 #[test]
 fn navigator_ready_shares_the_kanban_ready_predicate() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-kanban")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-kanban")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-kanban");
     let ready = in_review_named(&db, &product, "ready", PR);
     let pending = in_review_named(&db, &product, "pending", OTHER_PR);
@@ -1320,7 +1320,7 @@ fn navigator_ready_shares_the_kanban_ready_predicate() {
 
 #[test]
 fn revision_writer_outranks_owner_review_until_it_finishes() {
-    let db = WorkDb::open(temp_db_path("revision-owner-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("revision-owner-review")).unwrap();
     let product = make_revision_product(&db, "revision-owner-review");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);
@@ -1390,7 +1390,7 @@ fn revision_writer_outranks_owner_review_until_it_finishes() {
 /// `DeferredConflict` and no Review or Merge action.
 #[test]
 fn deferred_conflict_waits_in_backlog_until_a_human_decision_is_needed() {
-    let db = WorkDb::open(temp_db_path("navigator-deferred-conflict-ready")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-deferred-conflict-ready")).unwrap();
     let product = make_revision_product(&db, "navigator-deferred-conflict-ready");
     let review = in_review_named(
         &db,
@@ -1535,7 +1535,7 @@ fn skip_head(db: &WorkDb, root: &str, sha: &str, outcome: &'static str) {
 /// that head.
 #[test]
 fn a_new_unreviewed_head_drops_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-new-head")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-new-head")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-new-head");
     let root = in_review_named(&db, &product, "ready", PR);
     reviewed_clean_pr(&db, &root);
@@ -1573,7 +1573,7 @@ fn a_new_unreviewed_head_drops_ready_on_both_surfaces() {
 /// admits it on both surfaces.
 #[test]
 fn a_head_moved_without_a_boss_producer_stays_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-human-push")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-human-push")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-human-push");
     let root = in_review_named(&db, &product, "ready", PR);
     reviewed_clean_pr(&db, &root);
@@ -1595,7 +1595,7 @@ fn a_head_moved_without_a_boss_producer_stays_ready_on_both_surfaces() {
 /// reviewer, so the new head stays Ready on both surfaces.
 #[test]
 fn a_revision_push_without_revision_triggered_reviews_stays_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-revision-off")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-revision-off")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-revision-off");
     let root = in_review_named(&db, &product, "ready", PR);
     reviewed_clean_pr(&db, &root);
@@ -1630,7 +1630,7 @@ fn a_revision_push_without_revision_triggered_reviews_stays_ready_on_both_surfac
 /// must still admit it on both surfaces.
 #[test]
 fn a_noop_skipped_head_after_a_clean_verdict_stays_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-skipped-head")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-skipped-head")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-skipped-head");
     let root = in_review_named(&db, &product, "ready", PR);
     reviewed_clean_pr(&db, &root);
@@ -1654,7 +1654,7 @@ fn a_noop_skipped_head_after_a_clean_verdict_stays_ready_on_both_surfaces() {
 /// surface that human decision in Needs Attention.
 #[test]
 fn a_cycle_capped_head_needs_attention_for_its_human_decision() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-cycle-cap")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-cycle-cap")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-cycle-cap");
     let root = in_review_named(&db, &product, "ready", PR);
     reviewed_clean_pr(&db, &root);
@@ -1696,7 +1696,7 @@ fn a_cycle_capped_head_needs_attention_for_its_human_decision() {
 /// stays out of Ready on both surfaces.
 #[test]
 fn a_fresh_gave_up_head_drops_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-gave-up-fresh")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-gave-up-fresh")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-gave-up-fresh");
     let root = in_review_named(&db, &product, "ready", PR);
     db.connect()
@@ -1746,7 +1746,7 @@ fn a_fresh_gave_up_head_drops_ready_on_both_surfaces() {
 /// admits it on both surfaces.
 #[test]
 fn an_exhausted_gave_up_head_stays_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-gave-up-exhausted")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-gave-up-exhausted")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-gave-up-exhausted");
     let root = in_review_named(&db, &product, "ready", PR);
     db.connect()
@@ -1802,7 +1802,7 @@ fn an_exhausted_gave_up_head_stays_ready_on_both_surfaces() {
 /// another review, so Ready admits it on both surfaces.
 #[test]
 fn a_delivered_unmoved_findings_revision_reaches_ready_on_both_surfaces() {
-    let db = WorkDb::open(temp_db_path("navigator-ready-unmoved-findings")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-ready-unmoved-findings")).unwrap();
     let product = make_revision_product(&db, "navigator-ready-unmoved-findings");
     let root = in_review_named(&db, &product, "ready", PR);
     db.connect()
@@ -1878,7 +1878,7 @@ fn a_delivered_unmoved_findings_revision_reaches_ready_on_both_surfaces() {
 
 #[test]
 fn plain_required_review_and_cycle_cap_keep_the_ready_review_action() {
-    let db = WorkDb::open(temp_db_path("navigator-plain-review")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("navigator-plain-review")).unwrap();
     let product = make_revision_product(&db, "navigator-plain-review");
     let root = make_in_review_chore(&db, &product, PR);
     reviewed_clean_pr(&db, &root);

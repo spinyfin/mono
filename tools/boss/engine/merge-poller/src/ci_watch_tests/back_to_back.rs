@@ -31,7 +31,7 @@ use super::helpers::*;
 async fn back_to_back_rebounce_parks_execution_for_second_dequeue() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/718";
     let (product, chore) = make_in_review(&db, "C-t628-backtoback", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

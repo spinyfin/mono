@@ -61,7 +61,7 @@ fn task_from_item(item: WorkItem) -> Task {
 
 #[test]
 fn set_task_doc_reply_projects_ready_section() {
-    let db = WorkDb::open(temp_db_path("doc-reply-projection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("doc-reply-projection")).unwrap();
     let task = ready_task(&db);
     let reply = db
         .set_task_doc(SetTaskDocPointerInput {
@@ -77,14 +77,14 @@ fn set_task_doc_reply_projects_ready_section() {
 
 #[test]
 fn external_ref_reply_projects_ready_section() {
-    let db = WorkDb::open(temp_db_path("external-ref-reply-projection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("external-ref-reply-projection")).unwrap();
     let task = ready_task(&db);
     assert_ready(&task_from_item(db.get_task_with_external_ref(&task.id).unwrap()));
 }
 
 #[test]
 fn operator_answer_and_repeat_project_current_section() {
-    let db = WorkDb::open(temp_db_path("answer-reply-projection")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("answer-reply-projection")).unwrap();
     let task = ready_task(&db);
     db.connect()
         .unwrap()

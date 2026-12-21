@@ -15,7 +15,7 @@ async fn stale_head_sha_supersedes_pending_crz() {
     // must detect the mismatch, abandon the stale crz, and spawn a
     // fresh resolution against B rather than returning false (no-op).
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/40";
     let (product, chore) = make_in_review(&db, "C-stale-sha", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -108,7 +108,7 @@ async fn terminal_revision_supersedes_pending_crz_even_without_head_move() {
     // revision task is terminal, abandon the stale crz ("revision_terminal"),
     // and spawn a fresh resolution.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/41";
     let (product, chore) = make_in_review(&db, "C-stale-terminal", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -214,7 +214,7 @@ async fn stale_head_sha_and_base_advance_supersedes_pending_crz() {
     //   3. Spawn a fresh crz+revision against the current (head-B, base-2).
     //   4. Exactly one active crz remaining; the stale row is terminal.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/43";
     let (product, chore) = make_in_review(&db, "C-base-advance", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -329,7 +329,7 @@ async fn stale_head_sha_supersede_tombstones_the_superseded_revision() {
     // open revision behind (observed: 17 open rows piled up on a single
     // PR). Only the fresh attempt's revision should survive.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/44";
     let (product, chore) = make_in_review(&db, "C-supersede-tombstone", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -406,7 +406,7 @@ async fn stale_head_sha_supersede_leaves_a_live_worker_alone() {
     // attempt nor spawn a competing resolution.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/45";
     let (product, chore) = make_in_review(&db, "C-supersede-live-worker", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -486,7 +486,7 @@ async fn live_revision_same_head_sha_remains_no_op() {
     // Idempotency guard: if the crz's head SHA matches the current probe
     // and the revision task is still live, the pre-flight must NOT supersede.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/42";
     let (product, chore) = make_in_review(&db, "C-noop-live", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -564,7 +564,7 @@ fn seed_pending_attempt_with_revision(
 async fn blocked_revision_with_completed_execution_does_not_wedge_pending_attempt() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/46";
     let (product, chore) = make_in_review(&db, "C-blocked-completed-rev", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -616,7 +616,7 @@ async fn blocked_revision_with_completed_execution_does_not_wedge_pending_attemp
 async fn stale_undispatched_revision_does_not_wedge_pending_attempt() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = WorkDb::open(db_path.clone()).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(db_path.clone()).unwrap();
     let pr = "https://github.com/foo/bar/pull/47";
     let (product, chore) = make_in_review(&db, "C-stale-undispatched-rev", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -711,7 +711,7 @@ fn raise_and_dismiss_mismatch(db: &WorkDb, attempt_id: &str, revision_id: &str) 
 #[tokio::test]
 async fn dismissing_a_mismatch_question_does_not_supersede_the_attempt() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/48";
     let (product, chore) = make_in_review(&db, "C-dismissed-mismatch", pr);
     let pub_ = Arc::new(RecordingPublisher::default());
@@ -847,7 +847,7 @@ fn finish_conflict_worker_declared_blocked(
 #[tokio::test]
 async fn declared_blocker_coordinator_decision_keeps_conflict_attempt_and_preserved_work() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4146";
     let (product, chore) = make_in_review(&db, "Conflict needs a decision", pr);
     let publisher = RecordingPublisher::default();
@@ -928,7 +928,7 @@ async fn repeated_declared_blocker_on_unchanged_base_stops_immediately_surfaces_
     //    both the parent card and `"Conflict remediation stopped"` attention,
     //    and stays stopped across further sweeps until `main`'s tip SHA moves.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // Exercise the rollback path: without decision routing, the existing
     // repeated-blocker recovery must still preserve and stop these attempts.
     db.set_metadata("declared_incomplete_decisions", "false").unwrap();
@@ -1175,7 +1175,7 @@ async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_so
     // attaches a replacement revision. The new execution's `recovery_source`
     // must resolve to B's newest preserved commit, not fall back to A.
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     // Exercise the rollback path: without decision routing, the existing
     // repeated-blocker recovery must still preserve and stop these attempts.
     db.set_metadata("declared_incomplete_decisions", "false").unwrap();
@@ -1330,7 +1330,7 @@ async fn explicit_retry_of_repeated_blocker_preserves_newest_attempt_recovery_so
 #[tokio::test]
 async fn open_operator_question_on_conflict_revision_is_not_superseded_as_dead() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/spinyfin/mono/pull/4147";
     let (product, chore) = make_in_review(&db, "C-conflict-question", pr);
     let pub_ = Arc::new(RecordingPublisher::default());

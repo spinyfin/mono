@@ -295,7 +295,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn db() -> WorkDb {
-        WorkDb::open(PathBuf::from(":memory:")).expect("open in-memory work db")
+        crate::test_support::open_with_cached_schema(PathBuf::from(":memory:")).expect("open in-memory work db")
     }
 
     fn row(resource: &str, materialized: u64) -> SpokeCustody {

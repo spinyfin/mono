@@ -126,8 +126,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // A parent that does not exist yet is still created by `open`.
         let path = dir.path().join("nested/state.db");
-        let first = WorkDb::open(path.clone()).unwrap();
-        let second = WorkDb::open(dir.path().join("other.db")).unwrap();
+        let first = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
+        let second = crate::test_support::open_with_cached_schema(dir.path().join("other.db")).unwrap();
         assert_eq!(first.path(), path);
         first.set_metadata("fixture-only", "first").unwrap();
         assert_eq!(second.get_metadata("fixture-only").unwrap(), None);
@@ -156,7 +156,7 @@ mod tests {
             "no staging copy is left beside it"
         );
         // The file exists now, so this open is real startup over the same data.
-        let reopened = WorkDb::open(path).unwrap();
+        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(reopened.get_metadata("fixture-only").unwrap().as_deref(), Some("first"));
     }
 
@@ -168,7 +168,7 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(!seed_new_file_db(&empty));
         assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "the file is not replaced");
-        let db = WorkDb::open(empty).unwrap();
+        let db = crate::test_support::open_with_cached_schema(empty).unwrap();
         assert!(!schema_and_ledger(&db.connect().unwrap()).is_empty());
         // A journal without its database is startup's to interpret, too.
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -203,7 +203,7 @@ mod tests {
                 .map(|n| {
                     let shared = &shared;
                     scope.spawn(move || {
-                        let db = WorkDb::open(shared.clone()).unwrap();
+                        let db = crate::test_support::open_with_cached_schema(shared.clone()).unwrap();
                         db.set_metadata(&format!("opener-{n}"), "seen").unwrap();
                     })
                 })
@@ -212,7 +212,7 @@ mod tests {
                 opener.join().unwrap();
             }
         });
-        let db = WorkDb::open(shared).unwrap();
+        let db = crate::test_support::open_with_cached_schema(shared).unwrap();
         for n in 0..4 {
             assert_eq!(
                 db.get_metadata(&format!("opener-{n}")).unwrap().as_deref(),
@@ -223,8 +223,8 @@ mod tests {
 
     #[test]
     fn memory_fixtures_keep_shared_connections_without_sharing_test_state() {
-        let first = WorkDb::open(":memory:".into()).unwrap();
-        let second = WorkDb::open(":memory:".into()).unwrap();
+        let first = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
+        let second = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
         assert!(first.is_in_memory());
         first.set_metadata("fixture-only", "first").unwrap();
         assert_eq!(second.get_metadata("fixture-only").unwrap(), None);

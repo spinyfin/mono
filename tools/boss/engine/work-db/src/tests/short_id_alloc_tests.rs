@@ -16,7 +16,7 @@ fn allocator_concurrent_inserts_produce_distinct_short_ids() {
     // concurrent writers via busy_timeout) is incompatible with
     // SQLite's shared-cache in-memory mode.
     let (_dir, path) = disk_db_path("short-id-concurrent");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:concurrent.git"));
 
     const N: usize = 16;
@@ -72,7 +72,7 @@ fn allocator_concurrent_inserts_produce_distinct_short_ids() {
 #[test]
 fn allocator_per_product_sequences_are_independent() {
     let path = temp_db_path("short-id-per-product");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let boss = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let flunge = create_test_product_with_repo(&db, "Flunge", Some("git@example.com:flunge.git"));
 
@@ -104,7 +104,7 @@ fn allocator_per_product_sequences_are_independent() {
 #[test]
 fn unique_short_id_index_rejects_manual_duplicate() {
     let path = temp_db_path("short-id-index-conflict");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "c1");
     let existing_short: i64 = {
@@ -157,7 +157,7 @@ fn unique_short_id_index_rejects_manual_duplicate() {
 #[test]
 fn idea_short_ids_use_independent_per_product_sequence() {
     let path = temp_db_path("idea-short-id-independent");
-    let db = WorkDb::open(path).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path).unwrap();
     let boss = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let flunge = create_test_product_with_repo(&db, "Flunge", Some("git@example.com:flunge.git"));
 
@@ -225,7 +225,7 @@ fn idea_short_ids_use_independent_per_product_sequence() {
 #[test]
 fn create_project_assigns_short_ids_to_project_and_design_task() {
     let path = temp_db_path("short-id-project-design");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", None);
     let project = db
         .create_project(CreateProjectInput {
@@ -267,7 +267,7 @@ fn create_project_assigns_short_ids_to_project_and_design_task() {
 #[test]
 fn create_chore_protocol_struct_carries_short_id() {
     let path = temp_db_path("short-id-wire-task");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
 
     let chore = create_test_chore_manual(&db, product.id.clone(), "wire-test");
@@ -288,7 +288,7 @@ fn create_chore_protocol_struct_carries_short_id() {
 #[test]
 fn create_project_protocol_struct_carries_short_id() {
     let path = temp_db_path("short-id-wire-project");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", None);
 
     let project = db
@@ -317,7 +317,7 @@ fn create_project_protocol_struct_carries_short_id() {
 #[test]
 fn work_tree_tasks_carry_short_id() {
     let path = temp_db_path("short-id-wire-worktree");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
 
     create_test_chore_manual(&db, product.id.clone(), "c1");
@@ -334,7 +334,7 @@ fn work_tree_tasks_carry_short_id() {
 #[test]
 fn resolve_work_item_ref_unique_short_id() {
     let path = temp_db_path("resolve-unique-short-id");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "only one");
     let n = chore.short_id.expect("short_id");
@@ -350,7 +350,7 @@ fn resolve_work_item_ref_unique_short_id() {
 #[test]
 fn resolve_work_item_ref_ambiguous_short_id_lists_candidates() {
     let path = temp_db_path("resolve-ambiguous-short-id");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let boss = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let flunge = create_test_product_with_repo(&db, "Flunge", Some("git@example.com:flunge.git"));
     let b = create_test_chore_manual(&db, boss.id.clone(), "Boss side");
@@ -383,7 +383,7 @@ fn resolve_work_item_ref_ambiguous_short_id_lists_candidates() {
 #[test]
 fn resolve_work_item_ref_missing_short_id_is_error() {
     let path = temp_db_path("resolve-missing-short-id");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let _ = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let err = db
         .resolve_work_item_ref(&format!("T{}", 999_999))
@@ -402,7 +402,7 @@ fn resolve_work_item_ref_missing_short_id_is_error() {
 #[test]
 fn resolve_work_item_ref_strict_rejects_opaque_typo() {
     let path = temp_db_path("resolve-strict-opaque");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let _ = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let err = db
         .resolve_work_item_ref_strict("not_a_real_id_typo")
@@ -421,7 +421,7 @@ fn resolve_work_item_ref_strict_rejects_opaque_typo() {
 #[test]
 fn resolve_work_item_ref_product_scoped_slug_form() {
     let path = temp_db_path("resolve-slug-form");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let boss = create_test_product_with_repo(&db, "Boss", Some("git@example.com:boss.git"));
     let flunge = create_test_product_with_repo(&db, "Flunge", Some("git@example.com:flunge.git"));
     let b = create_test_chore_manual(&db, boss.id.clone(), "Boss side");

@@ -192,7 +192,7 @@ mod tests {
     use crate::test_support::create_test_product_named;
 
     fn test_db() -> WorkDb {
-        WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap()
+        crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap()
     }
 
     #[test]

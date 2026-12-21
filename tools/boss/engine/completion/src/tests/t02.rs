@@ -1106,7 +1106,7 @@ async fn blocked_proposal_files_attention_even_while_execution_still_running() {
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Detect worker stop while running");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -1895,7 +1895,7 @@ async fn revision_with_no_bound_pr_parks_instead_of_nudging_create() {
     let workspace = tempdir().unwrap();
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Boss-revision-no-pr-test");
     // Parent chore with NO pr_url (never opened a PR).
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore no PR");

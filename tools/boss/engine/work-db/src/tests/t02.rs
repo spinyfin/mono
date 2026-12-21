@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn list_in_flight_executions_filters_by_status_and_lease() {
     let path = temp_db_path("list-in-flight");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
 
     // (a) Running execution with a cube lease — the canonical
@@ -62,7 +62,7 @@ fn list_in_flight_executions_filters_by_status_and_lease() {
 #[test]
 fn list_terminal_executions_holding_lease_filters_terminal_with_lease() {
     let path = temp_db_path("list-terminal-lease");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
 
     let chore_a = create_test_chore(&db, product.id.clone(), "Done with leftover lease");
@@ -105,7 +105,7 @@ fn list_terminal_executions_holding_lease_filters_terminal_with_lease() {
 #[test]
 fn record_pre_start_failure_keeps_a_recorded_lease() {
     let path = temp_db_path("pre-start-keeps-lease");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "pre-start lease");
     let execution = db
@@ -154,7 +154,7 @@ fn record_pre_start_failure_keeps_a_recorded_lease() {
 #[test]
 fn execution_host_id_reflects_scheduler_selection() {
     let path = temp_db_path("execution-host-id");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Runs somewhere");
     let exec = create_ready_chore_execution(&db, chore.id.clone());
@@ -181,7 +181,7 @@ fn completion_source_records_with_completed_status_and_stays_null_otherwise() {
     use boss_protocol::execution_completion_source as cs;
 
     let path = temp_db_path("execution-completion-source");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore_pr = create_test_chore(&db, product.id.clone(), "PR completion");
     let chore_parked = create_test_chore(&db, product.id.clone(), "Parked completion");
@@ -254,7 +254,7 @@ fn completion_source_records_with_completed_status_and_stays_null_otherwise() {
 #[test]
 fn execution_reads_map_wait_launch_and_provenance_columns() {
     let path = temp_db_path("execution-diagnostic-columns");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held and failed");
     let held = create_ready_chore_execution(&db, chore.id.clone());
@@ -318,7 +318,7 @@ fn execution_reads_map_wait_launch_and_provenance_columns() {
 fn reconcile_with_mixed_verdicts_only_redispatches_dead_runs() {
     use std::collections::HashSet;
     let path = temp_db_path("reconcile-mixed");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
 
     // Three chores, each with a `running` execution and a recorded
@@ -412,7 +412,7 @@ fn reconcile_with_mixed_verdicts_only_redispatches_dead_runs() {
 #[test]
 fn request_execution_marks_existing_stale_when_no_live_worker() {
     let path = temp_db_path("request-stale");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stale chore");
     let stale = db
@@ -453,7 +453,7 @@ fn request_execution_marks_existing_stale_when_no_live_worker() {
 #[tokio::test]
 async fn request_execution_stale_redispatch_publishes_execution_terminal() {
     let path = temp_db_path("request-stale-publishes-terminal");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stale chore");
     let stale = db
@@ -507,7 +507,7 @@ async fn request_execution_stale_redispatch_publishes_execution_terminal() {
 #[test]
 fn request_execution_reuses_ready_row_with_no_run_within_pickup_window() {
     let path = temp_db_path("request-ready-no-run-race");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Race chore");
 
@@ -559,7 +559,7 @@ fn request_execution_reuses_ready_row_with_no_run_within_pickup_window() {
 #[test]
 fn request_execution_requeues_stale_ci_remediation_drag_to_doing() {
     let path = temp_db_path("req-ci-remediation-drag");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "CI-failing chore");
     // Simulate: chore is active (UI already dragged to Doing),
@@ -623,7 +623,7 @@ fn request_execution_requeues_stale_ci_remediation_drag_to_doing() {
 #[test]
 fn request_execution_requeues_ci_remediation_from_blocked_bossctl_path() {
     let path = temp_db_path("req-ci-remediation-bossctl");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "CI blocked chore");
     let pr_url = "https://github.com/spinyfin/mono/pull/686".to_owned();
@@ -712,7 +712,7 @@ fn request_execution_requeues_ci_remediation_from_blocked_bossctl_path() {
 #[test]
 fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
     let path = temp_db_path("req-ci-remediation-failed-start");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "CI failed-start chore");
     let pr_url = "https://github.com/spinyfin/mono/pull/777".to_owned();
@@ -782,7 +782,7 @@ fn request_execution_clears_ci_failure_block_for_failed_start_ci_remediation() {
 #[test]
 fn request_execution_keeps_pre_start_failure_count_for_failed_start_ci_remediation() {
     let path = temp_db_path("req-ci-remediation-keep-pre-start-count");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "CI keep-count chore");
     let ci_exec = db
@@ -836,7 +836,7 @@ fn request_execution_keeps_pre_start_failure_count_for_failed_start_ci_remediati
 #[test]
 fn request_execution_suppressed_when_older_execution_is_live() {
     let path = temp_db_path("redispatch-storm-suppress");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "R693");
 
@@ -905,7 +905,7 @@ fn request_execution_suppressed_when_older_execution_is_live() {
 #[test]
 fn request_execution_redispatches_when_live_execution_not_claimed() {
     let path = temp_db_path("redispatch-storm-deadworker");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "dead-worker");
     let dead = db
@@ -947,7 +947,7 @@ fn request_execution_redispatches_when_live_execution_not_claimed() {
 #[test]
 fn task_runtime_follows_live_execution_not_newer_terminal() {
     let path = temp_db_path("runtime-follows-live");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "R693");
     let live = db
@@ -988,7 +988,7 @@ fn task_runtime_follows_live_execution_not_newer_terminal() {
 #[test]
 fn task_runtime_prefers_completed_over_abandoned_duplicate() {
     let path = temp_db_path("runtime-prefers-completed-over-abandoned");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "all-terminal executions");
 
@@ -1041,7 +1041,7 @@ fn task_runtime_prefers_completed_over_abandoned_duplicate() {
 #[test]
 fn mark_execution_orphaned_preserves_workspace_and_stamps_run() {
     let path = temp_db_path("reap-orphan");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Orphan candidate");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -1089,7 +1089,7 @@ fn mark_execution_orphaned_preserves_workspace_and_stamps_run() {
 #[test]
 fn mark_execution_orphaned_records_reason_in_error_text_when_run_already_closed() {
     let path = temp_db_path("reap-orphan-already-closed-run");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Orphan candidate, closed run");
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -1140,7 +1140,7 @@ fn mark_execution_orphaned_records_reason_in_error_text_when_run_already_closed(
 #[test]
 fn mark_execution_orphaned_errors_on_already_terminal() {
     let path = temp_db_path("reap-already-terminal");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Already done");
     let execution = db
@@ -1171,7 +1171,7 @@ fn mark_execution_orphaned_errors_on_already_terminal() {
 #[test]
 fn demote_active_work_item_to_todo_resets_active_card() {
     let path = temp_db_path("demote-active-to-todo");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stuck in Doing");
     // Human dragged it to Doing → active, stamped 'human'.
@@ -1226,7 +1226,7 @@ fn demote_active_work_item_to_todo_resets_active_card() {
 #[test]
 fn reconcile_inherits_workspace_id_from_orphaned_predecessor() {
     let path = temp_db_path("reconcile-orphan-workspace");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Resumable orphan");
     // Drive the chore into `active` so reconcile considers it.
@@ -1287,7 +1287,7 @@ fn reconcile_inherits_workspace_id_from_orphaned_predecessor() {
 #[test]
 fn reconcile_does_not_inherit_workspace_from_non_orphaned_terminal() {
     let path = temp_db_path("reconcile-no-inherit");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cancelled predecessor");
     db.update_work_item(
@@ -1337,7 +1337,7 @@ fn reconcile_does_not_inherit_workspace_from_non_orphaned_terminal() {
 #[test]
 fn request_execution_is_idempotent_when_existing_run_is_live() {
     let path = temp_db_path("request-live");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Live chore");
     let live = db
@@ -1371,7 +1371,7 @@ fn request_execution_is_idempotent_when_existing_run_is_live() {
 #[test]
 fn reconcile_ignores_non_active_chores() {
     let path = temp_db_path("reconcile-non-active");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let _todo_chore = create_test_chore(&db, product.id.clone(), "Stays in backlog");
     let done_chore = create_test_chore(&db, product.id.clone(), "Already done");
@@ -1397,7 +1397,7 @@ fn reconcile_ignores_non_active_chores() {
 #[test]
 fn reconcile_skips_no_autostart_chore_until_status_changes() {
     let path = temp_db_path("no-autostart");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Parked");
     assert!(!chore.autostart, "create_chore must persist autostart=false");
@@ -1446,7 +1446,7 @@ fn reconcile_skips_no_autostart_chore_until_status_changes() {
 #[test]
 fn reconcile_skips_in_review_chore() {
     let path = temp_db_path("in-review-no-dispatch");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Already in review");
 
@@ -1488,7 +1488,7 @@ fn reconcile_skips_in_review_chore() {
 #[test]
 fn no_autostart_direct_to_in_review_suppresses_dispatch() {
     let path = temp_db_path("no-autostart-in-review");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     // Step 1: create with --no-autostart (autostart=false)
     let chore = create_test_chore_manual(&db, product.id.clone(), "Design doc without an execution");
@@ -1541,7 +1541,7 @@ fn no_autostart_direct_to_in_review_suppresses_dispatch() {
 #[test]
 fn cancel_running_execution_demotes_active_task() {
     let path = temp_db_path("cancel-exec-demote");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Running chore");
     // Manually place the chore in `active` with a `running` execution,
@@ -1595,7 +1595,7 @@ fn cancel_running_execution_demotes_active_task() {
 #[test]
 fn stopping_superseded_execution_does_not_demote_row() {
     let path = temp_db_path("cancel-superseded-exec");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Redispatched chore");
     db.update_work_item(
@@ -1681,7 +1681,7 @@ fn stopping_superseded_execution_does_not_demote_row() {
 #[test]
 fn rescan_redispatches_active_chore_with_terminal_execution() {
     let path = temp_db_path("rescan-terminal");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Stuck chore");
     db.update_work_item(
@@ -1717,7 +1717,7 @@ fn rescan_redispatches_active_chore_with_terminal_execution() {
 #[test]
 fn rescan_redispatches_active_chore_with_no_execution() {
     let path = temp_db_path("rescan-no-exec");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Pristine chore");
     db.update_work_item(
@@ -1743,7 +1743,7 @@ fn rescan_redispatches_active_chore_with_no_execution() {
 #[test]
 fn rescan_skips_active_chore_with_live_execution() {
     let path = temp_db_path("rescan-live");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Live chore");
     db.update_work_item(
@@ -1776,7 +1776,7 @@ fn rescan_skips_active_chore_with_live_execution() {
 #[test]
 fn create_project_spawns_design_task_dispatched_as_project_design() {
     let path = temp_db_path("project-spawns-design");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let project = db
@@ -1834,7 +1834,7 @@ fn create_project_spawns_design_task_dispatched_as_project_design() {
 #[test]
 fn create_project_no_autostart_parks_design_task() {
     let path = temp_db_path("project-no-autostart-design");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product(&db);
     let project = db
@@ -1874,7 +1874,7 @@ fn create_project_no_autostart_parks_design_task() {
 #[test]
 fn create_project_no_design_task_creates_project_alone() {
     let path = temp_db_path("project-no-design-task");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
 
     let product = create_test_product_with_repo(&db, "Boss", None);
     let project = db
@@ -1910,7 +1910,7 @@ fn create_project_no_design_task_creates_project_alone() {
 #[test]
 fn rescan_skips_no_autostart_active_chore() {
     let path = temp_db_path("rescan-no-autostart");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore_manual(&db, product.id.clone(), "Parked");
     db.update_work_item(
@@ -1947,7 +1947,7 @@ fn rescan_skips_no_autostart_active_chore() {
 #[test]
 fn start_execution_run_clears_autostart() {
     let path = temp_db_path("start-run-clears-autostart");
-    let db = WorkDb::open(path.clone()).unwrap();
+    let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Autostart chore");
     assert!(chore.autostart, "newly created chore should have autostart=true");
@@ -2013,7 +2013,7 @@ fn make_chore_execution_962(db: &WorkDb, label: &str) -> String {
 /// the resume re-leases the same workspace.
 #[test]
 fn stale_lease_reclaim_returns_lease_of_orphaned_owner() {
-    let db = WorkDb::open(temp_db_path("reclaim-orphaned")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reclaim-orphaned")).unwrap();
     let exec_id = make_chore_execution_962(&db, "reclaim-orphaned");
     db.start_execution_run(&exec_id, "agent-1", "repo-1", "lease-dead", "ws-1", "/ws/ws-1")
         .unwrap();
@@ -2031,7 +2031,7 @@ fn stale_lease_reclaim_returns_lease_of_orphaned_owner() {
 /// still claims the workspace — that lease is genuinely in use.
 #[test]
 fn stale_lease_reclaim_skips_when_live_execution_claims_workspace() {
-    let db = WorkDb::open(temp_db_path("reclaim-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reclaim-live")).unwrap();
     let exec_id = make_chore_execution_962(&db, "reclaim-live");
     db.start_execution_run(&exec_id, "agent-1", "repo-1", "lease-live", "ws-1", "/ws/ws-1")
         .unwrap();
@@ -2045,7 +2045,7 @@ fn stale_lease_reclaim_skips_when_live_execution_claims_workspace() {
 /// has since been taken by an unrelated lease the engine doesn't own.
 #[test]
 fn stale_lease_reclaim_skips_when_lease_id_does_not_match() {
-    let db = WorkDb::open(temp_db_path("reclaim-mismatch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reclaim-mismatch")).unwrap();
     let exec_id = make_chore_execution_962(&db, "reclaim-mismatch");
     db.start_execution_run(&exec_id, "agent-1", "repo-1", "lease-old", "ws-1", "/ws/ws-1")
         .unwrap();
@@ -2063,7 +2063,7 @@ fn stale_lease_reclaim_skips_when_lease_id_does_not_match() {
 /// reclaimed (defensive default — never force-release an unknown lease).
 #[test]
 fn stale_lease_reclaim_skips_unknown_workspace() {
-    let db = WorkDb::open(temp_db_path("reclaim-unknown")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reclaim-unknown")).unwrap();
     let reclaim = db
         .stale_lease_to_reclaim_for_workspace("ws-nonexistent", "lease-x")
         .unwrap();
@@ -2078,7 +2078,7 @@ fn stale_lease_reclaim_skips_unknown_workspace() {
 /// by exec_B) rather than regressing to `todo`.
 #[test]
 fn cancel_exec_with_other_live_exec_does_not_demote_task() {
-    let db = WorkDb::open(temp_db_path("cancel-no-demote-with-live")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("cancel-no-demote-with-live")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Double-dispatched chore");
     db.update_work_item(

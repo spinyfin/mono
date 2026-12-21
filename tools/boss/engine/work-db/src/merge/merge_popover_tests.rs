@@ -2141,7 +2141,7 @@ fn unresolved_delta_findings_offer_the_review_findings() {
 #[test]
 fn scheduled_github_retry_reaches_the_popover() {
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let product = crate::test_support::create_test_product_named(&db, "Retry popover");
     let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
     let mut card = card();

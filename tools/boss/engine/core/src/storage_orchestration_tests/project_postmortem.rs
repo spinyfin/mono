@@ -204,7 +204,7 @@ async fn explicit_project_done_schedules_and_survives_restart() {
     )
     .unwrap();
     drop(db);
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     assert_scheduled_once(&db, &p).await;
 }
 

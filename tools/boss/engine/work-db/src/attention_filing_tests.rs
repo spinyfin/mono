@@ -14,7 +14,7 @@ fn assert_unknown<T: std::fmt::Debug>(result: Result<T>) {
 
 #[test]
 fn every_kind_write_boundary_rejects_unknown_even_without_matching_rows() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let kind = "unregistered_test_kind";
     let input = CreateAttentionItemInput {
         execution_id: None,
@@ -54,7 +54,7 @@ fn every_kind_write_boundary_rejects_unknown_even_without_matching_rows() {
 
 #[test]
 fn unknown_legacy_rows_survive_rejected_reraise_and_resolve() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "legacy attention");
     let chore = create_test_chore(&db, product.id, "legacy attention");
     let conn = db.connect().unwrap();
@@ -84,7 +84,7 @@ fn unknown_legacy_rows_survive_rejected_reraise_and_resolve() {
 
 #[test]
 fn registered_kind_still_deduplicates_refreshes_and_resolves_in_both_scopes() {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
     let product = create_test_product_named(&db, "attention guard");
     let chore = create_test_chore(&db, product.id, "attention guard");
     let execution = db

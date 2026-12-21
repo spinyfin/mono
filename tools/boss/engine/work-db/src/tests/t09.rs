@@ -15,7 +15,7 @@ const FOLLOWUP_PR_URL: &str = "https://github.com/spinyfin/mono/pull/1537";
 /// `NULL`.
 #[test]
 fn replayed_create_revision_resolves_to_already_converted_followup() {
-    let db = WorkDb::open(temp_db_path("followup-replay-after-conversion")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-replay-after-conversion")).unwrap();
     let product_id = make_revision_product(&db, "fu-replay");
     let pr_url = FOLLOWUP_PR_URL;
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -84,7 +84,7 @@ fn replayed_create_revision_resolves_to_already_converted_followup() {
 /// an un-spawnable `Followup` with `origin_pr_number = None`.
 #[test]
 fn pr_review_revision_without_parseable_origin_pr_falls_back_to_chore() {
-    let db = WorkDb::open(temp_db_path("followup-no-origin")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-no-origin")).unwrap();
     let product_id = make_revision_product(&db, "fu-no-origin");
     // Issues URL is accepted as a bound URL for gate/check purposes but
     // extract_pr_number_from_url rejects it (no `/pull/<n>` segment).
@@ -134,7 +134,7 @@ fn pr_review_revision_without_parseable_origin_pr_falls_back_to_chore() {
 /// followup so the work is immediately redispatched on a fresh PR.
 #[test]
 fn pr_review_active_revision_creates_autostart_followup() {
-    let db = WorkDb::open(temp_db_path("followup-active")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-active")).unwrap();
     let product_id = make_revision_product(&db, "fu-active");
     let pr_url = FOLLOWUP_PR_URL;
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -205,7 +205,7 @@ fn pr_review_active_revision_creates_autostart_followup() {
 /// row instead of materialising the original review findings again.
 #[test]
 fn pr_review_completed_implementation_is_not_rematerialised_during_re_review() {
-    let db = WorkDb::open(temp_db_path("followup-completed-revision")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-completed-revision")).unwrap();
     let product_id = make_revision_product(&db, "fu-completed");
     let pr_url = FOLLOWUP_PR_URL;
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -262,7 +262,10 @@ fn pr_review_completed_implementation_is_not_rematerialised_during_re_review() {
 #[test]
 fn pr_review_redispatched_revision_with_pending_second_implementation_still_converts() {
     for second_status in ["running", "queued"] {
-        let db = WorkDb::open(temp_db_path(&format!("followup-redispatched-{second_status}"))).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path(&format!(
+            "followup-redispatched-{second_status}"
+        )))
+        .unwrap();
         let product_id = make_revision_product(&db, &format!("fu-redispatched-{second_status}"));
         let pr_url = FOLLOWUP_PR_URL;
         let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -333,7 +336,7 @@ fn pr_review_redispatched_revision_with_pending_second_implementation_still_conv
 /// `list_chores_pending_merge_check` so the merge poller can flip it to `done`.
 #[test]
 fn followup_visible_to_merge_check_poller() {
-    let db = WorkDb::open(temp_db_path("followup-merge-check")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-merge-check")).unwrap();
     let product_id = make_revision_product(&db, "fu-merge");
     let parent_pr = "https://github.com/spinyfin/mono/pull/1000";
     let parent_id = make_in_review_chore(&db, &product_id, parent_pr);
@@ -392,7 +395,7 @@ fn followup_visible_to_merge_check_poller() {
 /// Origin row correctly.
 #[test]
 fn list_chores_returns_followup_provenance() {
-    let db = WorkDb::open(temp_db_path("followup-provenance")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("followup-provenance")).unwrap();
     let product_id = make_revision_product(&db, "fu-prov");
     let pr_url = FOLLOWUP_PR_URL;
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);

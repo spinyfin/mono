@@ -86,7 +86,7 @@ async fn paused_review_defers_to_ready_and_resumes_after_sweeps() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("state.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap());
     let product = crate::test_support::create_test_product_with_repo(&db, "Boss", Some("git@github.com:org/repo.git"));
     let project = db
         .create_project(

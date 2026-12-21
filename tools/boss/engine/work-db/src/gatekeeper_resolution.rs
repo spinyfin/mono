@@ -2753,12 +2753,12 @@ mod scoped_notes_tests {
             )
             .unwrap();
         drop(db);
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         assert_eq!(db.gatekeeper_notes().unwrap(), "");
         db.set_metadata(BG_COORDINATOR_NOTES_KEY, "New cross-cutting state")
             .unwrap();
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(db.gatekeeper_notes().unwrap(), "New cross-cutting state");
         assert_eq!(db.gatekeeper_digest(None, 10).unwrap().notes, "New cross-cutting state");
         assert!(db.gatekeeper_digest(Some("product"), 10).unwrap().notes.is_empty());
@@ -2897,7 +2897,7 @@ mod scoped_notes_tests {
             .unwrap();
         drop(db);
 
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let remaining: Option<String> = db
             .connect()
             .unwrap()
@@ -2930,7 +2930,7 @@ mod scoped_notes_tests {
             .unwrap();
         drop(db);
 
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let preserved: Option<String> = db
             .connect()
             .unwrap()

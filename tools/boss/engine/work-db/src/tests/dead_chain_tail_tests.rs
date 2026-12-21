@@ -67,7 +67,7 @@ fn later_revision_blocked_on_live_writer(db: &WorkDb, parent_id: &str) -> (Task,
 /// dispatches and the parent leaves Review ▸ Blocked.
 #[test]
 fn later_revision_dispatches_past_dead_worker_failed_chain_tail() {
-    let db = WorkDb::open(temp_db_path("dead-tail-worker-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-worker-failed")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-worker-failed");
     let pr_url = "https://github.com/spinyfin/mono/pull/6805";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -114,7 +114,7 @@ fn later_revision_dispatches_past_dead_worker_failed_chain_tail() {
 /// sibling with no live execution, so it dispatches.
 #[test]
 fn later_revision_dispatches_past_retired_spawning_attempt_chain_tail() {
-    let db = WorkDb::open(temp_db_path("dead-tail-retired-spawn")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-retired-spawn")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-retired-spawn");
     let pr_url = "https://github.com/spinyfin/mono/pull/6806";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -133,7 +133,7 @@ fn later_revision_dispatches_past_retired_spawning_attempt_chain_tail() {
 /// live writer, so the next revision still serialises behind it.
 #[test]
 fn chain_tail_still_gates_on_worker_failed_revision_with_live_execution() {
-    let db = WorkDb::open(temp_db_path("dead-tail-live-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-live-exec")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-live-exec");
     let pr_url = "https://github.com/spinyfin/mono/pull/6807";
     let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -165,7 +165,7 @@ fn chain_tail_still_gates_on_worker_failed_revision_with_live_execution() {
 /// dispatches the later revision, and the parent leaves Review ▸ Blocked.
 #[test]
 fn already_blocked_later_revision_unblocks_when_sibling_worker_fails() {
-    let db = WorkDb::open(temp_db_path("dead-tail-recover-worker-failed")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-recover-worker-failed")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-recover-worker-failed");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6808");
     db.connect()
@@ -214,7 +214,7 @@ fn already_blocked_later_revision_unblocks_when_sibling_worker_fails() {
 /// then the dep-unblock path makes the later revision dispatchable.
 #[test]
 fn already_blocked_later_revision_unblocks_when_sibling_spawn_retires() {
-    let db = WorkDb::open(temp_db_path("dead-tail-recover-retired-spawn")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-recover-retired-spawn")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-recover-retired-spawn");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6809");
     db.connect()
@@ -248,7 +248,7 @@ fn already_blocked_later_revision_unblocks_when_sibling_spawn_retires() {
 /// stays `blocked: dependency`.
 #[test]
 fn already_blocked_later_revision_stays_gated_while_sibling_execution_is_live() {
-    let db = WorkDb::open(temp_db_path("dead-tail-recover-live-exec")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-recover-live-exec")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-recover-live-exec");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6810");
 
@@ -279,7 +279,7 @@ fn already_blocked_later_revision_stays_gated_while_sibling_execution_is_live() 
 /// the CI failure itself.
 #[test]
 fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_red() {
-    let db = WorkDb::open(temp_db_path("dead-tail-red-ci")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-red-ci")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-red-ci");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6811");
     db.connect()
@@ -308,7 +308,7 @@ fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_red() {
 /// A dead writer is skipped when the parent has no recorded CI state.
 #[test]
 fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_unknown() {
-    let db = WorkDb::open(temp_db_path("dead-tail-unknown-ci")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-tail-unknown-ci")).unwrap();
     let product_id = make_revision_product(&db, "dead-tail-unknown-ci");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6812");
 
@@ -331,7 +331,9 @@ fn later_revision_dispatches_past_dead_writer_when_parent_ci_is_unknown() {
 #[test]
 fn second_revision_dispatches_and_clears_edge_once_first_pushes_to_in_review() {
     for completion_mode in ["pushed", "noop"] {
-        let db = WorkDb::open(temp_db_path(&format!("rev-in-review-{completion_mode}"))).unwrap();
+        let db =
+            crate::test_support::open_with_cached_schema(temp_db_path(&format!("rev-in-review-{completion_mode}")))
+                .unwrap();
         let product_id = make_revision_product(&db, &format!("rev-in-review-{completion_mode}"));
         let pr_url = "https://github.com/spinyfin/mono/pull/6813";
         let parent_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -455,7 +457,7 @@ fn second_revision_dispatches_and_clears_edge_once_first_pushes_to_in_review() {
 /// chore's open PR.
 #[test]
 fn reconcile_same_chain_revision_edges_clears_stuck_prior_revision_without_touching_external_chore_pr_edge() {
-    let db = WorkDb::open(temp_db_path("reconcile-same-chain-edges")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reconcile-same-chain-edges")).unwrap();
     let product_id = make_revision_product(&db, "reconcile-same-chain-edges");
     let parent_a = make_chore_root(&db, &product_id, "Parent PR A");
     let parent_b = make_chore_root(&db, &product_id, "Parent PR B");
@@ -545,7 +547,7 @@ fn reconcile_same_chain_revision_edges_clears_stuck_prior_revision_without_touch
 /// `dead_same_chain_revision_writer` in `gating_prereqs_for`.
 #[test]
 fn dead_halted_blocked_prerequisite_edge_is_not_deleted_by_reconciliation() {
-    let db = WorkDb::open(temp_db_path("dead-halted-edge-preserved")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("dead-halted-edge-preserved")).unwrap();
     let product_id = make_revision_product(&db, "dead-halted-edge-preserved");
     let parent_id = make_in_review_chore(&db, &product_id, "https://github.com/spinyfin/mono/pull/6817");
 

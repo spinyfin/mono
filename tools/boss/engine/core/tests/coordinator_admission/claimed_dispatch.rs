@@ -8,7 +8,8 @@ use boss_protocol::ExecutionKind;
 #[tokio::test]
 async fn queue_wait_changes_and_claims_refresh_the_board_without_repeated_hold_notifications() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Waiting for capacity");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -87,7 +88,8 @@ async fn queue_wait_changes_and_claims_refresh_the_board_without_repeated_hold_n
 #[tokio::test]
 async fn drain_chain_hold_leaves_row_ready_not_claimed() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
 
     let pr_url = "https://github.com/spinyfin/mono/pull/2823";
     let (_, root_id) = make_pr_review_fixture(&db, Some(pr_url));
@@ -170,7 +172,8 @@ async fn drain_chain_hold_leaves_row_ready_not_claimed() {
 #[tokio::test]
 async fn drain_stagger_stamps_dispatch_not_before_and_returns_to_ready() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let first = create_test_chore(&db, product.id.clone(), "First");
     let later = create_test_chore(&db, product.id.clone(), "Later");
@@ -234,7 +237,8 @@ async fn drain_stagger_stamps_dispatch_not_before_and_returns_to_ready() {
 #[tokio::test]
 async fn recover_failed_dispatch_records_pre_start_failure_and_unclaims() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -268,7 +272,8 @@ async fn recover_failed_dispatch_records_pre_start_failure_and_unclaims() {
 #[tokio::test]
 async fn spawn_panic_during_lease_reverts_claimed_to_ready() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -311,7 +316,8 @@ async fn spawn_panic_during_lease_reverts_claimed_to_ready() {
 #[tokio::test]
 async fn heartbeat_publishes_elapsed_deadline_without_a_database_write() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Waiting for capacity");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -368,7 +374,8 @@ async fn heartbeat_publishes_elapsed_deadline_without_a_database_write() {
 #[tokio::test]
 async fn claim_lost_cleanup_does_not_release_a_replacement_claim() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let old_chore = create_test_chore(&db, product.id.clone(), "old");
@@ -419,7 +426,8 @@ async fn claim_lost_cleanup_does_not_release_a_replacement_claim() {
 #[tokio::test]
 async fn schedule_error_cleanup_does_not_release_a_replacement_claim() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db =
+        Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let replacement_chore = create_test_chore(&db, product.id.clone(), "replacement");

@@ -16,7 +16,7 @@ const TOKEN_COLUMNS: &str = "input_tokens, output_tokens, cache_creation_tokens,
     first_call_cache_write_tokens, peak_context_tokens, compactions, rounds, tool_calls_json";
 
 fn running_execution(label: &str) -> (WorkDb, String, String) {
-    let db = WorkDb::open(temp_db_path("provider-credits")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("provider-credits")).unwrap();
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), label);
     let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -424,7 +424,7 @@ fn upgrading_a_database_that_predates_credits_keeps_existing_runs_with_unknown_c
     let run_id;
     {
         let (db, execution_id, id) = {
-            let db = WorkDb::open(path.clone()).unwrap();
+            let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let product = create_test_product(&db);
             let chore = create_test_chore(&db, product.id.clone(), "predates credits");
             let execution = create_ready_chore_execution(&db, chore.id.clone());
@@ -460,7 +460,7 @@ fn upgrading_a_database_that_predates_credits_keeps_existing_runs_with_unknown_c
         }
     }
     for _ in 0..2 {
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         {
             let conn = db.connect().unwrap();
             let applied: i64 = conn

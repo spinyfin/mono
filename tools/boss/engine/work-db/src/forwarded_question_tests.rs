@@ -93,7 +93,7 @@ fn upgrade_installs_projection_without_rewriting_stored_questions() {
             .unwrap();
     }
     drop(db);
-    let upgraded = crate::WorkDb::open(path).unwrap();
+    let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
     let conn = upgraded.connect().unwrap();
     let sql: String = conn
         .query_row(
@@ -105,7 +105,7 @@ fn upgrade_installs_projection_without_rewriting_stored_questions() {
     assert!(sql.contains("_forward_resolution"));
     // Opening again must not wrap the view repeatedly.
     drop(conn);
-    let reopened = crate::WorkDb::open(upgraded.path().to_path_buf()).unwrap();
+    let reopened = crate::test_support::open_with_cached_schema(upgraded.path().to_path_buf()).unwrap();
     let sql_again: String = reopened
         .connect()
         .unwrap()

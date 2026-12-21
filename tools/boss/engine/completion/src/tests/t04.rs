@@ -2024,7 +2024,7 @@ async fn pure_rebase_skip_gate_falls_through_when_no_attempt_row_exists() {
     let parent_pr_url = format!("https://github.com/spinyfin/mono/pull/{pr_number}");
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(db_path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(db_path).unwrap());
     let product = create_test_product_named(&db, "Boss-pure-rebase-no-attempt-row-test");
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent chore");
     {
@@ -2304,7 +2304,7 @@ async fn on_stop_finalizes_satisfied_chore_when_pr_clean_and_sha_unchanged() {
     // Create a chore with a bound PR URL (simulates a prior run's completion).
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");
-    let db = Arc::new(WorkDb::open(path).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path).unwrap());
     let product = create_test_product_named(&db, "Satisfied Chore Test");
     let chore = create_test_chore(&db, product.id.clone(), "Implement feature X");
     {

@@ -430,7 +430,7 @@ mod tests {
     fn unwritable_brief_requires_guidance_recovery_before_product_work() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".claude"), "not a directory").unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent("boss-coordinator", "fallback-token", "opus", None)
             .unwrap();
         let prompt = prepare_session_start_brief(
@@ -461,7 +461,7 @@ mod tests {
     }
 
     fn codex_db() -> WorkDb {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_driver(
             "boss-coordinator",
             "codex-token",

@@ -6,7 +6,7 @@ use crate::WorkDb;
 /// about `rows / 2` pages on a connection that has not cached them.
 fn seeded(rows: usize) -> (tempfile::TempDir, WorkDb) {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("reads.db")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(dir.path().join("reads.db")).unwrap();
     {
         let conn = db.connect().unwrap();
         conn.execute_batch(&format!(

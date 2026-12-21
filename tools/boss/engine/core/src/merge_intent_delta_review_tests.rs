@@ -863,7 +863,7 @@ struct DeltaReviewScene {
 
 impl DeltaReviewScene {
     fn new(head_approved: &str, head_repaired: &str) -> Self {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(std::path::PathBuf::from(":memory:")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Delta review merge");
         db.connect()
             .unwrap()

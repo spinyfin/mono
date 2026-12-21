@@ -309,7 +309,7 @@ async fn adoption_rejects_interrupted_model_and_mode_setup_before_queueing_brief
             .expect_err("setup must stop at the interrupted RPC");
         let journal = std::fs::read_to_string(generation.wire_path()).unwrap();
         assert!(journal.contains("session/new"));
-        let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
         db.record_coordinator_tmux_spawn_intent_with_backend(
             COORDINATOR_SESSION_NAME,
             "pending-token",
@@ -712,7 +712,7 @@ async fn start_new_on_chat_backend_sets_up_session_queues_brief_and_adopts_on_re
     let store_root = temp.path().join("store");
 
     let server = MockHostServer::start(&socket_dir, None, happy_acp_responder);
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let docs = design_docs_for_test(temp.path());
@@ -929,7 +929,7 @@ async fn dead_claude_under_live_adapter_s16_marks_chat_unhealthy_and_supervisor_
         }
     });
 
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let docs = design_docs_for_test(temp.path());
@@ -1026,7 +1026,7 @@ async fn preflight_failure_errors_without_touching_tmux_or_falling_back_to_termi
     let temp = tempfile::tempdir().unwrap();
     let session_dir = temp.path().join("boss-session");
     std::fs::create_dir_all(&session_dir).unwrap();
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let docs = design_docs_for_test(temp.path());
@@ -1075,7 +1075,7 @@ async fn preflight_failure_after_reset_keeps_previous_session_handoff() {
     std::fs::create_dir_all(&socket_dir).unwrap();
     let store_root = temp.path().join("store");
     let server = MockHostServer::start(&socket_dir, None, happy_acp_responder);
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let docs = design_docs_for_test(temp.path());
@@ -1207,7 +1207,7 @@ async fn login_required_health_replacement_keeps_unauthenticated() {
         }
         happy_acp_responder(request, replies);
     });
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let fake_tmux = Arc::new(ChatFakeTmux::new(vec![], None, "0"));
     let tmux = Tmux::with_runner_and_socket("/usr/bin/tmux", fake_tmux.clone(), boss_tmux::TEST_SOCKET_PATH).unwrap();
     let docs = design_docs_for_test(temp.path());
@@ -1398,7 +1398,7 @@ async fn live_codex_host_with_flag_off() -> (FlagOffCodexHost, ChatLaunchContext
     .await
     .unwrap();
     std::fs::write(generation.dir().join("setup-complete"), "").unwrap();
-    let db = WorkDb::open(PathBuf::from(":memory:")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     db.record_coordinator_tmux_spawn_intent_with_driver(
         COORDINATOR_SESSION_NAME,
         "codex-token",

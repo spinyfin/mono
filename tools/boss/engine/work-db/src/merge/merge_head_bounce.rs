@@ -136,8 +136,6 @@ impl WorkDb {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn merge_head_bounce_upgrade_restores_projection_and_is_idempotent() {
         let (_dir, db) = crate::test_support::open_db();
@@ -154,7 +152,7 @@ mod tests {
         }
         drop(db);
         for _ in 0..2 {
-            let upgraded = WorkDb::open(path.clone()).unwrap();
+            let upgraded = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
             let conn = upgraded.connect().unwrap();
             assert!(crate::schema_init::table_has_column(&conn, "merge_intents", "head_bounce").unwrap());
             conn.prepare("SELECT json_extract(view_json, '$.head_bounce') FROM card_merge_intents")

@@ -111,7 +111,7 @@ mod tests {
     fn upgrade_localises_existing_retry_details_without_changing_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Retry display upgrade");
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
         let url = "https://github.com/example/repo/pull/1";
@@ -143,7 +143,7 @@ mod tests {
             .unwrap();
         drop(db);
 
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let intent = upgraded.active_merge_intent(&task.id, url).unwrap().unwrap();
         assert_eq!(
             intent.detail.as_deref(),
@@ -170,7 +170,7 @@ mod tests {
     fn upgrade_installs_retry_storage_without_losing_existing_requests() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let db = WorkDb::open(path.clone()).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Upgrade");
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
         let url = "https://github.com/example/repo/pull/1";
@@ -193,7 +193,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         assert_eq!(
             upgraded.active_merge_intent(&task.id, url).unwrap().unwrap().id,
             intent.id
@@ -216,7 +216,7 @@ mod tests {
     fn successful_submission_clears_retry_detail_and_restarts_backoff() {
         for rearm in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+            let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
             let product = crate::test_support::create_test_product_named(&db, "Retry");
             let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
             let url = "https://github.com/example/repo/pull/1";
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn confirmed_retry_is_recorded_in_one_write() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Retry");
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
         let url = "https://github.com/example/repo/pull/1";
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn due_retry_clears_the_retry_sentence_and_keeps_the_failure_count() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
         let product = crate::test_support::create_test_product_named(&db, "Retry");
         let task = crate::test_support::create_test_chore_manual(&db, product.id, "Merge");
         let url = "https://github.com/example/repo/pull/1";

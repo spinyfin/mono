@@ -60,7 +60,7 @@ fn stalled_reviewer_surfaces_task_with_terminal_pr_review() {
         ExecutionStatus::Cancelled,
         ExecutionStatus::Orphaned,
     ] {
-        let db = WorkDb::open(temp_db_path("stalled-terminal")).unwrap();
+        let db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-terminal")).unwrap();
         let pr_url = "https://github.com/spinyfin/mono/pull/1";
         let (product_id, chore_id) = active_chore_with_pr(&db, "stalled-terminal", pr_url);
         // Created "now" (recent) so only the terminal arm can surface it.
@@ -86,7 +86,7 @@ fn stalled_reviewer_surfaces_task_with_terminal_pr_review() {
 /// starts. Only the latest review execution describes the current hold.
 #[test]
 fn stalled_reviewer_ignores_historical_failure_during_fresh_pass() {
-    let db = WorkDb::open(temp_db_path("stalled-old-failure-fresh-pass")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-old-failure-fresh-pass")).unwrap();
     let (_product_id, chore_id) = active_chore_with_pr(
         &db,
         "stalled-old-failure-fresh-pass",
@@ -122,7 +122,7 @@ fn insert_completed_pr_review_verdict(db: &WorkDb, execution_id: &str, work_item
 /// advances rather than re-firing.
 #[test]
 fn stalled_reviewer_treats_dropped_duplicate_head_as_result_written() {
-    let db = WorkDb::open(temp_db_path("stalled-dropped-dup")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-dropped-dup")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/14";
     let (_product_id, chore_id) = active_chore_with_pr(&db, "stalled-dropped-dup", pr_url);
     let exec_id = pr_review_execution(&db, &chore_id, ExecutionStatus::Completed, &now_string());
@@ -145,7 +145,7 @@ fn stalled_reviewer_surfaces_running_reviewer_only_when_older_than_cutoff() {
     let now: u64 = now_string().parse().unwrap();
 
     // Created two hours ago; the cutoff is one hour ago → created_at < cutoff.
-    let old_db = WorkDb::open(temp_db_path("stalled-old")).unwrap();
+    let old_db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-old")).unwrap();
     let (_p, old_chore) = active_chore_with_pr(&old_db, "stalled-old", "https://github.com/spinyfin/mono/pull/2");
     pr_review_execution(&old_db, &old_chore, ExecutionStatus::Running, &(now - 7200).to_string());
     let stalled = old_db.list_tasks_with_stalled_reviewer(stale_secs).unwrap();
@@ -157,7 +157,7 @@ fn stalled_reviewer_surfaces_running_reviewer_only_when_older_than_cutoff() {
     assert_eq!(stalled[0].0, old_chore);
 
     // Created "now" → newer than the cutoff → must NOT surface.
-    let fresh_db = WorkDb::open(temp_db_path("stalled-fresh")).unwrap();
+    let fresh_db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-fresh")).unwrap();
     let (_p2, fresh_chore) =
         active_chore_with_pr(&fresh_db, "stalled-fresh", "https://github.com/spinyfin/mono/pull/3");
     pr_review_execution(&fresh_db, &fresh_chore, ExecutionStatus::Running, &now.to_string());
@@ -173,7 +173,7 @@ fn stalled_reviewer_surfaces_running_reviewer_only_when_older_than_cutoff() {
 /// once even when it has multiple stalled reviewers.
 #[test]
 fn stalled_reviewer_applies_filters_and_returns_distinct() {
-    let db = WorkDb::open(temp_db_path("stalled-filters")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("stalled-filters")).unwrap();
     let now = now_string();
     let now_secs: u64 = now.parse().unwrap();
     let set_active = |id: &str| {
@@ -630,7 +630,7 @@ fn in_revision_comment(db: &WorkDb, artifact_id: &str, revise_task_id: &str, exa
 /// both, and comments that were never `in_revision` are untouched.
 #[test]
 fn reopen_comments_reopens_task_and_chain_revision_comments() {
-    let db = WorkDb::open(temp_db_path("reopen-closed-unmerged")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("reopen-closed-unmerged")).unwrap();
     let product_id = make_revision_product(&db, "reopen");
     let root_id = make_chore_root(&db, &product_id, "root");
     let revision_id = insert_revision_row(&db, &product_id, &root_id);
@@ -706,7 +706,7 @@ fn reopen_comments_reopens_task_and_chain_revision_comments() {
 /// is keyed on.
 #[test]
 fn deferred_admission_query_surfaces_a_held_task_with_no_review() {
-    let db = WorkDb::open(temp_db_path("deferred-admission-none")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-admission-none")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/91";
     let (product_id, chore_id) = active_chore_with_pr(&db, "deferred-none", pr_url);
     db.upsert_external_tracker_attention(
@@ -736,7 +736,7 @@ fn deferred_admission_query_surfaces_a_held_task_with_no_review() {
 /// even without a marker — covering `AlreadyReviewed` holds, which file none.
 #[test]
 fn deferred_admission_query_withholds_a_fresh_unmarked_hold_until_stale() {
-    let db = WorkDb::open(temp_db_path("deferred-admission-unmarked")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-admission-unmarked")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/93";
     let (_product_id, chore_id) = active_chore_with_pr(&db, "deferred-unmarked", pr_url);
 
@@ -767,7 +767,7 @@ fn deferred_admission_query_withholds_a_fresh_unmarked_hold_until_stale() {
 /// deferred-admission set — recovery must not double-create.
 #[test]
 fn deferred_admission_query_excludes_a_task_with_a_live_batch() {
-    let db = WorkDb::open(temp_db_path("deferred-admission-live-batch")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("deferred-admission-live-batch")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/92";
     let (_product_id, chore_id) = active_chore_with_pr(&db, "deferred-live", pr_url);
     db.create_review_batch(
@@ -871,7 +871,7 @@ fn reaped_batch(db: &WorkDb, root_id: &str, pr_url: &str, target_sha: &str) -> S
 /// and once the automatic generation cap is reached it stays out.
 #[test]
 fn deferred_admission_query_surfaces_an_in_review_root_whose_newest_batch_was_reaped_unreported() {
-    let db = WorkDb::open(temp_db_path("readmission-reaped")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("readmission-reaped")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/94";
     let product_id = make_revision_product(&db, "readmission-reaped");
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -935,7 +935,7 @@ fn deferred_admission_query_surfaces_an_in_review_root_whose_newest_batch_was_re
 /// re-admission.
 #[test]
 fn deferred_admission_query_surfaces_a_failed_batch_that_had_a_partial_report() {
-    let db = WorkDb::open(temp_db_path("readmission-reported-failure")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("readmission-reported-failure")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/95";
     let product_id = make_revision_product(&db, "readmission-reported");
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -963,7 +963,7 @@ fn deferred_admission_query_surfaces_a_failed_batch_that_had_a_partial_report() 
 /// for the head it has now — unless a newer batch already covers it.
 #[test]
 fn deferred_admission_query_surfaces_a_root_whose_newest_verdict_was_stale_head() {
-    let db = WorkDb::open(temp_db_path("readmission-stale-head")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("readmission-stale-head")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/96";
     let product_id = make_revision_product(&db, "readmission-stale");
     let root_id = make_in_review_chore(&db, &product_id, pr_url);
@@ -1051,7 +1051,7 @@ fn deferred_admission_query_surfaces_a_root_whose_newest_verdict_was_stale_head(
 /// pays one `gh pr view` per cycle.
 #[test]
 fn deferred_admission_query_yields_one_candidate_per_cycle() {
-    let db = WorkDb::open(temp_db_path("readmission-one-per-cycle")).unwrap();
+    let db = crate::test_support::open_with_cached_schema(temp_db_path("readmission-one-per-cycle")).unwrap();
     let pr_url = "https://github.com/spinyfin/mono/pull/97";
     let product_id = make_revision_product(&db, "readmission-dedup");
     let root_id = make_in_review_chore(&db, &product_id, pr_url);

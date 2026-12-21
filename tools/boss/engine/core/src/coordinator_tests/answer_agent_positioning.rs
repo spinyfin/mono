@@ -65,7 +65,7 @@ fn make_answer_agent_fixture(db: &WorkDb, pr_url: &str) -> WorkExecution {
 #[tokio::test]
 async fn answer_agent_goto_success_positions_and_stamps_true() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let pr_url = "https://github.com/acme/widget/pull/9";
@@ -118,7 +118,7 @@ async fn answer_agent_goto_success_positions_and_stamps_true() {
 #[tokio::test]
 async fn answer_agent_goto_failure_falls_back_without_failing_dispatch() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
 
     let pr_url = "https://github.com/acme/widget/pull/9";

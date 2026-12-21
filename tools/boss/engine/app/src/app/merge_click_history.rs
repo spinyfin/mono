@@ -182,7 +182,7 @@ mod tests {
     fn deleted_and_rebound_owners_keep_historical_receipts_and_legacy_clicks() {
         for deleted in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let db = WorkDb::open(dir.path().join("history.db")).unwrap();
+            let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("history.db")).unwrap();
             let product = create_test_product(&db);
             let task = create_test_chore_manual(&db, product.id.clone(), "historical merge");
             let revision = create_test_chore_manual(&db, product.id, "historical revision");
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn item_query_excludes_unrelated_pr_activity_from_pr_discovered_items() {
         let dir = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(dir.path().join("history.db")).unwrap();
+        let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("history.db")).unwrap();
         let product = create_test_product(&db);
         let item_a = create_test_chore_manual(&db, product.id.clone(), "requested item");
         let item_b = create_test_chore_manual(&db, product.id, "shared-pr item");

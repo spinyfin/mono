@@ -46,7 +46,7 @@ impl DirectMergeExecutor for Executor {
 
 fn fixture() -> (tempfile::TempDir, WorkDb, PendingMergeCheck, Executor) {
     let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     let product = boss_work_db::test_support::create_test_product_named(&db, "Waiting merge");
     let task = boss_work_db::test_support::create_test_chore_manual(&db, product.id.clone(), "Merge");
     let candidate = PendingMergeCheck {
@@ -112,7 +112,7 @@ async fn merge_lifecycle_records_head_change_retry_enqueue_and_merge_across_rest
     db.record_waiting_merge_intent(&candidate.work_item_id, &candidate.pr_url, "new-head")
         .unwrap();
     drop(db);
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &changed, &executor).await;
     assert_eq!(*executor.heads.lock().unwrap(), ["new-head"]);
     db.retire_github_merge_intent(&candidate.work_item_id, &candidate.pr_url, "merged")
@@ -175,7 +175,7 @@ fn probe(candidate: &PendingMergeCheck, open: OpenPrStatus) -> PrLifecycleProbe 
 async fn pending_request_survives_reopen_and_submits_once_when_green() {
     let (dir, db, candidate, executor) = fixture();
     drop(db);
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     assert!(
         db.list_work_item_ids_with_pending_merge()
             .unwrap()
@@ -1073,7 +1073,7 @@ async fn rate_limit_retains_intent_waits_for_deadline_and_merges_on_retry() {
             .starts_with("GitHub rate limit; Boss will retry automatically")
     );
     drop(db);
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     executor.failure = None;
     resume_waiting_merge(&db, &NoopExecutionPublisher, &candidate, &probe, &executor).await;
     assert_eq!(executor.heads.lock().unwrap().len(), 1, "no attempt before deadline");
@@ -1106,7 +1106,7 @@ fn retry_backoff_honors_server_deadline_and_caps_attempts_across_reopen() {
     assert!(!db.merge_retry_due(&intent.id, 1999).unwrap());
     assert!(db.merge_retry_due(&intent.id, 2000).unwrap());
     drop(db);
-    let db = WorkDb::open(dir.path().join("state.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("state.db")).unwrap();
     for delay in [120, 240, 480, 900] {
         assert!(
             db.schedule_github_merge_retry(&intent.id, 2000, 0, "GitHub rate limit")

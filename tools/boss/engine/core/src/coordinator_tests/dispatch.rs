@@ -9,7 +9,7 @@ use super::helpers::*;
 #[tokio::test]
 async fn read_remote_transcript_tail_local_returns_none_and_unknown_host_errors() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db.clone(),
@@ -39,7 +39,7 @@ async fn read_remote_transcript_tail_local_returns_none_and_unknown_host_errors(
 #[tokio::test]
 async fn schedules_ready_execution_into_running_run() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -89,7 +89,7 @@ async fn record_run_completion_tears_down_driver_workspace_on_terminal_outcome()
     crate::driver_teardown::test_hooks::reset();
 
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -146,7 +146,7 @@ impl HostAdapterProvider for RecordingHostAdapterProvider {
 #[tokio::test]
 async fn pinned_execution_routes_to_remote_host_and_persists_host_id() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     // Register a remote host with spare slots so it survives the
     // free-slots gate.
     db.add_host("zakalwe", "user@zakalwe", 2, &[]).unwrap();
@@ -202,7 +202,7 @@ async fn pinned_execution_routes_to_remote_host_and_persists_host_id() {
 #[tokio::test]
 async fn requested_host_routes_one_dispatch_and_refuses_without_queueing() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     crate::test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
     let product = create_test_product(&db);
@@ -315,7 +315,7 @@ async fn requested_host_routes_one_dispatch_and_refuses_without_queueing() {
 #[tokio::test]
 async fn requested_host_rejects_missing_resolved_driver_capability() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     // Discovery ran on zakalwe and found only claude. `drivers-probed=true`
     // is what makes the missing codex a definite "missing driver" rather
@@ -357,7 +357,7 @@ async fn requested_host_rejects_missing_resolved_driver_capability() {
 #[tokio::test]
 async fn requested_host_resolves_friendly_short_id() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     crate::test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
     let product = create_test_product(&db);
@@ -424,7 +424,7 @@ async fn requested_host_resolves_friendly_short_id() {
 #[tokio::test]
 async fn requested_host_ignores_live_review_guide_run_owned_by_a_different_comparison() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     crate::test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
     let product = create_test_product(&db);
@@ -499,7 +499,7 @@ impl HostAdapterProvider for FlakyHostAdapterProvider {
 #[tokio::test]
 async fn requested_host_pre_start_failure_cancels_instead_of_retrying_elsewhere() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     db.add_host("spare", "user@spare", 1, &[]).unwrap();
     crate::test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
@@ -569,7 +569,7 @@ async fn requested_host_pre_start_failure_cancels_instead_of_retrying_elsewhere(
 #[tokio::test]
 async fn requested_host_became_ineligible_cancels_with_cause_chain() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 1, &[]).unwrap();
     crate::test_support::insert_host_capability(&db, "zakalwe", "driver=claude", "auto");
     let product = create_test_product(&db);
@@ -623,7 +623,7 @@ async fn requested_host_became_ineligible_cancels_with_cause_chain() {
 async fn interactive_concurrency_cap_holds_ready_rows() {
     use crate::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held by cap");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -727,7 +727,7 @@ async fn interactive_concurrency_cap_holds_ready_rows() {
 async fn set_max_concurrent_interactive_workers_rejects_zero_and_clamps_overflow() {
     use crate::coordinator::{MAX_CONCURRENT_INTERACTIVE_WORKERS, MAX_WORKER_POOL_SIZE};
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
     let coordinator = ExecutionCoordinator::new(db, WorkerPool::new(MAX_WORKER_POOL_SIZE), cube, runner);
@@ -766,7 +766,7 @@ async fn set_max_concurrent_interactive_workers_rejects_zero_and_clamps_overflow
 #[tokio::test]
 async fn set_max_concurrent_interactive_workers_clamps_to_live_pool_capacity() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let runner = Arc::new(FakeExecutionRunner::default());
     let coordinator = ExecutionCoordinator::new(db, WorkerPool::new(2), cube, runner);
@@ -793,7 +793,7 @@ async fn set_max_concurrent_interactive_workers_clamps_to_live_pool_capacity() {
 async fn raising_interactive_concurrency_cap_live_unblocks_held_rows() {
     use crate::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Held then unblocked");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -851,7 +851,7 @@ async fn raising_interactive_concurrency_cap_live_unblocks_held_rows() {
 #[tokio::test]
 async fn pin_to_disabled_host_yields_no_eligible_host() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 2, &[]).unwrap();
     db.set_host_enabled("zakalwe", false).unwrap();
 
@@ -898,7 +898,7 @@ async fn pin_to_disabled_host_yields_no_eligible_host() {
 #[tokio::test]
 async fn host_selection_fails_closed_when_enabled_local_has_no_driver_capability() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     // `drivers-probed=true` says discovery completed: with no `driver=` row,
     // the enabled local host must fail closed instead of getting test-only
     // capability fabrication from the scheduling path.
@@ -937,7 +937,7 @@ async fn host_selection_fails_closed_when_enabled_local_has_no_driver_capability
 #[tokio::test]
 async fn pinned_unhosted_bedrock_fails_host_selection_without_reroute() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.replace_auto_host_capabilities("local", &["drivers-probed=true".to_owned(), "driver=claude".to_owned()])
         .unwrap();
     let product = create_test_product(&db);
@@ -998,7 +998,7 @@ async fn pinned_unhosted_bedrock_fails_host_selection_without_reroute() {
 #[tokio::test]
 async fn no_eligible_host_emits_terminal_host_selected_error_event() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("zakalwe", "user@zakalwe", 2, &[]).unwrap();
     db.set_host_enabled("zakalwe", false).unwrap();
 
@@ -1087,7 +1087,7 @@ fn cube_default_workspace_root_for_test() -> PathBuf {
 #[tokio::test]
 async fn cold_repo_probe_raises_advisory_once_across_repeated_dispatches() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let origin = "git@github.com:spinyfin/mono.git";
     let product = create_test_product_with_repo(&db, "Boss", Some(origin));
     // Two chores → two executions against the same product/URL.
@@ -1170,7 +1170,7 @@ async fn cold_repo_probe_raises_advisory_once_across_repeated_dispatches() {
 #[tokio::test]
 async fn cold_repo_probe_stays_silent_when_pool_is_customised() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let origin = "git@github.com:spinyfin/mono.git";
     let product = create_test_product_with_repo(&db, "Boss", Some(origin));
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -1256,7 +1256,7 @@ async fn slot_id_from_outcome_is_stamped_onto_run_agent_id() {
     // one entry per active pane instead of collapsing every
     // dispatched run into the worker-pool placeholder.
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1292,7 +1292,7 @@ async fn pane_spawn_run_does_not_release_worker_pool_slot() {
     // Outcomes that carry slot_id = Some(N) must keep
     // the slot claimed until `release_worker_pane` fires.
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1325,7 +1325,7 @@ async fn release_worker_and_kick_frees_pool_slot() {
     // returns. After it runs, the matching pool slot is idle
     // again and the next claim succeeds.
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let cube = Arc::new(FakeCubeClient::default());
     let coordinator = Arc::new(ExecutionCoordinator::new(
         db,
@@ -1365,7 +1365,7 @@ async fn missing_slot_id_leaves_worker_pool_placeholder_in_agent_id() {
     // must not touch agent_id in that case — the worker-pool
     // placeholder set at run-create time stays.
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1385,7 +1385,7 @@ async fn missing_slot_id_leaves_worker_pool_placeholder_in_agent_id() {
 #[tokio::test]
 async fn successful_run_leaves_execution_running_and_releases_worker() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1410,7 +1410,7 @@ async fn successful_run_leaves_execution_running_and_releases_worker() {
 #[tokio::test]
 async fn start_failure_marks_execution_failed_and_releases_worker() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Cleanup");
@@ -1476,7 +1476,7 @@ impl ExecutionRunner for RemoteStyleRunner {
 #[tokio::test]
 async fn successful_remote_launch_keeps_persona_lease_and_live_state() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = create_test_chore(&db, product.id.clone(), "Remote work");
     db.reconcile_product_executions(&product.id).unwrap();
@@ -1548,7 +1548,7 @@ fn raise_to_critical(db: &WorkDb, task_id: &str) {
 async fn critical_item_dispatches_past_a_full_interactive_cap() {
     use crate::coordinator::MAX_CONCURRENT_INTERACTIVE_WORKERS;
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let urgent = create_test_chore(&db, product.id.clone(), "Critical fix");
     let ordinary = create_test_chore(&db, product.id.clone(), "Held by cap");
@@ -1631,7 +1631,7 @@ async fn critical_item_dispatches_past_a_full_interactive_cap() {
 #[tokio::test]
 async fn critical_item_is_picked_before_older_high_priority_items() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let older = db
@@ -1683,7 +1683,7 @@ async fn critical_item_is_picked_before_older_high_priority_items() {
 #[tokio::test]
 async fn critical_item_dispatches_while_dispatch_is_paused_and_non_critical_stays_held() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let urgent = create_test_chore(&db, product.id.clone(), "Critical fix");
@@ -1741,7 +1741,7 @@ async fn critical_item_dispatches_while_dispatch_is_paused_and_non_critical_stay
 #[tokio::test]
 async fn critical_item_is_still_held_by_a_breaker_pause() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     seed_local_claude_driver(&db);
     let product = create_test_product(&db);
     let urgent = create_test_chore(&db, product.id.clone(), "Critical fix");
@@ -1780,7 +1780,7 @@ async fn critical_item_is_still_held_by_a_breaker_pause() {
 #[test]
 fn critical_rows_are_oldest_first_despite_execution_priority_and_class() {
     let dir = tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let product = create_test_product(&db);
     let older = create_test_chore(&db, product.id.clone(), "Older critical");
     let newer = create_test_chore(&db, product.id.clone(), "Newer critical");
@@ -1806,7 +1806,7 @@ fn critical_rows_are_oldest_first_despite_execution_priority_and_class() {
 #[tokio::test]
 async fn kiro_requested_host_rejects_remote_mac_even_with_advertised_driver_and_full_share() {
     let dir = tempdir().unwrap();
-    let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
+    let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     db.add_host("remote-mac", "user@remote-mac", 1, &[]).unwrap();
     for host in ["local", "remote-mac"] {
         for cap in ["driver=kiro", "drivers-probed=true", "os=macos"] {

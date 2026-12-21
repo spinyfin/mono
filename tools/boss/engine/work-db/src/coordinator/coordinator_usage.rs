@@ -1947,7 +1947,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let present: bool = conn
             .query_row(
@@ -2102,7 +2102,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         let facts = BTreeMap::from([("message:parent".into(), measured_slice("legacy", 3600, 100, 3800))]);
         let update = CoordinatorSessionSnapshot::builder()
             .session_id("legacy")
@@ -2143,7 +2143,7 @@ mod tests {
             ))
             .unwrap();
         drop(db);
-        let db = WorkDb::open(path).unwrap();
+        let db = crate::test_support::open_with_cached_schema(path).unwrap();
         db.upsert_coordinator_session_usage(&snapshot).unwrap();
         let rows = db.cost_records_for_window(0, 10000).unwrap();
         assert_eq!(rows.len(), 1);
@@ -2543,7 +2543,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         let conn = upgraded.connect().unwrap();
         let unknown: i64 = conn
             .query_row(
@@ -2585,7 +2585,7 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let upgraded = WorkDb::open(path).unwrap();
+        let upgraded = crate::test_support::open_with_cached_schema(path).unwrap();
         // A later incremental snapshot adds a newly scanned call and event fact
         // in the same hour bucket while the legacy fact is missing from the
         // reread and kept. Its unknown state must not be overwritten by the new
