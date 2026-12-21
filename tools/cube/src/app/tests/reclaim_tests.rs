@@ -170,6 +170,34 @@ fn compaction_still_runs_on_a_workspace_whose_cleanup_failed() {
 }
 
 #[test]
+fn compaction_preserves_a_workspace_reserved_for_catchup() {
+    let _config = ConfigGuard::new("[pool]\nbuild-artifact-dirs = [\"target\"]\n");
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, 1, None);
+    let ws = workspace_root.join("mono-agent-001");
+    let target = write_artifact_tree(&ws, "target");
+    set_last_activity(&database_path, "mono-agent-001", LONG_IDLE);
+    assert!(
+        store
+            .begin_catchup_reservation("mono", "mono-agent-001", NOW, 0)
+            .unwrap()
+    );
+
+    let runner = FakeRunner::new(vec![]);
+    let report = compact_free_workspaces(&runner, &store, Some(&database_path), None, NOW, true, None);
+    runner.assert_exhausted();
+
+    assert_eq!(report.workspaces_compacted, 0);
+    assert!(target.is_dir(), "catch-up must retain its warm build tree");
+    assert!(
+        report
+            .skipped_workspaces
+            .iter()
+            .any(|entry| { entry.workspace_id == "mono-agent-001" && entry.reason == "catchup_running" })
+    );
+}
+
+#[test]
 fn compaction_never_touches_a_leased_workspace() {
     let _config = ConfigGuard::new("[pool]\nbuild-artifact-dirs = [\"target\"]\n");
     let (tempdir, database_path) = with_database_path();
