@@ -91,6 +91,9 @@ impl WorkerCompletionHandler {
             }
             Err(err) => return Err(err),
         };
+        if include_metadata {
+            self.pin_origin_pr_metadata_baseline(&execution).await?;
+        }
         let Some((repo_slug, pr_number, bound_pr_url)) = located else {
             if include_metadata {
                 self.snapshot_origin_pr_metadata_if_unbound(&execution).await?;

@@ -823,6 +823,7 @@ fn apply_verdict_superseding_before_commit(
         freshness: Some(crate::work::PreMergeTargetFreshness::Current),
         deletions: Some(Vec::new()),
         severity_gate_bar: Default::default(),
+        post_merge_pr_metadata_followup_completion: true,
     };
     db.test_apply_observed_review_verdict_proposal_before_commit(proposal_id, &open_head(head_sha), observation, || {
         raw(db)

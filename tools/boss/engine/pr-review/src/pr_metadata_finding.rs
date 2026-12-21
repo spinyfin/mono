@@ -150,7 +150,17 @@ pub fn verify_pr_metadata_edit(
 /// for source work and still instruct an origin-PR edit for metadata
 /// findings. Code-only findings keep the historical provenance-plus-revision
 /// concatenation.
-pub fn render_post_merge_followup_brief(result: &ReviewResult, origin: ReviewOrigin, origin_pr_url: &str) -> String {
+pub fn render_post_merge_followup_brief(
+    result: &ReviewResult,
+    origin: ReviewOrigin,
+    origin_pr_url: &str,
+    metadata_followup_completion: bool,
+) -> String {
+    if !metadata_followup_completion {
+        let mut instructions = render_post_merge_followup_provenance(origin_pr_url);
+        instructions.push_str(&render_revision_instructions(result, origin));
+        return instructions;
+    }
     match classify_review_result_findings(result) {
         PrMetadataFindingClass::DescriptionOnly => {
             render_description_only_followup_brief(result, origin, origin_pr_url)
@@ -453,6 +463,7 @@ mod tests {
             &result,
             ReviewOrigin { pr_number: Some(12) },
             "https://github.com/org/repo/pull/12",
+            true,
         );
         assert!(brief.contains("found in post-merge review of https://github.com/org/repo/pull/12"));
         assert!(brief.contains("Do not change source, and do not open a follow-up PR"));
@@ -474,6 +485,7 @@ mod tests {
             &result,
             ReviewOrigin { pr_number: Some(12) },
             "https://github.com/org/repo/pull/12",
+            true,
         );
         assert!(brief.contains("found in post-merge review of"));
         assert!(brief.contains("Every other finding still requires a real code change"));
@@ -489,6 +501,7 @@ mod tests {
             &result,
             ReviewOrigin { pr_number: Some(12) },
             "https://github.com/org/repo/pull/12",
+            true,
         );
         let mut expected = render_post_merge_followup_provenance("https://github.com/org/repo/pull/12");
         expected.push_str(&render_revision_instructions(
@@ -497,5 +510,23 @@ mod tests {
         ));
         assert_eq!(brief, expected);
         assert!(brief.contains("Each finding below requires a real code change"));
+    }
+
+    #[test]
+    fn flag_off_renders_historical_provenance_and_revision_instructions() {
+        let result = result(vec![finding(
+            "PR description",
+            "PR body narrates owner decisions",
+            "Rewrite the paragraph.",
+        )]);
+        let origin = ReviewOrigin { pr_number: Some(12) };
+        let url = "https://github.com/org/repo/pull/12";
+        let brief = render_post_merge_followup_brief(&result, origin, url, false);
+        let mut expected = render_post_merge_followup_provenance(url);
+        expected.push_str(&render_revision_instructions(&result, origin));
+        assert_eq!(brief, expected);
+        assert!(brief.contains("Each finding below requires a real code change"));
+        assert!(!brief.contains("Do not change source, and do not open a follow-up PR"));
+        assert!(!brief.contains("gh pr edit"));
     }
 }

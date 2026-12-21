@@ -1,7 +1,6 @@
 //! Applied `run_done` declaration identity and refusal-clearing.
 //!
-//! Split from [`super`] so that file stays under the 3000-line cap. Callers
-//! still use [`WorkDb`] methods; this module is only the storage home.
+//! Callers still use [`WorkDb`] methods; this module is the storage home.
 
 use super::*;
 

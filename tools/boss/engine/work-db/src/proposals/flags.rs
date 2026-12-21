@@ -32,6 +32,10 @@ pub struct ProposalApplyFlags {
     /// rejection and ignores bypass text.
     #[builder(default = true)]
     pub planner_mechanical_refactor_file_count_bypass: bool,
+    /// Description-only post-merge follow-ups may declare done without a
+    /// remediation-commit outcome set. Off restores `require_complete`.
+    #[builder(default = true)]
+    pub post_merge_pr_metadata_followup_completion: bool,
 }
 
 impl Default for ProposalApplyFlags {

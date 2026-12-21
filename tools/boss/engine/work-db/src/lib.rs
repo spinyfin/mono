@@ -902,6 +902,7 @@ mod planner_runs;
 mod post_start_streak;
 mod pr_binding;
 mod pr_flow;
+mod pr_metadata_followup_baseline;
 mod pr_state;
 mod pr_terminal_watch;
 mod pre_start_failure;

@@ -931,6 +931,9 @@ pub(super) async fn submit_for_caller(
                 planner_mechanical_refactor_file_count_bypass: server_state
                     .feature_flags
                     .is_enabled(boss_feature_flags::PLANNER_MECHANICAL_REFACTOR_FILE_COUNT_BYPASS_FLAG),
+                post_merge_pr_metadata_followup_completion: server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG),
             },
             check_policy,
             verified_ci.as_ref(),

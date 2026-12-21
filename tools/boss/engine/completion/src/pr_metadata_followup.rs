@@ -9,6 +9,9 @@ use boss_protocol::{CREATED_VIA_PR_REVIEW_PREFIX, TaskKind};
 const DESCRIPTION_ONLY_UNCHANGED_FINGERPRINT: &str = "pr_metadata_followup_unchanged";
 const MIXED_REQUIRES_PR_FINGERPRINT: &str = "pr_metadata_followup_mixed";
 const DESCRIPTION_ONLY_UNVERIFIABLE_FINGERPRINT: &str = "pr_metadata_followup_unverifiable";
+const MIXED_ORIGIN_UNCHANGED_FINGERPRINT: &str = "pr_metadata_followup_mixed_unchanged";
+const MIXED_ORIGIN_UNVERIFIABLE_FINGERPRINT: &str = "pr_metadata_followup_mixed_unverifiable";
+const DESCRIPTION_ONLY_DIRTY_WORKSPACE_FINGERPRINT: &str = "pr_metadata_followup_dirty_workspace";
 
 const PROBE_DESCRIPTION_ONLY_UNCHANGED: &str = "The engine could not verify that you edited the merged PR's title or description. \
 The published text is unchanged from the reviewed version, or quoted offending wording is still present. \
@@ -27,6 +30,24 @@ const PROBE_DESCRIPTION_ONLY_UNVERIFIABLE: &str = "The engine could not verify y
 (no reviewed baseline, or the live title/body could not be read). Re-read the merged PR with \
 `gh pr view <url>`, edit it if needed, and declare again with `\"$BOSS_BIN\" propose done \
 --outcome no-changes-needed --summary \"<what you changed on the merged PR>\"`. Do not open a new PR. \
+If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
+
+const PROBE_MIXED_ORIGIN_UNCHANGED: &str = "The engine could not verify that you edited the merged origin PR's title or description. \
+The published text is unchanged from the reviewed version, or quoted offending wording is still present. \
+Keep this follow-up's PR. Edit the merged origin PR with `gh pr edit <url>`, then declare again with \
+`\"$BOSS_BIN\" propose done --outcome delivered --summary \"<what you changed on the merged PR>\"`. \
+If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
+
+const PROBE_MIXED_ORIGIN_UNVERIFIABLE: &str = "The engine could not verify your edit to the merged origin PR's title or description \
+(no reviewed baseline, or the live title/body could not be read). Keep this follow-up's PR. Re-read the \
+merged origin PR with `gh pr view <url>`, edit it if needed, and declare again with \
+`\"$BOSS_BIN\" propose done --outcome delivered --summary \"<what you changed on the merged PR>\"`. \
+If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
+
+const PROBE_DESCRIPTION_ONLY_DIRTY_WORKSPACE: &str = "The engine verified your edit to the merged origin PR's title or description. \
+Local workspace changes (or an unreadable workspace) still block closing this description-only follow-up. \
+Discard stray local edits and declare again with `\"$BOSS_BIN\" propose done --outcome no-changes-needed \
+--summary \"<what you changed on the merged PR>\"`. Do not open a new PR. \
 If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
 
 pub(super) enum PrMetadataFollowupDecision {
@@ -156,7 +177,7 @@ impl WorkerCompletionHandler {
                         self.refuse_pr_metadata_followup(
                             execution,
                             boss_protocol::RunDoneOutcome::Delivered,
-                            unchanged_probe(),
+                            mixed_unchanged_probe(),
                         )
                     })
                     .await,
@@ -173,7 +194,7 @@ impl WorkerCompletionHandler {
                         self.refuse_pr_metadata_followup(
                             execution,
                             boss_protocol::RunDoneOutcome::Delivered,
-                            unverifiable_probe(),
+                            mixed_unverifiable_probe(),
                         )
                     })
                     .await,
@@ -224,8 +245,8 @@ impl WorkerCompletionHandler {
                 return on_heap(|| {
                     self.nudge_or_park(
                         execution,
-                        PROBE_NO_PR,
-                        NO_PR_FINGERPRINT,
+                        PROBE_DESCRIPTION_ONLY_DIRTY_WORKSPACE,
+                        DESCRIPTION_ONLY_DIRTY_WORKSPACE_FINGERPRINT,
                         None,
                         StopOutcome::AwaitingInput,
                     )
@@ -350,7 +371,7 @@ impl WorkerCompletionHandler {
                 detail: "follow-up has no origin PR number".to_owned(),
             };
         };
-        let Some((reviewed_title, reviewed_body)) = self.origin_pr_reviewed_baseline(execution, &task) else {
+        let Some((reviewed_title, reviewed_body)) = self.origin_pr_reviewed_baseline(&execution.work_item_id) else {
             return OriginTextVerdict::Unverifiable {
                 detail: format!("no reviewed title/body baseline for {origin_pr_url}"),
             };
@@ -389,36 +410,83 @@ impl WorkerCompletionHandler {
         }
     }
 
-    fn origin_pr_reviewed_baseline(
-        &self,
-        execution: &crate::work::WorkExecution,
-        task: &boss_protocol::Task,
-    ) -> Option<(String, String)> {
-        if let Some(root_id) = self.origin_root_task_id(task)
-            && let Ok(Some(capture)) = self.work_db.get_latest_pr_review_guide_source_capture(&root_id)
+    fn origin_pr_reviewed_baseline(&self, work_item_id: &str) -> Option<(String, String)> {
+        self.work_db
+            .get_pr_metadata_followup_baseline(work_item_id)
+            .ok()
+            .flatten()
+    }
+
+    /// Pin the origin PR title/body before the first worker run. Never
+    /// overwrites an existing pin, and never records `pr_head_before` for
+    /// that origin PR.
+    pub(super) async fn pin_origin_pr_metadata_baseline(&self, execution: &crate::work::WorkExecution) -> Result<()> {
+        if !self.pr_metadata_followup_enabled() {
+            return Ok(());
+        }
+        if !matches!(
+            self.classify_pr_metadata_followup(execution),
+            PrMetadataFollowupDecision::DescriptionOnly | PrMetadataFollowupDecision::Mixed
+        ) {
+            return Ok(());
+        }
+        if self
+            .work_db
+            .get_pr_metadata_followup_baseline(&execution.work_item_id)?
+            .is_some()
         {
-            return Some((capture.packet.title, capture.packet.body.unwrap_or_default()));
+            return Ok(());
         }
-        let title = self.work_db.get_execution_pr_title_before(&execution.id).ok().flatten();
-        let body = self.work_db.get_execution_pr_body_before(&execution.id).ok().flatten();
-        match (title, body) {
-            (Some(title), Some(body)) => Some((title, body)),
-            (Some(title), None) => Some((title, String::new())),
-            (None, Some(body)) => Some((String::new(), body)),
-            (None, None) => None,
+        let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) else {
+            return Ok(());
+        };
+        let (WorkItem::Task(task) | WorkItem::Chore(task)) = item else {
+            return Ok(());
+        };
+        let Ok(repo_slug) = parse_repo_slug(&execution.repo_remote_url) else {
+            return Ok(());
+        };
+        let Some((pr_number, origin_pr_url)) = origin_pr_identity(&task, &repo_slug) else {
+            return Ok(());
+        };
+        match self
+            .branch_verifier
+            .fetch_pr_title_and_body(&repo_slug, pr_number)
+            .await
+        {
+            Ok((title, body)) => {
+                match self
+                    .work_db
+                    .pin_pr_metadata_followup_baseline(&execution.work_item_id, &title, &body)
+                {
+                    Ok(true) => tracing::debug!(
+                        execution_id = %execution.id,
+                        origin_pr_url,
+                        "origin PR metadata pin: stored reviewed title/body"
+                    ),
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(
+                        execution_id = %execution.id,
+                        ?err,
+                        "origin PR metadata pin: failed to persist baseline"
+                    ),
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    origin_pr_url,
+                    ?err,
+                    "origin PR metadata pin: fetch failed; leaving baseline unset"
+                );
+            }
         }
+        Ok(())
     }
 
-    fn origin_root_task_id(&self, task: &boss_protocol::Task) -> Option<String> {
-        let short_id = task.origin_task_short_id?;
-        match self.work_db.get_work_item_by_short_id(&task.product_id, short_id) {
-            Ok(Some(WorkItem::Task(root) | WorkItem::Chore(root))) => Some(root.id),
-            _ => None,
-        }
-    }
-
-    /// Snapshot the origin PR title/body when this execution has no bound PR
-    /// of its own. Never records `pr_head_before` for that origin PR.
+    /// Snapshot the origin PR title/body into execution columns when this
+    /// execution has no bound PR of its own. Never records `pr_head_before`
+    /// for that origin PR.
     pub(super) async fn snapshot_origin_pr_metadata_if_unbound(
         &self,
         execution: &crate::work::WorkExecution,
@@ -467,7 +535,7 @@ impl WorkerCompletionHandler {
                     tracing::debug!(
                         execution_id = %execution.id,
                         origin_pr_url,
-                        "origin PR metadata snapshot: stored title/body as fallback baseline"
+                        "origin PR metadata snapshot: stored title/body on the execution row"
                     );
                 }
             }
@@ -496,6 +564,14 @@ fn unchanged_probe() -> (&'static str, &'static str) {
 
 fn mixed_probe() -> (&'static str, &'static str) {
     (PROBE_MIXED_REQUIRES_PR, MIXED_REQUIRES_PR_FINGERPRINT)
+}
+
+fn mixed_unchanged_probe() -> (&'static str, &'static str) {
+    (PROBE_MIXED_ORIGIN_UNCHANGED, MIXED_ORIGIN_UNCHANGED_FINGERPRINT)
+}
+
+fn mixed_unverifiable_probe() -> (&'static str, &'static str) {
+    (PROBE_MIXED_ORIGIN_UNVERIFIABLE, MIXED_ORIGIN_UNVERIFIABLE_FINGERPRINT)
 }
 
 fn unverifiable_probe() -> (&'static str, &'static str) {

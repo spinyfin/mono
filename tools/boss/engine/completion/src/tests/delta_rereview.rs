@@ -328,6 +328,7 @@ fn apply_verdict(db: &WorkDb, proposal_id: &str, freshness: PreMergeTargetFreshn
             freshness: Some(freshness),
             deletions,
             severity_gate_bar: Default::default(),
+            post_merge_pr_metadata_followup_completion: true,
         },
     )
     .unwrap()

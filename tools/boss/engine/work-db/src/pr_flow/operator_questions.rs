@@ -22,6 +22,7 @@ pub struct AnswerFlags {
     pub candidate_decisions: bool,
     pub classified_routing: bool,
     pub owner_approved_ci_rerun: bool,
+    pub post_merge_pr_metadata_followup_completion: bool,
 }
 
 pub(crate) const OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID: &str =
@@ -524,6 +525,7 @@ impl WorkDb {
                 candidate_decisions,
                 classified_routing,
                 owner_approved_ci_rerun: true,
+                post_merge_pr_metadata_followup_completion: true,
             },
         )
     }
@@ -542,6 +544,7 @@ impl WorkDb {
             candidate_decisions,
             classified_routing,
             owner_approved_ci_rerun,
+            post_merge_pr_metadata_followup_completion,
         } = flags;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -647,6 +650,7 @@ impl WorkDb {
             .candidate_decisions(candidate_decisions)
             .classified_routing(classified_routing)
             .owner_approved_ci_rerun(owner_approved_ci_rerun)
+            .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
             .build();
         let mut effect = crate::question_dedup::apply_item_answer_in_tx(
             self,
@@ -671,6 +675,7 @@ impl WorkDb {
                 .maybe_provenance(provenance)
                 .suppress_start(suppress_start)
                 .is_canonical(false)
+                .post_merge_pr_metadata_followup_completion(post_merge_pr_metadata_followup_completion)
                 .build();
             let linked = crate::question_dedup::apply_answer_to_linked_items_in_tx(
                 self,

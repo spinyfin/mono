@@ -2151,6 +2151,85 @@ fn assert_post_merge_followup_membership(in_project: bool) {
     );
 }
 
+fn post_merge_description_verdict_payload(batch_id: &str, target_sha: &str) -> String {
+    format!(
+        r#"{{"batch_id":"{batch_id}","verdict":{{"batch_id":"{batch_id}","pr_url":"{PR_URL}","target_sha":"{target_sha}","phase":"post_merge","summary":"PR body issue.","revision_warranted":true,"findings":[{{"id":"C1","severity":"low","category":"agent_isms","confidence":"high","file":"PR description","title":"PR body narrates owner decisions","detail":"Rewrite the paragraph.","sources":["claude"]}}],"contradictions":[]}}}}"#
+    )
+}
+
+/// With the completion flag off, a description-only post-merge follow-up
+/// still gets the historical provenance-plus-revision brief.
+#[test]
+fn flag_off_post_merge_followup_brief_keeps_revision_instructions() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let cycle_root = create_test_chore_manual(&db, product.id, "review target");
+    bind_merged_pr(&db, &cycle_root.id);
+    let merge_sha = "merge-commit-sha";
+    let post_merge_reviewer = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(cycle_root.id.clone())
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    let (batch, _) = db
+        .create_review_batch(
+            post_merge_batch_input(cycle_root.id.clone(), merge_sha),
+            &[member(
+                ReviewBatchMemberRole::PostMergeReviewer,
+                Some(post_merge_reviewer.id.clone()),
+                ReviewBatchMemberStatus::Pending,
+            )],
+        )
+        .unwrap();
+    let outcome = db
+        .submit_worker_proposal(SubmitWorkerProposalInput {
+            execution_id: &post_merge_reviewer.id,
+            work_item_id: &cycle_root.id,
+            kind: ProposalKind::ReviewVerdict,
+            payload_json: &post_merge_description_verdict_payload(&batch.id, merge_sha),
+            idempotency_key: "post-merge-flag-off-brief",
+        })
+        .unwrap()
+        .unwrap();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = crate::feature_flags::FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
+    flags
+        .set(
+            boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG,
+            false,
+        )
+        .unwrap();
+    let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(std::sync::Arc::new(flags));
+    let created = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &outcome.proposal.id,
+        &FakePrStateChecker::always(PrOpenState::Merged).with_head_sha("head-sha"),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap()
+    .remediation_id
+    .expect("flag-off post-merge findings must still mint a follow-up");
+    let task = read_task(&db, &created);
+    assert!(
+        task.description
+            .contains("Each finding below requires a real code change"),
+        "flag off must keep revision instructions; got {}",
+        task.description
+    );
+    assert!(
+        !task
+            .description
+            .contains("Do not change source, and do not open a follow-up PR"),
+        "flag off must not render the description-only completion brief; got {}",
+        task.description
+    );
+}
+
 #[path = "review_guide_findings_tests.rs"]
 mod review_guide_findings_tests;
 

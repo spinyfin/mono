@@ -197,6 +197,7 @@ pub fn apply_review_verdict_without_freshness(
             freshness: None,
             deletions: Some(vec![]),
             severity_gate_bar: Default::default(),
+            post_merge_pr_metadata_followup_completion: true,
         },
     )
 }

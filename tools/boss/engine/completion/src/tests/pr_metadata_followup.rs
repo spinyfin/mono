@@ -89,6 +89,8 @@ fn metadata_followup_fixture(workspace_path: &Path, description: String) -> (Tem
         "created_via={}",
         followup.created_via
     );
+    db.pin_pr_metadata_followup_baseline(&followup.id, REVIEWED_TITLE, REVIEWED_BODY)
+        .unwrap();
     let execution = create_ready_chore_execution(&db, followup.id.clone());
     let (execution, run) = db
         .start_execution_run(
@@ -326,4 +328,348 @@ async fn flag_off_restores_delivered_without_pr_failure() {
     assert_eq!(db.get_execution(&execution_id).unwrap().status, ExecutionStatus::Failed);
     assert_eq!(task_row(&db, &followup_id).status, TaskStatus::Blocked);
     assert_eq!(cube.release_calls.lock().await.as_slice(), ["lease-1"]);
+}
+
+const OFFENDING_BODY: &str = "The owner decided this extraction adds no guard.\nKeep this extra.";
+const QUOTED_OFFENDING: &str = "The owner decided this extraction adds no guard.";
+const FOLLOWUP_PR: &str = "https://github.com/spinyfin/mono/pull/9001";
+
+fn quoted_span_brief() -> String {
+    format!(
+        "**Provenance:** these findings were found in post-merge review of {ORIGIN_PR}.\n\
+         \n\
+         ### [low] PR body narrates owner decisions instead of describing the change\n\
+         **File:** `PR description`  \n\
+         **Category:** agent_isms\n\
+         \n\
+         Remove the sentence \"{QUOTED_OFFENDING}\" from the merged PR body.\n"
+    )
+}
+
+fn origin_id(db: &WorkDb, followup_id: &str) -> String {
+    let task = task_row(db, followup_id);
+    db.get_work_item_by_short_id(&task.product_id, task.origin_task_short_id.unwrap())
+        .unwrap()
+        .unwrap()
+        .primary_id()
+        .to_owned()
+}
+
+fn persist_capture(db: &WorkDb, origin_id: &str, title: &str, body: &str, base: &str, head: &str) {
+    let mut packet = source_capture_packet(ORIGIN_PR, base, head);
+    packet.title = title.to_owned();
+    packet.body = Some(body.to_owned());
+    match db
+        .persist_pr_review_guide_source_capture(origin_id, 1, PrSourceCaptureTrigger::Creation, &packet)
+        .unwrap()
+    {
+        PrSourceCapturePersistOutcome::Stored(_) => {}
+        other => panic!("source capture must persist, got {other:?}"),
+    }
+}
+
+fn assign_description_finding(db: &WorkDb, origin_id: &str, followup_id: &str) {
+    let reviewer = create_ready_chore_execution(db, origin_id);
+    let finding = serde_json::json!({
+        "id": "C1", "severity": "high", "category": "agent_isms", "confidence": "high",
+        "file": "PR description", "title": "PR body narrates owner decisions",
+        "detail": "Rewrite the paragraph.", "sources": ["codex-1"]
+    });
+    let payload = serde_json::json!({"batch_id":"unused", "verdict":{
+        "batch_id":"unused", "pr_url": ORIGIN_PR, "target_sha":"reviewed", "phase":"post_merge",
+        "summary":"One issue", "revision_warranted":true, "findings":[finding], "contradictions":[]
+    }});
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+        rusqlite::params![origin_id, ORIGIN_PR],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE work_executions SET pr_url = ?2 WHERE id = ?1",
+        rusqlite::params![reviewer.id, ORIGIN_PR],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO worker_proposals (id, execution_id, work_item_id, kind, payload_json, idempotency_key, state, created_at)
+         VALUES ('verdict-proposal', ?1, ?2, 'review_verdict', ?3, 'verdict', 'applied', ?4)",
+        rusqlite::params![reviewer.id, origin_id, payload.to_string(), crate::work::now_string()],
+    )
+    .unwrap();
+    crate::work::WorkDb::insert_review_verdict_in_tx(
+        &conn,
+        &reviewer.id,
+        origin_id,
+        &crate::work::ReviewVerdictInput {
+            head_sha: Some("reviewed".into()),
+            findings_count: 1,
+            revision_warranted: true,
+            gate_outcome: crate::work::REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE pr_review_verdicts SET proposal_id = 'verdict-proposal', revision_task_id = ?1 WHERE execution_id = ?2",
+        rusqlite::params![followup_id, reviewer.id],
+    )
+    .unwrap();
+}
+
+/// A real post-merge verdict assignment must not block `propose done` for a
+/// description-only follow-up. The engine records not_applicable outcomes.
+#[tokio::test]
+async fn description_only_followup_with_verdict_assignment_completes_through_propose_done() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    let origin_id = origin_id(&db, &followup_id);
+    assign_description_finding(&db, &origin_id, &followup_id);
+    declare_no_changes_needed(&db, &execution_id);
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(&outcome, StopOutcome::NoChangesNeeded { work_item_id } if work_item_id == &followup_id),
+        "assigned description-only follow-up must complete without a new PR; got {outcome:?}"
+    );
+    assert!(task_row(&db, &followup_id).pr_url.is_none());
+    let ids = db.assigned_review_finding_ids(&execution_id).unwrap();
+    assert_eq!(ids, vec!["C1".to_owned()]);
+    let verdict_id: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT id FROM pr_review_verdicts WHERE revision_task_id = ?1",
+            rusqlite::params![followup_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let outcomes = db.review_finding_outcomes(&verdict_id).unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .any(|proposal| proposal.state == boss_protocol::ProposalState::Applied),
+        "verified completion must record applied review outcomes; got {outcomes:?}"
+    );
+}
+
+/// A stale guide capture must not let an unedited origin PR pass.
+#[tokio::test]
+async fn stale_guide_capture_does_not_accept_unedited_origin() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    let origin_id = origin_id(&db, &followup_id);
+    persist_capture(
+        &db,
+        &origin_id,
+        REVIEWED_TITLE,
+        "older capture body",
+        "old-base",
+        "old-head",
+    );
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM pr_metadata_followup_baselines WHERE work_item_id = ?1",
+            rusqlite::params![followup_id],
+        )
+        .unwrap();
+    db.pin_pr_metadata_followup_baseline(&followup_id, REVIEWED_TITLE, OFFENDING_BODY)
+        .unwrap();
+    declare_no_changes_needed(&db, &execution_id);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, OFFENDING_BODY).await);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    let queued = probes.snapshot();
+    assert!(
+        queued[0].1.contains("gh pr edit"),
+        "unedited origin must be refused even when a stale capture differs:\n{}",
+        queued[0].1
+    );
+}
+
+/// A capture written during the follow-up must not change the pinned baseline.
+#[tokio::test]
+async fn capture_change_during_followup_does_not_reject_a_valid_edit() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    let origin_id = origin_id(&db, &followup_id);
+    persist_capture(&db, &origin_id, REVIEWED_TITLE, EDITED_BODY, "later-base", "later-head");
+    declare_no_changes_needed(&db, &execution_id);
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(&outcome, StopOutcome::NoChangesNeeded { work_item_id } if work_item_id == &followup_id),
+        "valid origin edit must still close when a later capture differs; got {outcome:?}"
+    );
+}
+
+/// Mixed follow-up with a bound PR and no capture: unedited origin is refused.
+#[tokio::test]
+async fn mixed_bound_pr_unedited_origin_is_refused_without_using_followup_snapshot() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _followup_id, execution_id) = metadata_followup_fixture(workspace.path(), mixed_brief());
+    db.set_execution_pr_title_before(&execution_id, "Follow-up PR title")
+        .unwrap();
+    db.set_execution_pr_body_before(&execution_id, "Follow-up PR body that is not the origin")
+        .unwrap();
+    declare_delivered(&db, &execution_id);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(FOLLOWUP_PR)));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, REVIEWED_BODY).await);
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(
+        queued[0].1.contains("propose done --outcome delivered"),
+        "mixed origin-unedited probe must re-declare delivered:\n{}",
+        queued[0].1
+    );
+    assert!(
+        queued[0].1.contains("Keep this follow-up's PR"),
+        "mixed origin-unedited probe must keep the follow-up PR:\n{}",
+        queued[0].1
+    );
+    assert!(
+        !queued[0].1.contains("Do not open a new PR"),
+        "mixed origin-unedited probe must not forbid the existing follow-up PR:\n{}",
+        queued[0].1
+    );
+}
+
+/// Mixed follow-up with a bound PR and a verified origin edit is accepted.
+#[tokio::test]
+async fn mixed_bound_pr_verified_origin_edit_is_accepted() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), mixed_brief());
+    declare_delivered(&db, &execution_id);
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(FOLLOWUP_PR)));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. }
+        ),
+        "mixed follow-up with a PR and verified origin edit must proceed; got {outcome:?}"
+    );
+    assert_eq!(task_row(&db, &followup_id).pr_url.as_deref(), Some(FOLLOWUP_PR));
+}
+
+/// An origin body that still contains quoted offending text is refused.
+#[tokio::test]
+async fn description_only_followup_is_refused_when_quoted_span_remains() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _followup_id, execution_id) = metadata_followup_fixture(workspace.path(), quoted_span_brief());
+    db.pin_pr_metadata_followup_baseline(
+        &db.get_execution(&execution_id).unwrap().work_item_id,
+        REVIEWED_TITLE,
+        REVIEWED_BODY,
+    )
+    .unwrap();
+    declare_no_changes_needed(&db, &execution_id);
+
+    let still_quoted = format!("{QUOTED_OFFENDING}\nPlus a new sentence.");
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, &still_quoted).await);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    assert!(
+        probes.snapshot()[0].1.contains("gh pr edit"),
+        "quoted span remaining must be refused:\n{}",
+        probes.snapshot()[0].1
+    );
+}
+
+/// Flag off restores the previous chore no-op for `no-changes-needed`.
+#[tokio::test]
+async fn flag_off_restores_no_changes_needed_without_origin_verification() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    declare_no_changes_needed(&db, &execution_id);
+
+    let flags = harness_flags(workspace.path());
+    flags
+        .set(
+            boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG,
+            false,
+        )
+        .unwrap();
+
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_branch_verifier(live_origin(REVIEWED_TITLE, REVIEWED_BODY).await)
+        .with_feature_flags(flags);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(&outcome, StopOutcome::NoChangesNeeded { work_item_id } if work_item_id == &followup_id),
+        "flag off must keep the old no-changes-needed path; got {outcome:?}"
+    );
+}
+
+/// A dirty workspace after a verified origin edit must not ask for a new PR.
+#[tokio::test]
+async fn description_only_followup_dirty_workspace_asks_to_discard_stray_edits() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    declare_no_changes_needed(&db, &execution_id);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await)
+        .with_workspace_diff_verifier(StubWorkspaceDiffVerifier::dirty());
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    let queued = probes.snapshot();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(
+        queued[0].1.contains("Discard stray local edits"),
+        "dirty workspace probe must ask to discard stray edits:\n{}",
+        queued[0].1
+    );
+    assert!(
+        queued[0].1.contains("Do not open a new PR"),
+        "dirty workspace probe must not ask for a follow-up PR:\n{}",
+        queued[0].1
+    );
+    assert_eq!(task_row(&db, &followup_id).status, TaskStatus::Active);
+}
+
+/// Missing pinned baseline is unverifiable, even when execution snapshots exist.
+#[tokio::test]
+async fn missing_pinned_baseline_is_unverifiable() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM pr_metadata_followup_baselines WHERE work_item_id = ?1",
+            rusqlite::params![followup_id],
+        )
+        .unwrap();
+    db.set_execution_pr_title_before(&execution_id, REVIEWED_TITLE).unwrap();
+    db.set_execution_pr_body_before(&execution_id, REVIEWED_BODY).unwrap();
+    declare_no_changes_needed(&db, &execution_id);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
+    let outcome = handler.on_stop(&execution_id).await;
+    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    assert!(
+        probes.snapshot()[0].1.contains("no reviewed baseline")
+            || probes.snapshot()[0].1.contains("could not be read")
+            || probes.snapshot()[0].1.contains("gh pr view"),
+        "missing pin must be unverifiable:\n{}",
+        probes.snapshot()[0].1
+    );
 }

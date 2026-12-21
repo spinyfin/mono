@@ -704,7 +704,9 @@ impl WorkDb {
         if opts.confirmed_merged_pr.is_none() && self.design_plan_completion_gate {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
-        if !opts.skip_review_outcomes {
+        if opts.skip_review_outcomes {
+            super::review_outcomes::record_description_only_resolutions(&tx, execution_id)?;
+        } else {
             super::review_outcomes::require_complete(&tx, execution_id)?;
         }
         if !execution.status.is_live() {

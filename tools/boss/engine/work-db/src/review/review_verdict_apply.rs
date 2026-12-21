@@ -40,6 +40,8 @@ pub struct ReviewVerdictComparisonInputs {
 }
 
 /// The observation is fenced against the proposal, reviewed head and comparison inputs on apply.
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 pub struct ReviewVerdictObservation {
     pub inputs: ReviewVerdictComparisonInputs,
     /// Freshness of a pre-merge target, decided once by the service. `None` for a post-merge
@@ -51,6 +53,10 @@ pub struct ReviewVerdictObservation {
     /// Phase-selected severity policy resolved from the family's experiment arm.
     /// Medium applies only before merge; high is an experiment arm in either phase.
     pub severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar,
+    /// When false, post-merge follow-up briefs keep the historical
+    /// provenance-plus-revision instructions instead of the description-only
+    /// or mixed origin-PR-edit brief.
+    pub post_merge_pr_metadata_followup_completion: bool,
 }
 
 #[derive(bon::Builder)]
@@ -451,8 +457,12 @@ impl WorkDb {
             crate::review_scope_gate::render_previously_rejected_section(&previously_rejected);
         let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
             let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
-            let mut instructions =
-                boss_pr_review::render_post_merge_followup_brief(&review_result, origin, &batch.pr_url);
+            let mut instructions = boss_pr_review::render_post_merge_followup_brief(
+                &review_result,
+                origin,
+                &batch.pr_url,
+                observation.post_merge_pr_metadata_followup_completion,
+            );
             instructions.push_str(&previously_rejected_section);
             (title, instructions)
         } else {

@@ -998,6 +998,7 @@ pub(crate) struct ScopeGateTx<'a, 'tx> {
     pub tx: &'a rusqlite::Transaction<'tx>,
     pub pr_checker: &'a dyn PrStateChecker,
     pub attribution: crate::task_status_audit::WriteAttribution<'a>,
+    pub post_merge_pr_metadata_followup_completion: bool,
 }
 
 #[work_db_boundary::instrument]
@@ -1386,6 +1387,7 @@ impl WorkDb {
                             &origin.pr_url,
                             &review_result,
                             origin_meta,
+                            ctx.post_merge_pr_metadata_followup_completion,
                         ))
                         .chain_root_id(cycle_root_id)
                         .reasoning(ReasoningMode::Standard)
@@ -1426,9 +1428,12 @@ fn instructions_for_closed_origin(
     pr_url: &Option<String>,
     review_result: &boss_pr_review::ReviewResult,
     origin: ReviewOrigin,
+    metadata_followup_completion: bool,
 ) -> String {
     match pr_url.as_deref() {
-        Some(url) => boss_pr_review::render_post_merge_followup_brief(review_result, origin, url),
+        Some(url) => {
+            boss_pr_review::render_post_merge_followup_brief(review_result, origin, url, metadata_followup_completion)
+        }
         None => boss_pr_review::render_revision_instructions(review_result, origin),
     }
 }
