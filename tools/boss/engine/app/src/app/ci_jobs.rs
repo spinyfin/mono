@@ -788,13 +788,18 @@ async fn refine_classification(
             summary: classification.signal_label.clone().unwrap_or_default(),
             evidence: classification.evidence.clone().unwrap_or_default(),
         };
-        if let Verdict::Flaky { summary, evidence } =
-            boss_ci_log_reader::flaky::refine_test_failure(verdict, resolved.reader.as_ref(), &resolved.job_id, log)
-                .await
+        match boss_ci_log_reader::flaky::refine_test_failure(verdict, resolved.reader.as_ref(), &resolved.job_id, log)
+            .await
         {
-            classification.verdict = "flaky".into();
-            classification.signal_label = Some(summary);
-            classification.evidence = Some(evidence);
+            Verdict::Flaky { summary, evidence } => {
+                classification.verdict = "flaky".into();
+                classification.signal_label = Some(summary);
+                classification.evidence = Some(evidence);
+            }
+            Verdict::Deterministic { evidence, .. } => {
+                classification.evidence = Some(evidence);
+            }
+            _ => {}
         }
     }
     classification

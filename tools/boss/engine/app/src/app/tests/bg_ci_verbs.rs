@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, JobOutcome, JobRetry};
+use boss_ci_log_reader::{BuildkiteBuild, BuildkiteJob, CiLogReader, JobOutcome, JobRetry, TestPassEvidence};
 use boss_engine_merge_poller::{
     OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
@@ -54,7 +54,7 @@ struct ReaderBehavior {
     per_job_logs: std::collections::HashMap<String, String>,
     #[builder(default)]
     fail_retry_job_ids: std::collections::HashSet<String>,
-    test_pass_evidence: Option<String>,
+    test_pass_evidence: Option<TestPassEvidence>,
     #[builder(default)]
     forbid_history: bool,
     on_retry: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -89,7 +89,7 @@ impl CiLogReader for StubCiLogReader {
         Ok(self.build.clone())
     }
 
-    async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> anyhow::Result<Option<String>> {
+    async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> anyhow::Result<Option<TestPassEvidence>> {
         assert!(!self.behavior.forbid_history, "refusal must not query provider history");
         Ok(self.behavior.test_pass_evidence.clone())
     }
@@ -2141,7 +2141,10 @@ async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
         vec![bk_failure("buildkite/mono/bazel-build-test", "job-flaky")],
         vec![bk_job("job-flaky", "bazel-build-test", "empiricist", 1)],
         Arc::new(ReaderBehavior {
-            test_pass_evidence: Some(citation.to_owned()),
+            test_pass_evidence: Some(TestPassEvidence::same_commit_only(
+                "//tools/boss/engine/app:app_test",
+                citation.to_owned(),
+            )),
             forbid_history: true,
             ..Default::default()
         }),
