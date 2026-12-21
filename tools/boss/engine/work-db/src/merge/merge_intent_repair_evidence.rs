@@ -235,6 +235,8 @@ fn connected(
 ) -> Result<bool> {
     if intent.approved_head_sha.as_deref() == Some(head)
         || crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
+        || (crate::merge_intent_continuation::review_fix_settlement_enabled_in(conn)?
+            && crate::merge_intent_continuation::merge_intent_review_fix_head_accounted_in(conn, intent, head)?)
     {
         return Ok(true);
     }

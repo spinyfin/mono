@@ -618,6 +618,11 @@ impl ConflictHandling for CoreSweepHost {
             .feature_flags
             .as_deref()
             .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG));
+        if let Some(flags) = self.feature_flags.as_deref() {
+            let _ = work_db.set_merge_intent_review_fix_settlement(
+                flags.is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG),
+            );
+        }
         crate::merge_intent::settle_after_clean_probe_with_options(
             work_db,
             publisher,

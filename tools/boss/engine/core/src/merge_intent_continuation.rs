@@ -196,12 +196,16 @@ async fn assess_comparison(
         }
         ReviewKind::ReviewFix => {
             let revision_count = db.merge_intent_revision_generation(&intent.work_item_id)?;
+            let baseline = db.merge_intent_review_fix_baseline(intent)?;
+            let compare_base = baseline.as_deref().unwrap_or(approved);
             let stored_ctx = db.merge_intent_review_fix_context(intent)?;
             let context = ReviewFixContext {
                 finding_files: stored_ctx.finding_files,
                 finding_summaries: stored_ctx.finding_summaries,
             };
-            let result = review.assess_review_fix(&intent.pr_url, approved, head, &context).await;
+            let result = review
+                .assess_review_fix(&intent.pr_url, compare_base, head, &context)
+                .await;
             if db.merge_intent_revision_generation(&intent.work_item_id)? != revision_count
                 || db.merge_intent_repair_pending(intent)?
             {

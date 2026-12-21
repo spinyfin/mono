@@ -79,6 +79,37 @@ impl WorkerCompletionHandler {
                 Some(&baseline),
             )?;
             self.work_db.release_review_hold(root, None)?;
+            if self
+                .feature_flags
+                .is_enabled(boss_feature_flags::MERGE_INTENT_REVIEW_FIX_SETTLEMENT_FLAG)
+                && (self
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG)
+                    || self
+                        .feature_flags
+                        .is_enabled(boss_feature_flags::MERGE_INTENT_DELTA_AI_REVIEW_FLAG))
+            {
+                match self.work_db.approve_merge_intent_after_trivial_review_fix_skip(
+                    root,
+                    pr_url,
+                    head,
+                    Some("pure_rebase"),
+                ) {
+                    Ok(true) => {
+                        self.publisher.request_pr_reconcile(pr_url).await;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            root,
+                            pr_url,
+                            head,
+                            ?err,
+                            "observed_head_review: failed to continue held merge request after pure_rebase skip",
+                        );
+                    }
+                }
+            }
         } else if !merge_request_authorizes && (cycle as usize >= self.max_review_cycles || exempt) {
             crate::review_skip::record_skip(
                 &self.work_db,
