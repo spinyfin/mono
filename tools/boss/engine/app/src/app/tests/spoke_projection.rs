@@ -81,7 +81,8 @@ impl Fixture {
         );
         state.feature_flags.set("worker_proposals", true).unwrap();
         state.feature_flags.set("run_done_proposals_seam", true).unwrap();
-        let (execution_id, work_item_id) = new_execution(&state, "Spoke run-done target");
+        let (execution_id, work_item_id) =
+            new_execution_with_repo(&state, "Spoke run-done target", "https://github.com/example/repo");
         verifier.set_head_ref(&format!("boss/{execution_id}"));
         Self::on_spoke(state, dir, execution_id, work_item_id, true)
     }

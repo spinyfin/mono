@@ -753,8 +753,16 @@ impl WorkerFixture {
 /// Create a chore under a fresh product plus a `ready` execution for it,
 /// returning `(execution_id, work_item_id)`.
 fn new_execution(server_state: &Arc<ServerState>, chore_name: &str) -> (String, String) {
+    new_execution_with_repo(
+        server_state,
+        chore_name,
+        boss_engine_runtime::test_support::TEST_REPO_REMOTE_URL,
+    )
+}
+
+fn new_execution_with_repo(server_state: &Arc<ServerState>, chore_name: &str, repo: &str) -> (String, String) {
     let db = &server_state.work_db;
-    let product = boss_engine_runtime::test_support::create_test_product(db);
+    let product = boss_engine_runtime::test_support::create_test_product_with_repo(db, "Boss", Some(repo));
     let chore = boss_engine_runtime::test_support::create_test_chore(db, product.id, chore_name);
     let execution = boss_engine_runtime::test_support::create_ready_chore_execution(db, chore.id.clone());
     (execution.id, chore.id)
@@ -1333,7 +1341,8 @@ fn live_chore_execution_with_pr_status(
     // `finalize_run_done_declaration`'s gate in `app::proposals`.
     server_state.feature_flags.set("worker_proposals", true).unwrap();
     server_state.feature_flags.set("run_done_proposals_seam", true).unwrap();
-    let (execution_id, work_item_id) = new_execution(&server_state, "Run-done target");
+    let (execution_id, work_item_id) =
+        new_execution_with_repo(&server_state, "Run-done target", "https://github.com/example/repo");
     verifier.set_head_ref(&format!("boss/{execution_id}"));
     server_state
         .work_db

@@ -44,6 +44,15 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
         .unwrap();
     let old_version = db.get_pr_review_guide_version(&old_id).unwrap().unwrap();
     let product_id = db.get_work_item(&root).unwrap().product_id().to_owned();
+    db.update_product(
+        &product_id,
+        boss_protocol::WorkItemPatch {
+            repo_remote_url: Some("https://github.com/acme/widget".into()),
+            ..Default::default()
+        },
+        "test",
+    )
+    .unwrap();
     let tasks_before_save = db.list_tasks(&product_id, None, None, false).unwrap().len();
     let response = comment_request(
         &state,

@@ -961,7 +961,12 @@ pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
         })
         .unwrap()
         .unwrap();
-    assert_eq!(report.proposal.state, ProposalState::Applied);
+    assert_eq!(
+        report.proposal.state,
+        ProposalState::Applied,
+        "{:?}",
+        report.proposal.decision_reason
+    );
 }
 
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
