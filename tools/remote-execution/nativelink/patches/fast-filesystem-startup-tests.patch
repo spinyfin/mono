@@ -3,10 +3,10 @@ See fast-filesystem-startup.md for semantics and rollout.
 Apply after fast-filesystem-startup-store.patch.
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..5bc347c
+index 0000000..8f5c6e6
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
-@@ -0,0 +1,1112 @@
+@@ -0,0 +1,1114 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -1075,7 +1075,9 @@ index 0000000..5bc347c
 +
 +    let hooks = FilesystemStoreTestHooks::default();
 +    hooks.fail_next_cold_scan_readdirs(32);
-+    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks).await?;
++    // Eager limit 0 so the single on-disk entry is not fully consumed during
++    // construction; the injected readdir failures must hit the background scan.
++    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 0, hooks).await?;
 +    store.wait_for_background_scan().await;
 +    match HealthStatusIndicator::check_health(&*store, "".into()).await {
 +        HealthStatus::Failed { message, .. } => {
