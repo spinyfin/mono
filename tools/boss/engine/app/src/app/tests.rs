@@ -6,42 +6,7 @@ mod frontend_metrics;
 mod guardrail_events;
 mod mismatch_answer_dispatch;
 mod work_tree_delta;
-use boss_protocol::TopicEventPayload;
-
-fn topic_envelope(topic: &str, revision: u64) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::push_with_revision(
-        revision,
-        FrontendEvent::TopicEvent {
-            topic: topic.to_owned(),
-            revision,
-            origin_session_id: "test".to_owned(),
-            origin_request_id: None,
-            event: TopicEventPayload::WorkInvalidated {
-                reason: "test".to_owned(),
-                product_id: None,
-                item_ids: vec![],
-                class: boss_protocol::InvalidationClass::Structural,
-            },
-        },
-    )
-}
-
-fn response_envelope(request_id: &str) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::response(request_id.to_owned(), FrontendEvent::ProductsList { products: vec![] })
-}
-
-/// A priority-lane envelope: the small engine→app control push
-/// (`EngineRequest`) that `send_to_app` issues and blocks on. Used to
-/// exercise the priority lane independently of the bulk lane.
-fn engine_request_envelope(request_id: &str) -> FrontendEventEnvelope {
-    FrontendEventEnvelope::push(FrontendEvent::EngineRequest {
-        request_id: request_id.to_owned(),
-        request: EngineToAppRequest::DetachWorkerPane(boss_protocol::DetachWorkerPaneInput {
-            run_id: "run-test".into(),
-            slot_id: 1,
-        }),
-    })
-}
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink, response_envelope, topic_envelope};
 
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —
@@ -236,14 +201,6 @@ pub(super) fn test_server_state_with_fakes_branch_verifier_and_pr_state(
     )
     .unwrap();
     (state, temp)
-}
-
-pub(super) fn make_session_sink() -> Arc<SessionSink> {
-    let (shutdown_tx, _shutdown_rx) = oneshot::channel::<()>();
-    Arc::new(SessionSink::new(
-        shutdown_tx,
-        crate::app::frontend_metrics::test_registry(),
-    ))
 }
 
 /// Register `run_id` → `slot_id` and seed live state at
