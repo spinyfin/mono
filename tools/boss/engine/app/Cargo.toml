@@ -88,6 +88,9 @@ reqwest = { workspace = true, features = ["json"] }
 rustls = { workspace = true }
 sha2 = { workspace = true }
 
+[features]
+test-support = []
+
 [dev-dependencies]
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }

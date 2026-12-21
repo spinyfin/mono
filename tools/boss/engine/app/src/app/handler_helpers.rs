@@ -130,7 +130,7 @@ pub(super) fn persist_live_status_disabled_slots(work_db: &WorkDb, slot_ids: &[u
 /// the shape is the list-of-issues form the chore brief asked for so
 /// subsequent missing-config surfaces (engine socket, cube binary,
 /// etc.) can be added without bumping the wire format.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn build_engine_health_report(server_state: &Arc<ServerState>) -> boss_protocol::EngineHealthReport {
     let post_start = server_state.work_db.active_post_start_failure_streaks().unwrap();
     build_engine_health_report_with_post_start(server_state, &post_start)

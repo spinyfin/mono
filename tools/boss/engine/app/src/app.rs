@@ -1,5 +1,3 @@
-#[cfg(test)]
-use boss_rpc_session_queue::session_end::read_error_is_peer_disconnect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -208,6 +206,8 @@ mod spoke_projection;
 mod subscriptions;
 mod task_update_notice;
 mod terminal_preparation;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_api;
 #[cfg(test)]
 mod tests;
 mod tmux_health;
@@ -271,7 +271,8 @@ use pane_delivery::{PaneInjectOutcome, PaneInjectRequest, PaneInputPosture, Pane
 // child module can reach them via `use super::*`. `RpcTier` and `SendToAppError`
 // keep their public `boss_engine::app::` paths.
 pub use app_session::SendToAppError;
-use app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppChannelHealth, AppSessionHandle};
+use app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppSessionHandle};
+pub use app_session::{AppChannelHealth, AppChannelHealthSnapshot};
 use probes::{ProbeDispatchOutcome, ServerStateProbeQueuer};
 pub use trust::{PeerClass, RpcTier};
 
@@ -341,14 +342,18 @@ use terminal_preparation::{TerminalPreparation, open_review_terminal_async};
 /// alphabetical table of `Variant => module::handler(ctx, r)` arms so
 /// concurrent PRs adding new requests don't all collide at the tail.
 #[derive(bon::Builder)]
-#[builder(on(String, into))]
-struct Dispatch {
+#[builder(
+    on(String, into),
+    builder_type(vis = "pub(in crate::app)"),
+    start_fn(vis = "pub(in crate::app)")
+)]
+pub struct Dispatch {
     server_state: Arc<ServerState>,
-    work_db: Arc<WorkDb>,
-    sink: Arc<SessionSink>,
-    session_id: String,
-    request_id: String,
-    peer_pid: Option<libc::pid_t>,
+    pub work_db: Arc<WorkDb>,
+    pub sink: Arc<SessionSink>,
+    pub session_id: String,
+    pub request_id: String,
+    pub peer_pid: Option<libc::pid_t>,
     /// When this request's line was received off the socket, before decode.
     /// Seeds the population-timing `total` window and, with `decode_ms`, the
     /// `decode` segment. Cheap to carry on every request; only the
@@ -620,7 +625,7 @@ use tmux_teardown::ServerStatePaneReleaser;
 /// [`ServerStateOverrides::default`].
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
-struct ServerStateOverrides {
+pub struct ServerStateOverrides {
     /// An independent, already initialized fixture database. `None` runs
     /// production database startup at the configured path.
     work_db: Option<WorkDb>,
@@ -637,12 +642,15 @@ struct ServerStateOverrides {
     /// Global limiter for on-demand coordinator guidance fetches. `None` uses
     /// `coordinator_guidance::MAX_CONCURRENT_FETCHES` permits.
     guidance_fetches: Option<Arc<tokio::sync::Semaphore>>,
+    #[builder(skip)]
     org_recheck: Option<Arc<github_auth::OrgRecheck>>,
     /// Fake live-CI probe. `None` uses `CommandMergeProbe`.
     merge_probe: Option<Arc<dyn MergeProbe>>,
     /// Fake CI log reader / job retry factory. `None` uses `boss_ci_log_reader::reader_for`.
+    #[builder(skip)]
     ci_log_reader: Option<ci_jobs::DynamicCiLogReaderFactory>,
     /// Fake Trunk token store. `None` uses `boss_trunk_auth::TrunkTokenStore`.
+    #[builder(skip)]
     trunk_token_store: Option<Arc<dyn trunk_auth::TrunkTokenSource>>,
     /// Fake Trunk REST client. `None` builds a production `TrunkClient`.
     trunk_client: Option<boss_trunk_client::TrunkClient>,
@@ -2758,7 +2766,7 @@ impl boss_engine_runtime::external_tracker::reconcile::WorkInvalidationPublisher
     }
 }
 
-use broker_publisher::BrokerExecutionPublisher;
+pub use broker_publisher::BrokerExecutionPublisher;
 use decision_notifications::DecisionNotifications;
 #[cfg(test)]
 use frontend_connection::handle_frontend_connection;

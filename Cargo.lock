@@ -987,6 +987,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-engine-app-test-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-engine-app",
+ "boss-engine-dispatch",
+ "boss-engine-runtime",
+ "boss-engine-test-support",
+ "boss-event-bus",
+ "boss-execution-contracts",
+ "boss-protocol",
+ "boss-rpc-handler-context",
+ "boss-rpc-session-queue",
+ "boss-rpc-work-catalog",
+ "boss-work-db",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "boss-engine-attachments"
 version = "0.1.0"
 dependencies = [

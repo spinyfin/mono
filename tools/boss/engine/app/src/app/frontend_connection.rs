@@ -16,7 +16,7 @@ use super::{
     send_response, variant_name,
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn handle_frontend_connection(
     stream: UnixStream,
     server_state: Arc<ServerState>,

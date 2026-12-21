@@ -15,7 +15,7 @@ impl Dispatch {
         }
     }
 
-    pub(super) fn into_catalog(self) -> boss_rpc_work_catalog::Dispatch {
+    pub fn into_catalog(self) -> boss_rpc_work_catalog::Dispatch {
         RequestContext {
             services: self.server_state,
             work_db: self.work_db,

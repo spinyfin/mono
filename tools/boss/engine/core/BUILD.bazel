@@ -1417,7 +1417,7 @@ sh_test(
 # walks the declared graph accordingly.
 genquery(
     name = "credential_compile_boundary_graph",
-    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/engine-test-support:engine-test-support //tools/boss/engine/core:coordinator_admission_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
+    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/engine-test-support:engine-test-support //tools/boss/engine/core:coordinator_admission_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/engine/app:app_test_support //tools/boss/engine/app:frontend_session_test //tools/boss/engine/app-test-support:app-test-support //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
     opts = ["--output=xml"],
     scope = [
         ":coordinator_admission_test",
@@ -1427,6 +1427,9 @@ genquery(
         ":runtime_test_support",
         "//tools/boss/engine/app",
         "//tools/boss/engine/app:app_test",
+        "//tools/boss/engine/app:app_test_support",
+        "//tools/boss/engine/app:frontend_session_test",
+        "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/engine-test-support",
         "//tools/boss/github_tracker",
         "//tools/boss/github_tracker:github_tracker_test",

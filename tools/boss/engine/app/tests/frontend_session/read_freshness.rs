@@ -108,16 +108,8 @@ async fn newer_domain_failures_do_not_replace_successful_snapshots() {
     }
 }
 
-fn context(state: &Arc<ServerState>, sink: &Arc<SessionSink>, id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(Arc::new(state.work_db.query_connection().unwrap()))
-        .sink(sink.clone())
-        .session_id("lists")
-        .request_id(id)
-        .recv_instant(Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn context(state: &TestServer, sink: &Arc<SessionSink>, id: &str) -> Dispatch {
+    state.dispatch_ctx_with_query_connection(sink, "lists", id)
 }
 
 #[tokio::test]

@@ -5,8 +5,6 @@ mod credentials;
 mod frontend_metrics;
 mod guardrail_events;
 mod mismatch_answer_dispatch;
-mod read_freshness;
-mod server_fixture;
 mod work_tree_delta;
 use boss_protocol::TopicEventPayload;
 
@@ -69,33 +67,10 @@ pub(super) fn test_server_state_with_overrides(
 }
 
 fn test_server_state_with_credentials(
-    mut overrides: ServerStateOverrides,
+    overrides: ServerStateOverrides,
     credentials: Credentials,
 ) -> (Arc<ServerState>, tempfile::TempDir) {
-    overrides
-        .run_cost_capture
-        .get_or_insert_with(|| Arc::new(boss_engine_runtime::run_cost::RunCostCapture::new()));
-    // Copy the storage fixture's immutable, fully migrated schema instead of
-    // replaying every migration for every server (480 times in the question
-    // matrix alone). Each fixture still owns its own on-disk WAL database.
-    // An injected `work_db` is kept so a restart can rebuild ServerState over
-    // the same file.
-    let temp = if overrides.work_db.is_none() {
-        let (temp, db) = boss_work_db::test_support::open_db();
-        overrides.work_db = Some(db);
-        temp
-    } else {
-        tempfile::tempdir().unwrap()
-    };
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
-    let state = ServerState::new_arc_with_credentials(cfg, None, None, overrides, credentials).unwrap();
-    (state, temp)
+    super::test_api::build_server_state(overrides, credentials)
 }
 
 /// Like [`test_server_state`], but wires
@@ -461,7 +436,6 @@ pub(super) fn execution_id_with_driver(server_state: &ServerState, driver: Optio
 }
 
 mod answer_agent_lifecycle;
-mod app_channel;
 mod approval_prompt;
 mod attachments;
 mod automation_payloads;
@@ -638,14 +612,12 @@ mod finding_decision_loop {
     }
 }
 mod interleaved_frames;
-mod invalidation_routing;
 mod metadata_persistence;
 mod open_document;
 mod parked_delivery;
 mod pause_broadcast;
 mod pause_bypass_held_ready;
 mod pause_bypass_recheck;
-mod peer_disconnect;
 mod pr_status;
 mod probe_delivery;
 mod probe_delivery_deadline;
@@ -661,7 +633,6 @@ mod review_guide_viewer;
 mod revision_no_op_live_seam_reproduction;
 mod selected_product;
 mod semantic_progress_ingress;
-mod session_write_progress;
 mod shutdown_workers;
 mod t02;
 mod t03;
@@ -998,30 +969,7 @@ mod bg_ci_verbs;
 mod bg_coordinator_handoff_sync;
 mod gatekeeper_adversarial;
 
-/// Every app unit test owns fresh storage; no native backend is in this crate.
-#[derive(Default)]
-pub(crate) struct MemoryCredentialStore(std::sync::Mutex<Option<String>>);
-
-impl boss_credential_store::CredentialStore for MemoryCredentialStore {
-    fn get_raw(&self) -> Result<Option<String>, boss_credential_store::CredentialStoreError> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn set_raw(&self, value: &str) -> Result<(), boss_credential_store::CredentialStoreError> {
-        *self.0.lock().unwrap() = Some(value.to_owned());
-        Ok(())
-    }
-    fn delete_raw(&self) -> Result<(), boss_credential_store::CredentialStoreError> {
-        *self.0.lock().unwrap() = None;
-        Ok(())
-    }
-}
-
-pub(crate) fn test_credentials() -> Credentials {
-    Credentials {
-        github: Arc::new(MemoryCredentialStore::default()),
-        trunk: Arc::new(MemoryCredentialStore::default()),
-    }
-}
+pub(crate) use super::test_api::test_credentials;
 
 impl ServerState {
     pub(super) fn new_arc_with_app_pid_and_merge_probe(

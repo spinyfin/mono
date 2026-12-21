@@ -8,8 +8,6 @@
 //! counters, and whether the product was reconciled.
 
 use super::*;
-use crate::app::handler_helpers::{publish_runtime_work_invalidation, publish_work_invalidation};
-use crate::app::work_items::{handle_delete_work_item, handle_get_work_runtime_patch, handle_set_task_doc_pointer};
 use boss_engine_dispatch::coordinator::ExecutionPublisher;
 use boss_engine_runtime::board_invalidation_metrics as metrics;
 use boss_engine_runtime::test_support::create_test_product_with_repo;
@@ -21,7 +19,7 @@ use boss_protocol::{
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct Seeded {
-    state: Arc<ServerState>,
+    state: TestServer,
     #[builder(name = dir)]
     _dir: tempfile::TempDir,
     product_id: String,
@@ -83,16 +81,8 @@ async fn seeded() -> Seeded {
         .build()
 }
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id("session-routing")
-        .request_id(request_id)
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, request_id: &str) -> Dispatch {
+    state.dispatch_ctx(sink, "session-routing", request_id)
 }
 
 /// The `(class, reason, item_ids)` of a work invalidation envelope.
@@ -327,13 +317,7 @@ async fn the_doc_pointer_handler_answers_and_pushes_runtime_class_without_reconc
 #[tokio::test]
 async fn the_broker_publisher_tags_each_push_with_its_class_and_counts_it() {
     let seeded = seeded().await;
-    let publisher = BrokerExecutionPublisher::builder()
-        .work_db(seeded.state.work_db.clone())
-        .event_bus(seeded.state.event_bus.clone())
-        .topic_broker(seeded.state.topic_broker.clone())
-        .work_revision(seeded.state.work_revision.clone())
-        .metrics(seeded.state.metrics.clone())
-        .build();
+    let publisher = seeded.state.broker_publisher();
 
     let mut classes = Vec::new();
     publisher

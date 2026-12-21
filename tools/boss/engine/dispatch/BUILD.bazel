@@ -30,6 +30,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = DISPATCH_DEPS + all_crate_deps(
@@ -55,6 +56,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [d for d in DISPATCH_DEPS if d not in [
