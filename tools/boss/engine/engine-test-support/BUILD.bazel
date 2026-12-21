@@ -5,6 +5,7 @@ load("//tools/boss/engine/core:runtime.bzl", "engine_fixture_aliases")
 exports_files(["Cargo.toml"])
 
 _FIXTURE_DEPS = [
+    "//tools/boss/engine/coordinator-fixtures",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/event-bus",
     "//tools/boss/engine/execution-contracts:execution_contracts_test_support",

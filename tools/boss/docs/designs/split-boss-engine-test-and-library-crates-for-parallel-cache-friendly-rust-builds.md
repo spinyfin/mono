@@ -315,10 +315,6 @@ Likely changed files:
 - `tools/boss/engine/engine-test-support/BUILD.bazel`
 - `tools/boss/engine/engine-test-support/Cargo.toml`
 - `tools/boss/engine/engine-test-support/src/lib.rs`
-- `tools/boss/engine/coordinator-admission/BUILD.bazel`
-- `tools/boss/engine/coordinator-admission/Cargo.toml`
-- `tools/boss/engine/coordinator-admission/src/lib.rs`
-- `tools/boss/engine/coordinator-admission/src/**/*.rs` (~14 files)
 - `Cargo.toml`
 - `Cargo.lock`
 - `tools/boss/engine/core/tests/compilation_budgets.json`
@@ -333,7 +329,7 @@ Likely changed files:
 
 Estimated size: ~29 files / ~1400 changed lines
 
-Reasoning: Files: the `engine-test-support` crate, the `coordinator-admission` suite crate (`BUILD.bazel`, `Cargo.toml`, crate root, and all 14 transferred test files), plus old-package wiring. Estimates count every transferred file. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
+Reasoning: Files: the `engine-test-support` crate, the `core/tests/coordinator_admission/` suite target (`main.rs` crate root and all 14 transferred test files, built by `coordinator_admission_test` in `core/BUILD.bazel`), plus old-package wiring. Estimates count every transferred file. Six pool, pause and launch-gate files join the original eight because they test admission, which also lets the rest of the coordinator tree land in one later PR.
 
 Scope: in-scope
 

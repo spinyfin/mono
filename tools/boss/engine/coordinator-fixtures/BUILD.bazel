@@ -1,0 +1,32 @@
+load("@mono_crates_rs//boss-coordinator-fixtures:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/boss/engine/core:runtime.bzl", "engine_fixture_aliases")
+
+_FIXTURE_DEPS = [
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/host-execution",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/test-git",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+# Coordinator fakes that do not need the runtime crate. Linked by both
+# `engine_lib_test` and `engine-test-support` so one copy serves every suite.
+rust_library(
+    name = "coordinator-fixtures",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = engine_fixture_aliases(_FIXTURE_DEPS),
+    crate_name = "boss_coordinator_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+        "//tools/boss/engine/engine-test-support:__pkg__",
+    ],
+    deps = _FIXTURE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

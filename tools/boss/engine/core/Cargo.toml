@@ -28,6 +28,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 
 [dev-dependencies]
+boss-coordinator-fixtures = { path = "../coordinator-fixtures" }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-review-guide = { path = "../review-guide" }
 boss-work-db-fixtures = { path = "../work-db-fixtures" }
