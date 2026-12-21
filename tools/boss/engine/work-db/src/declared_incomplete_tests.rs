@@ -182,6 +182,7 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
             &db,
             &original.id,
             GatekeeperResolution::Forward {
+                retry_ci_on_yes: None,
                 text: "Rewritten".into(),
                 explanation: "Must not replace evidence".into(),
             },
@@ -389,6 +390,7 @@ fn saving_the_brief_unchanged_reopens_the_decision() {
         &db,
         &original.id,
         GatekeeperResolution::Forward {
+            retry_ci_on_yes: None,
             text: "Needs the owner".into(),
             explanation: "Scope decision".into(),
         },
@@ -516,6 +518,7 @@ fn coordinator_raises_a_different_card_for_a_declared_blocker() {
         &db,
         &binding,
         GatekeeperResolution::RaiseCard {
+            retry_ci_on_yes: None,
             on_item: original.id.clone(),
             question: Box::new(OperatorQuestion {
                 text: "Should the import build on the local machine?".into(),
@@ -540,6 +543,7 @@ fn forward_and_unavailability_keep_the_explanation_on_the_row() {
                 &db,
                 &binding,
                 GatekeeperResolution::Forward {
+                    retry_ci_on_yes: None,
                     text: "Needs the owner".into(),
                     explanation: "Scope decision".into(),
                 },
@@ -561,6 +565,7 @@ fn forwarded_card_keeps_worker_explanation_once_in_raw_details() {
         &db,
         &binding,
         GatekeeperResolution::Forward {
+            retry_ci_on_yes: None,
             text: "Needs the owner".into(),
             explanation: "Scope decision".into(),
         },

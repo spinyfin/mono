@@ -1546,12 +1546,7 @@ pub(super) async fn execute_owner_approved_ci_rerun(
     let raw_log = resolved.read_log().await.ok();
     let cleaned_tail = raw_log.as_deref().map(|raw| classifier_input(server_state, raw));
     let classification = classify_resolved_job(
-        ClassificationPolicy {
-            work_db,
-            resource_kill_retry: server_state
-                .feature_flags
-                .is_enabled(boss_feature_flags::CI_RESOURCE_KILL_RETRY_FLAG),
-        },
+        work_db,
         &spec.pr_url,
         ci.head_sha.as_deref(),
         &resolved.job_id,
