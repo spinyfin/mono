@@ -339,7 +339,7 @@ pub async fn run_one_pass(
 }
 
 /// Run recovery with a deterministic occupancy probe, or scan the host when absent.
-pub(crate) async fn run_one_pass_with_occupancy(
+pub async fn run_one_pass_with_occupancy(
     cx: &RecoveryContext<'_>,
     nudged_executions: &mut HashSet<String>,
     now_epoch_secs: i64,

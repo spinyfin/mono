@@ -401,6 +401,108 @@ rust_test(
     ),
 )
 
+# Independent coordinator recovery suite: sources live in
+# tests/coordinator_recovery/ (crate root `main.rs`) and compile against
+# the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
+# No runtime production sources enter this crate.
+_COORDINATOR_RECOVERY_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/host-execution",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/recovery-fixtures",
+    "//tools/boss/engine/review-guide",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/test-git",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+rust_test(
+    name = "coordinator_recovery_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/coordinator_recovery/**/*.rs"]),
+    aliases = engine_fixture_aliases(_COORDINATOR_RECOVERY_DEPS),
+    crate_root = "tests/coordinator_recovery/main.rs",
+    data = ["@jj_test_tools//:jj"],
+    edition = "2024",
+    env = {
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "HOME": "/tmp",
+    },
+    visibility = ["//visibility:private"],
+    deps = _COORDINATOR_RECOVERY_DEPS + [
+        "@mono_crates_rs//bon",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The jj 0.46 twin reruns the coordinator_recovery_test binary (no second rustc action).
+twin_test(
+    name = "coordinator_recovery_jj_046_test",
+    size = "small",
+    timeout = "moderate",
+    binary = ":coordinator_recovery_test",
+    data = ["@jj_upgrade_test_tools//:jj"],
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
+)
+
+# Independent coordinator launch suite: sources live in
+# tests/coordinator_launch/ (crate root `main.rs`) and compile against
+# the shared fixture rlibs (`runtime_test_support` + `engine-test-support`).
+# No runtime production sources enter this crate.
+_COORDINATOR_LAUNCH_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/recovery-fixtures",
+    "//tools/boss/engine/review-guide",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/test-git",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+rust_test(
+    name = "coordinator_launch_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/coordinator_launch/**/*.rs"]),
+    aliases = engine_fixture_aliases(_COORDINATOR_LAUNCH_DEPS),
+    crate_root = "tests/coordinator_launch/main.rs",
+    data = ["@jj_test_tools//:jj"],
+    edition = "2024",
+    env = {
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "HOME": "/tmp",
+    },
+    visibility = ["//visibility:private"],
+    deps = _COORDINATOR_LAUNCH_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+# The jj 0.46 twin reruns the coordinator_launch_test binary (no second rustc action).
+twin_test(
+    name = "coordinator_launch_jj_046_test",
+    size = "small",
+    timeout = "moderate",
+    binary = ":coordinator_launch_test",
+    data = ["@jj_upgrade_test_tools//:jj"],
+    env = {"BOSS_JJ_BIN": "$(rootpath @jj_upgrade_test_tools//:jj)"},
+)
+
 # Opt-in live CLI flag-acceptance and lean-environment check against the host
 # Claude Code binary (zero extra compilation; reuses :engine_lib_test). Tagged
 # manual because Linux CI runners do not install host `claude`.
@@ -1511,10 +1613,12 @@ sh_test(
 # walks the declared graph accordingly.
 genquery(
     name = "credential_compile_boundary_graph",
-    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/engine-test-support:engine-test-support //tools/boss/engine/core:coordinator_admission_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/engine/app:app_test_support //tools/boss/engine/app:frontend_session_test //tools/boss/engine/app-test-support:app-test-support //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
+    expression = "deps(set(//tools/boss/engine/core:runtime //tools/boss/engine/core:runtime_test_support //tools/boss/engine/core:engine_lib_test //tools/boss/engine/engine-test-support:engine-test-support //tools/boss/engine/core:coordinator_admission_test //tools/boss/engine/core:coordinator_recovery_test //tools/boss/engine/core:coordinator_launch_test //tools/boss/github_tracker:github_tracker //tools/boss/github_tracker:github_tracker_test //tools/boss/engine/app:app //tools/boss/engine/app:app_test //tools/boss/engine/app:app_test_support //tools/boss/engine/app:frontend_session_test //tools/boss/engine/app-test-support:app-test-support //tools/boss/trunk_auth:trunk_auth //tools/boss/trunk_auth:trunk_auth_test //tools/boss/engine/core:engine_lib))",
     opts = ["--output=xml"],
     scope = [
         ":coordinator_admission_test",
+        ":coordinator_launch_test",
+        ":coordinator_recovery_test",
         ":engine_lib",
         ":engine_lib_test",
         ":runtime",

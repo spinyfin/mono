@@ -1,11 +1,7 @@
 //! Recovery failures recorded on the work item, never classified as empty.
 use crate::work::{CreateAttentionItemInput, WorkDb, WorkExecution};
 
-#[cfg(test)]
-pub(crate) use boss_engine_storage_values::attention_kinds::EXECUTION_BOOKMARK_CREATE_FAILED_ATTENTION_KIND as CREATE_FAILED;
 pub(crate) use boss_engine_storage_values::attention_kinds::EXECUTION_BOOKMARK_RECOVERY_FAILED_ATTENTION_KIND as RECOVERY_FAILED;
-#[cfg(test)]
-pub(crate) use boss_engine_storage_values::attention_kinds::EXECUTION_BOOKMARK_RECOVERY_RETIRED_ATTENTION_KIND as RECOVERY_RETIRED;
 pub(crate) fn report_failure(db: &WorkDb, execution: &WorkExecution, reason: &str) {
     tracing::error!(execution_id = %execution.id, reason, "execution bookmark recovery failed");
     match db.reraise_open_execution_attention(&execution.id, RECOVERY_FAILED) {
