@@ -439,6 +439,21 @@ impl WorkDb {
               WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'main_snapshot'",
             params![intent_id, head],
         )?;
+        self.connect()?.execute(
+            "UPDATE merge_intents SET reason = NULL, detail = NULL WHERE id = ?1 AND status = 'active' AND reason = 'waiting_for_main_snapshot'",
+            [intent_id],
+        )?;
+        Ok(())
+    }
+
+    /// Project a pending snapshot as its actual gate rather than stale CI state.
+    pub fn record_merge_main_snapshot_wait(&self, intent_id: &str, head: &str) -> Result<()> {
+        self.connect()?.execute(
+            "UPDATE merge_intents SET reason = 'waiting_for_main_snapshot'
+             WHERE id = ?1 AND status = 'active' AND EXISTS (
+                 SELECT 1 FROM merge_intent_review_attempts WHERE intent_id = ?1 AND head_sha = ?2 AND error_class = 'main_snapshot')",
+            params![intent_id, head],
+        )?;
         Ok(())
     }
     /// Persist a repair-review concern, keep the standing merge request held

@@ -58,6 +58,7 @@ struct MergeServices {
     delta_review: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
     live: Option<Arc<boss_engine_merge_intent_review::LiveRepairReview>>,
     lockfile_verifier: Option<Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>>,
+    main_snapshot_source: Option<Arc<dyn boss_engine_merge_intent_review::MainSnapshotSource>>,
     custom_review: bool,
 }
 
@@ -68,6 +69,10 @@ impl MergeServices {
         }
         let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
         if let Some(flags) = feature_flags.cloned() {
+            let workspace_flags = flags.clone();
+            live = live.with_workspace_snapshots_enabled(move || {
+                workspace_flags.is_enabled(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG)
+            });
             let snapshot_flags = flags.clone();
             live = live.with_main_snapshot_recovery_enabled(move || {
                 snapshot_flags.is_enabled(boss_feature_flags::MERGE_MAIN_SNAPSHOT_RECOVERY_FLAG)
@@ -86,6 +91,9 @@ impl MergeServices {
         }
         if let Some(verifier) = self.lockfile_verifier.clone() {
             live = live.with_lockfile_verifier(verifier);
+        }
+        if let Some(source) = self.main_snapshot_source.clone() {
+            live = live.with_main_snapshot_source(source);
         }
         let live = Arc::new(live);
         self.live = Some(live.clone());
@@ -324,6 +332,50 @@ impl boss_engine_merge_intent_review::LockfileVerifier for CubeLockfileVerifier 
     }
 }
 
+#[async_trait]
+impl boss_engine_merge_intent_review::MainSnapshotSource for CubeLockfileVerifier {
+    async fn snapshot(
+        &self,
+        request: &boss_engine_merge_intent_review::SnapshotRequest<'_>,
+    ) -> Result<String, boss_engine_merge_intent_review::SourceError> {
+        use boss_engine_merge_intent_review::{SourceError, read_workspace_snapshot};
+        let classify = |error: anyhow::Error| {
+            let detail = format!("could not prepare main snapshot workspace: {error:#}");
+            if error
+                .downcast_ref::<boss_host_execution::cube::CubeCliError>()
+                .is_some_and(|error| error.retryable())
+            {
+                SourceError::Fetch(detail)
+            } else {
+                SourceError::Incomplete(detail)
+            }
+        };
+        let repo = self
+            .cube_client
+            .ensure_repo(request.repository)
+            .await
+            .map_err(classify)?;
+        // Reuse the registered, cancellation-safe verification lease lifecycle.
+        let label = format!(
+            "{}{} main-snapshot",
+            crate::conflict_ladder::LOCKFILE_VERIFY_TASK_LABEL_PREFIX,
+            crate::ladder_lease_reap::engine_install_id()
+        );
+        let lease = self.lease_workspace(&repo.repo_id, &label).await.map_err(classify)?;
+        let guard = LockfileLeaseGuard::arm(self.cube_client.clone(), &lease);
+        let result = tokio::time::timeout(self.timeout, async {
+            self.position_at_repaired_head(&lease.workspace_path, request.pr_url, request.head)
+                .await
+                .map_err(classify)?;
+            read_workspace_snapshot(&lease.workspace_path, request.base, request.head).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(SourceError::Fetch("main snapshot workspace timed out".into())));
+        guard.release().await;
+        result
+    }
+}
+
 impl CoreSweepHost {
     /// The production host: conflict remediation is handed to a bounded
     /// background queue that drives the escalation ladder.
@@ -333,7 +385,9 @@ impl CoreSweepHost {
         let slot = job.host_adapter_slot();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
-        host.merge.lockfile_verifier = Some(Arc::new(CubeLockfileVerifier::new(verifier_cube)));
+        let verifier = Arc::new(CubeLockfileVerifier::new(verifier_cube));
+        host.merge.lockfile_verifier = Some(verifier.clone());
+        host.merge.main_snapshot_source = Some(verifier);
         host.merge.rebuild_live_review(host.feature_flags.as_ref());
         host
     }
@@ -362,6 +416,7 @@ impl CoreSweepHost {
                 )),
                 live: None,
                 lockfile_verifier: None,
+                main_snapshot_source: None,
                 custom_review: false,
             },
             feature_flags: None,
@@ -874,6 +929,39 @@ mod tests {
     }
 
     struct ImmediateLockfileRun<F>(F);
+
+    #[tokio::test]
+    async fn workspace_snapshot_releases_its_lease_after_permanent_object_failure() {
+        use boss_engine_merge_intent_review::{MainSnapshotSource, SnapshotRequest, SourceError};
+        let dir = tempfile::tempdir().unwrap();
+        let cube = Arc::new(RecordingLockfileCube {
+            workspace_path: dir.path().to_path_buf(),
+            fail_first_lease: Mutex::new(false),
+            fail_first_rev_goto: Mutex::new(false),
+            ensured_repos: Mutex::new(Vec::new()),
+            leased_tasks: Mutex::new(Vec::new()),
+            positioned_revs: Mutex::new(Vec::new()),
+            goto_prs: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            active_during_run: Mutex::new(false),
+        });
+        let source = CubeLockfileVerifier::new(cube.clone());
+        let result = source
+            .snapshot(&SnapshotRequest {
+                pr_url: "https://github.com/acme/widget/pull/1",
+                repository: "acme/widget",
+                base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            })
+            .await;
+        assert!(matches!(result, Err(SourceError::Incomplete(_))), "{result:?}");
+        assert_eq!(*cube.released.lock().unwrap(), ["lock-verify-lease-1"]);
+        assert!(
+            !crate::ladder_lease_registry::snapshot()
+                .iter()
+                .any(|(id, _)| id == "lock-verify-lease-1")
+        );
+    }
 
     #[async_trait]
     impl<F> WorkspaceLockfileRun for ImmediateLockfileRun<F>

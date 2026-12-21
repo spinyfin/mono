@@ -20,7 +20,9 @@ pub(super) fn record_changes(mut decision: Decision, comparison: &RangeDiff) -> 
             .unwrap_or_default();
         let description = format!("Binary change ({status}{size})", status = file.status);
         match &mut decision {
-            Decision::AwaitingMainSnapshot(_) | Decision::ComparisonUnavailable { .. } => {}
+            Decision::AwaitingMainSnapshot(_)
+            | Decision::CannotVerifyRebase(_)
+            | Decision::ComparisonUnavailable { .. } => {}
             Decision::Equivalent(detail) | Decision::NeedsReview(detail) => {
                 detail.push_str(&format!("\n- `{path}`: {description}"));
             }

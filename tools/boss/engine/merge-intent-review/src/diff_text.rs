@@ -19,6 +19,7 @@ pub(super) struct ParsedFileDiff {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedFileIdentity {
+    pub blob_sha: Option<String>,
     pub previous_path: Option<String>,
     pub status: &'static str,
 }
@@ -120,6 +121,7 @@ struct EntryMeta {
     mode_changed: bool,
     is_binary: bool,
     similarity: Option<u8>,
+    blob_sha: Option<String>,
 }
 
 #[derive(Default)]
@@ -180,7 +182,11 @@ impl ActiveEntry {
             .insert(
                 filename,
                 ParsedFileDiff {
-                    identity: ParsedFileIdentity { previous_path, status },
+                    identity: ParsedFileIdentity {
+                        previous_path,
+                        status,
+                        blob_sha: self.header.meta.blob_sha,
+                    },
                     patch,
                     mode_changed: self.header.meta.mode_changed,
                     is_binary: self.header.meta.is_binary,
@@ -233,8 +239,23 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
             if entry.hunks.started {
                 return Err(invalid_diff());
             }
+            if structural.starts_with("new file mode ") {
+                entry.header.old_path = None;
+            } else if structural.starts_with("deleted file mode ") {
+                entry.header.new_path = None;
+            }
             if is_mode_or_type_header(structural) {
                 entry.header.meta.mode_changed = true;
+            } else if let Some(index) = structural.strip_prefix("index ") {
+                entry.header.meta.blob_sha = index.split_once("..").and_then(|(before, after)| {
+                    let sha = after.split_whitespace().next()?;
+                    let sha = if sha.bytes().all(|byte| byte == b'0') {
+                        before
+                    } else {
+                        sha
+                    };
+                    (sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| sha.to_owned())
+                });
             } else if structural.starts_with("Binary files ") || structural == "GIT binary patch" {
                 entry.header.meta.is_binary = true;
             } else if let Some(rest) = structural.strip_prefix("similarity index ") {

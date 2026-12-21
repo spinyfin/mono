@@ -97,6 +97,7 @@ async fn binary_inventory_does_not_block_mixed_or_binary_only_reviews() {
                 let mut changed = fetcher;
                 changed.after["files"][0]["sha"] = json!("changed-blob");
                 let comparison = LiveRepairReview::new()
+                    .with_workspace_snapshots_enabled(|| false)
                     .comparison_with(
                         &changed,
                         "https://github.com/spinyfin/mono/pull/8",
@@ -300,7 +301,9 @@ pub(super) async fn run_gate(
     verifier: Option<Arc<dyn LockfileVerifier>>,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Decision, TransientFailure> {
-    let mut live = LiveRepairReview::new().with_lockfile_verification_enabled(move || flag_enabled);
+    let mut live = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_lockfile_verification_enabled(move || flag_enabled);
     if let Some(verifier) = verifier {
         live = live.with_lockfile_verifier(verifier);
     }
@@ -740,6 +743,7 @@ async fn verified_package_lockfile_combines_with_semantic_review_and_runtime_fla
     let flag = Arc::new(AtomicBool::new(true));
     let flag_for_live = flag.clone();
     let live = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(move || flag_for_live.load(Ordering::SeqCst))
         .with_lockfile_verifier(verifier);
     let decision = match live
@@ -1371,7 +1375,9 @@ async fn review_fix_lockfile_only_revision_requires_positive_verification() {
     for enabled in [false, true] {
         // No verifier is installed: test both the disabled flag and the
         // enabled-but-unavailable verifier through the production loader.
-        let live = LiveRepairReview::new().with_lockfile_verification_enabled(move || enabled);
+        let live = LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
+            .with_lockfile_verification_enabled(move || enabled);
         let result = match live
             .comparison_with(
                 &fetcher,

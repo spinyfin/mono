@@ -11,15 +11,17 @@ use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequ
 pub enum SourceError {
     Fetch(String),
     MainSnapshotUnavailable(String),
+    MainSnapshotInvalid(String),
     Incomplete(String),
 }
 
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fetch(detail) | Self::Incomplete(detail) | Self::MainSnapshotUnavailable(detail) => {
-                f.write_str(detail)
-            }
+            Self::Fetch(detail)
+            | Self::Incomplete(detail)
+            | Self::MainSnapshotUnavailable(detail)
+            | Self::MainSnapshotInvalid(detail) => f.write_str(detail),
         }
     }
 }

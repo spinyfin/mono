@@ -553,6 +553,10 @@ impl RepairReview for FetcherBackedRepairReview {
     fn main_snapshot_recovery_enabled(&self) -> bool {
         self.inner.main_snapshot_recovery_enabled()
     }
+
+    fn workspace_snapshots_enabled(&self) -> bool {
+        self.inner.workspace_snapshots_enabled()
+    }
     async fn assess_for_ready(
         &self,
         pr_url: &str,
@@ -594,6 +598,7 @@ async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_
         let dispatcher = StubDeltaReviewDispatcher::new("base111");
         let review = FetcherBackedRepairReview {
             inner: boss_engine_merge_intent_review::LiveRepairReview::new()
+                .with_workspace_snapshots_enabled(|| false)
                 .with_main_snapshot_recovery_enabled(|| false)
                 .with_lockfile_verification_enabled(|| false),
             fetcher: FailingMainFetcher {
