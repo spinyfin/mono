@@ -776,6 +776,10 @@ mod tests {
         )
         .await;
         assert!(reconciled);
-        assert!(db.cost_records_for_window(0, i64::MAX).unwrap().is_empty());
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens, None);
+        assert_eq!(records[0].output_tokens, None);
+        assert_eq!(records[0].model, None);
     }
 }

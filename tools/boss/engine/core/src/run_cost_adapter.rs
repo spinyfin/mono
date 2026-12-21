@@ -672,11 +672,16 @@ mod tests {
 
         let capture = RunCostCapture::new();
 
-        // Kill switch OFF: skips capture and does not insert a tail entry.
+        // Kill switch OFF: skips capture (run stays unmeasured) and does not
+        // insert a tail entry.
         db.set_metadata(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG, "false")
             .unwrap();
         capture_reconcile_final_run_cost_for_execution(&db, &execution.id, &capture).await;
-        assert!(db.cost_records_for_window(0, i64::MAX).unwrap().is_empty());
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens, None);
+        assert_eq!(records[0].output_tokens, None);
+        assert_eq!(records[0].model, None);
         assert!(!capture.has_tail(&execution.id));
 
         // Kill switch ON (explicit or unset): captures usage and forgets the
