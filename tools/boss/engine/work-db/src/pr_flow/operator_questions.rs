@@ -274,6 +274,19 @@ fn select_operator_question_for_answer(conn: &Connection, id: &str) -> Result<Op
     }
 }
 
+/// Persist stored engine/worker prose, not a coordinator display rewrite.
+///
+/// Read APIs project forwarded cards onto `record.question`. Mutation must
+/// write the durable `question_json` text and explanation, plus any
+/// refreshed answer wiring from the projected view.
+fn persistable_operator_question(projected: &OperatorQuestionView, stored: OperatorQuestion) -> OperatorQuestion {
+    OperatorQuestion {
+        text: stored.text,
+        answer_type: projected.answer_type.clone(),
+        explanation: stored.explanation,
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
@@ -574,11 +587,14 @@ impl WorkDb {
             .answer_type
             .check_answer(&answer)
             .map_err(|message| OperatorQuestionError::ValidationFailed { message })?;
-        let resolved_json = serde_json::to_string(&OperatorQuestion {
-            text: question.question.text.clone(),
-            answer_type: question.question.answer_type.clone(),
-            explanation: question.question.explanation.clone(),
-        })?;
+        let stored_json: String = tx.query_row(
+            "SELECT question_json FROM operator_questions WHERE id = ?1",
+            [&question.question.id],
+            |row| row.get(0),
+        )?;
+        let stored: OperatorQuestion =
+            serde_json::from_str(&stored_json).context("operator question_json is not valid")?;
+        let resolved_json = serde_json::to_string(&persistable_operator_question(&question.question, stored))?;
         tx.execute(
             "UPDATE operator_questions SET question_json = ?2 WHERE id = ?1",
             params![question.question.id, resolved_json],

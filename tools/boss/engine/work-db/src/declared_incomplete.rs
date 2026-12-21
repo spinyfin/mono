@@ -112,7 +112,8 @@ pub(crate) fn apply_forward_text(
     let require_decision = declared_incomplete && forward_requires_decision(conn)?;
     let immutable = crate::finding_confirmation::is_per_item_scope_decision(&question.answer_type)
         || (declared_incomplete && !require_decision);
-    if immutable || declared_incomplete {
+    let rewrites_enabled = crate::forwarded_question::rewrites_enabled(conn)?;
+    if (immutable || declared_incomplete) && rewrites_enabled {
         validate_forward_rewrite(&submitted_text, &submitted_explanation, &question.answer_type)
             .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
     }

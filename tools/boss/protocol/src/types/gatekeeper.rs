@@ -423,6 +423,29 @@ pub enum GatekeeperRefusal {
     RateLimited,
 }
 
+/// Validate the owner-visible headline and body without inspecting answer wiring.
+///
+/// Shared by full card validation and immutable-card forward rewrites, which
+/// keep engine-owned options and only rewrite prose.
+pub fn validate_gatekeeper_card_prose(text: &str, explanation: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.chars().count() > 500 || text.contains(['\n', '\r']) {
+        return Err("The question must be one nonempty line of at most 500 characters.".into());
+    }
+    let probe = super::proposal::OperatorQuestion {
+        text: text.to_owned(),
+        explanation: explanation.to_owned(),
+        answer_type: super::proposal::OperatorAnswerType::YesNo,
+    };
+    if let Some((_, message)) = crate::question_internal_id_error(&probe) {
+        return Err(message);
+    }
+    let visible = format!("{text}\n{}", crate::explanation_user_facing_text(explanation));
+    if let Some(phrase) = crate::owner_handoff_wording(&visible) {
+        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
+    }
+    Ok(())
+}
+
 /// Validate rewritten cards at the wire boundary as well as in the CLI.
 ///
 /// The headline (`question.text`) is one nonempty line of at most 500
@@ -432,19 +455,9 @@ pub enum GatekeeperRefusal {
 pub fn validate_gatekeeper_card(question: &super::proposal::OperatorQuestion) -> Result<(), String> {
     use super::proposal::OperatorAnswerType;
     question.answer_type.validate_for_creation()?;
-    if question.text.trim().is_empty() || question.text.chars().count() > 500 || question.text.contains(['\n', '\r']) {
-        return Err("The question must be one nonempty line of at most 500 characters.".into());
-    }
+    validate_gatekeeper_card_prose(&question.text, &question.explanation)?;
     if let Some((_, message)) = crate::question_internal_id_error(question) {
         return Err(message);
-    }
-    let visible = format!(
-        "{}\n{}",
-        question.text,
-        crate::explanation_user_facing_text(&question.explanation)
-    );
-    if let Some(phrase) = crate::owner_handoff_wording(&visible) {
-        return Err(format!("The card asks the human to do coordinator work: {phrase}"));
     }
     let buttons = match &question.answer_type {
         OperatorAnswerType::MultipleChoice { choices, .. } => choices.clone(),
@@ -1618,7 +1631,6 @@ mod tests {
             Some("removed: task_fix blocked by task_root")
         );
     }
-
     #[test]
     fn gatekeeper_card_headline_may_be_a_statement_when_nothing_is_left_to_decide() {
         use crate::{OperatorAnswerType, OperatorChoiceOption, OperatorQuestion};
@@ -1646,5 +1658,37 @@ mod tests {
             card.text
         );
         validate_gatekeeper_card(&card).expect("statement headlines must be valid owner cards");
+    }
+
+    #[test]
+    fn card_prose_validator_covers_headline_ids_and_handoff_wording() {
+        validate_gatekeeper_card_prose(
+            "Leave cleanup out of this PR?",
+            "Context:\nNo follow-up is filed.\nRecommendation:\nFix it in this PR.",
+        )
+        .unwrap();
+        assert!(
+            validate_gatekeeper_card_prose("Line one\nLine two", "Context:\nFine.")
+                .unwrap_err()
+                .contains("one nonempty line")
+        );
+        assert!(
+            validate_gatekeeper_card_prose("Leave cleanup out of exec_1234567890abcdef?", "Context:\nFine.")
+                .unwrap_err()
+                .contains("internal id")
+        );
+        assert!(
+            validate_gatekeeper_card_prose(
+                "How should we proceed?",
+                "Context:\nPlease check the logs and fix it yourself."
+            )
+            .unwrap_err()
+            .contains("coordinator work")
+        );
+        validate_gatekeeper_card_prose(
+            "Leave cleanup out of this PR?",
+            "Context:\nNo follow-up is filed.\nDetails:\nTracked against exec_1234567890abcdef.",
+        )
+        .unwrap();
     }
 }

@@ -1630,6 +1630,7 @@ impl WorkDb {
                         explanation,
                         ci_reason,
                     )?;
+                    let rewrites_enabled = crate::forwarded_question::rewrites_enabled(tx)?;
                     let mut answer_type = record.question.answer_type.clone();
                     let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
                         if answer_type != OperatorAnswerType::YesNo
@@ -1676,28 +1677,44 @@ impl WorkDb {
                             &event.execution_id,
                             &probe_q,
                         )?;
-                        let submitted_user_facing = format!(
-                            "{submitted_text}\n{}",
-                            boss_protocol::explanation_user_facing_text(&submitted_explanation)
-                        );
-                        let has_untracked_deferral = match &resolved.answer_type {
-                            boss_protocol::OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
-                                scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())
+                        if rewrites_enabled {
+                            let submitted_user_facing = format!(
+                                "{submitted_text}\n{}",
+                                boss_protocol::explanation_user_facing_text(&submitted_explanation)
+                            );
+                            let has_untracked_deferral = match &resolved.answer_type {
+                                boss_protocol::OperatorAnswerType::MultipleChoice { scope_deferral, .. } => {
+                                    scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())
+                                }
+                                boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } => items
+                                    .iter()
+                                    .any(|item| item.scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())),
+                                _ => false,
+                            };
+                            if has_untracked_deferral
+                                && crate::finding_confirmation::claims_deferral_tracked(&submitted_user_facing)
+                            {
+                                return Err(refuse(
+                                    Refusal::InvalidResolution,
+                                    "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                                ));
                             }
-                            boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } => items
-                                .iter()
-                                .any(|item| item.scope_deferral.as_ref().is_some_and(|d| d.records.is_empty())),
-                            _ => false,
-                        };
-                        if has_untracked_deferral
-                            && crate::finding_confirmation::claims_deferral_tracked(&submitted_user_facing)
-                        {
-                            return Err(refuse(
-                                Refusal::InvalidResolution,
-                                "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
-                            ));
                         }
                         if let Some(deferral) = resolved.answer_type.scope_deferral() {
+                            if !rewrites_enabled {
+                                let user_facing = format!(
+                                    "{text}\n{}",
+                                    boss_protocol::explanation_user_facing_text(&explanation)
+                                );
+                                if deferral.records.is_empty()
+                                    && crate::finding_confirmation::claims_deferral_tracked(&user_facing)
+                                {
+                                    return Err(refuse(
+                                        Refusal::InvalidResolution,
+                                        "No engine-created follow-up work item exists for this deferred scope; state plainly that no follow-up is filed.",
+                                    ));
+                                }
+                            }
                             if deferral.required_by_original_brief
                                 && !explanation.contains("The original brief required this.")
                             {
@@ -1706,10 +1723,16 @@ impl WorkDb {
                             answer_type = answer_type.with_scope_deferral(deferral.clone());
                         }
                     }
-                    // Read-time forwarding overlays the persisted resolution. Record the
-                    // effective prose so immutable cards cannot recover a rejected rewrite.
-                    resolution_detail["text"] = text.clone().into();
-                    resolution_detail["explanation"] = explanation.clone().into();
+                    // Read-time forwarding overlays the persisted resolution. Declared-incomplete
+                    // cards that stay as built (kill switch off) keep stored prose in the overlay;
+                    // per-item cards still project the coordinator-submitted rewrite.
+                    if immutable && crate::declared_incomplete::is_decision(&record.question) {
+                        resolution_detail["text"] = text.clone().into();
+                        resolution_detail["explanation"] = explanation.clone().into();
+                    } else {
+                        resolution_detail["text"] = submitted_text.clone().into();
+                        resolution_detail["explanation"] = submitted_explanation.clone().into();
+                    }
                     let question = OperatorQuestion { text, explanation, answer_type };
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &event.work_item_id)? {
                         withdraw_card_for_closed_item(tx, &record.question.id)?;
