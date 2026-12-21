@@ -568,6 +568,7 @@ async fn active_watch_and_download_reconnect_after_service_shutdown() {
     let (ended, host) = tokio::join!(watch, restart);
     let ended = ended.unwrap();
     assert_eq!(ended.state(), JobState::Succeeded);
+    assert!(router.telemetry().transfer.watch_reconnects > 0);
     let artifact = &ended.manifest.unwrap().artifacts[0];
     let path = client.directory.path().join("interrupted");
     let mut file = tokio::fs::OpenOptions::new()
@@ -588,11 +589,16 @@ async fn active_watch_and_download_reconnect_after_service_shutdown() {
         .unwrap();
         assert!(fs::metadata(&path).unwrap().len() < artifact.size);
         host.stop().await;
+        drop(jobs);
         tokio::time::sleep(Duration::from_millis(150)).await;
-        Host::start_on(&pki, Some(jobs), address).await
+        // Tiny chunks make the initial interruption observable. After restart,
+        // use normal chunks so recovery does not require tens of thousands of
+        // asynchronous disk reads and writes within the operation deadline.
+        Host::start_on(&pki, Some(root.open(Limits::default())), address).await
     };
     let (downloaded, host) = tokio::join!(download, restart);
     downloaded.unwrap();
+    assert!(router.telemetry().transfer.transfer_reconnects > 0);
     assert_eq!(fs::read(path).unwrap(), fake::png(4 * 1024 * 1024));
     assert_eq!(root.script.launches(), 1);
     host.stop().await;
