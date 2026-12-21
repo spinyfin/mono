@@ -235,6 +235,21 @@ final class ComponentCaptureTests: XCTestCase {
         }
     }
 
+    func testNavigatorSidebarSceneBuildsEveryDocumentedState() throws {
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "navigator-sidebar"))
+        XCTAssertFalse(scene.states.isEmpty)
+        for state in scene.states {
+            let context = ComponentCaptureContext(
+                state: state,
+                fixtureFile: nil,
+                arguments: [],
+                size: scene.defaultSize,
+                appearance: .light
+            )
+            _ = try scene.makeView(context)
+        }
+    }
+
     func testWorkHistoryStateCanonicalization() {
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: nil), "history")
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "populated"), "history")

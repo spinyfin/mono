@@ -132,6 +132,7 @@ struct WorkNavigatorList: View, @MainActor Equatable {
         let sections = value.sections
         let searchText = value.searchText
         return VStack(spacing: 8) {
+            WorkSwitcherSidebarHeader(model: model, productsOnly: false)
             HStack(spacing: 6) {
                 TextField("Search tasks and revision asks", text: Binding(
                     get: { searchText }, set: { model.workSearchText = $0 }))

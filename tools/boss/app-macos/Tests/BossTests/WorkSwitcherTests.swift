@@ -156,10 +156,42 @@ final class WorkSwitcherTests: XCTestCase {
             XCTAssertFalse(WorkSwitcherToolbar.isVisible(model: model))
             model.navigationMode = .work
             XCTAssertTrue(WorkSwitcherToolbar.isVisible(model: model))
-            // Navigator mode has no project list, so the switcher stays.
+            // Work with the sidebar showing uses the sidebar switcher, in both
+            // Navigator and Kanban. The toolbar copy returns when the sidebar hides.
             model.isWorkSidebarHidden = false
             model.setWorkViewMode(.navigator)
+            XCTAssertFalse(WorkSwitcherToolbar.isVisible(model: model))
+            model.setWorkViewMode(.kanban)
+            XCTAssertFalse(WorkSwitcherToolbar.isVisible(model: model))
+            model.isWorkSidebarHidden = true
             XCTAssertTrue(WorkSwitcherToolbar.isVisible(model: model))
+        }
+    }
+
+    func testProductsOnlyMenuOmitsProjectsAndKeepsProductActions() {
+        withDefaults { defaults in
+            let model = model(defaults)
+            model.isConnected = true
+            model.products = [product("Alpha"), product("Beta")]
+            model.projectsByProductID["Alpha"] = [project("One"), project("Two")]
+            model.selectWorkProduct("Alpha")
+            model.toggleProjectFilter("One")
+            let full = WorkSwitcherMenu.choices(for: model)
+            let productsOnly = WorkSwitcherMenu.choices(for: model, productsOnly: true)
+            XCTAssertTrue(full.contains(.allProjects))
+            XCTAssertTrue(full.contains(.project("One")))
+            XCTAssertTrue(full.contains(.toggleParked))
+            XCTAssertEqual(productsOnly.filter { $0 == .product("Alpha") }.count, 1)
+            XCTAssertEqual(productsOnly.filter { $0 == .product("Beta") }.count, 1)
+            XCTAssertTrue(productsOnly.contains(.editProduct))
+            XCTAssertFalse(productsOnly.contains(.allProjects))
+            XCTAssertFalse(productsOnly.contains(.noProject))
+            XCTAssertFalse(productsOnly.contains(.project("One")))
+            XCTAssertFalse(productsOnly.contains(.project("Two")))
+            XCTAssertFalse(productsOnly.contains(.toggleParked))
+            XCTAssertFalse(productsOnly.contains(.toggleArchivedProjects))
+            XCTAssertEqual(model.workProductSwitcherLabel, "Alpha")
+            XCTAssertEqual(model.workSwitcherLabel, "Alpha · One")
         }
     }
 
