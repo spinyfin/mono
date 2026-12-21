@@ -394,6 +394,50 @@ func shortRepoName(for repoURL: String) -> String {
 /// Used both by the kanban PR-link label renderer and by the
 /// board-local ambiguity detector that decides whether to expand
 /// `repo#n` back to `org/repo#n`.
+/// Parse `owner/repo` from a github.com remote (HTTPS or SSH), matching
+/// `git_utils::repo_slug::parse_github_owner_repo`. Used to build an origin
+/// PR URL from `origin_pr_number` plus the product or task remote.
+func parseGitHubOwnerRepo(_ remoteURL: String) -> (org: String, repo: String)? {
+    var trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix("/") {
+        trimmed.removeLast()
+    }
+    if trimmed.hasSuffix(".git") {
+        trimmed = String(trimmed.dropLast(4))
+    }
+    guard let hostRange = trimmed.range(of: "github.com") else { return nil }
+    let afterHost = trimmed[hostRange.upperBound...]
+        .trimmingCharacters(in: CharacterSet(charactersIn: ":/"))
+    let parts = afterHost.split(separator: "/", omittingEmptySubsequences: true).prefix(2)
+    guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+    return (org: String(parts[0]), repo: String(parts[1]))
+}
+
+/// Canonical GitHub PR URL for `number` on `repoRemoteURL`. When the remote
+/// is missing or not github.com, falls back to the owner/repo of an already
+/// parseable PR URL on the same item (the item's own PR, never the title).
+func githubPullRequestURL(
+    number: Int?,
+    repoRemoteURL: String?,
+    fallbackPRURL: String? = nil
+) -> String? {
+    guard let number, number > 0 else { return nil }
+    if let remote = repoRemoteURL, let parsed = parseGitHubOwnerRepo(remote) {
+        return "https://github.com/\(parsed.org)/\(parsed.repo)/pull/\(number)"
+    }
+    if let fallback = fallbackPRURL, let parsed = parseGitHubPRURL(fallback) {
+        return "https://github.com/\(parsed.org)/\(parsed.repo)/pull/\(number)"
+    }
+    return nil
+}
+
+/// Footer label for an origin PR: `from repo#n` (or `from org/repo#n` when
+/// the repo name is ambiguous on the board). Distinct from the item's own PR.
+func originPullRequestLinkTitle(url: String, ambiguousRepoNames: Set<String>?) -> String {
+    let label = pullRequestLinkLabel(for: url, ambiguousRepoNames: ambiguousRepoNames) ?? url
+    return "from \(label)"
+}
+
 func parseGitHubPRURL(_ urlString: String) -> (org: String, repo: String, number: String)? {
     guard let url = URL(string: urlString),
           let host = url.host?.lowercased(),

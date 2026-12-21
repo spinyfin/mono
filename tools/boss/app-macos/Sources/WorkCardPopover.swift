@@ -110,6 +110,7 @@ struct WorkCardPopoverView: View {
                     metadataRow("Phase", value: "\(ordinal)")
                 }
                 metadataPRRow(prURL: task.prURL)
+                metadataOriginPRRow
                 if let mergeIntent = task.mergeIntent {
                     metadataRow("Merge request", value: mergeIntent.popoverText)
                 }
@@ -470,6 +471,41 @@ struct WorkCardPopoverView: View {
                     .font(.body)
             }
         }
+    }
+
+    @ViewBuilder
+    private var metadataOriginPRRow: some View {
+        if let origin = originPRURL {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("From")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                PRURLLink(
+                    urlString: origin,
+                    font: .body,
+                    title: originPullRequestLinkTitle(url: origin, ambiguousRepoNames: nil)
+                )
+            }
+        }
+    }
+
+    private var originPRURL: String? {
+        let override = task.repoRemoteURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remote: String?
+        if let override, !override.isEmpty {
+            remote = override
+        } else {
+            remote = model.product(withID: task.productID)?.repoRemoteURL
+        }
+        guard let url = githubPullRequestURL(
+            number: task.originPrNumber,
+            repoRemoteURL: remote,
+            fallbackPRURL: task.prURL
+        ) else { return nil }
+        if let own = task.prURL, !own.isEmpty, sameGitHubPR(own, url) {
+            return nil
+        }
+        return url
     }
 
     /// Doc affordance on the selected-card detail popover. Independent of

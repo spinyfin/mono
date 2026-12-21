@@ -604,6 +604,8 @@ extension ChatViewModel {
                 reviewGuideRequestError: reviewGuideRequestErrors[task.id],
                 automationBadge: automationProvenance(for: task),
                 projectName: cardProjectBadge(for: task),
+                productRepoURL: nonEmptyTrim(task.repoRemoteURL)
+                    ?? nonEmptyTrim(product(withID: task.productID)?.repoRemoteURL),
                 isSelected: isSelected,
                 runtime: runtime,
                 liveState: liveState,

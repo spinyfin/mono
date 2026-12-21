@@ -198,6 +198,43 @@ final class KanbanPRLinkLabelTests: XCTestCase {
         )
     }
 
+    func testParseGitHubOwnerRepoAcceptsSSHAndHTTPS() {
+        let ssh = parseGitHubOwnerRepo("git@github.com:spinyfin/mono.git")
+        XCTAssertEqual(ssh?.org, "spinyfin")
+        XCTAssertEqual(ssh?.repo, "mono")
+        let https = parseGitHubOwnerRepo("https://github.com/spinyfin/mono")
+        XCTAssertEqual(https?.org, "spinyfin")
+        XCTAssertEqual(https?.repo, "mono")
+        XCTAssertNil(parseGitHubOwnerRepo("https://gitlab.com/spinyfin/mono.git"))
+    }
+
+    func testGithubPullRequestURLBuildsFromRemoteAndFallback() {
+        XCTAssertEqual(
+            githubPullRequestURL(
+                number: 5313,
+                repoRemoteURL: "git@github.com:spinyfin/mono.git"
+            ),
+            "https://github.com/spinyfin/mono/pull/5313"
+        )
+        XCTAssertEqual(
+            githubPullRequestURL(
+                number: 5313,
+                repoRemoteURL: nil,
+                fallbackPRURL: "https://github.com/spinyfin/mono/pull/5401"
+            ),
+            "https://github.com/spinyfin/mono/pull/5313"
+        )
+        XCTAssertNil(githubPullRequestURL(number: 5313, repoRemoteURL: nil))
+        XCTAssertNil(githubPullRequestURL(number: 0, repoRemoteURL: "git@github.com:spinyfin/mono.git"))
+        XCTAssertEqual(
+            originPullRequestLinkTitle(
+                url: "https://github.com/spinyfin/mono/pull/5313",
+                ambiguousRepoNames: []
+            ),
+            "from mono#5313"
+        )
+    }
+
     // MARK: - ChatViewModel.ambiguousVisibleRepoNames
 
     /// End-to-end through `visibleWorkItems`: two cards on the board

@@ -12,6 +12,8 @@ import SwiftUI
 struct WorkBoardCardFooterSlice: Equatable {
     let hasPRRow: Bool
     let prURL: String?
+    let hasOriginPRRow: Bool
+    let originPrUrl: String?
     let ambiguousRepoNames: Set<String>
     let shortID: Int?
     let hasRevisionParentPRRow: Bool
@@ -22,6 +24,8 @@ struct WorkBoardCardFooterSlice: Equatable {
     init(snapshot: WorkCardSnapshot) {
         hasPRRow = snapshot.hasPRRow
         prURL = snapshot.prURL
+        hasOriginPRRow = snapshot.hasOriginPRRow
+        originPrUrl = snapshot.originPrUrl
         ambiguousRepoNames = snapshot.ambiguousRepoNames
         shortID = snapshot.shortID
         hasRevisionParentPRRow = snapshot.hasRevisionParentPRRow
@@ -31,7 +35,7 @@ struct WorkBoardCardFooterSlice: Equatable {
     }
 
     var isEmpty: Bool {
-        !hasPRRow && !hasRevisionParentPRRow && shortID == nil && !hasInReviewRevisions
+        !hasPRRow && !hasRevisionParentPRRow && !hasOriginPRRow && shortID == nil && !hasInReviewRevisions
     }
 }
 
@@ -93,6 +97,22 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                 }
                 if slice.hasRevisionParentPRRow, slice.hasPRRow, let parent = slice.revisionParentPrUrl {
                     PRDiffLink(urlString: parent, font: .caption, ambiguousRepoNames: slice.ambiguousRepoNames)
+                }
+                if slice.hasOriginPRRow, let origin = slice.originPrUrl, !origin.isEmpty {
+                    PRDiffLink(
+                        urlString: origin,
+                        font: .caption,
+                        ambiguousRepoNames: slice.ambiguousRepoNames,
+                        title: originPullRequestLinkTitle(
+                            url: origin,
+                            ambiguousRepoNames: slice.ambiguousRepoNames
+                        )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: FooterPRFramePreferenceKey.self,
+                                               value: [proxy.frame(in: .global)])
+                    })
                 }
                 if let actions, actions.hasActions {
                     actions

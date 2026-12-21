@@ -3,14 +3,20 @@ import SwiftUI
 /// Real `WorkBoardCardItem` (the card with its board-level modifiers) for a
 /// Review and a Done card carrying recorded provenance, and for Review cards
 /// whose failing checks Boss is fixing with and without a queue rejection, and
-/// for a project task whose PR is doc-only, without and with the doc link.
+/// for a project task whose PR is doc-only, without and with the doc link,
+/// and for a follow-up with an origin PR (blocked on a question, or with
+/// its own PR).
 @MainActor
 enum WorkBoardCardComponentScene {
     static let scene = ComponentCaptureScene(
         name: "work-board-card",
         summary: "Kanban work card as mounted on the board",
         defaultSize: CGSize(width: 360, height: 220),
-        states: ["review", "done", "fixing-checks", "queue-rejected-checks", "doc-only-no-link", "doc-only-doc-link"],
+        states: [
+            "review", "done", "fixing-checks", "queue-rejected-checks",
+            "doc-only-no-link", "doc-only-doc-link",
+            "followup-blocked-question", "followup-own-pr",
+        ],
         makeView: { context in AnyView(makeView(state: context.state)) }
     )
 
@@ -29,6 +35,60 @@ enum WorkBoardCardComponentScene {
     }
 
     private static func makeView(state: String?) -> some View {
+        if state == "followup-blocked-question" || state == "followup-own-pr" {
+            return AnyView(makeFollowupView(state: state))
+        }
+        return AnyView(makeStandardView(state: state))
+    }
+
+    private static func makeFollowupView(state: String?) -> some View {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let blocked = state == "followup-blocked-question"
+        var task = WorkTask(
+            id: "followup-fixture", productID: "fixture", projectID: nil,
+            kind: "followup",
+            name: "PR #5313 review: 1 finding(s)",
+            description: "",
+            status: blocked ? "blocked" : "in_review",
+            priority: "medium", ordinal: 0,
+            prURL: blocked ? nil : "https://github.com/spinyfin/mono/pull/5401",
+            deletedAt: nil,
+            createdAt: "2026-12-21T12:00:00Z", updatedAt: "2026-12-21T12:00:00Z"
+        )
+        task.shortID = 88
+        task.originPrNumber = 5313
+        task.createdVia = "pr_review:scope-followup:fixture"
+        if blocked {
+            task.blockedReason = "awaiting_operator_answer"
+            task.blockedDetail = "Keep this finding in a follow-up, or fix it in the origin PR?"
+            task.operatorQuestion = OperatorQuestion.parse([
+                "id": "oq_followup_origin",
+                "asked_at": "1797887623",
+                "execution_id": "followup-worker",
+                "text": "Keep this finding in a follow-up, or fix it in the origin PR?",
+                "answer_type": ["kind": "yes_no"],
+                "explanation": "Context:\nThe review of PR 5313 filed one finding.\nYes:\nKeeps a follow-up item for the finding.\nNo:\nThe revision resumes and fixes it in that PR.\nRecommendation:\nYes, the finding is out of scope for the origin PR.",
+            ] as [String: Any])
+            task.reviewSection = .needsAttention
+            task.reviewSectionReported = true
+        }
+        let column: WorkBoardColumnKey = .review
+        let snapshot = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: column,
+                projectName: "Boss",
+                productRepoURL: "git@github.com:spinyfin/mono.git"
+            )
+        )
+        return WorkBoardCardItem(
+            task: task, column: column, snapshot: snapshot, model: model,
+            revisionHighlight: WorkBoardRevisionHighlightState(taskID: task.id, isHighlighted: false)
+        )
+        .padding(20)
+    }
+
+    private static func makeStandardView(state: String?) -> some View {
         let isDone = state == "done"
         let isDocOnly = state == "doc-only-no-link" || state == "doc-only-doc-link"
         let model = ComponentCaptureContext.makeDisconnectedModel()

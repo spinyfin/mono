@@ -59,6 +59,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         "humanDriven",
         "shortID",
         "prURL",
+        "originPrNumber",
         "revisionParentPrUrl",
         "revisionSeq",
         "createdVia",
@@ -129,7 +130,6 @@ final class WorkCardSnapshotTests: XCTestCase {
         "docLinkState",
         "reviewGuideSelectedComparisonId",
         "originTaskShortId",
-        "originPrNumber",
         "completedAt",
         "dispatchFailedReason",
         "dispatchFailedError",
@@ -201,7 +201,6 @@ final class WorkCardSnapshotTests: XCTestCase {
         base.dispatchFailedError = nil
         base.dispatchFailedAt = nil
         base.originTaskShortId = nil
-        base.originPrNumber = nil
         base.blockedAttemptID = nil
         base.prStatePolledAt = nil
         base.lastStatusActor = "human"
@@ -230,7 +229,6 @@ final class WorkCardSnapshotTests: XCTestCase {
         other.dispatchFailedError = "lease exploded"
         other.dispatchFailedAt = "2099-01-05T00:00:00Z"
         other.originTaskShortId = 42
-        other.originPrNumber = 1234
         other.blockedAttemptID = "attempt_xyz"
         other.prStatePolledAt = "2099-01-06T00:00:00Z"
         other.lastStatusActor = "engine"
@@ -305,7 +303,6 @@ final class WorkCardSnapshotTests: XCTestCase {
                 var t = t; t.reviewGuideSelectedComparisonId = "prgc_1"; return t
             }),
             ("originTaskShortId", { t in var t = t; t.originTaskShortId = 9; return t }),
-            ("originPrNumber", { t in var t = t; t.originPrNumber = 88; return t }),
             ("createdAt", { t in var t = t; t.createdAt = "2099-01-01T00:00:00Z"; return t }),
             ("provenance", { t in
                 var t = t
@@ -1183,6 +1180,17 @@ final class WorkCardSnapshotTests: XCTestCase {
                     var t = $0; t.reviewBlockedReason = "Needs you: merge conflict with main"; return t
                 }
             ),
+            Case(
+                name: "originPrNumber",
+                context: WorkCardSnapshotContext(
+                    column: .backlog,
+                    productRepoURL: "git@github.com:spinyfin/mono.git"
+                ),
+                base: { Self.makeTask(id: "task_1") },
+                mutate: {
+                    var t = $0; t.originPrNumber = 5313; return t
+                }
+            ),
         ]
 
         XCTAssertEqual(
@@ -1983,6 +1991,98 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertTrue(snap.hasPRRow)
     }
 
+    func testOriginPRRowOnFollowupWithoutOwnPR() {
+        var task = Self.makeTask(kind: "followup", name: "PR #5313 review: 1 finding(s)")
+        task.originPrNumber = 5313
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "git@github.com:spinyfin/mono.git"
+            )
+        )
+        XCTAssertFalse(snap.hasPRRow)
+        XCTAssertTrue(snap.hasOriginPRRow)
+        XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+        XCTAssertFalse(WorkBoardCardFooterSlice(snapshot: snap).isEmpty)
+        XCTAssertEqual(
+            originPullRequestLinkTitle(url: snap.originPrUrl!, ambiguousRepoNames: []),
+            "from mono#5313"
+        )
+    }
+
+    func testOriginPRRowKeptBesideDistinctOwnPR() {
+        var task = Self.makeTask(
+            kind: "followup",
+            name: "PR #5313 review: 1 finding(s)",
+            prURL: "https://github.com/spinyfin/mono/pull/5401"
+        )
+        task.originPrNumber = 5313
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "https://github.com/spinyfin/mono.git"
+            )
+        )
+        XCTAssertTrue(snap.hasPRRow)
+        XCTAssertTrue(snap.hasOriginPRRow)
+        XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+        XCTAssertEqual(snap.prURL, "https://github.com/spinyfin/mono/pull/5401")
+    }
+
+    func testOriginPRRowSuppressedWhenSameAsOwnPR() {
+        var task = Self.makeTask(
+            kind: "followup",
+            name: "PR #5313 review: 1 finding(s)",
+            prURL: "https://github.com/spinyfin/mono/pull/5313"
+        )
+        task.originPrNumber = 5313
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "git@github.com:spinyfin/mono.git"
+            )
+        )
+        XCTAssertTrue(snap.hasPRRow)
+        XCTAssertFalse(snap.hasOriginPRRow)
+        XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+    }
+
+    func testOriginPRRowUsesOwnPRRepoWhenProductRemoteMissing() {
+        var task = Self.makeTask(
+            kind: "chore",
+            name: "Scope decision",
+            prURL: "https://github.com/spinyfin/mono/pull/5401"
+        )
+        task.originPrNumber = 5313
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(column: .review)
+        )
+        XCTAssertTrue(snap.hasOriginPRRow)
+        XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+    }
+
+    func testOriginPRRowHiddenWithoutNumberOrRepo() {
+        let none = WorkCardSnapshot.build(
+            task: Self.makeTask(kind: "followup", name: "No origin"),
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        XCTAssertFalse(none.hasOriginPRRow)
+        XCTAssertNil(none.originPrUrl)
+
+        var numberOnly = Self.makeTask(kind: "followup", name: "No repo")
+        numberOnly.originPrNumber = 5313
+        let missingRepo = WorkCardSnapshot.build(
+            task: numberOnly,
+            context: WorkCardSnapshotContext(column: .backlog)
+        )
+        XCTAssertFalse(missingRepo.hasOriginPRRow)
+        XCTAssertNil(missingRepo.originPrUrl)
+    }
+
     func testInReviewRevisionsParticipateInEquality() {
         let task = Self.makeTask()
         let rollup = WorkCardRevisionRollup(
@@ -2319,6 +2419,37 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertEqual(
             WorkBoardCardLiveStatusRowSlice(snapshot: bare),
             WorkBoardCardLiveStatusRowSlice(snapshot: withPR)
+        )
+    }
+
+    func testOriginPRRowFlipIsolatesToFooterSlice() {
+        var bareTask = Self.makeTask(id: "task_origin", kind: "followup", name: "Follow-up")
+        bareTask.shortID = 12
+        let context = WorkCardSnapshotContext(
+            column: .review,
+            productRepoURL: "git@github.com:spinyfin/mono.git"
+        )
+        let bare = WorkCardSnapshot.build(task: bareTask, context: context)
+
+        var withOrigin = bareTask
+        withOrigin.originPrNumber = 5313
+        let origin = WorkCardSnapshot.build(task: withOrigin, context: context)
+
+        XCTAssertNotEqual(
+            WorkBoardCardFooterSlice(snapshot: bare),
+            WorkBoardCardFooterSlice(snapshot: origin)
+        )
+        XCTAssertEqual(
+            WorkBoardCardTitleRowSlice(snapshot: bare),
+            WorkBoardCardTitleRowSlice(snapshot: origin)
+        )
+        XCTAssertEqual(
+            WorkBoardCardBadgeStripSlice(snapshot: bare),
+            WorkBoardCardBadgeStripSlice(snapshot: origin)
+        )
+        XCTAssertEqual(
+            WorkBoardCardLiveStatusRowSlice(snapshot: bare),
+            WorkBoardCardLiveStatusRowSlice(snapshot: origin)
         )
     }
 

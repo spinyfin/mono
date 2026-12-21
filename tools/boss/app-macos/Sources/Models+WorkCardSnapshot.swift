@@ -93,6 +93,9 @@ struct WorkCardSnapshotContext: Equatable {
     var reviewGuideRequestError: String? = nil
     var automationBadge: AutomationProvenancePresentation? = nil
     var projectName: String?
+    /// Product (or per-task override) git remote used to build an origin
+    /// PR URL from `WorkTask.originPrNumber`. `nil` when neither is set.
+    var productRepoURL: String? = nil
     var isSelected: Bool = false
     var runtime: WorkTaskRuntime? = nil
     var liveState: WorkerLiveState? = nil
@@ -180,6 +183,7 @@ struct WorkCardSnapshot: Equatable {
     let humanDriven: Bool
     let shortID: Int?
     let prURL: String?
+    let originPrUrl: String?
     let revisionParentPrUrl: String?
     let revisionSeq: Int?
     let createdVia: String
@@ -307,6 +311,9 @@ struct WorkCardSnapshot: Equatable {
     let hasLiveStatus: Bool
     let hasPRRow: Bool
     let hasReviewRow: Bool
+    /// Origin-PR row (`from repo#n`) when `origin_pr_number` resolves to a
+    /// URL that is not the item's own `prURL`.
+    let hasOriginPRRow: Bool
     /// Second PR row for a revision whose parent PR differs from its own.
     let hasRevisionParentPRRow: Bool
     /// Standalone trailing short-id row when there is no PR URL.
@@ -484,6 +491,19 @@ struct WorkCardSnapshot: Equatable {
             return true
         }()
 
+        let originPrUrl = githubPullRequestURL(
+            number: task.originPrNumber,
+            repoRemoteURL: context.productRepoURL,
+            fallbackPRURL: task.prURL ?? task.revisionParentPrUrl
+        )
+        let hasOriginPRRow: Bool = {
+            guard let origin = originPrUrl, !origin.isEmpty else { return false }
+            if let own = task.prURL, !own.isEmpty, sameGitHubPR(own, origin) {
+                return false
+            }
+            return true
+        }()
+
         let engineConflictChip = task.mergeBlockingState.map { MergeBlockingKind.conveysConflict($0.kind) } ?? false
         // Engine merge-blocking chips replace the legacy resolving/conflict
         // chips that would say the same thing.
@@ -510,6 +530,7 @@ struct WorkCardSnapshot: Equatable {
             humanDriven: task.humanDriven,
             shortID: task.shortID,
             prURL: task.prURL,
+            originPrUrl: originPrUrl,
             revisionParentPrUrl: task.revisionParentPrUrl,
             revisionSeq: task.revisionSeq,
             createdVia: task.createdVia,
@@ -614,6 +635,7 @@ struct WorkCardSnapshot: Equatable {
             // than non-empty): an empty-string prURL still reserved the
             // review-indicator row when review state was present.
             hasReviewRow: task.prURL != nil && reviewRequiredState != nil,
+            hasOriginPRRow: hasOriginPRRow,
             hasRevisionParentPRRow: hasRevisionParentPRRow,
             hasStandaloneShortID: !prURLNonEmpty && task.shortID != nil,
             hasInReviewRevisions: !context.inReviewRevisions.isEmpty,
