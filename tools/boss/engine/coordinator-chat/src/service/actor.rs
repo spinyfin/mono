@@ -115,6 +115,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<Vec<ReturnedDraft>, ChatError>>,
     },
     AppendNotice {
+        key: Option<String>,
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
         text: String,
         reply: oneshot::Sender<Result<boss_protocol::CoordinatorChatItem, ChatError>>,
@@ -469,11 +470,12 @@ impl Actor {
                 let _ = reply.send(self.withdraw_for_replacement());
             }
             Command::AppendNotice {
+                key,
                 notice_kind,
                 text,
                 reply,
             } => {
-                let _ = reply.send(self.append_notice(notice_kind, text));
+                let _ = reply.send(self.append_notice_once(key, notice_kind, text));
             }
             Command::Shutdown { reply } => {
                 self.set_status(ConnectionStatus::Stopped {
@@ -964,12 +966,27 @@ impl Actor {
         notice_kind: boss_protocol::CoordinatorChatNoticeKind,
         text: String,
     ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
+        self.append_notice_once(None, notice_kind, text)
+    }
+
+    fn append_notice_once(
+        &mut self,
+        key: Option<String>,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: String,
+    ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
+        if let Some(key) = &key {
+            let id = format!("intent-notice-key-{key}");
+            if let Some(item) = self.convo.reducer.items().iter().find(|item| item.id == id) {
+                return Ok(item.clone());
+            }
+        }
         let wire_seq = self.convo.reducer.last_wire_seq();
-        let record = self
-            .convo
-            .intent
-            .append_notice(notice_kind, text, wire_seq)
-            .map_err(|error| self.storage_failed(&error))?;
+        let record = match key {
+            Some(key) => self.convo.intent.append_keyed_notice(key, notice_kind, text, wire_seq),
+            None => self.convo.intent.append_notice(notice_kind, text, wire_seq),
+        }
+        .map_err(|error| self.storage_failed(&error))?;
         let delta = self.convo.reducer.apply_intent_record(&record);
         let now = Instant::now();
         let mut inserted = None;

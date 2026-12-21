@@ -8,6 +8,8 @@ pub mod application;
 mod codex_review_sol;
 
 #[cfg(test)]
+mod agy_helium_review_flag_tests;
+#[cfg(test)]
 mod experiment_arm_tests;
 #[cfg(test)]
 mod post_merge_slim_tests;
@@ -674,8 +676,13 @@ pub fn render_batch_supervisor_prompt(
 /// a leaf remains on its assigned provider even if task settings change later.
 ///
 /// Supervisors always use the driver's Balanced review tier, regardless of the
-/// batch profile persisted in the member row. Leaf reviewers keep their assigned
-/// models; the launch record carries the model that actually ran.
+/// batch profile persisted in the member row. Every non-supervisor agy member
+/// re-resolves its family from the live descriptor at compose time so
+/// `agy_helium_default` can revert queued, quota-parked, recovery-moved, and
+/// retried members without a database edit. Compose is the launch, so this
+/// rewrite is independent of execution `started_at` (dispatch stamps that
+/// before compose). Other leaf reviewers keep their assigned models; the
+/// launch record carries the model that actually ran.
 ///
 /// Post-merge reviewers always run at `medium` effort rather than the batch's
 /// persisted ordinary policy. A Claude post-merge reviewer always resolves to
@@ -690,6 +697,7 @@ fn resolve_batch_reviewer_spawn(
     member: &ReviewBatchMember,
     work_item_kind: Option<&TaskKind>,
     codex_review_model: Option<&str>,
+    single_reviewer: bool,
 ) -> anyhow::Result<SpawnConfig> {
     let effort = member.provider_effort.parse::<EffortLevel>().map_err(|error| {
         anyhow::anyhow!(
@@ -701,6 +709,8 @@ fn resolve_batch_reviewer_spawn(
     let effort = role_defaults.fixed_effort.unwrap_or(effort);
     let is_post_merge = member.role == ReviewBatchMemberRole::PostMergeReviewer;
     let is_claude = member.requested_driver == boss_protocol::DRIVER_SLUG_CLAUDE;
+    let live_agy_model =
+        crate::driver::live_agy_review_member_model(member.requested_driver.as_str(), member.role, single_reviewer);
     let model = codex_review_model.unwrap_or_else(|| match registry.get(member.requested_driver.as_str()) {
         Some(driver) if member.role == ReviewBatchMemberRole::Supervisor => {
             let tier = role_defaults
@@ -711,7 +721,7 @@ fn resolve_batch_reviewer_spawn(
         Some(driver) if is_post_merge && is_claude => {
             (driver.descriptor().model_menu.review_model_for_tier)(ReviewModelTier::Balanced)
         }
-        _ => member.resolved_model.as_str(),
+        _ => live_agy_model.unwrap_or(member.resolved_model.as_str()),
     });
     let input = SpawnResolutionInput::builder()
         .effort_level(effort)
@@ -2008,12 +2018,27 @@ pub async fn compose_worker_spawn(
         config
     } else {
         match batch_member.as_ref() {
-            Some(member) => resolve_batch_reviewer_spawn(
-                &registry,
-                member,
-                work_item_kind,
-                codex_review_sol::model_override(work_db, member)?,
-            )?,
+            Some(member) => {
+                let single_reviewer = work_db
+                    .review_batch(&member.batch_id)?
+                    .is_some_and(|batch| batch.single_reviewer);
+                let config = resolve_batch_reviewer_spawn(
+                    &registry,
+                    member,
+                    work_item_kind,
+                    codex_review_sol::model_override(work_db, member)?,
+                    single_reviewer,
+                )?;
+                if let Some(live_model) = crate::driver::live_agy_review_member_model(
+                    member.requested_driver.as_str(),
+                    member.role,
+                    single_reviewer,
+                ) && live_model != member.resolved_model
+                {
+                    work_db.record_unstarted_review_member_resolved_model(&member.id, live_model)?;
+                }
+                config
+            }
             None => resolve_main_pool_spawn_config(
                 &registry,
                 &main_pool_params,

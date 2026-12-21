@@ -17,6 +17,7 @@ rust_library(
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
+        "//tools/boss/engine/work-db-test-support:__pkg__",
     ],
     deps = [
         "//tools/boss/engine/work-db",

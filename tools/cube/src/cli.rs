@@ -26,6 +26,12 @@ pub enum Command {
         #[arg(long)]
         database: Option<std::path::PathBuf>,
     },
+    /// Internal process entry point for background op-log catch-up of idle free workspaces.
+    #[command(hide = true)]
+    PeriodicCatchup {
+        #[arg(long)]
+        database: Option<std::path::PathBuf>,
+    },
     Repo {
         #[command(subcommand)]
         command: RepoCommand,

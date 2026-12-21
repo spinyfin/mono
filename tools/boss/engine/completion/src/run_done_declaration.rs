@@ -631,7 +631,12 @@ impl WorkerCompletionHandler {
         // review-cycle bound goes straight to `in_review` and takes no hold.
         let holds_revision_for_review = execution.kind == ExecutionKind::RevisionImplementation
             && matches!(target, WorkerPrCompletionTarget::PendingReview)
-            && !review_skipped_before_hold(&self.work_db, &execution.work_item_id, self.max_review_cycles);
+            && !review_skipped_before_hold(
+                &self.work_db,
+                &self.feature_flags,
+                &execution.work_item_id,
+                self.max_review_cycles,
+            );
         let delivered_head = if matches!(
             execution.kind,
             ExecutionKind::RevisionImplementation | ExecutionKind::CiRemediation
@@ -1500,14 +1505,50 @@ fn release_pending_review_hold_with_verdict(work_db: &crate::work::WorkDb, work_
     }
 }
 
+/// `true` when `merge_request_current_head_review` is enabled and an active
+/// merge request on `cycle_root_id` authorises a pre-merge AI review of
+/// `head_sha` despite the review cycle cap.
+pub(super) fn merge_request_authorizes_review(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &boss_feature_flags::FeatureFlagsStore,
+    cycle_root_id: &str,
+    head_sha: Option<&str>,
+) -> bool {
+    if !feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG) {
+        return false;
+    }
+    match work_db.merge_request_authorizes_head_review(cycle_root_id, head_sha) {
+        Ok(authorizes) => authorizes,
+        Err(err) => {
+            tracing::warn!(
+                cycle_root_id,
+                ?head_sha,
+                ?err,
+                "merge_request_authorizes_review: failed to query active merge request; assuming not authorised",
+            );
+            false
+        }
+    }
+}
+
 /// `true` when a revision's push will not be reviewed because its row is
-/// parked or its review cycle is at `max_review_cycles`; such a revision goes
-/// straight to `in_review` and takes no hold, so it needs no recorded head.
-pub(super) fn review_skipped_before_hold(work_db: &crate::work::WorkDb, work_item_id: &str, max_cycles: usize) -> bool {
+/// parked or its review cycle is at `max_review_cycles` (unless an authorising
+/// merge request overrides the cycle cap, in which case this returns `false`);
+/// such a revision goes straight to `in_review` and takes no hold, so it needs
+/// no recorded head.
+pub(super) fn review_skipped_before_hold(
+    work_db: &crate::work::WorkDb,
+    feature_flags: &boss_feature_flags::FeatureFlagsStore,
+    work_item_id: &str,
+    max_cycles: usize,
+) -> bool {
     if reviewer_suppressed_by_park(work_db, work_item_id) {
         return true;
     }
     let cycle_root_id = work_db.review_cycle_root_id(work_item_id);
+    if merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, None) {
+        return false;
+    }
     matches!(work_db.get_task_review_cycle_state(&cycle_root_id), Ok((cycle, _)) if (cycle as usize) >= max_cycles)
 }
 
@@ -1597,13 +1638,21 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
     let pure_rebase_gate =
         super::finalize_passes::pure_rebase_skip_gate(work_db, branch_verifier, pr_url, execution, &cycle_root_id)
             .await;
-    let skip_baseline = super::single_review_pass::delivery_baseline(
-        work_db,
-        feature_flags,
-        execution,
-        &cycle_root_id,
-        last_reviewed_sha,
-    );
+    let post_head_hint = pure_rebase_gate
+        .post_head
+        .as_deref()
+        .or(execution.pr_head_after.as_deref());
+    let skip_baseline = if merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, post_head_hint) {
+        last_reviewed_sha
+    } else {
+        super::single_review_pass::delivery_baseline(
+            work_db,
+            feature_flags,
+            execution,
+            &cycle_root_id,
+            last_reviewed_sha,
+        )
+    };
     let noop_skip = match pure_rebase_gate.skip_reason {
         Some(reason) => super::finalize_passes::NoopSkipOutcome {
             reason: Some(reason),
@@ -1673,7 +1722,12 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
-    if super::single_review_pass::exempts_execution(work_db, feature_flags, execution, &cycle_root_id) {
+    let merge_request_authorizes =
+        merge_request_authorizes_review(work_db, feature_flags, &cycle_root_id, skip_head_sha);
+
+    if !merge_request_authorizes
+        && super::single_review_pass::exempts_execution(work_db, feature_flags, execution, &cycle_root_id)
+    {
         tracing::info!(
             work_item_id,
             "run_done post-effects: single_review_pass: not reviewing the review-fix revision",
@@ -1703,7 +1757,7 @@ pub(super) async fn maybe_enqueue_declared_delivery_reviewer(
         return;
     }
 
-    if (review_cycle as usize) >= max_review_cycles {
+    if !merge_request_authorizes && (review_cycle as usize) >= max_review_cycles {
         tracing::info!(
             work_item_id,
             max_review_cycles,

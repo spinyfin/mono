@@ -16,6 +16,8 @@ use super::{DecisionNotifications, TopicBroker};
 #[derive(bon::Builder)]
 pub(super) struct BrokerExecutionPublisher {
     work_db: Arc<WorkDb>,
+    #[builder(default)]
+    thread_state: std::sync::OnceLock<std::sync::Weak<super::ServerState>>,
     event_bus: Arc<boss_event_bus::EventBus>,
     topic_broker: Arc<TopicBroker>,
     work_revision: Arc<AtomicU64>,
@@ -37,6 +39,10 @@ pub(super) struct BrokerExecutionPublisher {
 }
 
 impl BrokerExecutionPublisher {
+    pub(super) fn set_thread_state(&self, state: std::sync::Weak<super::ServerState>) {
+        let _ = self.thread_state.set(state);
+    }
+
     pub(super) fn set_kick(&self, f: impl Fn() + Send + Sync + 'static) {
         let _ = self.kick.set(Arc::new(f));
     }
@@ -57,6 +63,9 @@ impl BrokerExecutionPublisher {
         class: InvalidationClass,
     ) {
         self.topic_broker.refresh_decisions(&self.work_db, false).await;
+        if let Some(state) = self.thread_state.get().and_then(std::sync::Weak::upgrade) {
+            super::coordinator_thread_reconciliation::work_changed(&state, &[work_item_id.to_owned()]);
+        }
         tracing::info!(
             source = "execution",
             reason,

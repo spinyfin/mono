@@ -121,6 +121,14 @@ pub const MODEL_PRICING: &[ModelPricing] = &[
         openai_cache: true,
         proxy: false,
     },
+    // https://aistudio.google.com/docs/pricing — retrieved 2026-12-21. Implicit caching only.
+    ModelPricing {
+        model: "gemini-helium",
+        base: price(1.5, 7.5, None, None, 0.075),
+        long: None,
+        openai_cache: false,
+        proxy: false,
+    },
     // https://aistudio.google.com/docs/pricing — retrieved 2026-12-06. Implicit caching only.
     ModelPricing {
         model: "gemini-4-hydrogen",

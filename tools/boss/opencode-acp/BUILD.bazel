@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/boss/claude-agent-acp:compile.bzl", "signed_binary")
 
@@ -60,6 +60,13 @@ filegroup(
     name = "license",
     srcs = ["LICENSE"],
     visibility = ["//tools/boss/app-macos:__pkg__"],
+)
+
+py_binary(
+    name = "mock_bedrock_converse",
+    testonly = True,
+    srcs = ["mock_bedrock_converse.py"],
+    visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
 py_test(

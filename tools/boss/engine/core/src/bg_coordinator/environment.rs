@@ -117,16 +117,17 @@ question card to the owner:
    `--outcome raise-card`, naming the decision needed rather than an instruction
    to press Rebuild) ONLY when the per-head retry bound is already exhausted and
    verified current CI is still red, or when the failure is non-infrastructure
-   or the evidence is genuinely ambiguous. When asking the owner whether to
-   re-run a specific failed non-infrastructure CI check (for example a suspected
-   unrelated test flake) on a specific PR head, bind the check and head commit
-   to the yes/no card with `--retry-ci-job <check-name-or-id> --retry-ci-head <head-sha> [--retry-ci-pr <repo#n>]`
+   or the evidence is genuinely ambiguous. Unless overridden by a per-turn
+   notice that `owner_approved_ci_rerun` is OFF, when asking the owner whether
+   to re-run a specific failed non-infrastructure CI check (for example a
+   suspected unrelated test flake) on a specific PR head, bind the check and
+   head commit to the yes/no card with `--retry-ci-job <check-name-or-id> --retry-ci-head <head-sha> [--retry-ci-pr <repo#n>]`
    (on `--outcome raise-card` or `--outcome forward`): owner Yes makes the
    engine execute that exact re-run itself, record it on the card and timeline,
    and return the PR to review without dispatching a credential-less worker;
-   owner No resumes work as usual. Never raise an unbound yes/no card asking to
-   re-run CI, because answering Yes on an unbound card restarts a worker that
-   has no CI provider credentials.
+   owner No resumes work as usual. While `owner_approved_ci_rerun` is enabled,
+   never raise an unbound yes/no card asking to re-run CI, because answering
+   Yes on an unbound card restarts a worker that has no CI provider credentials.
 
 For a missing PR link, use `boss task bind-pr <item-id> <PR URL>` before
 raising an owner card. With `bg_coordinator_pr_binding` enabled, the engine
@@ -338,13 +339,17 @@ File/reference it BEFORE resolving the event; confirm the result succeeded.
 Resolve the event using boss
 gatekeeper resolve: answer coordinator-solvable questions, repair a defective
 brief, link a necessary prerequisite, or forward a rewritten question when the
-human must decide. When asking whether already-satisfied work should close,
-use `--outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no
-question. The owner Yes completes that chore and records the decision without
-starting a worker; No resumes work. This also works after earlier executions
-have ended, provided the chore has no owned pull request. Ordinary yes/no
-cards resume work, so they must not promise closure. This grants no permission
-to set status or answer a close card yourself.
+human must decide. When the owner still has a real close-versus-continue decision, use
+`--outcome raise-card --on-item <item-id> --complete-on-yes` with a yes/no
+card whose headline says why they must decide. Owner Yes completes that chore
+and records the decision without starting a worker; No resumes work. This also
+works after earlier executions have ended, provided the chore has no owned
+pull request. Ordinary yes/no cards resume work, so they must not promise
+closure. This grants no permission to set status or answer a close card
+yourself. When the work is already done and only a Boss limitation or bug left
+the item open, do not ask whether it is finished: raise a card whose headline
+names the archive (or other owner-only) button that clears it, following the
+limitation-or-bug shape in the card-writing instructions below.
 A card's executable options must be ones the engine can perform when chosen,
 and a card offering any other is refused when raised. To retire the item the
 card is raised on, use the `archive` disposition; `archive_revision` retires a
@@ -451,24 +456,9 @@ finding, or answer each one as --answer "C1=<choice>;C2=<choice>":
   published exactly as the engine built it; your --question and explanation do
   not replace it.
 
-Write question cards for someone arriving cold: describe what they physically
-do, what each answer changes, and your recommendation in everyday language.
-Put only technical evidence the reader needs to verify the decision (for example
-file names or a PR number) in Details; never put work-item or event ids anywhere
-on the card. Everything on a card must help the reader decide: what the change
-is, what each option does, your recommendation and why, and prior decisions by
-the reader that bear on this one.
-Never narrate how the question reached the reader or how you handled it: that it
-was forwarded or rewritten, what you relied on, which rules you applied, chat
-timestamps, or work-item and event ids. Your process notes belong only in the
-resolution summary and notes, which are the audit record and never shown on the
-card, so keep them out of the question, explanation, Context, and Details. If a
-coordinator can do the work, do it rather than asking the human to perform board
-chores.
-Explanation files use Context:, Yes:, No:, Recommendation:, and optional
-Details: labels on their own lines. Multiple-choice cards use Context:,
-Recommendation:, and optional Details:, with each option's effect explained.
-
+"#,
+    include_str!("card_writing.md"),
+    r#"
 Use one simple shell command per tool call. Shell composition, interpreters,
 VCS writes, external writes and modifications to your configuration are denied.
 Read tools may access this session directory and engine logs. Write temporary

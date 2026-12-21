@@ -1,13 +1,12 @@
 Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
 See fast-filesystem-startup.md for semantics and rollout.
 Apply after fast-filesystem-startup-store.patch.
-
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..fffa91b
+index 00000000..d634882d
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,1304 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -19,12 +18,13 @@ index 0000000..fffa91b
 +
 +use bytes::Bytes;
 +use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
-+use nativelink_error::Error;
++use nativelink_error::{Code, Error};
 +use nativelink_macro::nativelink_test;
 +use nativelink_store::filesystem_store::{
 +    DIGEST_FOLDER_V2, FileEntryImpl, FilesystemStore, FilesystemStoreTestHooks,
 +};
 +use nativelink_util::common::{DigestInfo, make_temp_path};
++use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 +use nativelink_util::store_trait::{StoreDriver, StoreKey, StoreLike};
 +use opentelemetry::metrics::{
 +    Counter, Histogram, HistogramBuilder, InstrumentBuilder, InstrumentProvider, Meter,
@@ -94,6 +94,9 @@ index 0000000..fffa91b
 +const fn digest_for(id: u8, logical_size: u64) -> DigestInfo {
 +    DigestInfo::new([id; 32], logical_size)
 +}
++
++// magic(8) + block_size(8) + next_generation(8) + fingerprints(5*64) = 344
++const DIGEST_COUNT_OFFSET: usize = 344;
 +
 +#[nativelink_test]
 +async fn persisted_index_serves_on_demand_before_hydration_and_preserves_lru() -> Result<(), Error>
@@ -389,7 +392,7 @@ index 0000000..fffa91b
 +}
 +
 +#[nativelink_test]
-+async fn paused_cold_scan_lookup_waits_for_scan_not_readdir() -> Result<(), Error> {
++async fn paused_cold_scan_has_does_not_wait() -> Result<(), Error> {
 +    let spec = FilesystemSpec {
 +        content_path: make_temp_path("c2-content"),
 +        temp_path: make_temp_path("c2-temp"),
@@ -419,48 +422,44 @@ index 0000000..fffa91b
 +    hooks.wait_until_cold_scan_paused().await;
 +
 +    let missing = digest_for(99, 4);
-+    let mut hit_tasks = Vec::new();
-+    for digest in keys {
-+        let looking = store.clone();
-+        hit_tasks.push(tokio::spawn(async move { looking.has(digest).await }));
-+    }
-+    let looking = store.clone();
-+    let miss_task = tokio::spawn(async move { looking.has(missing).await });
-+    // A per-key readdir of this tiny directory would finish immediately. Waiting
-+    // on the paused scan must not. Keys already loaded by the eager probe may
-+    // resolve without waiting; at least one on-disk key and the miss must not.
-+    sleep(Duration::from_millis(50)).await;
-+    let finished_hits = hit_tasks.iter().filter(|task| task.is_finished()).count();
-+    assert!(
-+        finished_hits < keys.len(),
-+        "unscanned existing keys during a paused cold scan must wait for the scan, not readdir"
++    assert_eq!(
++        timeout(Duration::from_millis(200), store.has(missing))
++            .await
++            .expect("missing-key has() waited for the paused cold scan")?,
++        None,
++        "FindMissingBlobs of an absent key must not wait for the cold scan"
 +    );
++    let mut unscanned = None;
++    for digest in keys {
++        let found = timeout(Duration::from_millis(200), store.has(digest))
++            .await
++            .expect("existing-key has() waited for the paused cold scan")?;
++        if found.is_none() {
++            unscanned = Some(digest);
++        }
++    }
++    let existing = unscanned.expect(
++        "unscanned on-disk keys must be reported missing during a cold scan so the client can re-upload",
++    );
++
++    let reading = store.clone();
++    let read_task =
++        tokio::spawn(async move { reading.get_part_unchunked(existing, 0, None).await });
++    sleep(Duration::from_millis(50)).await;
 +    assert!(
-+        !miss_task.is_finished(),
-+        "missing-key lookup during a paused cold scan must not walk the directory"
++        !read_task.is_finished(),
++        "blob reads of not-yet-indexed keys must wait for the cold scan"
 +    );
 +    hooks.release_cold_scan();
-+    for hit_task in hit_tasks {
-+        assert_eq!(
-+            timeout(Duration::from_secs(10), hit_task)
-+                .await
-+                .expect("existing-key lookup hung")
-+                .expect("hit task panicked")?,
-+            Some(4)
-+        );
-+    }
 +    assert_eq!(
-+        timeout(Duration::from_secs(10), miss_task)
++        timeout(Duration::from_secs(10), read_task)
 +            .await
-+            .expect("missing-key lookup hung")
-+            .expect("miss task panicked")?,
-+        None
-+    );
-+    store.wait_for_background_scan().await;
-+    assert_eq!(
-+        store.get_part_unchunked(keys[0], 0, None).await?,
++            .expect("blob read hung")
++            .expect("read task panicked")?,
 +        Bytes::from_static(b"disk")
 +    );
++    store.wait_for_background_scan().await;
++    assert_eq!(store.has(missing).await?, None);
 +    Ok(())
 +}
 +
@@ -470,7 +469,7 @@ index 0000000..fffa91b
 +        content_path: make_temp_path("c3-content"),
 +        temp_path: make_temp_path("c3-temp"),
 +        eviction_policy: Some(EvictionPolicy {
-+            max_bytes: 4 * 4096 + 1,
++            max_bytes: 16 * 4096,
 +            ..Default::default()
 +        }),
 +        ..Default::default()
@@ -487,6 +486,8 @@ index 0000000..fffa91b
 +    }
 +
 +    let hooks = FilesystemStoreTestHooks::default();
++    // Several small batches, so shutdown lands with hydration unfinished.
++    hooks.set_hydration_insert_chunk(2);
 +    hooks.hold_hydration_after_prepare();
 +    let store =
 +        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
@@ -496,14 +497,31 @@ index 0000000..fffa91b
 +    let persist_task = tokio::spawn(async move {
 +        persisting.persist_index_on_shutdown().await;
 +    });
-+    hooks.wait_until_persist_after_freeze_paused().await;
-+    drop(store.get_evicting_map().evict_to_capacity().await);
-+    hooks.release_persist_after_freeze();
++    sleep(Duration::from_millis(100)).await;
++    assert!(
++        !persist_task.is_finished(),
++        "persist must wait for the hydrator's in-flight claimed batch"
++    );
++    // Releasing hydration lets the batch finish; persist then reaches the
++    // post-freeze barrier.
 +    hooks.release_hydration_after_prepare();
++    hooks.wait_until_persist_after_freeze_paused().await;
++    hooks.release_persist_after_freeze();
 +    timeout(Duration::from_secs(10), persist_task)
 +        .await
 +        .expect("persist_index_on_shutdown deadlocked")
 +        .expect("persist task panicked");
++    drop(store);
++
++    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++    reopened.wait_for_background_scan().await;
++    for digest in keys {
++        assert_eq!(
++            reopened.has(digest).await?,
++            Some(7),
++            "shutdown during hydration must persist every claimed key"
++        );
++    }
 +    Ok(())
 +}
 +
@@ -914,5 +932,382 @@ index 0000000..fffa91b
 +            Bytes::from_static(b"keep")
 +        );
 +    }
++    Ok(())
++}
++
++#[nativelink_test]
++async fn claimed_snapshot_key_returns_after_claiming_batch() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c5-claim-content"),
++        temp_path: make_temp_path("c5-claim-temp"),
++        ..Default::default()
++    };
++    let keys: Vec<_> = (1_u8..=6).map(|id| digest_for(80 + id, 4)).collect();
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in &keys {
++            store
++                .update_oneshot(*digest, Bytes::from_static(b"slot"))
++                .await?;
++        }
++        store.persist_index_on_shutdown().await;
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.set_hydration_insert_chunk(2);
++    hooks.hold_hydration_after_prepare();
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_hydration_after_prepare_paused().await;
++
++    let mru = keys[keys.len() - 1];
++    let reading = store.clone();
++    let read_task = tokio::spawn(async move { reading.get_part_unchunked(mru, 0, None).await });
++    sleep(Duration::from_millis(50)).await;
++    assert!(
++        !read_task.is_finished(),
++        "a claimed snapshot key must wait for the claiming batch"
++    );
++    hooks.pulse_hydration_after_prepare().await;
++    // The hydrator pauses again on the next chunk. The waiter must return
++    // after the claiming batch, not after the rest of hydration.
++    hooks.wait_until_hydration_after_prepare_paused().await;
++    assert_eq!(
++        timeout(Duration::from_secs(10), read_task)
++            .await
++            .expect("claimed-slot waiter spun until hydration finished")
++            .expect("read task panicked")?,
++        Bytes::from_static(b"slot")
++    );
++    hooks.release_hydration_after_prepare();
++    store.wait_for_background_scan().await;
++    Ok(())
++}
++
++#[nativelink_test]
++async fn claimed_snapshot_key_evicted_after_insert_does_not_wait_for_other_batches()
++-> Result<(), Error> {
++    // One entry fits, so each two-key batch evicts one of its keys right after
++    // inserting it. A waiter on an evicted key must return when its own batch
++    // is done, even while a later batch is still in flight.
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c5-evict-content"),
++        temp_path: make_temp_path("c5-evict-temp"),
++        ..Default::default()
++    };
++    let keys: Vec<_> = (1_u8..=6).map(|id| digest_for(120 + id, 4)).collect();
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in &keys {
++            store
++                .update_oneshot(*digest, Bytes::from_static(b"slot"))
++                .await?;
++        }
++        store.persist_index_on_shutdown().await;
++    }
++    // Reopen with room for a single entry so each batch evicts on insert.
++    let spec = FilesystemSpec {
++        eviction_policy: Some(EvictionPolicy {
++            max_bytes: 4096,
++            ..Default::default()
++        }),
++        ..spec
++    };
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.set_hydration_insert_chunk(2);
++    hooks.hold_hydration_after_prepare();
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_hydration_after_prepare_paused().await;
++
++    // The two most recent keys form the first batch.
++    let first_batch = [keys[keys.len() - 1], keys[keys.len() - 2]];
++    let readers: Vec<_> = first_batch
++        .into_iter()
++        .map(|digest| {
++            let reading = store.clone();
++            tokio::spawn(async move { reading.get_part_unchunked(digest, 0, None).await })
++        })
++        .collect();
++    sleep(Duration::from_millis(50)).await;
++    assert!(
++        readers.iter().all(|reader| !reader.is_finished()),
++        "claimed snapshot keys must wait for the claiming batch"
++    );
++    hooks.pulse_hydration_after_prepare().await;
++    // The next batch is now claimed and held in flight.
++    hooks.wait_until_hydration_after_prepare_paused().await;
++    let mut missing = 0;
++    for reader in readers {
++        let result = timeout(Duration::from_secs(10), reader)
++            .await
++            .expect("waiter on a claimed slot waited for an unrelated in-flight batch")
++            .expect("read task panicked");
++        match result {
++            Ok(bytes) => assert_eq!(bytes, Bytes::from_static(b"slot")),
++            Err(err) => {
++                assert_eq!(err.code, Code::NotFound);
++                missing += 1;
++            }
++        }
++    }
++    assert!(
++        missing >= 1,
++        "the batch must have evicted a key right after inserting it"
++    );
++    hooks.release_hydration_after_prepare();
++    store.wait_for_background_scan().await;
++    Ok(())
++}
++
++#[nativelink_test]
++async fn paused_cold_scan_action_cache_read_of_absent_key_does_not_wait() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c1-ac-content"),
++        temp_path: make_temp_path("c1-ac-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for id in 61_u8..=64 {
++            store
++                .update_oneshot(digest_for(id, 4), Bytes::from_static(b"disk"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.hold_cold_scan_before_readdir();
++    hooks.set_cold_scan_readdir_chunk(2);
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    store.set_cold_scan_reads_miss(true);
++    hooks.wait_until_cold_scan_paused().await;
++
++    let err = timeout(
++        Duration::from_millis(500),
++        store.get_part_unchunked(digest_for(99, 4), 0, None),
++    )
++    .await
++    .expect("an action-cache read of an absent key waited for the cold scan")
++    .expect_err("an absent key cannot be read");
++    assert_eq!(err.code, Code::NotFound);
++
++    hooks.release_cold_scan();
++    store.wait_for_background_scan().await;
++    assert_eq!(
++        store.get_part_unchunked(digest_for(62, 4), 0, None).await?,
++        Bytes::from_static(b"disk"),
++        "once the scan is done the on-disk entry is readable"
++    );
++    Ok(())
++}
++
++#[nativelink_test]
++async fn cold_scan_keeps_file_published_by_concurrent_reupload_of_removed_key() -> Result<(), Error>
++{
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c3-live-content"),
++        temp_path: make_temp_path("c3-live-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    let keys = [
++        digest_for(71, 4),
++        digest_for(72, 4),
++        digest_for(73, 4),
++        digest_for(74, 4),
++    ];
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in keys {
++            store
++                .update_oneshot(digest, Bytes::from_static(b"old!"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.hold_cold_scan_before_readdir();
++    hooks.hold_emplace_after_rename();
++    hooks.set_cold_scan_readdir_chunk(16);
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_cold_scan_paused().await;
++
++    // Remove, then re-upload: the upload publishes its file and stops before
++    // its map insert, while the scan has not yet read the directory.
++    let target = keys[1];
++    assert!(Pin::new(store.as_ref()).remove(target.into()).await?);
++    let uploading = store.clone();
++    let upload_task = tokio::spawn(async move {
++        uploading
++            .update_oneshot(target, Bytes::from_static(b"new!"))
++            .await
++    });
++    hooks.wait_until_emplace_after_rename_paused().await;
++
++    // The scan now reads the published file and inserts it before the upload
++    // does.
++    hooks.release_cold_scan();
++    timeout(Duration::from_secs(10), store.wait_for_background_scan())
++        .await
++        .expect("cold scan did not finish");
++    hooks.release_emplace_after_rename();
++    timeout(Duration::from_secs(10), upload_task)
++        .await
++        .expect("upload hung")
++        .expect("upload task panicked")?;
++
++    assert_eq!(
++        store.get_part_unchunked(target, 0, None).await?,
++        Bytes::from_static(b"new!"),
++        "the scan must not retire the file a live re-upload just published"
++    );
++    Ok(())
++}
++
++#[nativelink_test]
++async fn cold_scan_does_not_resurrect_key_removed_before_insert() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c7-tombstone-content"),
++        temp_path: make_temp_path("c7-tombstone-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    let keys = [
++        digest_for(91, 4),
++        digest_for(92, 4),
++        digest_for(93, 4),
++        digest_for(94, 4),
++    ];
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in keys {
++            store
++                .update_oneshot(digest, Bytes::from_static(b"old!"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.hold_cold_scan_before_insert();
++    hooks.set_cold_scan_readdir_chunk(16);
++    let store =
++        FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks.clone()).await?;
++    hooks.wait_until_cold_scan_before_insert_paused().await;
++    assert!(Pin::new(store.as_ref()).remove(keys[2].into()).await?);
++    hooks.release_cold_scan_before_insert();
++    store.wait_for_background_scan().await;
++    assert_eq!(
++        store.has(keys[2]).await?,
++        None,
++        "a remove that races the scan insert must not be resurrected"
++    );
++    Ok(())
++}
++
++#[nativelink_test]
++async fn cold_scan_retries_transient_readdir_failure() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c8-retry-content"),
++        temp_path: make_temp_path("c8-retry-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    let keys = [
++        digest_for(101, 4),
++        digest_for(102, 4),
++        digest_for(103, 4),
++        digest_for(104, 4),
++    ];
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        for digest in keys {
++            store
++                .update_oneshot(digest, Bytes::from_static(b"ok!!"))
++                .await?;
++        }
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.fail_next_cold_scan_readdirs(1);
++    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks).await?;
++    store.wait_for_background_scan().await;
++    for digest in keys {
++        assert_eq!(
++            store.get_part_unchunked(digest, 0, None).await?,
++            Bytes::from_static(b"ok!!")
++        );
++    }
++    match HealthStatusIndicator::check_health(&*store, "".into()).await {
++        HealthStatus::Ok { .. } => {}
++        other => panic!("retrying scan should leave health ok, got {other:?}"),
++    }
++    Ok(())
++}
++
++#[nativelink_test]
++async fn exhausted_cold_scan_retries_mark_health_failed() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c8-fail-content"),
++        temp_path: make_temp_path("c8-fail-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        store
++            .update_oneshot(digest_for(111, 4), Bytes::from_static(b"keep"))
++            .await?;
++    }
++
++    let hooks = FilesystemStoreTestHooks::default();
++    hooks.fail_next_cold_scan_readdirs(32);
++    // Eager limit 0 so the single on-disk entry is not fully consumed during
++    // construction; the injected readdir failures must hit the background scan.
++    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 0, hooks).await?;
++    store.wait_for_background_scan().await;
++    match HealthStatusIndicator::check_health(&*store, "".into()).await {
++        HealthStatus::Failed { message, .. } => {
++            assert!(
++                message.contains("background directory scan failed"),
++                "unexpected health message: {message}"
++            );
++        }
++        other => panic!("exhausted retries should fail health, got {other:?}"),
++    }
++    Ok(())
++}
++
++#[nativelink_test]
++async fn oversized_index_counts_fall_back_to_scan_instead_of_allocating() -> Result<(), Error> {
++    let spec = FilesystemSpec {
++        content_path: make_temp_path("c9-content"),
++        temp_path: make_temp_path("c9-temp"),
++        block_size: 1,
++        ..Default::default()
++    };
++    let k1 = digest_for(121, 4);
++    {
++        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
++        store
++            .update_oneshot(k1, Bytes::from_static(b"data"))
++            .await?;
++        store.persist_index_on_shutdown().await;
++    }
++
++    let index_path = format!("{}/content.index", spec.temp_path);
++    let mut raw = std::fs::read(&index_path)?;
++    raw[DIGEST_COUNT_OFFSET..DIGEST_COUNT_OFFSET + 8].copy_from_slice(&u64::MAX.to_le_bytes());
++    std::fs::write(&index_path, raw)?;
++
++    let recovered = FilesystemStore::<FileEntryImpl>::new_with_eager_scan_limit(&spec, 1).await?;
++    recovered.wait_for_background_scan().await;
++    assert_eq!(
++        recovered.get_part_unchunked(k1, 0, None).await?,
++        Bytes::from_static(b"data")
++    );
 +    Ok(())
 +}

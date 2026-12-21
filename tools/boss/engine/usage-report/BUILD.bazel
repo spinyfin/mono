@@ -8,7 +8,7 @@ filegroup(
     name = "token_usage_seed_sql",
     srcs = ["fixtures/token-usage-seed.sql"],
     visibility = [
-        "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
 )
@@ -21,9 +21,12 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/cost-pricing:__pkg__",
         "//tools/boss/engine/cost-report:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/run-cost-capture:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
     ],
     deps = [

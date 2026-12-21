@@ -979,6 +979,23 @@ pub(crate) fn resolve_admission_deferred_attention_for_cycle_in_tx(
     Ok(())
 }
 
+pub(crate) fn resolve_cycle_bound_attention_for_cycle_in_tx(tx: &Transaction<'_>, cycle_root_id: &str) -> Result<()> {
+    let ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(tx, cycle_root_id)?;
+    for id in ids {
+        crate::resolve_attention_kind_in_tx(
+            tx,
+            &id,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND,
+        )?;
+    }
+    crate::resolve_attention_kind_in_tx(
+        tx,
+        cycle_root_id,
+        boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND,
+    )?;
+    Ok(())
+}
+
 /// Drop never-started pre-merge batches whose members cannot dispatch under
 /// the current focus set or an all-spawns pause, freeing their reservations.
 ///
@@ -1227,6 +1244,15 @@ pub(crate) fn fail_review_batch_with_attention(
         release_held_revision_after_terminal_batch_in_tx(tx, &batch.cycle_root_id, &batch.target_sha, now)?
     {
         crate::cascade_dependents_after_prereq_status_change(pending, tx, &released_id, "in_review", now)?;
+    }
+    if batch.phase == ReviewBatchPhase::PreMerge {
+        let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+            tx,
+            pending,
+            &batch.cycle_root_id,
+            "review_ended_without_verdict",
+            Some(&batch.target_sha),
+        )?;
     }
     Ok(())
 }
@@ -1701,6 +1727,15 @@ impl WorkDb {
         for released_id in &released {
             crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, released_id, "in_review", &now)?;
         }
+        if !released.is_empty() {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &cycle_root_id,
+                "review_hold_released",
+                Some(target_sha),
+            )?;
+        }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(if released.iter().any(|id| id == revision_id) {
             ReviewHoldSettlement::Released {
@@ -1742,6 +1777,13 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         if released {
             crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                work_item_id,
+                "review_hold_released",
+                None,
+            )?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(released)
@@ -1976,15 +2018,31 @@ impl WorkDb {
         // snapshot the ExistingBatch/LegacyExecution reads above did.
         // A requested review keeps its origin through automatic retries.
         let suppress_skip = !explicit_origin && crate::review_skip_policy::enabled(&tx)?;
+        let merge_request_authorizes = !explicit
+            && !delta
+            && crate::merge_request_review_policy::authorizes_head_review_in_tx(
+                &tx,
+                &input.cycle_root_id,
+                Some(&input.target_sha),
+            )?;
+        let skip_blocks = |tx: &Transaction<'_>, work_item_id: &str, target_sha: &str| -> Result<bool> {
+            if !suppress_skip {
+                return Ok(false);
+            }
+            if merge_request_authorizes {
+                WorkDb::noop_skip_recorded_at_head_in_tx(tx, work_item_id, target_sha)
+            } else {
+                WorkDb::skip_recorded_at_head_in_tx(tx, work_item_id, target_sha)
+            }
+        };
         let already_reviewed = !explicit
             && !delta
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
-                || (suppress_skip
-                    && WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?)
+                || skip_blocks(&tx, &input.cycle_root_id, &input.target_sha)?
                 || match &input.legacy_task_id {
                     Some(task_id) => {
                         WorkDb::already_reviewed_at_head_in_tx(&tx, task_id, &input.target_sha)?
-                            || (suppress_skip && WorkDb::skip_recorded_at_head_in_tx(&tx, task_id, &input.target_sha)?)
+                            || skip_blocks(&tx, task_id, &input.target_sha)?
                     }
                     None => false,
                 });
@@ -2070,6 +2128,9 @@ impl WorkDb {
         crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
         let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
         resolve_admission_deferred_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id, &batch.target_sha)?;
+        if merge_request_authorizes {
+            resolve_cycle_bound_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id)?;
+        }
         if explicit {
             crate::resolve_attention_kind_in_tx(&tx, &batch.cycle_root_id, crate::CHURN_GUARD_PARKED_ATTENTION_KIND)?;
         }
@@ -2208,6 +2269,20 @@ impl WorkDb {
     pub fn review_batch_members(&self, batch_id: &str) -> Result<Vec<ReviewBatchMember>> {
         let conn = self.connect()?;
         review_batch_members_in(&conn, batch_id)
+    }
+
+    /// Stamp the live family onto a pending review member so history and
+    /// launch records agree on the model that will actually run. Compose is
+    /// the launch, so this is allowed after `start_execution_run` has already
+    /// set `started_at`.
+    pub fn record_unstarted_review_member_resolved_model(&self, member_id: &str, resolved_model: &str) -> Result<()> {
+        let now = now_string();
+        self.connect()?.execute(
+            "UPDATE pr_review_batch_members SET resolved_model = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2",
+            params![member_id, resolved_model, now],
+        )?;
+        Ok(())
     }
 
     /// Advance a batch past `collecting`/`supervising` if its members have
@@ -2525,11 +2600,19 @@ impl WorkDb {
                 .repo_remote_url(dead.repo_remote_url)
                 .build(),
         )?;
+        let single_reviewer = review_batch_by_id_in(&tx, &member.batch_id)?.is_some_and(|batch| batch.single_reviewer);
+        let retry_model = boss_engine_driver::live_agy_review_member_model(
+            member.requested_driver.as_str(),
+            member.role,
+            single_reviewer,
+        )
+        .map(str::to_owned)
+        .unwrap_or_else(|| member.resolved_model.clone());
         let member_input = ReviewBatchMemberCreateInput::builder()
             .attempt(member.attempt + 1)
             .provider_effort(member.provider_effort)
             .requested_driver(member.requested_driver)
-            .resolved_model(member.resolved_model)
+            .resolved_model(retry_model)
             .role(member.role)
             .status(ReviewBatchMemberStatus::Pending)
             .execution_id(retry.id.clone())
@@ -2794,12 +2877,12 @@ impl WorkDb {
             // releases a revision held for a reaped batch's head until a
             // replacement generation decides that head, and nothing does once
             // the generation cap allows no replacement.
-            if let Some((phase, target_sha)) = reaped_target
-                && phase == ReviewBatchPhase::PreMerge.as_str()
-                && deleted_at.is_none()
-            {
+            let pre_merge_reaped_target = reaped_target.as_ref().and_then(|(phase, target_sha)| {
+                (phase == ReviewBatchPhase::PreMerge.as_str() && deleted_at.is_none()).then_some(target_sha.as_str())
+            });
+            if let Some(target_sha) = pre_merge_reaped_target {
                 for released_id in
-                    release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, &target_sha, &now)?
+                    release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, target_sha, &now)?
                 {
                     crate::cascade_dependents_after_prereq_status_change(
                         &mut pending,
@@ -2867,7 +2950,7 @@ impl WorkDb {
                 crate::workitems::insert_attention_item_row(
                     &tx,
                     &CreateAttentionItemInput::builder()
-                        .work_item_id(cycle_root_id)
+                        .work_item_id(&cycle_root_id)
                         .kind(PR_REVIEW_BATCH_STALE_ATTENTION_KIND)
                         .title("Automated reviewer: review batch reaped")
                         .body_markdown(format!(
@@ -2881,6 +2964,15 @@ impl WorkDb {
                              head unreviewed for a human to decide."
                         ))
                         .build(),
+                )?;
+            }
+            if !pr_ended && let Some(target_sha) = pre_merge_reaped_target {
+                let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                    &tx,
+                    &mut pending,
+                    &cycle_root_id,
+                    "review_ended_without_verdict",
+                    Some(target_sha),
                 )?;
             }
             commit_and_publish(tx, pending, &self.event_bus)?;

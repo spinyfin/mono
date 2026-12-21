@@ -280,8 +280,15 @@ fn gemini_work_type_overrides_and_ceilings_are_preserved() {
         .build();
     let decision = route(&request, &fleet(), &Policy::default());
     let agy = candidate(&decision, "agy");
-    assert_eq!(agy.model.as_deref(), Some("gemini-4-hydrogen-xhigh"));
+    assert_eq!(agy.model.as_deref(), Some("gemini-helium-xhigh"));
     assert_eq!(agy.model_source.as_deref(), Some("execution_kind"));
+    {
+        let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
+        let legacy_decision = route(&request, &fleet(), &Policy::default());
+        let legacy_agy = candidate(&legacy_decision, "agy");
+        assert_eq!(legacy_agy.model.as_deref(), Some("gemini-4-hydrogen-xhigh"));
+        assert_eq!(legacy_agy.model_source.as_deref(), Some("execution_kind"));
+    }
     request.work.execution_kind = ExecutionKind::ProjectDesign;
     request.work.task_kind = TaskKind::Design;
     request.work.created_via.clear();

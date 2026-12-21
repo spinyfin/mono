@@ -1,9 +1,7 @@
 //! Deterministic, production-cardinality fixture; never reads operator state.
 use super::*;
-#[cfg(feature = "scale_measurements")]
 use boss_metrics::population_timing::{PopulationTrace, segment};
 use std::sync::LazyLock;
-#[cfg(feature = "scale_measurements")]
 use std::time::Instant;
 
 // Fixture load is not the thing under measurement. Skip durable commit
@@ -205,8 +203,8 @@ fn seed(conn: &Connection) {
     conn.execute_batch("COMMIT").unwrap();
 }
 
-#[cfg(feature = "scale_measurements")]
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn work_tree_production_scale_measurement() {
     let (_dir, db) = open_seeded("scale");
     let conn = db.connect().unwrap();
@@ -235,7 +233,6 @@ fn work_tree_production_scale_measurement() {
     measure(&db, "scale-product-0", Some(7585));
 }
 
-#[cfg(feature = "scale_measurements")]
 fn measure(db: &WorkDb, product: &str, expected: Option<usize>) {
     let samples: usize = std::env::var("BOSS_BENCH_SAMPLES")
         .map(|value| value.parse().expect("BOSS_BENCH_SAMPLES must be an integer"))
@@ -339,7 +336,6 @@ fn measure(db: &WorkDb, product: &str, expected: Option<usize>) {
 /// and runs them side by side, which bounds the test by its longest probe
 /// rather than their sum. A benchmark run (`BOSS_BENCH_SAMPLES`) keeps them
 /// back to back so no probe's timings include another's load.
-#[cfg(feature = "scale_measurements")]
 fn measure_probes(db: &WorkDb, product: &str, samples: usize) {
     fn on_private_copy(label: &str, probe: impl FnOnce(&WorkDb)) {
         let (_dir, db) = open_seeded(label);
@@ -368,7 +364,6 @@ fn measure_probes(db: &WorkDb, product: &str, samples: usize) {
 /// projection served from the epoch-validated cache. Pins the statement count
 /// of the `db.ai_review_state` segment so a regression back to per-card or
 /// per-board reads fails here, not on a laptop's CPU.
-#[cfg(feature = "scale_measurements")]
 fn measure_cached_reviews(db: &WorkDb, product: &str, samples: usize) {
     use crate::board_caches::BoardCaches;
     let assemble = |caches: Option<&BoardCaches>, label: &str| {
@@ -476,7 +471,6 @@ fn measure_cached_reviews(db: &WorkDb, product: &str, samples: usize) {
 /// Per-item runtime cache: the same assembly, with runtimes served from the
 /// epoch-validated cache. Every cached tree must equal the uncached one, so the
 /// timings below compare identical outputs.
-#[cfg(feature = "scale_measurements")]
 fn measure_cached_runtimes(db: &WorkDb, product: &str, samples: usize) {
     use crate::board_caches::BoardCaches;
     let assemble = |cache: Option<&BoardCaches>, label: &str| {
@@ -566,7 +560,6 @@ fn measure_cached_runtimes(db: &WorkDb, product: &str, samples: usize) {
 /// §2.4): a patch of the named cards, against the full assembly above that
 /// every invalidation costs without the split. Also pins, at production
 /// cardinality, that a patched card is the card the tree produces.
-#[cfg(feature = "scale_measurements")]
 fn measure_runtime_patches(db: &WorkDb, product: &str) {
     use std::collections::HashMap;
     let samples: usize = std::env::var("BOSS_BENCH_SAMPLES")
@@ -633,7 +626,6 @@ fn measure_runtime_patches(db: &WorkDb, product: &str) {
     }
 }
 
-#[cfg(feature = "scale_measurements")]
 fn measure_deltas(db: &WorkDb, product: &str) {
     use boss_protocol::work_tree_delta::WorkTreeCache;
     let mut cache = WorkTreeCache::default();
@@ -664,8 +656,8 @@ fn measure_deltas(db: &WorkDb, product: &str) {
 
 // Optional authorized snapshot measurement. Copies into Bazel's private tmpdir;
 // no source rows, identifiers, or descriptions are printed or checked in.
-#[cfg(feature = "scale_measurements")]
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn work_tree_authorized_snapshot_measurement() {
     let Ok(source) = std::env::var("BOSS_BENCH_SNAPSHOT") else {
         return;

@@ -422,6 +422,7 @@ async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
     };
     let url = "https://github.com/spinyfin/mono/pull/3839";
     let enabled = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_rename_comparison_enabled(|| true)
         .assess_with(&fetcher, url, "approved", "repaired")
@@ -429,6 +430,7 @@ async fn disabling_rename_comparison_restores_the_patchless_rename_hold() {
         .unwrap();
     assert!(matches!(enabled, Decision::Equivalent(_)), "{enabled:?}");
     let disabled = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .with_rename_comparison_enabled(|| false)
         .assess_with(&fetcher, url, "approved", "repaired")
@@ -544,6 +546,7 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .assess_with(&unavailable, url, "approved", "repaired")
         .await
@@ -566,6 +569,7 @@ async fn patchless_rename_fails_closed_without_positive_diff_evidence() {
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .assess_with(&missing_section, url, "approved", "repaired")
         .await
@@ -595,6 +599,7 @@ rename to src/area/feature.rs
         diff_requests: Mutex::new(Vec::new()),
     };
     let decision = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_main_aware_enabled(|| false)
         .assess_with(&mode_changed, url, "approved", "repaired")
         .await

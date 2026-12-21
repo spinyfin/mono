@@ -136,8 +136,12 @@ extension ChatViewModel {
         return projectsForSelectedProduct.filter { !recent.contains($0.id) }
     }
 
+    var workProductSwitcherLabel: String {
+        selectedProduct?.name ?? "Choose product"
+    }
+
     var workSwitcherLabel: String {
-        let product = selectedProduct?.name ?? "Choose product"
+        let product = workProductSwitcherLabel
         return hasProjectFilters ? "\(product) · \(projectFilterDescription)" : product
     }
 }

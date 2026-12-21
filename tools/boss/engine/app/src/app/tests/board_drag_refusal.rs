@@ -417,7 +417,11 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
     };
 
     let sink = make_session_sink();
-    handle_reorder_project_tasks(dispatch(&state, &sink), reorder(Some("task_moved".to_owned()))).await;
+    handle_reorder_project_tasks(
+        dispatch(&state, &sink).into_catalog(),
+        reorder(Some("task_moved".to_owned())),
+    )
+    .await;
     match sole_response(&sink).await {
         FrontendEvent::WorkItemRefused { id, code, message, .. } => {
             assert_eq!(id, "task_moved");
@@ -428,7 +432,7 @@ async fn rejected_reorder_is_refused_with_code_on_the_moved_card() {
     }
 
     let sink = make_session_sink();
-    handle_reorder_project_tasks(dispatch(&state, &sink), reorder(None)).await;
+    handle_reorder_project_tasks(dispatch(&state, &sink).into_catalog(), reorder(None)).await;
     match sole_response(&sink).await {
         FrontendEvent::WorkError { .. } => {}
         other => panic!("expected WorkError for a non-board caller, got {other:?}"),

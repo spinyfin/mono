@@ -1,0 +1,68 @@
+load("@mono_crates_rs//boss-coordinator-usage:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+DEPS = [
+    "//tools/boss/engine/coordinator-chat",
+    "//tools/boss/engine/run-cost-capture",
+    "//tools/boss/engine/transcript-tail",
+    "//tools/boss/engine/utils",
+    "//tools/boss/protocol",
+]
+
+# Owns interactive and background coordinator usage capture on top of
+# `run-cost-capture`, without importing runtime coordinator handoff or
+# background-coordinator modules.
+rust_library(
+    name = "coordinator-usage",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_coordinator_usage",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# Built against work-db's test-support variant so engine-core test builds,
+# which swap in that variant, see one `WorkDb` type.
+rust_library(
+    name = "coordinator_usage_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    crate_name = "boss_coordinator_usage_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/core:__pkg__"],
+    deps = DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "coordinator-usage_test",
+    size = "small",
+    aliases = {
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    crate = ":coordinator_usage_test_support",
+    edition = "2024",
+    deps = DEPS + [
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/run-cost-capture:run_cost_capture_testdata",
+        "//tools/boss/engine/settings",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/engine/work-db:work_db_test_support",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

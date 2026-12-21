@@ -41,6 +41,19 @@ final class DiffSelectionTests: XCTestCase {
         XCTAssertEqual(layout.text(in: DiffSelection(anchor: start, head: layout.documentEnd())), long + "\nafter")
     }
 
+    func testSelectionAtSameOffsetIsEmptyAcrossCaretAffinities() {
+        let upstream = DiffTextPosition(file: 0, row: 2, offset: 10, affinity: .upstream)
+        let downstream = DiffTextPosition(file: 0, row: 2, offset: 10, affinity: .downstream)
+        XCTAssertNotEqual(upstream, downstream, "Changing visual fragments must still redraw the caret")
+        for (anchor, head) in [(upstream, downstream), (downstream, upstream)] {
+            let selection = DiffSelection(anchor: anchor, head: head)
+            XCTAssertTrue(selection.isEmpty)
+            XCTAssertNil(selection.span(at: anchor.row, length: 20))
+        }
+        XCTAssertFalse(DiffSelection(anchor: upstream, head: .init(file: 0, row: 2, offset: 11)).isEmpty)
+        XCTAssertFalse(DiffSelection(anchor: upstream, head: .init(file: 0, row: 3, offset: 10)).isEmpty)
+    }
+
     func testCollapsedFilesContributeNothing() {
         var layout = layout(addedFile("a", lines: ["1"]), addedFile("b", lines: ["2"]), addedFile("c", lines: ["3"]))
         let selection = DiffSelection(anchor: layout.documentStart, head: layout.documentEnd())

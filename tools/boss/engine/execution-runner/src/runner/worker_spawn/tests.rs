@@ -342,7 +342,7 @@ mod reviewer_pool_policy_tests {
             .execution_id("execution")
             .build();
 
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None, false).unwrap();
         assert_eq!(config.driver, "codex");
         assert_eq!(config.model, "gpt-5.6-terra");
         assert_eq!(config.effort_level, Some(boss_protocol::EffortLevel::Medium));
@@ -386,7 +386,7 @@ mod supervisor_tier_tests {
 
     fn resolve(member: &ReviewBatchMember) -> crate::effort::SpawnConfig {
         let registry = crate::driver::DriverRegistry::default();
-        super::super::resolve_batch_reviewer_spawn(&registry, member, None, None).unwrap()
+        super::super::resolve_batch_reviewer_spawn(&registry, member, None, None, false).unwrap()
     }
 
     #[test]
@@ -2784,6 +2784,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &make_member(ReviewBatchMemberRole::ClaudeReviewer),
         Some(&TaskKind::Chore),
         None,
+        false,
     )
     .unwrap();
     assert_eq!(pre_merge.persisted_effort_value(), Some("xhigh"));
@@ -2794,6 +2795,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &make_member(ReviewBatchMemberRole::PostMergeReviewer),
         Some(&TaskKind::Chore),
         None,
+        false,
     )
     .unwrap();
     assert_eq!(post_merge.persisted_effort_value(), Some("high"));
@@ -2804,6 +2806,7 @@ fn resolved_effort_value_and_source_cover_every_execution_kind() {
         &make_member(ReviewBatchMemberRole::Supervisor),
         Some(&TaskKind::Chore),
         None,
+        false,
     )
     .unwrap();
     assert_eq!(supervisor.persisted_effort_value(), Some("xhigh"));

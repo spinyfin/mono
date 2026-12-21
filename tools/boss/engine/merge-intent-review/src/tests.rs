@@ -819,7 +819,7 @@ fn source_assembly_pins_each_head_and_retains_distinct_merge_bases() {
     assert_eq!(result.after.head, "repaired");
     assert!(matches!(
         source::assemble(&metadata, "approved", "different-head", &before, &after),
-        Err(SourceError::Incomplete(_))
+        Err(SourceError::Fetch(_))
     ));
     let mut metadata = metadata;
     metadata.changed_files = 2;
@@ -1173,6 +1173,7 @@ async fn snapshot_recovery_off_failed_main_fetch_ends_as_missing_main_without_mo
     };
     let model = reviewer("equivalent", "Preserves approved behavior.", &["src/feature.rs"]);
     let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .with_main_snapshot_recovery_enabled(|| false);
     let decision = review
@@ -1218,6 +1219,7 @@ async fn assess_for_ready_with_main_aware_disabled_uses_two_patch_review() {
     };
     let model = reviewer("equivalent", "Preserves approved behavior.", &["src/feature.rs"]);
     let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .with_main_aware_enabled(|| false);
     let decision = review
@@ -1417,7 +1419,9 @@ async fn rebased_file_touched_by_main_reconciliation_can_pass_as_equivalent() {
 
 #[tokio::test]
 async fn assess_for_ready_with_orders_missing_main_outside_scope_and_model() {
-    let review = LiveRepairReview::new().with_lockfile_verification_enabled(|| false);
+    let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_lockfile_verification_enabled(|| false);
     let before = files_diff("base-old", &[("src/feature.rs", "@@ -1 +1 @@\n-a\n+b")]);
     let after_extra = files_diff(
         "base-new",
@@ -1514,6 +1518,7 @@ async fn ready_preserves_approved_edit_when_main_renames_and_edits_another_regio
     };
     let model = reviewer("equivalent", "Preserves approved behavior.", &["src/moved.rs"]);
     let decision = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .assess_for_ready_with_reviewer(
             &fetcher,

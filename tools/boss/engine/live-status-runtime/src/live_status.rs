@@ -53,9 +53,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use boss_claude_client::{self as claude_client, CallConfig, ClaudeError, Message, MessagesRequest};
+use boss_claude_client::{self as claude_client, ClaudeError, Message, MessagesRequest};
 use boss_engine_live_status_redact as live_status_redact;
-use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityTask};
+use boss_engine_utility_model::{UtilityAttribution, UtilityCall, UtilityModel, UtilityTask};
 
 /// Haiku 4.5 is the right shape for a one-sentence cheap summary —
 /// see Q3 in the design doc.
@@ -260,7 +260,11 @@ impl SummarizerOutcome {
 ///
 /// The caller keeps the prior `live_status` value on every non-success
 /// outcome.
-pub async fn summarize_transcript(utility: &dyn UtilityModel, transcript_lines: &[Value]) -> SummarizerOutcome {
+pub async fn summarize_transcript(
+    utility: &dyn UtilityModel,
+    attribution: &UtilityAttribution,
+    transcript_lines: &[Value],
+) -> SummarizerOutcome {
     let call = match utility.resolve(UtilityTask::LiveStatus) {
         Ok(call) => call,
         Err(err) => {
@@ -273,7 +277,7 @@ pub async fn summarize_transcript(utility: &dyn UtilityModel, transcript_lines: 
         tracing::debug!("live_status: transcript empty after redaction");
         return SummarizerOutcome::EmptyAfterRedaction;
     }
-    match claude_one_sentence(&call, &redacted).await {
+    match claude_one_sentence(&call, attribution, &redacted).await {
         Ok(ClaudeReply::Success(summary)) => SummarizerOutcome::Success(summary),
         Ok(ClaudeReply::PostFilterDropped) => {
             tracing::warn!("live_status: post-filter dropped the model reply",);
@@ -567,7 +571,11 @@ pub enum ClaudeReply {
 /// into the matching [`SummarizerOutcome`] — the surface needs to distinguish
 /// "model 429" from "TLS handshake failed", which a bare
 /// `anyhow::Result<String>` would erase.
-pub async fn claude_one_sentence(call: &UtilityCall, transcript: &str) -> Result<ClaudeReply, ClaudeError> {
+pub async fn claude_one_sentence(
+    call: &UtilityCall,
+    attribution: &UtilityAttribution,
+    transcript: &str,
+) -> Result<ClaudeReply, ClaudeError> {
     let (system, user) = build_messages(transcript);
     let request = MessagesRequest::builder()
         .model(call.model.clone())
@@ -577,7 +585,7 @@ pub async fn claude_one_sentence(call: &UtilityCall, transcript: &str) -> Result
         .tools(status_tool_definitions())
         .tool_choice(serde_json::json!({"type": "tool", "name": STATUS_TOOL_NAME}))
         .build();
-    let config = CallConfig::new(SUMMARY_TIMEOUT).with_endpoint(call.endpoint.clone());
+    let config = call.config(SUMMARY_TIMEOUT, attribution.clone());
     let response = claude_client::send_messages(&call.api_key, &request, &config).await?;
     let Some(input) = response.tool_use_input(STATUS_TOOL_NAME) else {
         let got = response
@@ -871,7 +879,11 @@ mod tests {
     fn summarize_transcript_reports_no_api_key() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let provider = keyless_provider();
-        let result = rt.block_on(summarize_transcript(&provider, &[]));
+        let result = rt.block_on(summarize_transcript(
+            &provider,
+            &UtilityAttribution::unattributed(),
+            &[],
+        ));
         assert!(matches!(result, SummarizerOutcome::NoApiKey(_)));
         assert_eq!(result.tag(), "no_api_key");
         // The detail must name what to set, not just that something is missing.
@@ -900,7 +912,7 @@ mod tests {
             }],
         })];
         let provider = keyed_provider();
-        let result = summarize_transcript(&provider, &lines).await;
+        let result = summarize_transcript(&provider, &UtilityAttribution::unattributed(), &lines).await;
         assert!(
             matches!(result, SummarizerOutcome::EmptyAfterRedaction),
             "outcome was {:?}",
@@ -1049,9 +1061,13 @@ mod tests {
         let call = provider.resolve(UtilityTask::LiveStatus).expect("key was supplied");
         assert_eq!(call.model, SUMMARY_MODEL);
 
-        let reply = claude_one_sentence(&call, "assistant: investigating the bug")
-            .await
-            .expect("mock success");
+        let reply = claude_one_sentence(
+            &call,
+            &UtilityAttribution::unattributed(),
+            "assistant: investigating the bug",
+        )
+        .await
+        .expect("mock success");
         let ClaudeReply::Success(summary) = reply else {
             panic!("expected a summary, got {reply:?}");
         };
@@ -1084,7 +1100,7 @@ mod tests {
             boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
                 .with_endpoint(format!("{}/v1/messages", server.uri()));
         let lines = vec![json!({"type": "system", "message": "turn started"})];
-        let outcome = summarize_transcript(&provider, &lines).await;
+        let outcome = summarize_transcript(&provider, &UtilityAttribution::unattributed(), &lines).await;
         let SummarizerOutcome::InsufficientInput {
             reason,
             input_lines,
@@ -1116,7 +1132,7 @@ mod tests {
             boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
                 .with_endpoint(format!("{}/v1/messages", server.uri()));
         let lines = vec![assistant_text("Investigating the scroll handler bug")];
-        let outcome = summarize_transcript(&provider, &lines).await;
+        let outcome = summarize_transcript(&provider, &UtilityAttribution::unattributed(), &lines).await;
         assert!(
             matches!(&outcome, SummarizerOutcome::MalformedReply(what) if what.contains("text")),
             "got {outcome:?}"

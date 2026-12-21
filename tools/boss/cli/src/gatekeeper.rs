@@ -523,9 +523,9 @@ impl ResolveArgs {
                     if job.is_empty() {
                         return Err(CliError::usage("--retry-ci-job must not be empty."));
                     }
-                    if head_sha.is_empty() || head_sha.chars().any(char::is_whitespace) {
+                    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(CliError::usage(
-                            "--retry-ci-head must be a non-empty commit SHA without whitespace.",
+                            "--retry-ci-head must be a full 40-character hex commit SHA.",
                         ));
                     }
                     Some(boss_protocol::CiRerunOnYes {
@@ -1866,6 +1866,36 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("cannot be combined")
+        );
+
+        let GatekeeperCommand::Resolve(abbreviated) = parse(&[
+            "boss",
+            "gatekeeper",
+            "resolve",
+            "gk_ci_5",
+            "--outcome",
+            "raise-card",
+            "--on-item",
+            "task_1",
+            "--question",
+            "Re-run the failed macOS app test?",
+            "--explanation-file",
+            exp_str,
+            "--retry-ci-job",
+            "buildkite/mono/mac-app-build",
+            "--retry-ci-head",
+            "a08dce24",
+            "--summary",
+            OUTCOME_JSON,
+        ]) else {
+            panic!("expected abbreviated head sha")
+        };
+        assert!(
+            abbreviated
+                .request()
+                .unwrap_err()
+                .to_string()
+                .contains("40-character hex")
         );
     }
 }

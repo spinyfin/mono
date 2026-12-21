@@ -238,6 +238,7 @@ fn assert_no_history_walks(label: &str, db: &WorkDb) {
 /// grows. The listings walk the open tasks (every open task is evaluated) and
 /// nothing else.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn progression_sweep_statements_seek_history_instead_of_walking_it() {
     let (_dir, db) = open_seeded("progression-sweep-plans");
     assert_no_history_walks("no statistics", &db);
@@ -253,6 +254,7 @@ fn progression_sweep_statements_seek_history_instead_of_walking_it() {
 /// The guard above must catch a walk: an OR attention lookup across item and
 /// execution ids walks the attention table instead of seeking it.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn history_walk_guard_rejects_or_attention_lookup() {
     let (_dir, db) = open_seeded("progression-sweep-guard");
     let conn = db.connect().unwrap();
@@ -309,6 +311,7 @@ fn report(label: &str, pass: &Pass) {
 /// small constant per candidate and never reaches the open-task walk the
 /// read half makes.
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn progression_sweep_pass_work_is_bounded_by_open_items_and_candidates() {
     let (_seeded_dir, seeded) = open_seeded("progression-sweep-scale-seeded");
     analyze(&seeded);

@@ -424,6 +424,11 @@ pub enum GatekeeperRefusal {
 }
 
 /// Validate rewritten cards at the wire boundary as well as in the CLI.
+///
+/// The headline (`question.text`) is one nonempty line of at most 500
+/// characters. It may be a statement when nothing is left to decide
+/// ("Archive this card: the wording fix is live, and a Boss bug left the
+/// follow-up open."); it does not have to be phrased as a question.
 pub fn validate_gatekeeper_card(question: &super::proposal::OperatorQuestion) -> Result<(), String> {
     use super::proposal::OperatorAnswerType;
     question.answer_type.validate_for_creation()?;
@@ -1612,5 +1617,34 @@ mod tests {
             without_reason.detail_summary().as_deref(),
             Some("removed: task_fix blocked by task_root")
         );
+    }
+
+    #[test]
+    fn gatekeeper_card_headline_may_be_a_statement_when_nothing_is_left_to_decide() {
+        use crate::{OperatorAnswerType, OperatorChoiceOption, OperatorQuestion};
+
+        let card = OperatorQuestion {
+            text: "Archive this card: the wording fix is live, and a Boss bug left the follow-up open."
+                .into(),
+            explanation: "Context:\n\
+                 A review asked for the pull request description to be changed. It was changed, but the worker that changed it couldn't declare it done due to a bug in Boss. The bug in Boss was filed. To clear this question card, archive it.\n\
+                 Archive it:\n\
+                 Archive this follow-up. The wording fix is already live and there is nothing left to do.\n\
+                 Run it again:\n\
+                 Start another worker on the same follow-up even though the wording fix is already live.\n\
+                 Recommendation:\n\
+                 I recommend Archive it because the work is finished and this card exists only to clear a Boss bug that has already been filed."
+                .into(),
+            answer_type: OperatorAnswerType::multiple_choice(vec![
+                OperatorChoiceOption::archive("Archive it"),
+                OperatorChoiceOption::resume("Run it again"),
+            ]),
+        };
+        assert!(
+            !card.text.contains('?'),
+            "statement headline must not be rewritten as a question: {}",
+            card.text
+        );
+        validate_gatekeeper_card(&card).expect("statement headlines must be valid owner cards");
     }
 }

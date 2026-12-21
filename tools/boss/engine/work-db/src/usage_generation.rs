@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 
 use super::WorkDb;
 
-#[cfg(all(test, boss_scale_tests))]
+#[cfg(test)]
 mod overview_scale_tests;
 
 impl WorkDb {

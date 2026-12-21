@@ -343,8 +343,13 @@ pub(super) fn reconcile_free_workspace_health(
         // spend the whole remaining budget. Operator reconcile (`deadline`
         // none) keeps the unbounded per-command timeout.
         let probe_deadline = deadline.map(|d| d.min(Instant::now() + RECONCILE_HEALTH_PROBE_BUDGET));
-        let outcome = match check_workspace_health_within(runner, database_path, &record.workspace_path, probe_deadline)
-        {
+        let outcome = match check_workspace_health_within(
+            runner,
+            database_path,
+            &record.workspace_path,
+            probe_deadline,
+            RECONCILE_HEALTH_PROBE_BUDGET,
+        ) {
             Ok(o) => o,
             Err(CubeError::DeadlineExceeded { .. }) => {
                 eprintln!("cube: health reconcile: time budget exhausted, deferring remaining candidates to next pass");

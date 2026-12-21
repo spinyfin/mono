@@ -810,6 +810,7 @@ R::GetGatekeeperEvent { .. } => bulk_read(WorkerAccess::Coordinator, Progression
 R::GetGatekeeperPrFile { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
 R::GetHost { .. } => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+R::GetMergeClickHistory { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
 R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
 R::GetPrChecks {
@@ -1162,4 +1163,21 @@ fn attention_report_is_a_replayable_bulk_coordinator_read() {
             FrontendRequest::GetAttentionReport { since_epoch_s: s } if s == since_epoch_s
         ));
     }
+}
+
+#[test]
+fn merge_click_history_is_available_to_restricted_workers() {
+    let request = FrontendRequest::GetMergeClickHistory {
+        filter: crate::MergeClickHistoryFilter::builder()
+            .pr("spinyfin/mono#5153")
+            .build(),
+    };
+    assert_eq!(
+        worker_progression(&request),
+        (WorkerAccess::Allow, ProgressionAccess::Allow)
+    );
+    assert_eq!(
+        replay_admission(&request),
+        (ReplayContract::Always, AdmissionLane::Bulk)
+    );
 }

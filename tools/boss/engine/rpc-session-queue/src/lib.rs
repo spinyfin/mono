@@ -21,5 +21,15 @@ mod frontend_event_kind;
 
 pub mod session_flow;
 
+impl boss_rpc_handler_context::ResponseSink for session_queue::SessionSink {
+    fn enqueue(&self, envelope: FrontendEventEnvelope) {
+        session_queue::SessionSink::enqueue(self, envelope);
+    }
+
+    fn is_closed(&self) -> bool {
+        session_queue::SessionSink::is_closed(self)
+    }
+}
+
 #[cfg(test)]
 mod tests;

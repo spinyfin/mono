@@ -11,6 +11,11 @@ async fn cli_native_diff_switch_changes_reach_open_surfaces_without_reconnect() 
     assert_cli_switch_reaches_app(boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG).await;
 }
 
+#[tokio::test]
+async fn cli_merge_click_history_switch_reaches_the_registered_app_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::MERGE_CLICK_HISTORY_FLAG).await;
+}
+
 async fn assert_cli_switch_reaches_app(name: &str) {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();

@@ -133,6 +133,8 @@ async fn run_server(
     // The gate has passed, so this directory is known not to be production's
     // when this is a fixture. Install it once; writers read it from here.
     boss_metrics::population_timing::install_global(resolved.diagnostics_dir.clone());
+    // The macOS app journals Merge clicks into the same directory.
+    boss_merge_click_history::install_global_journal_dir(resolved.diagnostics_dir.clone());
 
     serve_with_overrides(
         cfg,
@@ -1475,7 +1477,8 @@ async fn serve_scoped(
     {
         let work_db_for_backfill = server_state.work_db.clone();
         boss_task_scope::spawn(async move {
-            let candidates = match work_db_for_backfill.list_in_review_tasks_for_doc_branch_backfill() {
+            let include_doc_only = work_db_for_backfill.doc_link_doc_only_prs_enabled().unwrap_or(true);
+            let candidates = match work_db_for_backfill.list_in_review_tasks_for_doc_branch_backfill(include_doc_only) {
                 Ok(rows) => rows,
                 Err(err) => {
                     tracing::warn!(?err, "doc-branch backfill: failed to query candidates; skipping");
@@ -2167,7 +2170,8 @@ async fn serve_scoped(
         server_state.execution_coordinator.clone(),
         server_state.dispatch_events.clone(),
         verdict_sweep::DEFAULT_INTERVAL,
-        verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone()),
+        verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone())
+            .with_max_review_cycles(server_state.max_review_cycles),
         server_state.publisher.clone(),
     );
 

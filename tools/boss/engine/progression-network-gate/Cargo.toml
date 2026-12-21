@@ -20,7 +20,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 boss-github = { path = "../../github" }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db-test-support = { path = "../work-db-test-support" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

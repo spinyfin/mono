@@ -254,6 +254,30 @@ pub const DEFAULT_GIT_TRANSPORT_LOCK_WAIT_LEASE_SECS: u64 = 30;
 /// to select immediate retries.
 pub const DEFAULT_NETWORK_RETRY_BACKOFF_MS: u64 = 2_000;
 
+/// Routine interval, in seconds, between background passes that advance idle
+/// free workspaces' `.jj/working_copy/checkout` to the shared store's current
+/// operation head.
+///
+/// Sized off *estimates* from `mono`'s operation rate across 186 active hours
+/// (median 328 ops/hr, p90 1,132 ops/hr, peak 2,606 ops/hr) and implied op-log
+/// walk throughput (~3,900–4,200 ops/s). Those rates are not a wall-clock
+/// measurement of catching up a real stale workspace: a 16,800-op linear
+/// catch-up in the scale fixture took ~11ms, while the same workspace after
+/// `jj op abandon` (diverged / rewritten ops) took ~1.6s. Probe timeouts are
+/// driven more by diverged or abandoned operations than by linear distance
+/// behind head. Thirty minutes still keeps routine idle workspaces from
+/// sitting untouched for hours between passes.
+pub const DEFAULT_CATCHUP_INTERVAL_SECS: u64 = 30 * 60;
+
+/// Minimum time, in seconds, a free workspace must sit without lease activity
+/// or a prior catch-up before the routine background pass refreshes it.
+/// Workspaces that already timed out a lease probe bypass this floor.
+pub const DEFAULT_CATCHUP_MIN_IDLE_SECS: u64 = 30 * 60;
+
+/// Pause, in milliseconds, between consecutive workspaces during a background
+/// catch-up pass so op-store reads stay staggered rather than bursting.
+pub const DEFAULT_CATCHUP_STAGGER_MS: u64 = 500;
+
 /// Directory names, relative to a workspace root, treated as regenerable
 /// build output and reclaimed by compaction.
 ///
@@ -399,6 +423,26 @@ pub struct PoolConfig {
     /// `CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK=0`).
     #[serde(rename = "release-cached-upstream-fallback")]
     pub release_cached_upstream_fallback: Option<bool>,
+    /// Kill switch for background op-log catch-up of idle free workspaces. On
+    /// unless set to `false`; `CUBE_POOL_CATCHUP_IDLE_WORKSPACES` overrides it.
+    #[serde(rename = "catchup-idle-workspaces")]
+    pub catchup_idle_workspaces: Option<bool>,
+    /// Kill switch for marking full-budget probe timeouts for urgent catch-up.
+    /// Follows catch-up unless explicitly overridden. The historical config
+    /// name is retained for compatibility; lease-probe-backoff alone controls
+    /// the backoff schedule and whether leases skip backed-off workspaces.
+    #[serde(rename = "probe-timeout-backoff")]
+    pub probe_timeout_backoff: Option<bool>,
+    /// Routine cadence, in seconds, for background idle-workspace catch-up.
+    #[serde(rename = "catchup-interval-secs")]
+    pub catchup_interval_secs: Option<u64>,
+    /// Minimum idle/un-refreshed age, in seconds, before routine catch-up
+    /// refreshes a free workspace.
+    #[serde(rename = "catchup-min-idle-secs")]
+    pub catchup_min_idle_secs: Option<u64>,
+    /// Pause, in milliseconds, between workspaces in a background catch-up pass.
+    #[serde(rename = "catchup-stagger-ms")]
+    pub catchup_stagger_ms: Option<u64>,
 }
 
 impl PoolConfig {
@@ -550,6 +594,54 @@ impl PoolConfig {
         let from_env = config_env_var("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK").and_then(|value| parse_switch(&value));
         from_env.or(self.release_cached_upstream_fallback).unwrap_or(true)
     }
+    /// Whether background maintenance brings idle free workspaces current with
+    /// the shared jj op log. `CUBE_POOL_CATCHUP_IDLE_WORKSPACES` overrides
+    /// `cube.toml`.
+    pub fn catchup_idle_workspaces(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_CATCHUP_IDLE_WORKSPACES")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env.or(self.catchup_idle_workspaces).unwrap_or(true)
+    }
+
+    /// Whether pre-lease health scans mark full-budget timeouts for urgent
+    /// background catch-up. Does not control lease backoff. Follows
+    /// [`Self::catchup_idle_workspaces`] unless explicitly set via
+    /// `CUBE_POOL_PROBE_TIMEOUT_BACKOFF` or `[pool] probe-timeout-backoff`.
+    pub fn probe_timeout_backoff(&self) -> bool {
+        let from_env = std::env::var("CUBE_POOL_PROBE_TIMEOUT_BACKOFF")
+            .ok()
+            .and_then(|value| parse_switch(&value));
+        from_env
+            .or(self.probe_timeout_backoff)
+            .unwrap_or_else(|| self.catchup_idle_workspaces())
+    }
+
+    /// Routine interval, in seconds, between background idle-catchup passes.
+    pub fn catchup_interval_secs(&self) -> i64 {
+        let secs = env_u64("CUBE_POOL_CATCHUP_INTERVAL_SECS")
+            .or(self.catchup_interval_secs)
+            .unwrap_or(DEFAULT_CATCHUP_INTERVAL_SECS);
+        secs.min(i64::MAX as u64) as i64
+    }
+
+    /// Minimum idle/un-refreshed age, in seconds, before routine catch-up
+    /// touches a free workspace.
+    pub fn catchup_min_idle_secs(&self) -> i64 {
+        let secs = env_u64("CUBE_POOL_CATCHUP_MIN_IDLE_SECS")
+            .or(self.catchup_min_idle_secs)
+            .unwrap_or(DEFAULT_CATCHUP_MIN_IDLE_SECS);
+        secs.min(i64::MAX as u64) as i64
+    }
+
+    /// Inter-workspace stagger delay for background catch-up.
+    pub fn catchup_stagger(&self) -> std::time::Duration {
+        let ms = env_u64("CUBE_POOL_CATCHUP_STAGGER_MS")
+            .or(self.catchup_stagger_ms)
+            .unwrap_or(DEFAULT_CATCHUP_STAGGER_MS);
+        std::time::Duration::from_millis(ms)
+    }
+
     /// The free-workspace high-water mark for `repo`: its own override, else
     /// the configured default, else [`DEFAULT_MAX_FREE_WORKSPACES`].
     ///
@@ -847,6 +939,40 @@ mod tests {
         );
         assert!(cfg.pool.expanded_network_retry());
         assert!(cfg.pool.release_cached_upstream_fallback());
+    }
+
+    #[test]
+    fn idle_catchup_and_urgent_marker_switches_couple_cleanly() {
+        let _env = crate::app::tests::support::ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let defaults = CubeConfig::default();
+        assert!(defaults.pool.catchup_idle_workspaces());
+        assert!(defaults.pool.probe_timeout_backoff());
+        assert_eq!(
+            defaults.pool.catchup_interval_secs(),
+            DEFAULT_CATCHUP_INTERVAL_SECS as i64
+        );
+        assert_eq!(
+            defaults.pool.catchup_min_idle_secs(),
+            DEFAULT_CATCHUP_MIN_IDLE_SECS as i64
+        );
+        assert_eq!(
+            defaults.pool.catchup_stagger(),
+            std::time::Duration::from_millis(DEFAULT_CATCHUP_STAGGER_MS)
+        );
+
+        let catchup_off: CubeConfig = toml::from_str("[pool]\ncatchup-idle-workspaces = false\n").expect("parse");
+        assert!(!catchup_off.pool.catchup_idle_workspaces());
+        assert!(
+            !catchup_off.pool.probe_timeout_backoff(),
+            "disabling idle catch-up must also disable urgent markers unless explicitly overridden"
+        );
+
+        let backoff_only_off: CubeConfig =
+            toml::from_str("[pool]\ncatchup-idle-workspaces = true\nprobe-timeout-backoff = false\n").expect("parse");
+        assert!(backoff_only_off.pool.catchup_idle_workspaces());
+        assert!(!backoff_only_off.pool.probe_timeout_backoff());
     }
 
     #[test]

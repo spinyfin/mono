@@ -1293,6 +1293,15 @@ impl WorkDb {
                 &follow_up_findings,
             )?;
         }
+        if in_scope_findings.is_empty() {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                ctx.tx,
+                ctx.pending,
+                cycle_root_id,
+                "review_scope_decision_answered",
+                None,
+            )?;
+        }
         Ok(())
     }
 

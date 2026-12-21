@@ -47,6 +47,9 @@ pub const AGY_TRANSCRIPT_DRIVER: &str = crate::HARNESS_AGY;
 /// per-execution artifacts. Tests and operators can override that root with
 /// [`WORKER_TRANSCRIPTS_ROOT_ENV`].
 pub fn transcript_store_root() -> anyhow::Result<PathBuf> {
+    if let Some(root) = crate::test_support::transcripts::root() {
+        return Ok(root);
+    }
     if let Some(root) = std::env::var_os(WORKER_TRANSCRIPTS_ROOT_ENV).filter(|root| !root.is_empty()) {
         return Ok(PathBuf::from(root));
     }

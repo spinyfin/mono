@@ -49,6 +49,7 @@ fn resolve(db: &WorkDb, member: &ReviewBatchMember, arms: &ExperimentArmSet) -> 
         member,
         None,
         model_override(db, member).unwrap(),
+        false,
     )
     .unwrap();
     let encoded = arms.encode();

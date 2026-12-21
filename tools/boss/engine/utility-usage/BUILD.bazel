@@ -1,0 +1,53 @@
+load("@mono_crates_rs//boss-engine-utility-usage:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+exports_files(["Cargo.toml"])
+
+_DEPS = [
+    "//tools/boss/claude_client",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/utility-model",
+    "//tools/boss/engine/utils",
+]
+
+rust_library(
+    name = "utility-usage",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "boss_engine_utility_usage",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + ["//tools/boss/engine/work-db"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+# The same sink over the fixture `WorkDb`, for tests that build an engine on it.
+rust_library(
+    name = "utility_usage_test_support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {"//tools/boss/engine/work-db:work_db_test_support": "boss_work_db"},
+    crate_name = "boss_engine_utility_usage_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//tools/boss/engine/app:__pkg__"],
+    deps = _DEPS + ["//tools/boss/engine/work-db:work_db_test_support"] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+rust_test(
+    name = "utility-usage_test",
+    crate = ":utility-usage",
+    edition = "2024",
+    deps = _DEPS + [
+        "//tools/boss/engine/work-db",
+        "//tools/boss/protocol",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)

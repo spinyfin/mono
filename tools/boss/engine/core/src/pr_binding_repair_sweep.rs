@@ -760,6 +760,7 @@ mod tests {
                 doc_path: None,
                 head_ref_name: None,
                 base_ref_name: None,
+                ..Default::default()
             })
         }
     }
@@ -1581,6 +1582,7 @@ mod tests {
                     doc_path: Some("docs/designs/own.md".into()),
                     head_ref_name: Some("main".into()),
                     base_ref_name: Some("main".into()),
+                    ..Default::default()
                 })
         }
     }

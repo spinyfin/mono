@@ -935,6 +935,13 @@ remaining_requests! {
 
     /// Read the `[backup.offsite]` off-machine backup configuration.
     /// Replies with [`FrontendEvent::OffsiteBackupSettings`]. Read-only.
+    /// Every recorded press of a Merge control in the app's click journal,
+    /// joined with the engine's `requested` merge receipts, narrowed by the
+    /// filter. Read-only. Replies with [`FrontendEvent::MergeClickHistory`].
+    GetMergeClickHistory {
+        filter: crate::MergeClickHistoryFilter,
+    },
+
     GetOffsiteBackup,
 
     /// Worker → engine, read-only: the caller's own PR's body as Boss

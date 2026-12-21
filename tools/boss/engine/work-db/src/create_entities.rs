@@ -506,7 +506,7 @@ impl WorkDb {
         actor: &str,
         provenance: Option<&str>,
     ) -> Result<Task> {
-        self.create_revision_inner(input, pr_checker, actor, provenance, None, false)
+        self.create_revision_inner(input, pr_checker, actor, provenance, None, false, None)
     }
 
     /// [`Self::create_revision_as_actor_with_provenance`] with structured
@@ -519,7 +519,7 @@ impl WorkDb {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
     ) -> Result<Task> {
-        self.create_revision_inner(input, pr_checker, actor, provenance, creation_provenance, false)
+        self.create_revision_inner(input, pr_checker, actor, provenance, creation_provenance, false, None)
     }
 
     /// Create an automatic pre-merge PR review-finding revision, optionally
@@ -538,9 +538,32 @@ impl WorkDb {
             None,
             None,
             hold_merge_intent,
+            None,
         )
     }
 
+    /// Like [`Self::create_review_finding_revision`], also checking and
+    /// releasing any exhausted post-cap merge-intent hold atomically in the
+    /// same transaction that inserts the revision.
+    pub(crate) fn create_review_finding_revision_with_max_cycles(
+        &self,
+        input: CreateRevisionInput,
+        pr_checker: &dyn PrStateChecker,
+        hold_merge_intent: bool,
+        post_cap_release_max_cycles: Option<usize>,
+    ) -> Result<Task> {
+        self.create_revision_inner(
+            input,
+            pr_checker,
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            None,
+            None,
+            hold_merge_intent,
+            post_cap_release_max_cycles,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_revision_inner(
         &self,
         input: CreateRevisionInput,
@@ -549,6 +572,7 @@ impl WorkDb {
         provenance: Option<&str>,
         creation_provenance: Option<&crate::work_provenance::CreationProvenance>,
         hold_merge_intent_for_review_fix: bool,
+        post_cap_release_max_cycles: Option<usize>,
     ) -> Result<Task> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -563,6 +587,7 @@ impl WorkDb {
                 provenance,
                 creation_provenance,
                 hold_merge_intent_for_review_fix,
+                post_cap_release_max_cycles,
             },
         )?;
         commit_and_publish(tx, pending, self.event_bus())?;

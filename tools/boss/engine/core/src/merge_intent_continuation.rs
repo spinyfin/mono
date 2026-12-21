@@ -155,12 +155,16 @@ async fn assess_comparison(
     if db.is_merge_intent_awaiting_owner_decision(&intent.id, Some(head))? {
         return Ok(Assessment::Unchanged);
     }
+    let workspace_snapshots = review.workspace_snapshots_enabled();
     let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
         &intent.id,
         head,
-        kind == ReviewKind::Repair && review.main_snapshot_recovery_enabled(),
+        kind == ReviewKind::Repair && (review.main_snapshot_recovery_enabled() || workspace_snapshots),
     )?
     else {
+        if workspace_snapshots && intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
+            observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
+        }
         return Ok(Assessment::Unchanged);
     };
     if attempt > 3 && !snapshot_retry {
@@ -207,6 +211,10 @@ async fn assess_comparison(
         }
     };
     let result = match result {
+        Ok(Decision::ComparisonUnavailable {
+            detail,
+            retryable: false,
+        }) if snapshot_retry && workspace_snapshots => Ok(Decision::CannotVerifyRebase(detail)),
         Ok(Decision::ComparisonUnavailable { detail, .. }) if snapshot_retry => {
             Ok(Decision::AwaitingMainSnapshot(detail))
         }
@@ -219,14 +227,35 @@ async fn assess_comparison(
     };
     // The main check stays outstanding, across any number of failed retries,
     // until main has been examined. A later failure, such as the model not
-    // answering, is an ordinary one with its own three attempts.
-    if snapshot_retry && !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_))) {
+    // answering, is an ordinary one with its own three attempts. Also clear
+    // any stale `waiting_for_main_snapshot` reason left by an earlier head.
+    if !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_)))
+        && (snapshot_retry || intent.reason.as_deref() == Some("waiting_for_main_snapshot"))
+    {
         db.clear_main_snapshot_requirement(&intent.id, head)?;
-        attempt = 1;
+        if snapshot_retry {
+            attempt = 1;
+        }
     }
     match result {
+        Ok(Decision::CannotVerifyRebase(detail)) => {
+            db.hold_merge_intent_for_owner_judgement(
+                &intent.id,
+                head,
+                "Can't verify rebase equivalence. The merge request is held for your decision.",
+                "Boss could not verify that the rebase preserves the approved change. Inspect the approved and current PR changes, then confirm or decline the merge decision.",
+                &detail,
+                None,
+            )?;
+            observe_wait(db, &intent.work_item_id, "cannot_verify_rebase_equivalence");
+            Ok(Assessment::Progress)
+        }
         Ok(Decision::AwaitingMainSnapshot(detail)) => {
             db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", &detail)?;
+            if workspace_snapshots {
+                db.record_merge_main_snapshot_wait(&intent.id, head)?;
+                observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
+            }
             tracing::warn!(intent_id = %intent.id, head_sha = %head, attempt, %detail,
                 "merge intent: main snapshot unavailable; keeping request for retry");
             Ok(Assessment::Progress)

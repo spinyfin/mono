@@ -140,6 +140,7 @@ fn fetcher(approved: &Side<'_>, repaired: &Side<'_>, repaired_diff: String) -> D
 
 async fn comparison(flag_enabled: bool, fetcher: &DualFetcher) -> source::RangeDiff {
     LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(move || flag_enabled)
         .comparison_with(
             fetcher,

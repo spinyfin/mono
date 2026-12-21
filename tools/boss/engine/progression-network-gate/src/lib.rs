@@ -1111,8 +1111,8 @@ mod tests {
     use boss_protocol::{CreateExecutionInput, ExecutionKind, ExecutionStatus, WorkItem};
 
     use super::*;
-    use boss_work_db::test_support::{create_test_chore_manual, create_test_product, open_db};
-    use boss_work_db::{FakePrStateChecker, PrOpenState};
+    use boss_work_db::PrOpenState;
+    use boss_work_db_test_support::{FakePrStateChecker, create_test_chore_manual, create_test_product, open_db};
 
     const HUB: &str = "grpc://hub.example.net:8980";
     const ERROR: &str = "bazel test //... exited 34\nERROR: Failed to query remote execution capabilities: \

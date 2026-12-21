@@ -354,7 +354,13 @@ pub(super) fn reclaim_unhealthy_workspace_for_lease(
         //    (bounded by the same deadline). Bookmark conflicts are not
         //    examined: bookmarks belong to the shared store, not this tree.
         if !scan_probes.contains(ws_id) {
-            match check_workspace_health_within(runner, database_path, &record.workspace_path, deadline) {
+            match check_workspace_health_within(
+                runner,
+                database_path,
+                &record.workspace_path,
+                deadline,
+                crate::app::jj::network_cmd_timeout(),
+            ) {
                 Ok(WorkspaceHealthOutcome::Clean) | Ok(WorkspaceHealthOutcome::DirtyWorkingCopy) => {
                     let _ = store.clear_workspace_probe_failure(repo, ws_id);
                 }

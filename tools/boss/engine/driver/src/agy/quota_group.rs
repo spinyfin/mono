@@ -2,7 +2,7 @@
 
 use crate::{DriverDescriptor, ModelMenu};
 
-use super::{AGY_DESCRIPTOR, model_menu, model_menu_3p};
+use super::{AGY_DESCRIPTOR, AGY_LEGACY_DESCRIPTOR, model_menu, model_menu_3p};
 
 /// Provider allowance selected by an Antigravity driver instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,7 +15,8 @@ pub enum AgyQuotaGroup {
 impl AgyQuotaGroup {
     pub(super) fn descriptor(self) -> &'static DriverDescriptor {
         match self {
-            Self::Gemini => &AGY_DESCRIPTOR,
+            Self::Gemini if crate::agy_helium_default_enabled() => &AGY_DESCRIPTOR,
+            Self::Gemini => &AGY_LEGACY_DESCRIPTOR,
             Self::ThirdParty => &AGY_3P_DESCRIPTOR,
         }
     }

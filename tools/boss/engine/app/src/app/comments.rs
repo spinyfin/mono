@@ -13,7 +13,7 @@ use boss_protocol::{
     THREAD_ENTRY_KIND_OPERATOR_FOLLOWUP,
 };
 
-use boss_engine_utility_model::UtilityTask;
+use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
 
 pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) {
     let Dispatch {
@@ -82,6 +82,24 @@ pub(super) async fn handle_comments_create(ctx: Dispatch, req: FrontendRequest) 
     }
 }
 
+/// Whose spend a comment's classification is: the task the commented item or
+/// document belongs to, when it has one.
+fn comment_attribution(
+    work_db: &WorkDb,
+    comment_id: &str,
+    artifact_kind: &str,
+    artifact_id: &str,
+) -> UtilityAttribution {
+    let owner = work_db.owning_work_item_id(comment_id);
+    if owner != comment_id {
+        UtilityAttribution::for_task(owner)
+    } else if artifact_kind == "work_item" {
+        UtilityAttribution::for_task(artifact_id)
+    } else {
+        UtilityAttribution::unattributed()
+    }
+}
+
 /// Spawn the detached classifier call for a freshly created top-level
 /// comment. `boss_engine_comment_classifier::classify` already retries transient
 /// failures internally; once those retries are exhausted (no API key,
@@ -135,6 +153,7 @@ fn spawn_comment_classifier(
 
         match boss_engine_comment_classifier::classify(
             &call,
+            &comment_attribution(&work_db, &comment_id, &artifact_kind, &artifact_id),
             &body,
             &anchor,
             boss_engine_comment_classifier::ClassifierSubject::from_artifact_kind(&artifact_kind),
@@ -807,6 +826,7 @@ fn spawn_followup_classifier(
         let thread = work_db.list_comment_thread_entries(&comment.id).unwrap_or_default();
         let result = boss_engine_comment_classifier::classify_followup(
             &call,
+            &comment_attribution(&work_db, &comment.id, &comment.artifact_kind, &comment.artifact_id),
             &comment.body,
             &comment.anchor,
             &thread,

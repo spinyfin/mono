@@ -1,10 +1,11 @@
 load("@mono_crates_rs//boss-work-db:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/test-sandbox:defs.bzl", "twin_test")
 
 filegroup(
     name = "experiment_comparison_seed",
     srcs = ["fixtures/experiment-comparison-scale.sql"],
-    visibility = ["//tools/boss/engine/app:__pkg__"],
+    visibility = ["//tools/boss/engine/rpc-reporting:__pkg__"],
 )
 
 exports_files(["Cargo.toml"])
@@ -19,6 +20,8 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
@@ -30,11 +33,16 @@ rust_library(
         "//tools/boss/engine/progression-network-gate:__pkg__",
         "//tools/boss/engine/quota-calibration:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
+        "//tools/boss/engine/rpc-handler-context:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
         "//tools/boss/engine/spawn-setup-probe:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-custody:__pkg__",
         "//tools/boss/engine/spoke-hub:__pkg__",
+        "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db-fixtures:__pkg__",
+        "//tools/boss/engine/work-db-test-support:__pkg__",
     ],
     deps = [
         "//lib/rust/git_utils",
@@ -90,8 +98,11 @@ rust_library(
     visibility = [
         "//tools/boss/engine/app:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
+        "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
+        "//tools/boss/engine/coordinator-usage:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/dispatch:__pkg__",
+        "//tools/boss/engine/engine-test-support:__pkg__",
         "//tools/boss/engine/execution-runner:__pkg__",
         "//tools/boss/engine/live-worker-state:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
@@ -99,9 +110,13 @@ rust_library(
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/progression-brief:__pkg__",
         "//tools/boss/engine/progression-network-gate:__pkg__",
+        "//tools/boss/engine/rpc-handler-context:__pkg__",
+        "//tools/boss/engine/rpc-reporting:__pkg__",
+        "//tools/boss/engine/rpc-work-catalog:__pkg__",
         "//tools/boss/engine/spoke-adapter:__pkg__",
         "//tools/boss/engine/spoke-custody:__pkg__",
         "//tools/boss/engine/spoke-hub:__pkg__",
+        "//tools/boss/engine/utility-usage:__pkg__",
     ],
     deps = [
         "//lib/rust/git_utils",
@@ -150,11 +165,12 @@ rust_test(
     name = "work_db_test",
     size = "small",
     # Ordinary unit tests use shards; production-cardinality measurements
-    # run separately in work_db_scale_test.
+    # compile in as #[ignore] tests and run via :work_db_scale_test.
     timeout = "long",
     srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["calibration/*.sql"]) + [
         "fixtures/experiment-comparison-scale.sql",
+        "//tools/boss/docs:bedrock_trial_manual_checks",
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
@@ -177,6 +193,7 @@ rust_test(
         "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
         "BOSS_WORK_MERGE_POPOVER_ACTION_SWIFT": "$(execpath //tools/boss/app-macos:work_merge_popover_action_swift)",
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
+        "BOSS_BEDROCK_TRIAL_MANUAL_CHECKS": "$(execpath //tools/boss/docs:bedrock_trial_manual_checks)",
     },
     shard_count = 8,
     deps = [
@@ -223,62 +240,22 @@ rust_test(
     ),
 )
 
-# Dependencies of the crate's own test binaries, beyond its crates.io ones.
-WORK_DB_TEST_DEPS = [
-    "//lib/rust/git_utils",
-    "//tools/boss/backoff",
-    "//tools/boss/comment_anchor",
-    "//tools/boss/engine/attachments",
-    "//tools/boss/engine/automation-dedup",
-    "//tools/boss/engine/board-gesture",
-    "//tools/boss/engine/board-projection",
-    "//tools/boss/engine/conflict-diagnosis",
-    "//tools/boss/engine/dispatch-events",
-    "//tools/boss/engine/driver",
-    "//tools/boss/engine/driver-pacing",
-    "//tools/boss/engine/effort",
-    "//tools/boss/engine/event-bus",
-    "//tools/boss/engine/feature-flags",
-    "//tools/boss/engine/host-execution",
-    "//tools/boss/engine/host-load",
-    "//tools/boss/engine/host-suspension",
-    "//tools/boss/engine/metrics:metrics_test_support",
-    "//tools/boss/engine/pr-review",
-    "//tools/boss/engine/pr-review-sources",
-    "//tools/boss/engine/proposal-validation",
-    "//tools/boss/engine/prose-vocabulary",
-    "//tools/boss/engine/recovery",
-    "//tools/boss/engine/review-guide",
-    "//tools/boss/engine/storage-values",
-    "//tools/boss/engine/task-scope",
-    "//tools/boss/engine/usage-report",
-    "//tools/boss/engine/utils",
-    "//tools/boss/engine/work-navigator",
-    "//tools/boss/engine/worker-bin",
-    "//tools/boss/engine/write-batch",
-    "//tools/boss/gh_telemetry",
-    "//tools/boss/github",
-    "//tools/boss/protocol",
-    "//tools/boss/protocol-spoke",
-    "//tools/boss/shell-quote",
-]
-
 # Seeded-board scale tests and production-cardinality measurements: the
 # work-tree, board-projection, queued-wait, design-doc contention and durable
 # ingress tests, on fixtures of roughly 10,000 tasks and 20,000 executions (or
-# a 100 MB execution history). They are compiled only here:
-# `--cfg=boss_scale_tests` gates their modules, so `work_db_test` neither
-# builds those fixtures nor holds them in memory. They still run on every
-# `bazel test //...`, CI included.
+# a 100 MB execution history). They compile into `:work_db_test` as `#[ignore]`
+# tests so the crate is rustc'd and clippy'd once. This twin reuses that binary
+# (no extra compile) with `--ignored`. They still run on every `bazel test //...`,
+# CI included.
 #
 # The binary is the whole test crate, so the target selects its tests by name:
-# every test whose path contains `scale`. `tests::scale_selection_guard` fails
-# if a cfg-gated module would be skipped or an ungated test would match.
-# The selection is passed the way `bazel test --test_filter` passes one, as
-# TESTBRIDGE_TEST_ONLY, because the rust_test wrapper then refuses to report
-# success when it matches nothing. A plain `args` filter that stopped matching
-# would pass with zero tests run. An explicit `--test_filter` replaces it, for
-# running one measurement.
+# every ignored test whose path contains `scale`.
+# `tests::ignored_measurement_filter_guard` fails if an ignored test would be
+# skipped or a non-ignored test would match. The selection is passed the way
+# `bazel test --test_filter` passes one, as TESTBRIDGE_TEST_ONLY, because the
+# rust_test wrapper then refuses to report success when it matches nothing. A
+# plain `args` filter that stopped matching would pass with zero tests run. An
+# explicit `--test_filter` replaces it, for running one measurement.
 #
 # size/timeout: the tests run side by side for about half a minute on a
 # remote-execution worker, and together peak near 1.25 GB of live heap, 1.6
@@ -292,47 +269,17 @@ WORK_DB_TEST_DEPS = [
 # option given twice and `--test_arg=--nocapture` is the habitual way to run
 # one measurement. Benchmark-grade sampling is described in
 # tools/boss/docs/work-tree-scale-measurement.md.
-rust_test(
+twin_test(
     name = "work_db_scale_test",
     size = "enormous",
     timeout = "moderate",
-    srcs = glob(["src/**/*.rs"]),
-    compile_data = glob(["calibration/*.sql"]) + [
-        "fixtures/experiment-comparison-scale.sql",
-        "//tools/boss/app-macos:work_board_banners_swift",
-        "//tools/boss/app-macos:work_merge_popover_action_swift",
-        "//tools/boss/engine/usage-report:token_usage_seed_sql",
-    ],
-    # `scale_measurements` enables the production-scale measurement tests
-    # inside the modules `--cfg=boss_scale_tests` compiles.
-    crate_features = ["scale_measurements"],
-    crate_root = "src/lib.rs",
-    data = [
-        "//tools/boss/app-macos:work_board_banners_swift",
-        "//tools/boss/app-macos:work_merge_popover_action_swift",
-        "//tools/boss/engine/usage-report:token_usage_seed_sql",
-        "@jj_test_tools//:jj",
-    ] + glob(["src/**/*.rs"]),
-    edition = "2024",
+    args = ["--ignored"],
+    binary = ":work_db_test",
     env = {
-        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
-        "HOME": "/tmp",
         "RUST_TEST_NOCAPTURE": "1",
         "TESTBRIDGE_TEST_ONLY": "scale",
     },
-    proc_macro_deps = ["//tools/boss/engine/work-db-boundary:work_db_boundary"],
-    rustc_env = {
-        "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
-        "BOSS_WORK_MERGE_POPOVER_ACTION_SWIFT": "$(execpath //tools/boss/app-macos:work_merge_popover_action_swift)",
-        "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
-    },
-    rustc_flags = ["--cfg=boss_scale_tests"],
     tags = ["cpu:4"],
-    deps = WORK_DB_TEST_DEPS + all_crate_deps(
-        cargo_only = True,
-        normal = True,
-        normal_dev = True,
-    ),
 )
 
 rust_library(

@@ -407,7 +407,7 @@ async fn isolated_engine_agy_review_flow_renders_supervisor_input_and_applies_ve
         .find(|member| member.role == ReviewBatchMemberRole::AgyReviewer)
         .unwrap_or_else(|| panic!("the configured pair must mint an agy leaf: {members:?}"));
     assert_eq!(agy_member.requested_driver, "agy");
-    assert_eq!(agy_member.resolved_model, "gemini-4-neon");
+    assert_eq!(agy_member.resolved_model, "gemini-helium");
     assert_eq!(agy_member.provider_effort, "medium");
     let agy_execution = agy_member.execution_id.clone().unwrap();
     let claude_execution = members

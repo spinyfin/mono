@@ -377,6 +377,7 @@ struct WorkCardMergeNextStep: View {
     let status: WorkCardStatus
     let handlers: WorkMergeActionHandlers
     @State private var confirmingMergeRequest: Bool
+    @State private var mergeClickID = ""
 
     init(status: WorkCardStatus, handlers: WorkMergeActionHandlers, confirmingMergeRequest: Bool = false) {
         self.status = status
@@ -399,8 +400,24 @@ struct WorkCardMergeNextStep: View {
         status.nextStep?.isEmpty == false || offeredButton(status: status, handlers: handlers) != nil
     }
 
+    private func beginMergeConfirmation(input: String? = nil) {
+        mergeClickID = UUID().uuidString
+        record("button_clicked", input.map { ["input": $0] } ?? [:])
+        record("confirmation_shown", ["dialog": "merge_when_ready"])
+        confirmingMergeRequest = true
+        handlers.willConfirmMergeRequest?()
+    }
+
+    private func dismissUnansweredConfirmation() {
+        guard confirmingMergeRequest else { return }
+        confirmingMergeRequest = false
+        record("confirmation_dismissed", ["dialog": "merge_when_ready"])
+    }
+
     private func record(_ event: String, _ extra: [String: Any] = [:]) {
-        MergeWhenReadyConsent.record(event, workItemID: handlers.workItemID, surface: "merge_popover", extra)
+        var fields = extra
+        fields["click_id"] = mergeClickID
+        MergeWhenReadyConsent.record(event, workItemID: handlers.workItemID, surface: "merge_popover", fields)
     }
 
     var body: some View {
@@ -438,14 +455,14 @@ struct WorkCardMergeNextStep: View {
                         }
                     }
                 } else {
-                    Button(offered.title) {
-                        record("button_clicked")
-                        record("confirmation_shown", ["dialog": "merge_when_ready"])
-                        confirmingMergeRequest = true
-                        handlers.willConfirmMergeRequest?()
-                    }
+                    Button(offered.title) { beginMergeConfirmation() }
+                        .accessibilityAction { beginMergeConfirmation(input: "accessibility") }
                 }
             }
+        }
+        .onDisappear { dismissUnansweredConfirmation() }
+        .onChange(of: Self.offeredButton(status: status, handlers: handlers)?.action) { _, action in
+            if action != .requestMerge { dismissUnansweredConfirmation() }
         }
     }
 }

@@ -450,7 +450,8 @@ private struct CoordinatorChatNoticeView: View {
             CoordinatorChatDividerPill(
                 icon: "info.circle",
                 text: notice.text,
-                tint: .secondary
+                tint: .secondary,
+                linkify: true
             )
         }
     }
@@ -512,6 +513,15 @@ private struct CoordinatorChatDividerPill: View {
     let tint: Color
     var lineLimit = 3
     var isSessionBoundary = false
+    var linkify = false
+
+    private var displayText: AttributedString {
+        guard linkify else { return AttributedString(text) }
+        return (try? AttributedString(
+            markdown: CoordinatorChatLinks.linkify(text),
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(text)
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -520,7 +530,7 @@ private struct CoordinatorChatDividerPill: View {
             HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
-                Text(text)
+                Text(displayText)
                     .font(.caption2.weight(.medium))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)

@@ -58,21 +58,83 @@ TEST_DEPS = [
     "//tools/boss/engine/deterministic-resolvers:deterministic_resolvers_test_support",
 ]
 
-# progression-network-gate is visible only to core. Keep its direct test
-# wiring here rather than in the shared lists app_test loads: app reaches the
-# gate through runtime_test_support's re-export, so it needs no direct dep.
+# progression-network-gate and coordinator-usage are visible only to core. Keep
+# their direct test wiring here rather than in the shared lists app_test loads:
+# app reaches them through runtime_test_support's re-exports, so it needs no
+# direct dep.
 CORE_TEST_ALIASES = TEST_ALIASES | {
+    "//tools/boss/engine/coordinator-usage": "boss_coordinator_usage_production",
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support": "boss_coordinator_usage",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
+    "//tools/boss/engine/coordinator-usage",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
+    "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
+
+# Production targets that have swapped `*_test_support` variants in the engine
+# fixture graph. Mixing a production label into a fixture library or external
+# runtime test suite yields distinct Rust crate identities (for example two
+# incompatible `WorkDb` types), so `engine_fixture_aliases` rejects them.
+def _expanded_production_labels(labels):
+    expanded = []
+    for label in labels:
+        expanded.append(label)
+        if ":" not in label:
+            pkg_name = label.rsplit("/", 1)[-1]
+            expanded.append("{}:{}".format(label, pkg_name))
+    return expanded
+
+ENGINE_FIXTURE_FORBIDDEN_PRODUCTION_DEPS = _expanded_production_labels(CORE_TEST_SWAPS) + [
+    "//tools/boss/engine/core:runtime",
+]
+
+# Single source of truth for fixture-variant crate aliases shared across
+# `runtime_test_support`, `engine-test-support`, and independent runtime suites.
+ENGINE_FIXTURE_ALIASES = {
+    k: v
+    for k, v in CORE_TEST_ALIASES.items()
+    if not v.endswith("_production")
+} | {
+    "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
+}
+
+def _normalize_core_label(label):
+    if label.startswith(":"):
+        return "//tools/boss/engine/core" + label
+    return label
+
+def engine_fixture_aliases(deps):
+    """Validate direct deps against the engine fixture graph and return their aliases.
+
+    Fails at load time if `deps` names any swapped production crate instead of
+    its `*_test_support` counterpart.
+
+    Args:
+      deps: List of direct Bazel dependency labels for a fixture library or
+        independent test suite.
+
+    Returns:
+      An alias dict keyed by the exact label strings present in `deps`.
+    """
+    aliases = {}
+    for dep in deps:
+        canonical = _normalize_core_label(dep)
+        if canonical in ENGINE_FIXTURE_FORBIDDEN_PRODUCTION_DEPS:
+            fail(
+                "Production target '{}' cannot be mixed into the engine fixture graph; " +
+                "use its `*_test_support` counterpart so Rust type identities unify.".format(dep),
+            )
+        if canonical in ENGINE_FIXTURE_ALIASES:
+            aliases[dep] = ENGINE_FIXTURE_ALIASES[canonical]
+    return aliases
 
 def runtime_libraries():
     """Declare production runtime and its test-only fixture variant in core."""
@@ -89,10 +151,10 @@ def runtime_libraries():
             ],
         ),
         compile_data = native.glob([
-            "src/run_cost/testdata/*.jsonl",
             "src/bg_coordinator/testdata/*.jsonl",
             "src/coordinator_tmux/fixtures/*.json",
         ]) + [
+            "src/bg_coordinator/card_writing.md",
             "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",
             "src/coordinator_tmux/coordinator_permissions.json",
@@ -105,7 +167,7 @@ def runtime_libraries():
             "//tools/boss/engine/driver:kiro_acceptance_permissions",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
             "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
-            "//tools/boss/engine/core:kiro_credit_fixture",
+            "//tools/boss/engine/run-cost-capture:kiro_credit_fixture",
             "remote/boss-remote-run.sh",
             # Read by boss_construct_scan.rs's self-test to assert the CHECKS.yaml
             # boss-ism pattern stays byte-identical to BOSS_ID_RE.
@@ -130,7 +192,7 @@ def runtime_libraries():
             "AGY_CLAUDE_OPUS_CAPTURE": "$(execpath //tools/boss/engine/driver:agy_claude_opus_capture)",
             "KIRO_ACCEPTANCE_LIFECYCLE": "$(execpath //tools/boss/engine/driver:kiro_acceptance_lifecycle)",
             "KIRO_ACCEPTANCE_PERMISSIONS": "$(execpath //tools/boss/engine/driver:kiro_acceptance_permissions)",
-            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/core:kiro_credit_fixture)",
+            "KIRO_ACCEPTANCE_CREDITS": "$(execpath //tools/boss/engine/run-cost-capture:kiro_credit_fixture)",
             "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
             "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
             # Absolute path to the root CHECKS.yaml, read by
@@ -193,6 +255,7 @@ def runtime_libraries():
             "//tools/boss/engine/cost-pricing",
             "//tools/boss/engine/cost-report",
             "//tools/boss/engine/coordinator-chat",
+            "//tools/boss/engine/coordinator-usage",
             "//tools/boss/engine/day-rotated-log",
             "//tools/boss/engine/design-doc-fetcher",
             "//tools/boss/engine/design-docs",
@@ -230,6 +293,7 @@ def runtime_libraries():
             "//tools/boss/engine/settings",
             "//tools/boss/engine/review-guide",
             "//tools/boss/engine/review-guide-workspace",
+            "//tools/boss/engine/run-cost-capture",
             "//tools/boss/engine/spoke-hub",
             "//tools/boss/engine/ssh-transport",
             "//tools/boss/engine/stdout-progress",
@@ -257,14 +321,20 @@ def runtime_libraries():
         ] + all_crate_deps(normal = True, cargo_only = True),
     )
     rust_library(name = "runtime", **attrs)
+    fixture_deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
+        "@mono_crates_rs//tempfile",
+    ]
     fixture_attrs = dict(attrs)
     fixture_attrs.update(
         testonly = True,
-        aliases = {k: v for k, v in CORE_TEST_ALIASES.items() if not v.endswith("_production")},
+        aliases = engine_fixture_aliases(fixture_deps),
         crate_features = ["test-support"],
         crate_name = "boss_engine_runtime_test_support",
-        deps = [d for d in attrs["deps"] if d not in CORE_TEST_SWAPS] + CORE_TEST_DEPS + [
-            "@mono_crates_rs//tempfile",
+        visibility = [
+            "//tools/boss/engine/app:__pkg__",
+            "//tools/boss/engine/engine-test-support:__pkg__",
+            "//tools/boss/engine/spoke-adapter:__pkg__",
         ],
+        deps = fixture_deps,
     )
     rust_library(name = "runtime_test_support", **fixture_attrs)

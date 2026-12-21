@@ -521,7 +521,7 @@ fn fit_changes_change_identity_and_have_explicit_behavior() {
     ));
     let graduated = route(&request, &fleet, &policy);
     assert_eq!(chosen(&graduated).driver, "agy");
-    assert_eq!(chosen(&graduated).model, "gemini-4-neon-high");
+    assert_eq!(chosen(&graduated).model, "gemini-helium-high");
     assert_eq!(graduated.basis, Basis::NextGroup);
 }
 

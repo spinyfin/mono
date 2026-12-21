@@ -15,6 +15,10 @@ use crate::work::WorkDb;
 pub const HEADER: &str = "Boss gatekeeper event: ";
 pub const WITHDRAWAL_HEADER: &str = "Boss gatekeeper withdrawal: ";
 
+/// Card-writing instructions embedded in the background coordinator system
+/// prompt. Every card the coordinator writes or rewrites must follow these.
+pub const CARD_WRITING_INSTRUCTIONS: &str = include_str!("card_writing.md");
+
 pub fn prompt_event_id(text: &str) -> Option<&str> {
     text.lines().next()?.strip_prefix(HEADER)
 }
@@ -377,6 +381,7 @@ pub fn compose_turn_prompt(
     );
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
+    let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
         db.project_plan_value_review_enabled().unwrap_or(true),
@@ -447,6 +452,14 @@ pub fn compose_turn_prompt(
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
         instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner.");
+    }
+    if !owner_approved_ci_rerun_enabled && !is_dedicated_triage {
+        instruction.push_str(
+            "\nOVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE: `owner_approved_ci_rerun` is currently OFF. \
+             Do NOT pass `--retry-ci-job`, `--retry-ci-head`, or `--retry-ci-pr` on `--outcome raise-card` or \
+             `--outcome forward` (the engine refuses bound CI re-run cards as `human_only` while this kill switch \
+             is off); the earlier escalation behaviour applies instead.",
+        );
     }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -844,6 +857,55 @@ mod followup_prompt_tests {
             "flag-off prompt must describe the reverted hourly limit: {before_fence}"
         );
     }
+
+    #[test]
+    fn operator_question_turn_prompt_overrides_owner_approved_ci_rerun_guidance_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "PR owner chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_owner_ci_q_off")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Re-run the failed test check as a flake?",
+                    "recommendation": "Ask owner whether to re-run",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+
+        let prompt_on = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_on, _) = prompt_on.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            !before_fence_on.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
+            "flag-on prompt must not emit owner_approved_ci_rerun override: {before_fence_on}"
+        );
+
+        db.set_owner_approved_ci_rerun(false).unwrap();
+        let prompt_off = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_off, _) = prompt_off.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
+            "flag-off prompt must explicitly override SYSTEM_PROMPT: {before_fence_off}"
+        );
+        assert!(
+            before_fence_off.contains("owner_approved_ci_rerun` is currently OFF"),
+            "{before_fence_off}"
+        );
+        assert!(
+            before_fence_off.contains("--retry-ci-job")
+                && before_fence_off.contains("earlier escalation behaviour applies"),
+            "flag-off prompt must tell coordinator not to pass --retry-ci-* and restore earlier escalation: {before_fence_off}"
+        );
+    }
     #[test]
     fn operator_question_turn_prompt_overrides_workspace_retry_guidance_when_kill_switch_is_off() {
         let (_dir, db) = open_db();
@@ -969,6 +1031,117 @@ mod followup_prompt_tests {
         assert!(
             off_before_fence.contains("`gatekeeper_over_limit_split_guard` is currently OFF"),
             "{off_before_fence}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_writing_tests {
+    use super::CARD_WRITING_INSTRUCTIONS;
+    use boss_protocol::{OperatorQuestion, validate_gatekeeper_card};
+    use serde::Deserialize;
+
+    const OWNER_CARD_REASONS: &str = include_str!("testdata/owner_card_reasons.jsonl");
+
+    #[derive(Deserialize)]
+    struct OwnerCardReasonFixture {
+        reason: String,
+        question: OperatorQuestion,
+    }
+
+    fn fixtures() -> Vec<OwnerCardReasonFixture> {
+        OWNER_CARD_REASONS
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect(line))
+            .collect()
+    }
+
+    #[test]
+    fn system_prompt_embeds_card_writing_instructions() {
+        let prompt = super::super::environment::SYSTEM_PROMPT;
+        assert!(
+            prompt.contains(CARD_WRITING_INSTRUCTIONS),
+            "background coordinator prompt must embed card_writing.md verbatim"
+        );
+        for instruction in [
+            "a real decision only they can make",
+            "an action reserved for them",
+            "a Boss limitation or bug that left finished work open",
+            "Claim a bug was filed only when one",
+            "Do not phrase already-verified facts as a question",
+            "Is this follow-up finished?",
+            "Archive this card: the wording fix is live, and a Boss bug left the",
+            "Do not hide these cards, auto-dismiss",
+            "Put the reason first",
+        ] {
+            assert!(
+                CARD_WRITING_INSTRUCTIONS.contains(instruction),
+                "card-writing instructions must cover: {instruction}"
+            );
+        }
+        assert!(
+            prompt.contains("do not ask whether it is finished"),
+            "close-versus-continue guidance must not ask if finished work is done: {prompt}"
+        );
+    }
+
+    #[test]
+    fn owner_card_reason_fixtures_cover_all_three_reasons_and_validate() {
+        let cards = fixtures();
+        let reasons: Vec<&str> = cards.iter().map(|card| card.reason.as_str()).collect();
+        assert_eq!(
+            reasons,
+            ["owner_decision", "reserved_action", "boss_limitation"],
+            "testdata must cover a real owner decision, a reserved owner action, and a Boss limitation or bug"
+        );
+        for card in &cards {
+            validate_gatekeeper_card(&card.question)
+                .unwrap_or_else(|err| panic!("{} card must be a valid owner card: {err}", card.reason));
+        }
+
+        let limitation = cards
+            .iter()
+            .find(|card| card.reason == "boss_limitation")
+            .expect("boss limitation fixture");
+        assert!(
+            !limitation.question.text.contains('?'),
+            "limitation/bug headline must say what to click, not ask if the work is finished: {}",
+            limitation.question.text
+        );
+        assert!(
+            limitation.question.text.contains("Archive this card"),
+            "{}",
+            limitation.question.text
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("couldn't declare it done due to a bug in Boss"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation.question.explanation.contains("The bug in Boss was filed"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("To clear this question card, archive it"),
+            "{}",
+            limitation.question.explanation
+        );
+        assert!(
+            limitation
+                .question
+                .explanation
+                .contains("The review's only remaining point"),
+            "background that does not change the choice belongs in Details: {}",
+            limitation.question.explanation
         );
     }
 }

@@ -19,9 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use boss_claude_client::CallConfig;
 use boss_engine_structured_call::{StructuredCall, StructuredCallOutcome, structured_call_with_diagnostics};
-use boss_engine_utility_model::{UtilityModel, UtilityTask};
+use boss_engine_utility_model::{UtilityAttribution, UtilityModel, UtilityTask};
 use boss_protocol::{MergeRepairReview, MergeRepairReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,6 +37,12 @@ mod upstream;
 use prompts::review_prompt;
 pub mod review_fix;
 mod source;
+mod workspace_snapshot;
+pub use workspace_snapshot::{MainSnapshotSource, SnapshotRequest, read_workspace_snapshot};
+#[cfg(test)]
+mod recorded_snapshot_tests;
+#[cfg(test)]
+mod workspace_snapshot_tests;
 #[cfg(test)]
 use lockfile::verify_lockfiles_in_workspace;
 pub use lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequest, verify_lockfiles_at_merge_base};
@@ -89,6 +94,8 @@ pub enum Decision {
     Equivalent(String),
     /// Main evidence is unavailable; keep the request and retry with backoff.
     AwaitingMainSnapshot(String),
+    /// Permanent evidence failure. Preserve the request on an explicit decision hold.
+    CannotVerifyRebase(String),
     /// The repair comparison could not be collected, so main was never
     /// examined. Only returned while snapshot recovery is on. A caller with no
     /// outstanding main check treats a `retryable` failure as transient and any
@@ -129,6 +136,10 @@ pub trait RepairReview: Send + Sync {
     }
 
     fn main_snapshot_recovery_enabled(&self) -> bool {
+        false
+    }
+
+    fn workspace_snapshots_enabled(&self) -> bool {
         false
     }
 
@@ -195,17 +206,28 @@ struct ComparisonOptions {
 /// changed-file count, or changed head grants approval.
 #[derive(Clone)]
 pub struct LiveRepairReview {
-    main_snapshot_recovery_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    snapshots: SnapshotOptions,
     main_aware_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     lockfile_verification_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     rename_comparison_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     lockfile_verifier: Option<Arc<dyn LockfileVerifier>>,
 }
 
+#[derive(Clone)]
+struct SnapshotOptions {
+    recovery_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    workspace_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    source: Option<Arc<dyn MainSnapshotSource>>,
+}
+
 impl LiveRepairReview {
     pub fn new() -> Self {
         Self {
-            main_snapshot_recovery_enabled: Arc::new(|| true),
+            snapshots: SnapshotOptions {
+                workspace_enabled: Arc::new(|| true),
+                source: None,
+                recovery_enabled: Arc::new(|| true),
+            },
             main_aware_enabled: Arc::new(|| true),
             lockfile_verification_enabled: Arc::new(|| true),
             rename_comparison_enabled: Arc::new(|| true),
@@ -213,9 +235,19 @@ impl LiveRepairReview {
         }
     }
 
+    pub fn with_workspace_snapshots_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.snapshots.workspace_enabled = Arc::new(enabled);
+        self
+    }
+
+    pub fn with_main_snapshot_source(mut self, source: Arc<dyn MainSnapshotSource>) -> Self {
+        self.snapshots.source = Some(source);
+        self
+    }
+
     /// Recover missing main evidence without ending the standing merge request.
     pub fn with_main_snapshot_recovery_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        self.main_snapshot_recovery_enabled = Arc::new(enabled);
+        self.snapshots.recovery_enabled = Arc::new(enabled);
         self
     }
 
@@ -285,12 +317,8 @@ impl LiveRepairReview {
             .await
         {
             Ok(comparison) => {
-                assess_comparison_with_options(
-                    &comparison,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
-                    rename_comparison_enabled,
-                )
-                .await
+                assess_comparison_with_options(&comparison, &ModelReviewer::for_pr(pr_url), rename_comparison_enabled)
+                    .await
             }
             Err(err) => self.repair_source_error(err),
         }
@@ -326,7 +354,7 @@ impl LiveRepairReview {
             Ok(comparison) => {
                 assess_comparison_with_context_and_main_aware(
                     &comparison,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
+                    &ModelReviewer::for_pr(pr_url),
                     context,
                     rename_comparison_enabled,
                     main_aware_enabled,
@@ -351,7 +379,7 @@ impl LiveRepairReview {
     ) -> Result<Decision, TransientFailure> {
         self.assess_for_ready_with_reviewer(
             fetcher,
-            &ModelReviewer(boss_engine_utility_model::provider()),
+            &ModelReviewer::for_pr(pr_url),
             pr_url,
             approved,
             repaired,
@@ -422,7 +450,7 @@ impl LiveRepairReview {
     /// A repair comparison that failed never examined main. Say so, so an
     /// outstanding main check is not mistaken for one that reached a verdict.
     fn repair_source_error(&self, err: SourceError) -> Result<Decision, TransientFailure> {
-        let recover = (self.main_snapshot_recovery_enabled)();
+        let recover = (self.snapshots.recovery_enabled)() || (self.snapshots.workspace_enabled)();
         match err {
             SourceError::Incomplete(detail) if recover => Ok(Decision::ComparisonUnavailable {
                 detail,
@@ -446,11 +474,21 @@ impl LiveRepairReview {
     ) -> Result<RangeDiff, SourceError> {
         let mut comparison = self.comparison_with(fetcher, pr_url, approved, repaired).await?;
         if options.main_aware && !authored_file_changes_with(&comparison, options.rename_comparison).is_empty() {
-            let recover = (self.main_snapshot_recovery_enabled)();
-            let loaded = source::load_main_snapshot(fetcher, pr_url, &mut comparison, recover).await;
+            let recover = (self.snapshots.recovery_enabled)();
+            let workspace = (self.snapshots.workspace_enabled)();
+            let loaded = if workspace {
+                self.load_workspace_snapshot(fetcher, pr_url, &mut comparison).await
+            } else {
+                source::load_main_snapshot(fetcher, pr_url, &mut comparison, recover).await
+            };
             match loaded {
                 Ok(()) => {
                     if upstream::serialize(&comparison).map_or(true, |value| value.len() > MAX_COMPARISON_BYTES) {
+                        if workspace {
+                            return Err(SourceError::MainSnapshotInvalid(format!(
+                                "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
+                            )));
+                        }
                         if recover {
                             return Err(SourceError::MainSnapshotUnavailable(format!(
                                 "main comparison exceeds {MAX_COMPARISON_BYTES} bytes or cannot be serialized"
@@ -459,6 +497,18 @@ impl LiveRepairReview {
                         comparison.current_main = None;
                     }
                 }
+                Err(error) if workspace => {
+                    let detail = format!(
+                        "main snapshot {}..{}: {error}",
+                        comparison.before.merge_base, comparison.after.merge_base
+                    );
+                    return Err(match error {
+                        SourceError::Fetch(_) | SourceError::MainSnapshotUnavailable(_) => {
+                            SourceError::MainSnapshotUnavailable(detail)
+                        }
+                        _ => SourceError::MainSnapshotInvalid(detail),
+                    });
+                }
                 Err(error) if recover => {
                     return Err(SourceError::MainSnapshotUnavailable(format!(
                         "main snapshot {}..{}: {error}",
@@ -466,6 +516,7 @@ impl LiveRepairReview {
                     )));
                 }
                 Err(error @ SourceError::MainSnapshotUnavailable(_)) => return Err(error),
+                Err(error @ SourceError::MainSnapshotInvalid(_)) => return Err(error),
                 Err(SourceError::Incomplete(_)) => comparison.current_main = None,
                 Err(SourceError::Fetch(_))
                     if options.fail_closed_on_main_fetch
@@ -477,6 +528,52 @@ impl LiveRepairReview {
             }
         }
         Ok(comparison)
+    }
+
+    async fn load_workspace_snapshot(
+        &self,
+        fetcher: &dyn SourceFetcher,
+        pr_url: &str,
+        comparison: &mut RangeDiff,
+    ) -> Result<(), SourceError> {
+        if comparison.before.merge_base == comparison.after.merge_base {
+            comparison.current_main = Some(source::PrDiff {
+                merge_base: comparison.before.merge_base.clone(),
+                head: comparison.after.merge_base.clone(),
+                files: Vec::new(),
+                positioned_patches: std::collections::BTreeMap::new(),
+            });
+            return Ok(());
+        }
+        let metadata = fetcher.metadata(pr_url).await?;
+        source::comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
+        let source = self
+            .snapshots
+            .source
+            .as_ref()
+            .ok_or_else(|| SourceError::Incomplete("workspace snapshot source is unavailable".into()))?;
+        let paths: BTreeSet<&str> = comparison
+            .before
+            .files
+            .iter()
+            .chain(&comparison.after.files)
+            .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
+            .collect();
+        let request = SnapshotRequest {
+            pr_url,
+            repository: &metadata.base_repository,
+            base: &comparison.before.merge_base,
+            head: &comparison.after.merge_base,
+            paths: &paths,
+        };
+        let text = source.snapshot(&request).await?;
+        comparison.current_main = Some(workspace_snapshot::parse_snapshot(
+            &text,
+            request.base,
+            request.head,
+            &paths,
+        )?);
+        Ok(())
     }
 
     /// Same dispatch as [`RepairReview::assess_review_fix`] with an injected
@@ -495,7 +592,7 @@ impl LiveRepairReview {
                 review_fix::assess_review_fix_comparison_with_options(
                     &comparison,
                     context,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
+                    &ModelReviewer::for_pr(pr_url),
                     rename_comparison_enabled,
                 )
                 .await
@@ -523,7 +620,11 @@ impl RepairReview for LiveRepairReview {
     }
 
     fn main_snapshot_recovery_enabled(&self) -> bool {
-        (self.main_snapshot_recovery_enabled)()
+        (self.snapshots.recovery_enabled)()
+    }
+
+    fn workspace_snapshots_enabled(&self) -> bool {
+        (self.snapshots.workspace_enabled)()
     }
 
     async fn assess_for_ready(
@@ -587,23 +688,37 @@ trait SemanticReviewer: Send + Sync {
     async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply>;
 }
 
-struct ModelReviewer(std::sync::Arc<dyn UtilityModel>);
+struct ModelReviewer {
+    utility: std::sync::Arc<dyn UtilityModel>,
+    /// The PR under review, so the call's usage lands on the task that owns it.
+    attribution: UtilityAttribution,
+}
+
+impl ModelReviewer {
+    fn for_pr(pr_url: &str) -> Self {
+        Self {
+            utility: boss_engine_utility_model::provider(),
+            attribution: UtilityAttribution::for_pr(pr_url),
+        }
+    }
+}
 
 #[async_trait]
 impl SemanticReviewer for ModelReviewer {
     async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply> {
-        let call = match self.0.resolve(UtilityTask::MergeIntentReview) {
+        let call = match self.utility.resolve(UtilityTask::MergeIntentReview) {
             Ok(call) => call,
             Err(_) => return StructuredCallOutcome::NoApiKey,
         };
         let spec = review_spec(&call.model, prompt);
-        let config = CallConfig::new(Duration::from_secs(60)).with_endpoint(call.endpoint);
+        let config = call.config(Duration::from_secs(60), self.attribution.clone());
         structured_call_with_diagnostics(Some(&call.api_key), &spec, &config).await
     }
 }
 
 fn from_source_error(err: SourceError) -> Result<Decision, TransientFailure> {
     match err {
+        SourceError::MainSnapshotInvalid(detail) => Ok(Decision::CannotVerifyRebase(detail)),
         SourceError::MainSnapshotUnavailable(detail) => Ok(Decision::AwaitingMainSnapshot(detail)),
         SourceError::Incomplete(detail) => Ok(Decision::NeedsReview(detail)),
         SourceError::Fetch(detail) => Err(TransientFailure(detail)),

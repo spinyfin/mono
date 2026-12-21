@@ -5,6 +5,7 @@ enum PRDiffLayout: String, CaseIterable {
     case sideBySide
 
     static let preferenceKey = "prDiff.layout"
+    static let wrapMarkdownPreferenceKey = "prDiff.wrapMarkdown"
 }
 
 #if canImport(DiffViewer)
@@ -23,6 +24,7 @@ struct PRDiffNativeView: View {
     let snapshot: PRDiffSnapshot
     let layout: PRDiffLayout
     var showsMoves = true
+    var wrapsLines = true
     @Binding var scrollTarget: DiffFileID?
     var contents: (any DiffContentProvider)? = nil
     let onVisibleFileChange: (DiffFileID) -> Void
@@ -46,6 +48,7 @@ struct PRDiffNativeView: View {
                              onVisibleFileChange(id)
                          },
                          showsMoves: showsMoves,
+                         wrapsLines: wrapsLines,
                          onMovesChange: onMovesChange)
                     .accessibilityIdentifier("pr-diff-native")
             } else {

@@ -568,6 +568,9 @@ pub fn request_contract(request: &FrontendRequest) -> RequestContract {
         // Ideas are human/coordinator drafts, deliberately not work items;
         // a worker's task does not depend on reading or editing those drafts.
         R::GetIdea { .. } => bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny),
+        // Merge click history is a read of app-recorded clicks and engine
+        // merge receipts; the restricted `boss` session may read it.
+        R::GetMergeClickHistory { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         R::GetOffsiteBackup => bulk_read(WorkerAccess::Runtime, ProgressionAccess::Deny),
         R::GetPrBody { .. } => bulk_read(WorkerAccess::Allow, ProgressionAccess::Allow),
         // Payload-dependent: a wait must not hold a bulk slot. Snapshot

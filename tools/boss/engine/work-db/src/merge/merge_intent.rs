@@ -486,6 +486,13 @@ pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool 
 ///   prior `waiting_for_review_fix` hold reason so the trigger immediately
 ///   ends the request with today's behaviour.
 ///
+/// - When `post_cap_release_max_cycles` is `Some(max_cycles)` and post-cap
+///   findings churn is already exhausted on an active `waiting_for_review_fix`
+///   or `awaiting_delta_review` hold, clears the hold reason and marks any
+///   active `github_merge_intents` submission `disarm_pending` in this same
+///   transaction so the revision insert immediately ends the request via
+///   `merge_intents_end_on_revision`.
+///
 /// Auto-merge-intent consistency: this hold applies strictly to human-requested
 /// merge intents. Once `merge_intents` carries an explicit `origin` column,
 /// `origin = 'automatic'` rows must be excluded here so automatic merge
@@ -496,6 +503,7 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     pr_url: &str,
     created_via: &str,
     hold_enabled: bool,
+    post_cap_release_max_cycles: Option<usize>,
 ) -> Result<bool> {
     if !is_automatic_pr_review_revision_source(created_via) {
         return Ok(false);
@@ -507,6 +515,39 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
         row.get(0)
     })?;
     if origin == MERGE_INTENT_ORIGIN_AUTOMATIC {
+        return Ok(false);
+    }
+    if let Some(max_cycles) = post_cap_release_max_cycles
+        && crate::merge_request_review_policy::post_cap_hold_exhausted_in_tx(conn, root_id, pr_url, max_cycles)?
+    {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE merge_intents
+                 SET reason = NULL
+                 WHERE id = ?1
+                   AND status = '{MERGE_INTENT_ACTIVE}'
+                   AND reason IN (?2, ?3)"
+            ),
+            params![
+                intent.id,
+                MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+                MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+            ],
+        )?;
+        if changed > 0 {
+            let disarmed = conn.execute(
+                "UPDATE github_merge_intents SET status = 'disarm_pending'
+                 WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+                params![root_id, pr_url],
+            )?;
+            if disarmed > 0 {
+                conn.execute(
+                    "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+                     WHERE id = ?1 AND pr_url = ?2",
+                    params![root_id, pr_url],
+                )?;
+            }
+        }
         return Ok(false);
     }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
@@ -852,6 +893,53 @@ pub(crate) fn query_active(conn: &Connection, work_item_id: &str, pr_url: &str) 
         &format!("work_item_id = ?1 AND pr_url = ?2 AND status = '{MERGE_INTENT_ACTIVE}'"),
         params![work_item_id, pr_url],
     )
+}
+
+/// Stage [`boss_event_bus::Event::MergeIntentWaitSatisfied`] onto `pending`
+/// when `work_item_id` (or its revision chain root) currently has an active
+/// merge intent bound to its PR. No-op when no active merge intent exists, so
+/// ordinary PR reviews never trigger extra merge-flow work or GitHub probes.
+pub(crate) fn stage_wait_satisfied_if_active_in_tx(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+    reason: &str,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    if !crate::schema_init::table_exists(conn, "merge_intents")? {
+        return Ok(false);
+    }
+    let root_id = crate::chain_helpers::chain_root(conn, work_item_id)?;
+    let requested_head = head_sha.map(str::trim).filter(|sha| !sha.is_empty());
+    let active: Option<(String, Option<String>)> = conn
+        .query_row(
+            &format!(
+                "SELECT mi.pr_url, COALESCE(?2, NULLIF(TRIM(t.pr_head_sha), ''))
+                 FROM merge_intents mi
+                 JOIN tasks t ON t.id = mi.work_item_id
+                 WHERE mi.work_item_id = ?1
+                   AND mi.status = '{MERGE_INTENT_ACTIVE}'
+                   AND t.deleted_at IS NULL
+                   AND t.pr_url = mi.pr_url
+                 LIMIT 1"
+            ),
+            params![root_id, requested_head],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((pr_url, resolved_head)) = active else {
+        return Ok(false);
+    };
+    if pr_url.is_empty() {
+        return Ok(false);
+    }
+    pending.push(boss_event_bus::Event::MergeIntentWaitSatisfied {
+        work_item_id: root_id,
+        pr_url,
+        reason: reason.to_owned(),
+        head_sha: resolved_head,
+    });
+    Ok(true)
 }
 
 /// An ended request already absorbed this merge-conflict dequeue, or ended at

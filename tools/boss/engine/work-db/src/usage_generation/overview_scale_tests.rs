@@ -47,6 +47,7 @@ ANALYZE;
 "#;
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn usage_overview_refresh_at_scale() {
     let (_dir, db) = crate::test_support::open_db();
     let conn = db.connect().unwrap();

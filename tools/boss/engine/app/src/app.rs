@@ -60,6 +60,8 @@ use boss_protocol::{
     TOPIC_WORKER_LIVE_STATES, TopicEventPayload, comment_topic, editorial_actions_topic, probe_topic,
     work_product_topic,
 };
+use boss_rpc_reporting::{attention_report, cost, history};
+use boss_rpc_work_catalog::{dependencies, design_docs, ideas, products, projects};
 use boss_work_db::{
     ANSWER_AGENT_RUN_STATUS_FAILED, ActionedAttentionGroup, DuplicateTaskError, ExecutionKind, ExecutionStatus,
     GhPrStateChecker, INTENT_QUESTION, ProducerConflictInsertInput, ReviseDocOutcome, SetRunTranscriptPathOutcome,
@@ -83,7 +85,6 @@ mod agent_launch_guard;
 mod app_session;
 mod approval_prompt;
 pub(crate) mod attachments;
-mod attention_report;
 mod attentions;
 mod automations;
 mod background_confinement;
@@ -111,13 +112,14 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_state;
+mod coordinator_thread_reconciliation;
 mod coordinator_threads;
-mod cost;
+mod cost_runtime;
 mod critical_requests;
 mod decision_notifications;
 mod decisions;
-mod dependencies;
-mod design_docs;
+#[cfg(test)]
+mod design_doc_socket_tests;
 mod dispatch;
 mod dispatch_focus;
 mod doing_sections;
@@ -136,11 +138,9 @@ mod gatekeeper_pr_files;
 mod github_auth;
 pub(crate) mod handler_helpers;
 mod handoff;
-mod history;
 mod hook_derived_events;
 mod hosts;
 mod hung_wait_probe;
-mod ideas;
 /// Public so `tests/isolation_guard.rs` can drive `IsolationPaths::derive*`
 /// directly.
 pub mod isolation;
@@ -149,6 +149,7 @@ mod launch_environment;
 mod live_status;
 mod live_worker_board_projection;
 mod live_worker_broadcast;
+mod merge_click_history;
 mod metrics;
 #[cfg(test)]
 mod mod_order_test;
@@ -171,9 +172,7 @@ mod probe_interrupt;
 mod probe_reply_text;
 pub(crate) mod probes;
 mod process_signals;
-mod products;
 mod project_postmortem_ops;
-mod projects;
 pub(crate) mod proposals;
 mod queued_dispatch;
 mod quota_calibration;
@@ -189,6 +188,7 @@ mod review_ci_rebase;
 mod review_conflict_merge;
 mod review_guide;
 mod review_start;
+mod rpc_handlers;
 mod run_writes;
 mod selected_product;
 mod server;
@@ -1390,34 +1390,6 @@ impl ServerState {
             tracing::error!(%error, "cube command could not be resolved; worker dispatch will fail");
         }
         timeline.mark("agent_config");
-        // Resolve the engine's own inference provider once, here, and install
-        // it process-wide so paths too deep to thread a handle through (the
-        // attentions backstop, reached from the completion handler with only a
-        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
-        // it picked and why, including the fall-back-to-default case.
-        let utility_model = utility_model_override.unwrap_or_else(|| cfg.utility_model());
-        boss_engine_utility_model::install(utility_model.clone());
-        // One-time startup signal so the missing-credential case is
-        // immediately visible in engine stderr — the chore calls out
-        // that the summarizer used to drop this silently and the user
-        // wants to confirm it's not the failure mode they're hitting.
-        // Logged at `info` for the happy path so a `grep "live_status:"`
-        // sweep still shows the engine made a decision. Asked of the
-        // provider rather than of the raw env var, so an operator who has
-        // pointed the summarizer somewhere else gets a truthful answer.
-        match utility_model.resolve(boss_engine_utility_model::UtilityTask::LiveStatus) {
-            Ok(call) => tracing::info!(
-                provider = call.provider.as_str(),
-                model = call.model.as_str(),
-                "live_status: utility model resolved; summarizer enabled",
-            ),
-            Err(err) => tracing::error!(
-                %err,
-                "live_status: no utility-model credential — \
-                 every summarizer call will return no_api_key and no \
-                 worker will get a live_status sentence.",
-            ),
-        }
         // Engine build identity, logged once at startup so the user
         // can grep `live_status:` and confirm which binary is live.
         //
@@ -1533,6 +1505,38 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
+        // Resolve the engine's own inference provider once, here, and install
+        // it process-wide so paths too deep to thread a handle through (the
+        // attentions backstop, reached from the completion handler with only a
+        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
+        // it picked and why, including the fall-back-to-default case.
+        // Every call it resolves is recorded in the utility-call usage ledger,
+        // which is why this waits for the feature flags.
+        let utility_model = cfg.install_utility_model(utility_model_override, |provider| {
+            boss_engine_utility_usage::metered(provider, work_db.clone(), feature_flags.clone())
+        });
+        boss_engine_utility_model::install(utility_model.clone());
+        // One-time startup signal so the missing-credential case is
+        // immediately visible in engine stderr — the chore calls out
+        // that the summarizer used to drop this silently and the user
+        // wants to confirm it's not the failure mode they're hitting.
+        // Logged at `info` for the happy path so a `grep "live_status:"`
+        // sweep still shows the engine made a decision. Asked of the
+        // provider rather than of the raw env var, so an operator who has
+        // pointed the summarizer somewhere else gets a truthful answer.
+        match utility_model.resolve(boss_engine_utility_model::UtilityTask::LiveStatus) {
+            Ok(call) => tracing::info!(
+                provider = call.provider.as_str(),
+                model = call.model.as_str(),
+                "live_status: utility model resolved; summarizer enabled",
+            ),
+            Err(err) => tracing::error!(
+                %err,
+                "live_status: no utility-model credential — \
+                 every summarizer call will return no_api_key and no \
+                 worker will get a live_status sentence.",
+            ),
+        }
         work_db.set_driver_cli_admission_enabled(
             feature_flags.is_enabled(boss_feature_flags::DRIVER_CLI_ADMISSION_FLAG),
         )?;
@@ -1553,6 +1557,17 @@ impl ServerState {
                 .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
                 .unwrap_or(true),
         );
+        boss_engine_driver::set_agy_helium_default_enabled(
+            feature_flags
+                .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)
+                .unwrap_or(true),
+        );
+        work_db.set_metadata(
+            boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
+                .to_string(),
+        )?;
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG,
             &feature_flags
@@ -1656,9 +1671,13 @@ impl ServerState {
             }
         }
         work_db.set_review_guide_doc_only_files(feature_flags.is_enabled("review_guide_doc_only_files"))?;
+        work_db.set_doc_link_doc_only_prs(feature_flags.is_enabled(boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG))?;
         work_db.set_review_skip_settlement(feature_flags.is_enabled("review_skip_settlement"))?;
         work_db.set_merge_review_standing_request_readmission(
             feature_flags.is_enabled(boss_feature_flags::MERGE_REVIEW_STANDING_REQUEST_READMISSION_FLAG),
+        )?;
+        work_db.set_merge_request_current_head_review(
+            feature_flags.is_enabled(boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG),
         )?;
         work_db.set_merge_intent_end_reconciliation(
             feature_flags.is_enabled(boss_feature_flags::MERGE_INTENT_END_RECONCILIATION_FLAG),
@@ -1687,6 +1706,8 @@ impl ServerState {
         work_db.set_bg_coordinator_infra_ci_rerun(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG),
         )?;
+        work_db
+            .set_owner_approved_ci_rerun(feature_flags.is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG))?;
         work_db.set_gatekeeper_over_limit_split_guard(
             feature_flags.is_enabled(boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG),
         )?;
@@ -2245,6 +2266,7 @@ impl ServerState {
             .queued_dispatch_changed
             .set(queue_changed.clone());
         publisher_impl.set_queue_changed(move || queue_changed());
+        publisher_impl.set_thread_state(Arc::downgrade(&server_state));
         // Restore the dispatch focus set before the first scheduler kick, so
         // a restart never lets out-of-scope rows through while focus is on.
         // It also precedes the queue-order seed below: the stored order is

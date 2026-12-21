@@ -166,6 +166,7 @@ pub(crate) struct RevisionInsertOptions<'a> {
     pub(crate) provenance: Option<&'a str>,
     pub(crate) creation_provenance: Option<&'a crate::work_provenance::CreationProvenance>,
     pub(crate) hold_merge_intent_for_review_fix: bool,
+    pub(crate) post_cap_release_max_cycles: Option<usize>,
 }
 
 pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
@@ -186,6 +187,7 @@ pub(crate) fn assert_parent_revisable_and_insert_as_actor_with_provenance(
             provenance,
             creation_provenance: None,
             hold_merge_intent_for_review_fix: false,
+            post_cap_release_max_cycles: None,
         },
     )
 }
@@ -209,6 +211,7 @@ pub(crate) fn assert_parent_revisable_and_insert_with_creation_provenance(
             provenance,
             creation_provenance,
             hold_merge_intent_for_review_fix: false,
+            post_cap_release_max_cycles: None,
         },
     )
 }
@@ -225,6 +228,7 @@ pub(crate) fn assert_parent_revisable_and_insert_inner(
         provenance,
         creation_provenance,
         hold_merge_intent_for_review_fix,
+        post_cap_release_max_cycles,
     } = options;
     // A review execution (legacy) or review-verdict proposal (batch) is the
     // idempotency key for materialising its findings. The finalizer / applier
@@ -308,6 +312,7 @@ pub(crate) fn assert_parent_revisable_and_insert_inner(
         &pr_url,
         input.created_via.as_deref().unwrap_or(""),
         hold_merge_intent_for_review_fix,
+        post_cap_release_max_cycles,
     )?;
     let new_revision = insert_revision_in_tx_with_creation_provenance(
         conn,

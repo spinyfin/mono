@@ -376,7 +376,13 @@ fn try_recover(
     record: &WorkspaceRecord,
     deadline: Instant,
 ) -> Recovered {
-    match check_workspace_health_within(runner, database_path, &record.workspace_path, Some(deadline)) {
+    match check_workspace_health_within(
+        runner,
+        database_path,
+        &record.workspace_path,
+        Some(deadline),
+        crate::app::jj::network_cmd_timeout(),
+    ) {
         Ok(WorkspaceHealthOutcome::Clean) => {
             let _ = store.clear_workspace_probe_failure(&record.repo, &record.workspace_id);
             // A clean `jj status` only says there are no uncommitted changes;

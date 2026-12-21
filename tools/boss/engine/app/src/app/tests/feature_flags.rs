@@ -190,6 +190,101 @@ async fn bedrock_live_toggle_preserves_recorded_acp_controls_and_transcripts() {
 }
 
 #[tokio::test]
+async fn agy_helium_default_flag_toggles_model_selection_at_runtime_and_loads_on_startup() {
+    let _switch = boss_engine_driver::test_support::agy_helium_default_override(true);
+    let (state, dir) = test_server_state();
+    let sink = make_session_sink();
+    let flag = boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG;
+
+    // Default ON: Helium for light/standard/review, Carbon for design/investigation.
+    let flags = list(&state, &sink, "list-default").await;
+    assert!(find(&flags, flag).enabled && find(&flags, flag).default_enabled);
+    assert!(boss_engine_driver::agy_helium_default_enabled());
+    let menu = boss_engine_driver::DriverRegistry::default()
+        .require("agy")
+        .unwrap()
+        .descriptor()
+        .model_menu;
+    assert_eq!(menu.engine_default, "gemini-helium");
+    assert_eq!(
+        (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced),
+        "gemini-helium"
+    );
+    assert_eq!(
+        (menu.default_model_for_level)(boss_protocol::EffortLevel::Small),
+        "gemini-helium"
+    );
+
+    // Flip OFF at runtime: immediately restores Hydrogen (light) + Neon (standard/review).
+    set(&state, &sink, "helium-off", flag, false, Some("bossctl")).await;
+    assert!(!boss_engine_driver::agy_helium_default_enabled());
+    let legacy_menu = boss_engine_driver::DriverRegistry::default()
+        .require("agy")
+        .unwrap()
+        .descriptor()
+        .model_menu;
+    assert_eq!(legacy_menu.engine_default, "gemini-4-neon");
+    assert_eq!(
+        (legacy_menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced),
+        "gemini-4-neon"
+    );
+    assert_eq!(
+        (legacy_menu.default_model_for_level)(boss_protocol::EffortLevel::Small),
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(
+        (legacy_menu.model_for_reasoning)(boss_protocol::ReasoningMode::Investigation),
+        "gemini-4-carbon"
+    );
+
+    // Startup loads the persisted override from feature-flags.toml.
+    boss_engine_driver::set_agy_helium_default_enabled(true);
+    let cfg = Arc::new(RuntimeConfig::from_parts(
+        boss_engine_runtime::config::WorkConfig::builder()
+            .cwd(dir.path().to_path_buf())
+            .db_path(state.work_db.path().to_path_buf())
+            .build(),
+        None,
+    ));
+    let _restarted = ServerState::new_arc_with_credentials(
+        cfg,
+        None,
+        None,
+        ServerStateOverrides {
+            work_db: Some(WorkDb::open_existing(state.work_db.path().to_path_buf()).unwrap()),
+            ..Default::default()
+        },
+        test_credentials(),
+    )
+    .unwrap();
+    assert!(!boss_engine_driver::agy_helium_default_enabled());
+
+    // Unset restores registry default (ON -> Helium).
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "helium-unset"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "helium-unset").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert!(boss_engine_driver::agy_helium_default_enabled());
+    assert_eq!(
+        boss_engine_driver::DriverRegistry::default()
+            .require("agy")
+            .unwrap()
+            .descriptor()
+            .model_menu
+            .engine_default,
+        "gemini-helium"
+    );
+}
+
+#[tokio::test]
 async fn owner_question_placement_set_and_unset_reach_board_policy() {
     let flag = boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG;
     let (state, _dir) = test_server_state();

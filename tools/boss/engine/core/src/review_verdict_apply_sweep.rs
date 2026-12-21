@@ -29,10 +29,21 @@ type CommentPoster = dyn Fn(&str, &str) -> Result<()> + Send + Sync;
 /// Pre-merge automatic reviews use the raised always-on category bar (medium or above), or the
 /// high bar in families treated by `review_fix_severity_bar`. The post-merge follow-up bar is a
 /// separate experiment. Only a pre-merge bar posts a PR comment for findings below it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ReviewVerdictExperiments {
     feature_flags: Option<Arc<FeatureFlagsStore>>,
     comment_poster: Option<Arc<CommentPoster>>,
+    max_review_cycles: usize,
+}
+
+impl Default for ReviewVerdictExperiments {
+    fn default() -> Self {
+        Self {
+            feature_flags: None,
+            comment_poster: None,
+            max_review_cycles: boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+        }
+    }
 }
 
 impl ReviewVerdictExperiments {
@@ -41,7 +52,15 @@ impl ReviewVerdictExperiments {
         Self {
             feature_flags: Some(feature_flags),
             comment_poster: None,
+            max_review_cycles: boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
         }
+    }
+
+    /// Override the review-cycle cap used to bound post-cap findings holds.
+    #[must_use]
+    pub fn with_max_review_cycles(mut self, max_review_cycles: usize) -> Self {
+        self.max_review_cycles = max_review_cycles;
+        self
     }
 
     /// Post the below-bar comment through `poster` instead of `gh`.
@@ -129,7 +148,7 @@ pub fn apply_review_verdict_proposal_with(
         None
     };
     let severity_gate_bar = experiments.severity_gate_bar(&inputs.cycle_root_id, inputs.pre_merge);
-    let applied = db.apply_observed_review_verdict_proposal_reporting_with_options(
+    let applied = db.apply_observed_review_verdict_proposal_reporting_with_max_cycles(
         proposal_id,
         pr_checker,
         ReviewVerdictObservation {
@@ -140,6 +159,7 @@ pub fn apply_review_verdict_proposal_with(
             severity_gate_bar,
         },
         experiments.keep_minor_review_fix(),
+        experiments.max_review_cycles,
     )?;
     if let Some(comment) = &applied.below_bar_comment {
         experiments.post_below_bar_comment(proposal_id, comment);

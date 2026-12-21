@@ -1313,13 +1313,16 @@ mod tests {
     fn submit_deferred_scope(db: &WorkDb, work_item_id: &str, summary: &str, reason: &str) {
         let execution = create_ready_chore_execution(db, work_item_id);
         let payload = format!(r#"{{"category":"later","summary":"{summary}","reason":"{reason}"}}"#);
-        db.submit_worker_proposal(SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id,
-            kind: ProposalKind::DeferredScope,
-            payload_json: &payload,
-            idempotency_key: &format!("ds-{work_item_id}"),
-        })
+        db.submit_worker_proposal_with_liveness(
+            SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id,
+                kind: ProposalKind::DeferredScope,
+                payload_json: &payload,
+                idempotency_key: &format!("ds-{work_item_id}"),
+            },
+            &|_| false,
+        )
         .unwrap()
         .unwrap();
     }

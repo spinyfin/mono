@@ -12,7 +12,7 @@ use crate::command_runner::{CommandInvocation, CommandRunner, JjGate};
 use crate::lock::RepoLock;
 use crate::metadata::{WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::setup::StepStatus;
-use crate::store::{EffectiveState, Store, WorkspaceListFilter};
+use crate::store::{CleanupStatus, EffectiveState, Store, WorkspaceListFilter};
 use crate::{audit, config};
 
 use crate::app::bazel_output_base::{
@@ -37,8 +37,9 @@ use crate::app::lease_reclaim::{
     report_provisioning,
 };
 use crate::app::lease_scan::{
-    advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline, order_effective_free,
-    probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
+    ProbeTimeoutGate, advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline,
+    maybe_record_probe_timeout, order_effective_free, probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
+    scan_should_truncate,
 };
 use crate::app::orphan_bazel_bases::{OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases};
 use crate::app::process_guard::{
@@ -317,6 +318,9 @@ pub(super) fn run_workspace_with_process_table(
             let leased_at_epoch_s = current_epoch_s()?;
             // Kick a background pool-wide gc pass at most once per 24h.
             maybe_trigger_pool_gc(runner, process_table, &mut store, database_path, leased_at_epoch_s)?;
+            // Kick detached low-priority op-log catch-up for idle free
+            // workspaces when due, outside the repo lock and lease scan.
+            let _ = super::idle_catchup::maybe_trigger(&store, database_path, leased_at_epoch_s);
 
             let mut maintenance = Some(JjGate::shared_for_database_with_runner(database_path, runner)?);
             let _lock = RepoLock::acquire(&repo_lock_path(&repo, database_path)?)?;
@@ -712,6 +716,16 @@ pub(super) fn run_workspace_with_process_table(
             };
             let eligible_free_ids: std::collections::HashSet<&str> =
                 ordered_eligible_free.iter().map(|w| w.workspace_id.as_str()).collect();
+            // Scan order includes currently backed-off free workspaces so the
+            // loop can count them as `probe_backoff` skips. They are not
+            // probed unless `--prefer` names them, keeping backed-off skips
+            // visible in health_scan accounting.
+            let effective_free_refs: Vec<&WorkspaceRecord> = effective_free.iter().collect();
+            let ordered_scan_free: Vec<&WorkspaceRecord> = if mru_ordering_enabled {
+                order_effective_free(&effective_free_refs, free_cursor)
+            } else {
+                effective_free_refs
+            };
 
             // Free workspaces whose cached health in the DB is dirty or
             // conflicted. These are NOT scanned wholesale any more; only the
@@ -787,7 +801,7 @@ pub(super) fn run_workspace_with_process_table(
                 {
                     queue.push(w);
                 }
-                queue.extend(ordered_eligible_free.iter().copied());
+                queue.extend(ordered_scan_free.iter().copied());
                 queue.extend(revalidate.iter().copied());
 
                 let mut v: Vec<&WorkspaceRecord> = Vec::new();
@@ -800,6 +814,23 @@ pub(super) fn run_workspace_with_process_table(
             };
 
             let mut health_checks: Vec<serde_json::Value> = Vec::new();
+            let preferred_workspace_skipped = if let Some(id) = prefer.as_deref()
+                && !exclude.iter().any(|excluded| excluded == id)
+                && store.get_workspace_cleanup_status(&repo, id)? == Some(CleanupStatus::Catchup)
+            {
+                let detail = json!({"workspace_id": id, "reason": "catchup_in_progress"});
+                health_checks.push(json!({"workspace_id": id, "skipped": true, "reason": "catchup_in_progress"}));
+                audit!(
+                    database_path,
+                    "workspace.preferred_skipped",
+                    repo = repo,
+                    workspace_id = id,
+                    reason = "catchup_in_progress"
+                );
+                Some(detail)
+            } else {
+                None
+            };
             // Live probes actually performed, and how the scan ended.
             let mut probes = 0usize;
             let mut effective_free_probed = 0usize;
@@ -821,9 +852,29 @@ pub(super) fn run_workspace_with_process_table(
             // `reclaim_unhealthy_workspace_for_lease`) does not pay for a
             // second `jj status` to learn the same thing.
             let mut scan_probes: ScanProbes = ScanProbes::new();
+            let urgent_catchup_enabled = pool_config.probe_timeout_backoff();
+            let mut probe_backoff_skips = 0usize;
+            let mut recorded_probe_timeout = false;
+            let prefer_id = prefer.as_deref();
+            let timeout_gate = |granted_full_budget: bool| ProbeTimeoutGate {
+                enabled: urgent_catchup_enabled,
+                granted_full_budget,
+            };
 
             for ws in &ordered {
                 let ws_id = &ws.workspace_id;
+                let lease_backoff = probe_backoff_enabled && is_probe_backed_off(ws, leased_at_epoch_s);
+                if prefer_id != Some(ws_id.as_str()) && lease_backoff {
+                    probe_backoff_skips += 1;
+                    health_checks.push(json!({
+                        "workspace_id": ws_id,
+                        "skipped": true,
+                        "reason": "probe_backoff",
+                        "backoff_until_epoch_s": ws.probe_backoff_until_epoch_s,
+                        "probe_failures": ws.probe_failures,
+                    }));
+                    continue;
+                }
                 if probes >= LEASE_HEALTH_SCAN_MAX_PROBES {
                     scan_truncated = Some("max_probes");
                     break;
@@ -874,6 +925,7 @@ pub(super) fn run_workspace_with_process_table(
                     database_path,
                     &ws.workspace_path,
                     Some(probe_deadline),
+                    LEASE_HEALTH_PROBE_BUDGET,
                 ) {
                     Ok(o) => o,
                     Err(e) => {
@@ -911,9 +963,20 @@ pub(super) fn run_workspace_with_process_table(
                         if !budget_exhausted {
                             let _ = store.record_workspace_probe_failure(&repo, ws_id, leased_at_epoch_s);
                         }
-                        if budget_exhausted {
+                        if scan_should_truncate(&e, scan_deadline, scan_deadline_clamped) {
                             scan_truncated = Some("time_budget");
                             break;
+                        }
+                        if maybe_record_probe_timeout(
+                            &store,
+                            database_path,
+                            &repo,
+                            ws_id,
+                            current_epoch_s().unwrap_or(leased_at_epoch_s),
+                            timeout_gate(!scan_deadline_clamped),
+                            &e,
+                        )? {
+                            recorded_probe_timeout = true;
                         }
                         continue;
                     }
@@ -956,6 +1019,8 @@ pub(super) fn run_workspace_with_process_table(
                                 prior_health = "probe_backoff",
                                 new_health = "clean",
                             );
+                        } else {
+                            let _ = store.clear_workspace_probe_backoff(&repo, ws_id);
                         }
                         clean_candidate = Some(ws_id.clone());
                         break;
@@ -991,6 +1056,7 @@ pub(super) fn run_workspace_with_process_table(
                                     database_path,
                                     &ws.workspace_path,
                                     Some(probe_deadline),
+                                    LEASE_HEALTH_PROBE_BUDGET,
                                 ) {
                                     Ok(WorkspaceHealthOutcome::Clean) => {
                                         let was_stale_dirty = matches!(
@@ -1027,6 +1093,8 @@ pub(super) fn run_workspace_with_process_table(
                                                 prior_health = "probe_backoff",
                                                 new_health = "clean",
                                             );
+                                        } else {
+                                            let _ = store.clear_workspace_probe_backoff(&repo, ws_id);
                                         }
                                         clean_candidate = Some(ws_id.clone());
                                         break;
@@ -1069,8 +1137,6 @@ pub(super) fn run_workspace_with_process_table(
                                     }
                                     Err(e) => {
                                         let err_str = e.to_string();
-                                        let budget_exhausted =
-                                            probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
                                         let backoff_info = maybe_record_lease_probe_failure(
                                             &store,
                                             &repo,
@@ -1099,16 +1165,26 @@ pub(super) fn run_workspace_with_process_table(
                                             probe_failures = backoff_info.map(|(n, _)| n),
                                             probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                         );
-                                        if budget_exhausted {
+                                        if scan_should_truncate(&e, scan_deadline, scan_deadline_clamped) {
                                             scan_truncated = Some("time_budget");
                                             break;
+                                        }
+                                        if maybe_record_probe_timeout(
+                                            &store,
+                                            database_path,
+                                            &repo,
+                                            ws_id,
+                                            current_epoch_s().unwrap_or(leased_at_epoch_s),
+                                            timeout_gate(!scan_deadline_clamped),
+                                            &e,
+                                        )? {
+                                            recorded_probe_timeout = true;
                                         }
                                     }
                                 }
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
-                                let budget_exhausted = probe_error_is_scan_budget_exhaustion(&e, scan_deadline_clamped);
                                 let backoff_info = maybe_record_lease_probe_failure(
                                     &store,
                                     &repo,
@@ -1137,9 +1213,20 @@ pub(super) fn run_workspace_with_process_table(
                                     probe_failures = backoff_info.map(|(n, _)| n),
                                     probe_backoff_until_epoch_s = backoff_info.map(|(_, until)| until),
                                 );
-                                if budget_exhausted {
+                                if scan_should_truncate(&e, scan_deadline, scan_deadline_clamped) {
                                     scan_truncated = Some("time_budget");
                                     break;
+                                }
+                                if maybe_record_probe_timeout(
+                                    &store,
+                                    database_path,
+                                    &repo,
+                                    ws_id,
+                                    current_epoch_s().unwrap_or(leased_at_epoch_s),
+                                    timeout_gate(!scan_deadline_clamped),
+                                    &e,
+                                )? {
+                                    recorded_probe_timeout = true;
                                 }
                             }
                         }
@@ -1221,6 +1308,7 @@ pub(super) fn run_workspace_with_process_table(
                 cached_unhealthy = cached_unhealthy.len(),
                 trusted_cache_skips = cached_unhealthy.len().saturating_sub(revalidations),
                 probed = probes,
+                probe_backoff_skips = probe_backoff_skips,
                 revalidated = revalidations,
                 revalidation_window = revalidate_idx.len(),
                 window_revalidated = window_revalidations,
@@ -1235,6 +1323,7 @@ pub(super) fn run_workspace_with_process_table(
                 "cached_unhealthy": cached_unhealthy.len(),
                 "trusted_cache_skips": cached_unhealthy.len().saturating_sub(revalidations),
                 "probed": probes,
+                "probe_backoff_skips": probe_backoff_skips,
                 "max_probes": LEASE_HEALTH_SCAN_MAX_PROBES,
                 "revalidated": revalidations,
                 "revalidation_window": revalidate_idx.len(),
@@ -1451,6 +1540,10 @@ pub(super) fn run_workspace_with_process_table(
             // the lock across `jj git fetch` is exactly what let one stalled
             // workspace wedge every other lease/release for the repo.
             drop(_lock);
+            if recorded_probe_timeout {
+                let now = current_epoch_s().unwrap_or(leased_at_epoch_s);
+                let _ = super::idle_catchup::maybe_trigger(&store, database_path, now);
+            }
 
             // Recheck after claiming, before any reset or setup mutation.
             let occupancy = inspect_workspace_processes(process_table, &workspace.workspace_path);
@@ -1746,6 +1839,7 @@ pub(super) fn run_workspace_with_process_table(
                 "workspace": workspace,
                 "setup": setup_report,
                 "health_check": health_checks,
+                "preferred_workspace_skipped": preferred_workspace_skipped,
                 "health_scan": scan_summary,
                 // Present only when the scan found nothing usable and the
                 // lease tried to reclaim a cached-unhealthy workspace.
@@ -1917,6 +2011,9 @@ pub(super) fn run_workspace_with_process_table(
 
             if !keep_dirty && reset_error.is_none() && preserved.is_none() && !used_cached_upstream {
                 crate::app::release_bookmark_gc::trigger(database_path, &released.repo);
+            }
+            if let Ok(now) = current_epoch_s() {
+                let _ = super::idle_catchup::maybe_trigger(&store, database_path, now);
             }
 
             audit!(
@@ -2342,7 +2439,12 @@ pub(super) fn run_workspace_with_process_table(
             if !force
                 && store
                     .get_workspace_cleanup_status(&record.repo, &record.workspace_id)?
-                    .is_some_and(|status| status == crate::store::CleanupStatus::Running)
+                    .is_some_and(|status| {
+                        matches!(
+                            status,
+                            crate::store::CleanupStatus::Running | crate::store::CleanupStatus::Catchup
+                        )
+                    })
             {
                 return Err(CubeError::InvalidArgument(format!(
                     "workspace `{}/{}` is being cleaned up right now; wait for it to finish or pass --force",
@@ -2838,6 +2940,10 @@ fn force_release_cleanup_message(repo: &str, workspace_id: &str, status: crate::
             "workspace `{repo}/{workspace_id}` is being cleaned up (retention or repo cleanup is in progress); \
              retry force-release once it finishes"
         ),
+        crate::store::CleanupStatus::Catchup => format!(
+            "workspace `{repo}/{workspace_id}` is catching up with the shared operation log; \
+             retry force-release once it finishes"
+        ),
         crate::store::CleanupStatus::Failed => format!(
             "workspace `{repo}/{workspace_id}` has a failed cleanup that is no longer running; \
              retry the cleanup (retention or repo cleanup) or recover the workspace before force-releasing it"
@@ -2864,6 +2970,15 @@ mod force_release_message_tests {
         let message = force_release_cleanup_message("r", "w", CleanupStatus::Failed);
         assert!(
             message.contains("failed cleanup") && !message.contains("in progress"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn catchup_reservation_says_retry_after_it_finishes() {
+        let message = force_release_cleanup_message("r", "w", CleanupStatus::Catchup);
+        assert!(
+            message.contains("catching up") && message.contains("once it finishes"),
             "{message}"
         );
     }

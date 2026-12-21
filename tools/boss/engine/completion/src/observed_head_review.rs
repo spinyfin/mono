@@ -26,12 +26,22 @@ impl WorkerCompletionHandler {
             return Ok(());
         }
         let repo = self.work_db.resolve_repo_for_task(root)?.unwrap_or_default();
-        let (_, reviewed_head) = self.work_db.get_task_review_cycle_state(root)?;
-        let reviewed_head =
-            crate::single_review_pass::skip_baseline(&self.work_db, &self.feature_flags, root, reviewed_head);
+        let (_, last_reviewed_head) = self.work_db.get_task_review_cycle_state(root)?;
+        let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
+            &self.work_db,
+            &self.feature_flags,
+            root,
+            Some(head),
+        );
+        let reviewed_head = if merge_request_authorizes {
+            last_reviewed_head
+        } else {
+            crate::single_review_pass::skip_baseline(&self.work_db, &self.feature_flags, root, last_reviewed_head)
+        };
         // An unreviewed fix head is its own baseline, so comparing it would
         // record it as a no-op push rather than as the skipped review it is.
-        let exempt = crate::single_review_pass::exempts_head(&self.work_db, &self.feature_flags, root, head);
+        let exempt = !merge_request_authorizes
+            && crate::single_review_pass::exempts_head(&self.work_db, &self.feature_flags, root, head);
         let baseline = if exempt {
             None
         } else {
@@ -52,6 +62,12 @@ impl WorkerCompletionHandler {
         else {
             return Ok(());
         };
+        let merge_request_authorizes = super::run_done_declaration::merge_request_authorizes_review(
+            &self.work_db,
+            &self.feature_flags,
+            root,
+            Some(head),
+        );
         if let Some(baseline) = baseline {
             crate::review_skip::record_skip(
                 &self.work_db,
@@ -63,7 +79,7 @@ impl WorkerCompletionHandler {
                 Some(&baseline),
             )?;
             self.work_db.release_review_hold(root, None)?;
-        } else if cycle as usize >= self.max_review_cycles || exempt {
+        } else if !merge_request_authorizes && (cycle as usize >= self.max_review_cycles || exempt) {
             crate::review_skip::record_skip(
                 &self.work_db,
                 self.feature_flags.is_enabled("review_skip_settlement"),
@@ -78,10 +94,16 @@ impl WorkerCompletionHandler {
             anyhow::ensure!(!repo.is_empty(), "PR owner has no repository");
             let decision = crate::pr_transition::delta_rereview_decision(&self.work_db, root);
             let eligible = || {
+                let authorizes = super::run_done_declaration::merge_request_authorizes_review(
+                    &self.work_db,
+                    &self.feature_flags,
+                    root,
+                    Some(head),
+                );
                 self.work_db
                     .moved_head_review_candidate(root, pr_url, head, self.enable_revision_triggered_reviews)
                     .is_ok_and(|candidate| {
-                        candidate.is_some_and(|(_, cycle)| (cycle as usize) < self.max_review_cycles)
+                        candidate.is_some_and(|(_, cycle)| authorizes || (cycle as usize) < self.max_review_cycles)
                     })
             };
             let Some(dispatch) = self

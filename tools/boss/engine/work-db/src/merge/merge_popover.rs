@@ -1095,6 +1095,19 @@ fn resolve_with_admission_and_note(
     }
     if let Some(blocking) = blocking {
         if blocking.next_actor.as_deref() == Some("boss") {
+            if let Some(title) = blocking.popover_title.as_deref()
+                && task
+                    .merge_intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.reason.as_deref() == Some("waiting_for_main_snapshot"))
+            {
+                return status(
+                    title,
+                    &with_action(&blocking.status_line, blocking.next_step.as_deref().unwrap_or("")),
+                    "progress",
+                    MergeStep::Boss,
+                );
+            }
             return status(
                 "Merge: waiting for Boss",
                 "Boss is working on the requirements for merging.",
@@ -1689,6 +1702,15 @@ fn resolve_needs_review_detail(task: &Task, raw: &str) -> MergePopoverStatus {
         return review_status_for_kind(task, fallback, true);
     }
     if let Some(rest) = labelled(text, "Review before merging") {
+        if rest.trim_start().starts_with("Can't verify rebase equivalence.") {
+            let mut status = status_for(
+                "Merge: can't verify rebase equivalence",
+                "Boss could not verify that the rebase preserves the approved change. The merge request is held. Inspect the approved and current pull request changes, then confirm or decline the merge decision in Boss.".into(),
+                ON_PULL_REQUEST,
+            );
+            status.next_step = Some("Review the changes, then answer the merge decision in Boss.".into());
+            return status;
+        }
         let lower = rest.to_ascii_lowercase();
         if lower.contains("significance review of the review fix did not finish") {
             return status(

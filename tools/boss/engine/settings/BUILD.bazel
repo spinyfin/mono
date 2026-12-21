@@ -16,7 +16,10 @@ rust_library(
     crate_name = "boss_engine_settings",
     crate_root = "src/lib.rs",
     edition = "2024",
-    visibility = ["//tools/boss/engine/core:__pkg__"],
+    visibility = [
+        "//tools/boss/engine/coordinator-usage:__pkg__",
+        "//tools/boss/engine/core:__pkg__",
+    ],
     deps = [
         "//tools/boss/engine/host-load",
         "//tools/boss/engine/offsite-backup",

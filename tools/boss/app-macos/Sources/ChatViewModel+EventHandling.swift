@@ -602,6 +602,9 @@ extension ChatViewModel {
         case .featureFlagsList(let flags, let experiments):
             let previousHistoryFlag = pagedDoneHistoryEnabled
             featureFlags = flags
+            MergeClickLedger.shared.setRecordingEnabled(
+                flags.first(where: { $0.name == MergeClickLedger.flagName })?.enabled ?? true
+            )
             featureFlagExperiments = experiments
             if previousHistoryFlag != pagedDoneHistoryEnabled {
                 clearDoneHistoryState()

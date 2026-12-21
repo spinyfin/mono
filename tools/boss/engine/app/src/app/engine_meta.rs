@@ -372,6 +372,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
                 boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
                 if let Err(err) = server_state
                     .work_db
@@ -388,6 +392,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             }
             if name == boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG
                 && let Err(err) = server_state.work_db.set_review_guide_doc_only_files(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
+                && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -421,6 +431,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
+                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
@@ -495,6 +508,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
+                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
             {
@@ -536,6 +555,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -777,6 +802,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
                 boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
                 if let Err(err) = server_state
                     .work_db
@@ -810,6 +839,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
+                && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == "review_skip_settlement"
                 && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
             {
@@ -839,6 +874,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
+            }
+            if name == boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG {
+                boss_engine_driver::set_agy_helium_default_enabled(enabled);
             }
             if name == boss_feature_flags::REVIEW_QUOTA_HOLD_FLAG
                 && let Err(err) = server_state.work_db.set_review_quota_hold(enabled)
@@ -913,6 +951,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
+                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
             {
@@ -954,6 +998,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 && let Err(err) = server_state
                     .work_db
                     .set_merge_review_standing_request_readmission(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::MERGE_REQUEST_CURRENT_HEAD_REVIEW_FLAG
+                && let Err(err) = server_state.work_db.set_merge_request_current_head_review(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
@@ -1146,6 +1196,7 @@ async fn push_app_consumed_flag(server_state: &ServerState, name: &str) {
         boss_feature_flags::MERGE_REQUEST_STATE_RECONCILIATION_FLAG
             | boss_feature_flags::PAGED_DONE_HISTORY_FLAG
             | boss_feature_flags::NATIVE_DIFF_VIEWER_FLAG
+            | boss_feature_flags::MERGE_CLICK_HISTORY_FLAG
     ) {
         server_state
             .push_to_app_session(FrontendEvent::FeatureFlagsList {
@@ -1723,26 +1774,7 @@ pub(super) fn apply_quota_availability(server_state: &Arc<ServerState>, snapshot
     }
 }
 
-pub(super) async fn load_quota_history(
-    work_db: &WorkDb,
-    since_epoch_s: Option<i64>,
-    until_epoch_s: Option<i64>,
-) -> anyhow::Result<Option<boss_protocol::DriverQuotaHistory>> {
-    let Some(since_epoch_s) = since_epoch_s else {
-        return Ok(None);
-    };
-    let until_epoch_s = until_epoch_s.unwrap_or_else(boss_engine_utils::epoch_time::now_epoch_secs);
-    let reader = work_db.reader()?;
-    boss_work_db::db_diagnostics::spawn_blocking(move || {
-        let samples = reader.driver_quota_samples_with_ids_in_range(since_epoch_s, until_epoch_s)?;
-        let captures = reader.quota_token_captures(since_epoch_s, until_epoch_s)?;
-        Ok(Some(boss_engine_runtime::cost_report::build_quota_history(
-            &samples, &captures,
-        )))
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("quota history load task failed: {err}"))?
-}
+pub(super) use boss_rpc_reporting::cost::load_quota_history;
 
 /// Persist adapter: the quota cache never depends on the work DB.
 pub(super) struct WorkDbQuotaSink {

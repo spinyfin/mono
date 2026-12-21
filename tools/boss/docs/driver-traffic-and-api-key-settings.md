@@ -151,8 +151,9 @@ review pairs.
   driver. That rule shipped with the persisted pair in #4003; this settings
   surface does not change it.
 - **Antigravity (`agy`) review model and effort.** `agy` review leaves use
-  `gemini-4-neon` (the standard model family, matching `claude` and `codex`
-  leaf tiers) at `medium` provider effort (`gemini-4-neon-high`).
+  `gemini-helium` (the workhorse model family when `agy_helium_default` is on,
+  or `gemini-4-neon` when disabled) at `medium` provider effort
+  (`gemini-helium-high`, or `gemini-4-neon-high` with the flag off).
 
 ## Quota exhaustion and effective routing
 
@@ -360,9 +361,12 @@ drivers become zero, so read and preserve the other desired shares when setting
 a full split. No Bedrock quota probe is available: Settings displays **Not
 tracked**, and absence of a probe never marks Bedrock exhausted. Budget limits
 are enforced on the AWS side; observed provider refusals still use normal
-routing holds. Concurrency is a hard **1-worker** cap: a second unpinned
-Bedrock launch records `allocation_overflow` and is placed among the remaining
-eligible drivers rather than waiting.
+routing holds. Concurrency starts at **1 worker**. The default-on
+`bedrock_adaptive_concurrency` controller adjusts the limit up to
+`BedrockConcurrencyConfig.max_limit`; `bedrock_concurrency_cap=false` removes
+the cap. At the current limit, an unpinned Bedrock launch records
+`allocation_overflow` and is placed among the remaining eligible drivers,
+or waits if no eligible overflow driver is available.
 
 The runtime kill switch `bedrock_traffic_allocation` defaults **on**.
 `bossctl flags set bedrock_traffic_allocation false` excludes Bedrock from
@@ -411,9 +415,14 @@ eligible Standard-reasoning `implementation` and `revision` families
 the traffic-split hash) record reason `trial` and driver `bedrock`. Control
 families stay on the ordinary split (Bedrock 0% by default). Pins and pool
 routing skip the trial. Treatment ignores the 0% Bedrock share and the
-`bedrock_traffic_allocation` kill switch. The 1-worker cap still applies:
-a second concurrent treatment launch overflows with `allocation_overflow`
-rather than queueing. Allocation snapshots on every eligible launch while
+`bedrock_traffic_allocation` kill switch. Treatment uses the same enabled-host
+filter as control; a family is not enrolled if no enabled host supports Bedrock.
+The current concurrency limit still applies (initially 1 worker, adaptive by
+default via `bedrock_adaptive_concurrency`, bounded by
+`BedrockConcurrencyConfig.max_limit`, and disabled by
+`bedrock_concurrency_cap=false`). A treatment launch at that limit overflows
+with `allocation_overflow`, or waits when no eligible overflow driver is
+available. Allocation snapshots on every eligible launch while
 the trial is on include `trial_key` and `trial_arm` (`treatment`, including
 when the candidate overflows or is held, or `control`).
 
@@ -431,8 +440,16 @@ trial off as well if you want the 5% split itself to stop.
 
 ### Graduation gates before retiring `CodexProvider::Bedrock`
 
-Evaluate at **≥ 20 completed Bedrock families** / the 40-family
-`TrialGuardrails::DEFAULT` readout **before** raising
+There is **no trial readout, sample-ratio monitor, or automatic pause** for this
+route trial. `TrialGuardrails::DEFAULT` declares thresholds; it does not enforce
+them. The owner must use the [manual trial queries](bedrock-opencode-trial-manual-checks.md)
+over `execution_driver_decisions.split_at_decision`, inspect the evidence, and
+disable the trial if a gate fails. Forty enrolled families is only a suggested
+first inspection: at 5% treatment it cannot supply 20 completed Bedrock families
+or the declared minimum of 15 mature families per arm.
+
+Evaluate at **≥ 20 completed Bedrock families**, with at least 15 mature control
+families and comparable first-launch cohorts, **before** raising
 `DriverTrafficSplit.bedrock` above 0% or deleting `CodexProvider::Bedrock`:
 
 1. **Throttling resilience:** 0% of launched Bedrock runs abort due to HTTP
@@ -448,7 +465,7 @@ Evaluate at **≥ 20 completed Bedrock families** / the 40-family
    `PreToolUse` guard checks across root and `task` subagent transcripts.
 
 After those gates pass: turn the trial off, fund a steady-state Bedrock
-share (bounded by the 1-worker cap), and retire `CodexProvider::Bedrock` in
+share (subject to the configured adaptive concurrency limit), and retire `CodexProvider::Bedrock` in
 the dedicated follow-on change. Until then, keep `bedrock_opencode_acp` as
 the instant new-launch rollback.
 

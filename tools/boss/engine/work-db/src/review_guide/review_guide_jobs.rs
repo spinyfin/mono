@@ -266,8 +266,9 @@ impl WorkDb {
     /// Admit a request for the selected comparison, reusing a live request
     /// for that comparison or atomically replacing an obsolete request.
     /// The durable queued attempt can be dispatched by enqueue or reconcile.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
+    ///
+    /// Fixture and test callers pass an explicit `prompt_version`. Production
+    /// automatic capture uses [`Self::create_automatic_pr_review_guide_attempt`].
     pub fn create_pr_review_guide_attempt(
         &self,
         series_id: &str,

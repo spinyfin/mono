@@ -415,9 +415,14 @@ pub fn extract_turn_references(items: &[ImportedHistoryItem]) -> ExtractedTurnRe
         }
     }
 
+    extract_text_references(&combined)
+}
+
+/// Extract selector/entity mentions from one piece of redacted text.
+pub fn extract_text_references(combined: &str) -> ExtractedTurnReferences {
     let patterns = reference_patterns();
     let mut qualified_set: BTreeSet<(String, char, i64)> = BTreeSet::new();
-    for caps in patterns.qualified_short.captures_iter(&combined) {
+    for caps in patterns.qualified_short.captures_iter(combined) {
         let slug = caps[1].to_ascii_lowercase();
         let prefix = caps[2].chars().next().unwrap_or('T');
         if let Ok(num) = caps[3].parse::<i64>() {
@@ -426,7 +431,7 @@ pub fn extract_turn_references(items: &[ImportedHistoryItem]) -> ExtractedTurnRe
     }
 
     let mut bare_set: BTreeSet<(char, i64)> = BTreeSet::new();
-    for caps in patterns.bare_short.captures_iter(&combined) {
+    for caps in patterns.bare_short.captures_iter(combined) {
         let prefix = caps[1].chars().next().unwrap_or('T');
         if let Ok(num) = caps[2].parse::<i64>() {
             bare_set.insert((prefix, num));
@@ -434,29 +439,29 @@ pub fn extract_turn_references(items: &[ImportedHistoryItem]) -> ExtractedTurnRe
     }
 
     let mut canonical_tasks: BTreeSet<String> = BTreeSet::new();
-    for caps in patterns.canonical_task.captures_iter(&combined) {
+    for caps in patterns.canonical_task.captures_iter(combined) {
         canonical_tasks.insert(caps[1].to_owned());
     }
 
     let mut canonical_projects: BTreeSet<String> = BTreeSet::new();
-    for caps in patterns.canonical_project.captures_iter(&combined) {
+    for caps in patterns.canonical_project.captures_iter(combined) {
         canonical_projects.insert(caps[1].to_owned());
     }
 
     let mut prs: BTreeSet<u64> = BTreeSet::new();
-    for caps in patterns.pr_hash.captures_iter(&combined) {
+    for caps in patterns.pr_hash.captures_iter(combined) {
         if let Ok(num) = caps[1].parse::<u64>() {
             prs.insert(num);
         }
     }
-    for caps in patterns.pr_url.captures_iter(&combined) {
+    for caps in patterns.pr_url.captures_iter(combined) {
         if let Ok(num) = caps[1].parse::<u64>() {
             prs.insert(num);
         }
     }
 
     let mut docs: BTreeSet<String> = BTreeSet::new();
-    for caps in patterns.design_doc.captures_iter(&combined) {
+    for caps in patterns.design_doc.captures_iter(combined) {
         docs.insert(caps[1].to_owned());
     }
 
@@ -467,7 +472,7 @@ pub fn extract_turn_references(items: &[ImportedHistoryItem]) -> ExtractedTurnRe
         canonical_project_ids: canonical_projects.into_iter().collect(),
         pr_numbers: prs.into_iter().collect(),
         design_doc_paths: docs.into_iter().collect(),
-        combined_text: combined,
+        combined_text: combined.to_string(),
     }
 }
 
@@ -624,6 +629,26 @@ pub fn build_archived_turns_with_redaction(
     build_segments_with_redaction(session_id, items, false, redact)
 }
 
+/// Whether `item` is an engine work notice, appended under a stable key
+/// whenever its work changes, including while an unrelated turn is running.
+pub(crate) fn is_work_notice(item: &CoordinatorChatItem) -> bool {
+    matches!(item.kind, CoordinatorChatItemKind::Notice(_)) && item.id.starts_with("intent-notice-key-")
+}
+
+fn push_standalone(
+    session_id: &str,
+    item: CoordinatorChatItem,
+    turns: &mut Vec<ImportedHistoryTurn>,
+    next_turn_seq: &mut u64,
+) {
+    let mut turn = TurnAccumulator::new(false);
+    turn.push(session_id, item);
+    if let Some(turn) = turn.finish(session_id, *next_turn_seq) {
+        turns.push(turn);
+        *next_turn_seq += 1;
+    }
+}
+
 /// Shared turn segmenter used by both history archiving and live attribution.
 /// When `include_boundary_only_autonomous` is true, an agent-initiated
 /// `TurnBoundary` with no preceding items in an open turn is retained as a
@@ -640,15 +665,24 @@ pub(crate) fn build_segments_with_redaction(
     let mut current: Option<TurnAccumulator> = None;
     let mut pending_compaction_before = false;
 
-    let flush =
-        |current: &mut Option<TurnAccumulator>, turns: &mut Vec<ImportedHistoryTurn>, next_turn_seq: &mut u64| {
-            if let Some(acc) = current.take()
-                && let Some(turn) = acc.finish(session_id, *next_turn_seq)
-            {
-                turns.push(turn);
-                *next_turn_seq += 1;
-            }
-        };
+    // Work notices that arrived while a turn was open. They are numbered after
+    // that turn, so its uid does not move when a notice lands inside it.
+    let mut deferred_notices: Vec<CoordinatorChatItem> = Vec::new();
+
+    let flush = |current: &mut Option<TurnAccumulator>,
+                 turns: &mut Vec<ImportedHistoryTurn>,
+                 next_turn_seq: &mut u64,
+                 deferred_notices: &mut Vec<CoordinatorChatItem>| {
+        if let Some(acc) = current.take()
+            && let Some(turn) = acc.finish(session_id, *next_turn_seq)
+        {
+            turns.push(turn);
+            *next_turn_seq += 1;
+        }
+        for notice in deferred_notices.drain(..) {
+            push_standalone(session_id, notice, turns, next_turn_seq);
+        }
+    };
 
     for raw in items {
         let Some(item) = redact(raw)? else {
@@ -668,14 +702,9 @@ pub(crate) fn build_segments_with_redaction(
             // `compaction_before = true`.
             if let Some(acc) = current.as_mut() {
                 acc.push(session_id, item);
-                flush(&mut current, &mut turns, &mut next_turn_seq);
+                flush(&mut current, &mut turns, &mut next_turn_seq, &mut deferred_notices);
             } else {
-                let mut notice_turn = TurnAccumulator::new(false);
-                notice_turn.push(session_id, item);
-                if let Some(turn) = notice_turn.finish(session_id, next_turn_seq) {
-                    turns.push(turn);
-                    next_turn_seq += 1;
-                }
+                push_standalone(session_id, item, &mut turns, &mut next_turn_seq);
             }
             pending_compaction_before = true;
             continue;
@@ -696,14 +725,14 @@ pub(crate) fn build_segments_with_redaction(
                 .as_ref()
                 .is_some_and(|acc| acc.has_assistant_or_tool_activity || !acc.owner_excerpt.is_empty())
         {
-            flush(&mut current, &mut turns, &mut next_turn_seq);
+            flush(&mut current, &mut turns, &mut next_turn_seq, &mut deferred_notices);
         }
 
         let is_turn_boundary = matches!(item.kind, CoordinatorChatItemKind::TurnBoundary(_));
         if is_turn_boundary {
             if let Some(acc) = current.as_mut() {
                 acc.push(session_id, item);
-                flush(&mut current, &mut turns, &mut next_turn_seq);
+                flush(&mut current, &mut turns, &mut next_turn_seq, &mut deferred_notices);
             } else if include_boundary_only_autonomous
                 && matches!(
                     &item.kind,
@@ -720,15 +749,17 @@ pub(crate) fn build_segments_with_redaction(
             continue;
         }
 
+        // A work notice reports on other work, so it never joins the open turn
+        // and does not end it.
+        if is_work_notice(&item) && current.is_some() {
+            deferred_notices.push(item);
+            continue;
+        }
+
         // Standalone non-compaction notices when no turn is open get their own turn
         // without stealing `pending_compaction_before` from the next real turn.
         if current.is_none() && matches!(item.kind, CoordinatorChatItemKind::Notice(_)) {
-            let mut notice_turn = TurnAccumulator::new(false);
-            notice_turn.push(session_id, item);
-            if let Some(turn) = notice_turn.finish(session_id, next_turn_seq) {
-                turns.push(turn);
-                next_turn_seq += 1;
-            }
+            push_standalone(session_id, item, &mut turns, &mut next_turn_seq);
             continue;
         }
 
@@ -739,7 +770,7 @@ pub(crate) fn build_segments_with_redaction(
         acc.push(session_id, item);
     }
 
-    flush(&mut current, &mut turns, &mut next_turn_seq);
+    flush(&mut current, &mut turns, &mut next_turn_seq, &mut deferred_notices);
     Ok(turns)
 }
 

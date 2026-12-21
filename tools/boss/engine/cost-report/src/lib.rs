@@ -1514,6 +1514,7 @@ mod tests {
     fn grok_and_agy_drivers_have_labelled_api_equivalent_estimates() {
         for (driver, model) in [
             (DRIVER_SLUG_GROK, "claude-sonnet-5-5"),
+            (DRIVER_SLUG_AGY, "gemini-helium-high"),
             (DRIVER_SLUG_AGY, "gemini-4-hydrogen-low"),
             (DRIVER_SLUG_AGY, "gemini-4-neon-xhigh"),
             (DRIVER_SLUG_AGY, "gemini-4-carbon-high"),

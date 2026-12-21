@@ -18,7 +18,10 @@ package struct DiffColumn: Equatable {
 }
 
 extension DiffLayout {
-    package func columns(inWidth viewport: CGFloat) -> [DiffColumn] {
+    package func columns(inWidth viewport: CGFloat, file: Int? = nil) -> [DiffColumn] {
+        let held = holdsViewportWidth && viewportWidth.isFinite && viewportWidth < .greatestFiniteMagnitude
+            && file.map { wraps($0) } == true
+        let viewport = held ? viewportWidth : viewport
         guard mode == .sideBySide else {
             return [DiffColumn(side: nil, minX: 0, width: viewport, gutterWidth: gutterWidth)]
         }
@@ -28,14 +31,24 @@ extension DiffLayout {
     }
 
     /// The column showing `side`, or the only one there is.
-    package func column(_ side: DiffSide?, inWidth viewport: CGFloat) -> DiffColumn {
-        let columns = columns(inWidth: viewport)
+    package func column(_ side: DiffSide?, inWidth viewport: CGFloat, file: Int? = nil) -> DiffColumn {
+        let columns = columns(inWidth: viewport, file: file)
         return columns.first { $0.side == side } ?? columns[0]
     }
 
     /// Where a column's text begins, in the document view.
     package func codeX(_ column: DiffColumn) -> CGFloat {
         column.minX + column.gutterWidth + metrics.codePadding
+    }
+
+    /// Where wrapped text begins: pinned to the viewport like the gutter.
+    package func wrappedCodeX(_ column: DiffColumn, visibleMinX: CGFloat) -> CGFloat {
+        visibleMinX + column.minX + column.gutterWidth + metrics.codePadding
+    }
+
+    /// Room for wrapped text in a column.
+    package func wrapWidth(_ column: DiffColumn) -> CGFloat {
+        max(0, column.width - column.gutterWidth - 2 * metrics.codePadding)
     }
 
     /// How wide the document view must be for text `textWidth` wide to be

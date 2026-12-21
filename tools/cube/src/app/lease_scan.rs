@@ -22,6 +22,11 @@
 //! - MRU ordering with the persisted per-repo rotation cursor, matching the
 //!   dirty-revalidation and lease-reclaim cursors.
 
+use crate::app::errors::Result;
+use crate::audit;
+use crate::store::Store;
+use std::path::Path;
+
 use std::time::{Duration, Instant};
 
 use crate::app::errors::CubeError;
@@ -83,6 +88,18 @@ pub(super) fn probe_error_is_scan_budget_exhaustion(err: &CubeError, scan_deadli
         || (scan_deadline_clamped && matches!(err, CubeError::CommandTimedOut { .. }))
 }
 
+/// Stop the lease health scan only when the *scan* budget is gone. A per-probe
+/// deadline that expires while the scan still has time is this workspace being
+/// slow: record its backoff and look at later candidates.
+pub(super) fn scan_should_truncate(err: &CubeError, scan_deadline: Instant, scan_deadline_clamped: bool) -> bool {
+    Instant::now() >= scan_deadline
+        || (scan_deadline_clamped
+            && matches!(
+                err,
+                CubeError::DeadlineExceeded { .. } | CubeError::CommandTimedOut { .. }
+            ))
+}
+
 /// Order eligible free workspaces for lease health scanning:
 ///
 /// 1. Most recently active/released first (`last_activity_at_epoch_s`
@@ -122,6 +139,44 @@ pub(super) fn order_effective_free<'a>(records: &[&'a WorkspaceRecord], cursor: 
 /// effective-free candidates genuinely probed (excluding explicit `--prefer`).
 pub(super) fn advance_free_cursor(cursor: i64, probed: usize) -> i64 {
     cursor.saturating_add(probed as i64)
+}
+
+/// Gates for the urgent marker: catch-up signalling must be on and the probe
+/// must have had the full 3-second lease health probe budget.
+pub(super) struct ProbeTimeoutGate {
+    pub(super) enabled: bool,
+    pub(super) granted_full_budget: bool,
+}
+
+/// Record an urgent catch-up marker only when the probe was granted the full
+/// 3-second lease health probe budget. A probe clipped by the scan deadline is a
+/// skip, not evidence the workspace is slow. `CommandTimedOut` is the
+/// workspace using its own budget; `DeadlineExceeded` is the scan/probe
+/// deadline firing without a timed-out subprocess.
+pub(super) fn maybe_record_probe_timeout(
+    store: &Store,
+    database_path: Option<&Path>,
+    repo: &str,
+    workspace_id: &str,
+    now_epoch_s: i64,
+    gate: ProbeTimeoutGate,
+    error: &CubeError,
+) -> Result<bool> {
+    let budget_exhausted = matches!(error, CubeError::CommandTimedOut { .. });
+    if !gate.enabled || !gate.granted_full_budget || !budget_exhausted {
+        return Ok(false);
+    }
+    if !store.record_workspace_probe_timeout(repo, workspace_id, now_epoch_s)? {
+        return Ok(false);
+    }
+    audit!(
+        database_path,
+        "workspace.probe_timeout_recorded",
+        repo = repo,
+        workspace_id = workspace_id,
+        timed_out_at_epoch_s = now_epoch_s,
+    );
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -295,5 +350,16 @@ mod tests {
         assert!(!probe_error_is_scan_budget_exhaustion(&timed_out, false));
         assert!(probe_error_is_scan_budget_exhaustion(&timed_out, true));
         assert!(!probe_error_is_scan_budget_exhaustion(&failed, true));
+
+        let future = Instant::now() + Duration::from_secs(30);
+        assert!(
+            !scan_should_truncate(&deadline, future, false),
+            "a per-probe deadline must not stop the scan while time remains"
+        );
+        assert!(scan_should_truncate(&deadline, future, true));
+        assert!(!scan_should_truncate(&timed_out, future, false));
+        assert!(scan_should_truncate(&timed_out, future, true));
+        assert!(!scan_should_truncate(&failed, future, true));
+        assert!(scan_should_truncate(&failed, Instant::now(), false));
     }
 }

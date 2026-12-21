@@ -1258,37 +1258,17 @@ pub(super) fn apply_item_answer_in_tx(
                  WHERE id = ?1 AND deleted_at IS NULL",
                 params![task.id, description, ctx.now, attribution.actor, autostart],
             )?;
-            let root_id = crate::chain_helpers::chain_root(tx, &task.id)?;
-            tx.execute(
-                "UPDATE task_blocked_signals
-                    SET cleared_at = ?2
-                  WHERE work_item_id = ?1
-                    AND reason = 'ci_failure_exhausted'
-                    AND cleared_at IS NULL",
-                params![root_id, ctx.now],
-            )?;
-            if root_id != task.id {
-                crate::task_status_audit::execute(
-                    tx,
-                    &basis,
-                    attribution.actor,
-                    "UPDATE tasks
-                        SET status = 'in_review',
-                            blocked_reason = NULL,
-                            blocked_detail = NULL,
-                            blocked_attempt_id = NULL,
-                            updated_at = ?2,
-                            last_status_actor = ?3
-                      WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
-                    params![root_id, ctx.now, attribution.actor],
-                )?;
-                stage_task_board_change(pending, tx, &root_id)?;
+            if let Some(root_id) = crate::gatekeeper_mutations::complete_ci_retry_return_to_review(
+                tx,
+                pending,
+                &task.id,
+                spec.pr_url.clone(),
+                &basis,
+                attribution.actor,
+                ctx.now,
+            )? {
                 effect.touched_work_item_ids.push(root_id);
             }
-            stage_task_board_change(pending, tx, &task.id)?;
-            pending.push(boss_event_bus::Event::PrReconcileRequested {
-                pr_url: spec.pr_url.clone(),
-            });
         }
         (OperatorAnswer::YesNo { value: true }, OperatorAnswerType::YesNo | OperatorAnswerType::YesNoWait { .. }) => {
             let block = authorization_block(&question.question, &timestamp);

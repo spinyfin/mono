@@ -269,8 +269,12 @@ mod tests {
         let retried = execution(&db);
         let first: ExperimentArmSet = [(OLD_KEY, ExperimentArm::Treatment)].into_iter().collect();
         launch(&db, &completed, &first);
-        db.force_execution_status_for_test(&completed.work_item_id, boss_protocol::ExecutionStatus::Completed)
-            .unwrap();
+        crate::test_support::force_execution_status_for_test(
+            &db,
+            &completed.work_item_id,
+            boss_protocol::ExecutionStatus::Completed,
+        )
+        .unwrap();
         launch(&db, &retried, &first);
 
         let retry = resolve(&flags, &db, &retried);

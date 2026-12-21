@@ -235,6 +235,28 @@ final class ComponentCaptureTests: XCTestCase {
         }
     }
 
+    func testNavigatorSidebarSceneBuildsEveryDocumentedState() throws {
+        let scene = try XCTUnwrap(ComponentCaptureRegistry.scene(named: "navigator-sidebar"))
+        XCTAssertFalse(scene.states.isEmpty)
+        for state in scene.states {
+            let context = ComponentCaptureContext(
+                state: state,
+                fixtureFile: nil,
+                arguments: [],
+                size: scene.defaultSize,
+                appearance: .light
+            )
+            _ = try scene.makeView(context)
+        }
+        // Fixtures switch the scene into Navigator mode. That must not
+        // stick on the process defaults suite, or later kanban card tests
+        // in this shard stop refreshing (hidden-while-navigator).
+        let model = ChatViewModel(
+            socketPath: "/tmp/boss-capture-isolation-\(UUID().uuidString).sock"
+        )
+        XCTAssertEqual(model.navigator.mode, .kanban)
+    }
+
     func testWorkHistoryStateCanonicalization() {
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: nil), "history")
         XCTAssertEqual(WorkHistoryComponentScene.canonicalFixtureState(from: "populated"), "history")

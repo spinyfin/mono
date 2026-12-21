@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
+boss-rpc-reporting = { path = "../rpc-reporting" }
 boss-rpc-session-queue = { path = "../rpc-session-queue" }
+boss-coordinator-thread-reconciler = { path = "../coordinator-thread-reconciler" }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog" }
 boss-bedrock-throttle = { path = "../bedrock-throttle" }
 boss-finding-decision = { path = "../finding-decision" }
 boss-spoke-adapter = { path = "../spoke-adapter" }
@@ -15,7 +19,6 @@ boss-execution-runner = { path = "../execution-runner" }
 boss-execution-contracts = { path = "../execution-contracts" }
 boss-engine-storage-values = { path = "../storage-values" }
 boss-work-db = { path = "../work-db" }
-boss-work-item-history = { path = "../work-item-history" }
 boss-task-scope = { path = "../task-scope" }
 boss-usage-report = { path = "../usage-report" }
 anyhow = { workspace = true }
@@ -24,7 +27,6 @@ boss-ci-log-reader = { path = "../ci-log-reader" }
 boss-engine-comment-classifier = { path = "../comment-classifier" }
 boss-gh-telemetry = { path = "../../gh_telemetry" }
 boss-github = { path = "../../github" }
-boss-http-retry = { path = "../../http_retry" }
 boss-credential-store = { path = "../../credential-store" }
 boss-trunk-auth = { path = "../../trunk_auth" }
 boss-trunk-client = { path = "../../trunk_client" }
@@ -45,6 +47,7 @@ boss-engine-driver = { path = "../driver" }
 boss-engine-acp-worker = { path = "../acp-worker" }
 boss-engine-live-status-runtime = { path = "../live-status-runtime" }
 boss-engine-live-worker-state = { path = "../live-worker-state" }
+boss-engine-merge-click-history = { path = "../merge-click-history" }
 boss-engine-merge-poller = { path = "../merge-poller" }
 boss-observation-contracts = { path = "../observation-contracts" }
 boss-engine-driver-quota = { path = "../driver-quota" }
@@ -70,6 +73,7 @@ boss-event-bus = { path = "../event-bus" }
 boss-single-flight = { path = "../single-flight" }
 boss-engine-transient-error = { path = "../transient-error" }
 boss-engine-utility-model = { path = "../utility-model" }
+boss-engine-utility-usage = { path = "../utility-usage" }
 boss-engine-utils = { path = "../utils" }
 boss-engine-worker-policy = { path = "../worker-policy" }
 fs4 = { workspace = true }
@@ -85,8 +89,11 @@ rustls = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
+boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
+boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
 rcgen = { workspace = true }
 prost = { workspace = true }
 tokio-stream = { workspace = true }

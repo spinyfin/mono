@@ -1,8 +1,7 @@
 use super::*;
-// Run by `:work_db_scale_test`. The module is named `scale` so
-// TESTBRIDGE_TEST_ONLY=scale selects it; `tests::scale_selection_guard` checks
-// that pairing.
-#[cfg(boss_scale_tests)]
+// Ignored in `:work_db_test`; run by `:work_db_scale_test`. The module is named
+// `scale` so TESTBRIDGE_TEST_ONLY=scale selects it;
+// `tests::ignored_measurement_filter_guard` checks that pairing.
 #[path = "spoke_ingress_scale.rs"]
 mod scale;
 use std::path::PathBuf;

@@ -721,7 +721,7 @@ Likely changed files:
 - `tools/boss/engine/work-db/src/tests/attention_report_tests.rs` (new)
 - `tools/boss/engine/work-db/src/tests.rs`
 - `tools/boss/engine/work-db/src/lib.rs`
-- `tools/boss/engine/app/src/app/attention_report.rs` (new)
+- `tools/boss/engine/rpc-reporting/src/attention_report.rs` (new)
 - `tools/boss/engine/app/src/app.rs`
 - `tools/boss/cli/src/report.rs`
 - `tools/boss/cli/src/output.rs`

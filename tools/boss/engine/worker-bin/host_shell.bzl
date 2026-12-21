@@ -14,7 +14,12 @@ def _worker_zsh_repository_impl(ctx):
         ctx,
         "zsh",
         "/bin/zsh",
-        ["@@//tools/boss/engine/worker-bin:__pkg__", "@@//tools/boss/worker-processes:__pkg__", "@@//tools/boss/opencode-acp:__pkg__"],
+        [
+            "@@//tools/boss/engine/core:__pkg__",
+            "@@//tools/boss/engine/worker-bin:__pkg__",
+            "@@//tools/boss/opencode-acp:__pkg__",
+            "@@//tools/boss/worker-processes:__pkg__",
+        ],
     )
 
 worker_zsh_repository = repository_rule(

@@ -1,0 +1,25 @@
+[package]
+name = "boss-run-cost-capture"
+version.workspace = true
+edition.workspace = true
+workspace = "../../../.."
+
+[dependencies]
+bon = { workspace = true }
+boss-cost-report = { path = "../cost-report" }
+boss-engine-codex-rollout = { path = "../codex-rollout" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-engine-utils = { path = "../utils" }
+boss-protocol = { path = "../../protocol" }
+boss-transcript-tail = { path = "../transcript-tail" }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+shlex = { workspace = true }
+tokio = { workspace = true, features = ["fs", "sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+boss-usage-report = { path = "../usage-report" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

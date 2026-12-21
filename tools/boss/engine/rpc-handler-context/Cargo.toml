@@ -1,0 +1,15 @@
+[package]
+name = "boss-rpc-handler-context"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+boss-protocol = { path = "../../protocol" }
+boss-work-db = { path = "../work-db" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bon = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+test-support = ["boss-work-db/test-support", "dep:tokio"]

@@ -124,6 +124,8 @@ private struct WindowContentView: View, @MainActor Equatable {
                         sidebar
                     }
                 }
+                .disabled(model.navigationMode != .work)
+                .accessibilityHidden(model.navigationMode != .work)
                 .toolbar(removing: .sidebarToggle)
             } detail: {
                 detail
@@ -767,27 +769,12 @@ private struct WindowContentView: View, @MainActor Equatable {
     }
 
     /// The Work sidebar column holds one navigator: the project list in
-    /// Kanban mode, the work navigator in Navigator mode (once the selected
-    /// product's board has loaded).
+    /// Kanban mode, the work navigator in Navigator mode (with the product
+    /// picker pinned at the top whenever active products exist).
     @ViewBuilder
     private var workSidebar: some View {
         if model.navigator.mode == .navigator {
-            let main = workMainPresentation(
-                load: model.productListLoad,
-                activeProductIDs: model.activeProducts.map(\.id),
-                selectedProductID: model.selectedProduct?.id
-            )
-            switch navigatorSidebarPresentation(main: main, isBoardLoaded: { model.isBoardLoaded($0) }) {
-            case .list:
-                WorkNavigatorList(model: model, focus: $navigatorFocus).equatable()
-            case .loading:
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .empty:
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            WorkNavigatorSidebar(model: model, focus: $navigatorFocus).equatable()
         } else {
             WorkSidebarView(model: model).equatable()
         }
@@ -840,9 +827,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Select a product")
                         .font(.title3.weight(.semibold))
-                    Text(model.navigator.mode == .navigator
-                        ? "Choose a product from the switcher in the toolbar."
-                        : "Choose a product from the sidebar to open its board.")
+                    Text(WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: model.isWorkSidebarHidden))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)

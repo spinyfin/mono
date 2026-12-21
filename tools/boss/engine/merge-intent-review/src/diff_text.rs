@@ -19,6 +19,7 @@ pub(super) struct ParsedFileDiff {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedFileIdentity {
+    pub blob_sha: Option<String>,
     pub previous_path: Option<String>,
     pub status: &'static str,
 }
@@ -120,6 +121,7 @@ struct EntryMeta {
     mode_changed: bool,
     is_binary: bool,
     similarity: Option<u8>,
+    blob_sha: Option<String>,
 }
 
 #[derive(Default)]
@@ -180,7 +182,11 @@ impl ActiveEntry {
             .insert(
                 filename,
                 ParsedFileDiff {
-                    identity: ParsedFileIdentity { previous_path, status },
+                    identity: ParsedFileIdentity {
+                        previous_path,
+                        status,
+                        blob_sha: self.header.meta.blob_sha,
+                    },
                     patch,
                     mode_changed: self.header.meta.mode_changed,
                     is_binary: self.header.meta.is_binary,
@@ -233,14 +239,40 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
             if entry.hunks.started {
                 return Err(invalid_diff());
             }
+            if structural.starts_with("new file mode ") {
+                entry.header.old_path = None;
+            } else if structural.starts_with("deleted file mode ") {
+                entry.header.new_path = None;
+            }
             if is_mode_or_type_header(structural) {
                 entry.header.meta.mode_changed = true;
+            } else if let Some(index) = structural.strip_prefix("index ") {
+                entry.header.meta.blob_sha = index.split_once("..").and_then(|(before, after)| {
+                    let sha = after.split_whitespace().next()?;
+                    let sha = if sha.bytes().all(|byte| byte == b'0') {
+                        before
+                    } else {
+                        sha
+                    };
+                    (sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| sha.to_owned())
+                });
             } else if structural.starts_with("Binary files ") || structural == "GIT binary patch" {
                 entry.header.meta.is_binary = true;
             } else if let Some(rest) = structural.strip_prefix("similarity index ") {
                 if let Some(pct) = rest.strip_suffix('%').and_then(|s| s.parse::<u8>().ok()) {
                     entry.header.meta.similarity = Some(pct);
                 }
+            } else if let Some(rest) = structural
+                .strip_prefix("rename from ")
+                .or_else(|| structural.strip_prefix("copy from "))
+            {
+                entry.header.copied = structural.starts_with("copy from ");
+                let decoded = if rest.starts_with('"') {
+                    unquote_c_path(rest)?
+                } else {
+                    rest.to_owned()
+                };
+                entry.header.old_path = Some(decoded);
             } else if let Some(rest) = structural
                 .strip_prefix("rename to ")
                 .or_else(|| structural.strip_prefix("copy to "))
@@ -251,6 +283,7 @@ pub(super) fn parse_unified_diff(diff: &str) -> Result<BTreeMap<String, ParsedFi
                 } else {
                     rest.to_owned()
                 };
+                entry.header.new_path = Some(decoded.clone());
                 entry.header.rename_to = Some(decoded);
             } else if let Some(rest) = structural.strip_prefix("--- ") {
                 entry.header.old_path = parse_header_path(rest, "a/")?;
@@ -317,7 +350,9 @@ fn is_mode_or_type_header(line: &str) -> bool {
 
 fn parse_diff_git_paths(line: &str) -> Result<(Option<String>, Option<String>), SourceError> {
     let rest = line.strip_prefix("diff --git ").ok_or_else(invalid_diff)?;
-    let (old_raw, new_raw) = split_git_path_pair(rest)?;
+    let Some((old_raw, new_raw)) = split_git_path_pair(rest)? else {
+        return Ok((None, None));
+    };
     Ok((git_path_to_repo_path(&old_raw)?, git_path_to_repo_path(&new_raw)?))
 }
 
@@ -340,49 +375,101 @@ fn git_path_to_repo_path(raw: &str) -> Result<Option<String>, SourceError> {
     Ok(Some(path.to_owned()))
 }
 
-fn split_git_path_pair(rest: &str) -> Result<(String, String), SourceError> {
-    let mut idx = 0;
-    let first = take_git_path_token(rest, &mut idx)?;
-    if rest.get(idx..idx + 1) != Some(" ") {
+fn split_git_path_pair(rest: &str) -> Result<Option<(String, String)>, SourceError> {
+    if rest.is_empty() {
         return Err(invalid_diff());
     }
-    idx += 1;
-    let second = take_git_path_token(rest, &mut idx)?;
-    if idx != rest.len() {
+    if rest.starts_with('"') {
+        let mut idx = 0;
+        let first = take_quoted_git_path_token(rest, &mut idx)?;
+        if rest.get(idx..idx + 1) != Some(" ") {
+            return Err(invalid_diff());
+        }
+        let second = &rest[idx + 1..];
+        if second.is_empty() {
+            return Err(invalid_diff());
+        }
+        if second.starts_with('"') {
+            let mut second_idx = 0;
+            let parsed = take_quoted_git_path_token(second, &mut second_idx)?;
+            if second_idx != second.len() {
+                return Err(invalid_diff());
+            }
+            return Ok(Some((first, parsed)));
+        }
+        return Ok(Some((first, second.to_owned())));
+    }
+    if rest.ends_with('"')
+        && let Some(pos) = rest.find(" \"")
+    {
+        let first = &rest[..pos];
+        let second = &rest[pos + 1..];
+        let mut second_idx = 0;
+        let parsed = take_quoted_git_path_token(second, &mut second_idx)?;
+        if !first.is_empty() && second_idx == second.len() {
+            return Ok(Some((first.to_owned(), parsed)));
+        }
+    }
+    // Identical unquoted paths `a/<p> b/<p>` (including paths containing spaces
+    // or even `" b/"`).
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' ' {
+            let first = &rest[..mid];
+            let second = &rest[mid + 1..];
+            if let (Some(a), Some(b)) = (first.strip_prefix("a/"), second.strip_prefix("b/"))
+                && !a.is_empty()
+                && a == b
+            {
+                return Ok(Some((first.to_owned(), second.to_owned())));
+            }
+        }
+    }
+    // Unquoted rename/copy `a/<old> b/<new>`: split at the unique `" b/"`
+    // boundary when unambiguous, or defer to `rename from`/`rename to`/`---`/`+++`
+    // if multiple `" b/"` substrings appear.
+    let mut matches = rest.match_indices(" b/");
+    if let Some((pos, _)) = matches.next() {
+        if matches.next().is_none() {
+            let first = &rest[..pos];
+            let second = &rest[pos + 1..];
+            if !first.is_empty() && !second.is_empty() {
+                return Ok(Some((first.to_owned(), second.to_owned())));
+            }
+        } else if rest.starts_with("a/") {
+            return Ok(None);
+        }
+    }
+    // Fallback for `/dev/null` or non-standard two-token unquoted headers.
+    let mut parts = rest.split(' ');
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(invalid_diff());
+    };
+    if first.is_empty() || second.is_empty() {
         return Err(invalid_diff());
     }
-    Ok((first, second))
+    Ok(Some((first.to_owned(), second.to_owned())))
 }
 
-fn take_git_path_token(rest: &str, idx: &mut usize) -> Result<String, SourceError> {
+fn take_quoted_git_path_token(rest: &str, idx: &mut usize) -> Result<String, SourceError> {
     let bytes = rest.as_bytes();
-    if *idx >= bytes.len() {
-        return Err(invalid_diff());
-    }
-    if bytes[*idx] == b'"' {
-        let start = *idx;
-        *idx += 1;
-        while *idx < bytes.len() {
-            if bytes[*idx] == b'\\' {
-                *idx = idx.checked_add(2).ok_or_else(invalid_diff)?;
-                continue;
-            }
-            if bytes[*idx] == b'"' {
-                *idx += 1;
-                return Ok(rest[start..*idx].to_owned());
-            }
-            *idx += 1;
-        }
+    if *idx >= bytes.len() || bytes[*idx] != b'"' {
         return Err(invalid_diff());
     }
     let start = *idx;
-    while *idx < bytes.len() && bytes[*idx] != b' ' {
+    *idx += 1;
+    while *idx < bytes.len() {
+        if bytes[*idx] == b'\\' {
+            *idx = idx.checked_add(2).ok_or_else(invalid_diff)?;
+            continue;
+        }
+        if bytes[*idx] == b'"' {
+            *idx += 1;
+            return Ok(rest[start..*idx].to_owned());
+        }
         *idx += 1;
     }
-    if start == *idx {
-        return Err(invalid_diff());
-    }
-    Ok(rest[start..*idx].to_owned())
+    Err(invalid_diff())
 }
 
 #[cfg(test)]

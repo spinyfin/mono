@@ -7,7 +7,7 @@ use boss_protocol::FrontendEvent;
 use tempfile::tempdir;
 
 use super::*;
-use crate::ci_log_reader::{JobOutcome, JobRetry};
+use crate::ci_log_reader::{JobOutcome, JobRetry, TestPassEvidence};
 use crate::ci_watch::on_ci_failure_detected;
 use crate::test_support::{create_test_chore_manual, create_test_product_with_repo};
 use crate::work::{
@@ -61,7 +61,7 @@ struct MockBuildkiteState {
     build_reads: usize,
     log_reads: usize,
     retry_hangs: bool,
-    passing_test_evidence: Option<String>,
+    passing_test_evidence: Option<TestPassEvidence>,
 }
 
 thread_local! {
@@ -94,7 +94,7 @@ impl CiLogReader for MockBuildkiteReader {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing mock log for {job_id}"))
     }
-    async fn test_pass_evidence(&self, _: &str, _: &[String]) -> anyhow::Result<Option<String>> {
+    async fn test_pass_evidence(&self, _: &str, _: &[String]) -> anyhow::Result<Option<TestPassEvidence>> {
         Ok(self.state.lock().unwrap().passing_test_evidence.clone())
     }
     async fn read_build_record(&self) -> anyhow::Result<Option<BuildkiteBuild>> {
@@ -1877,7 +1877,10 @@ async fn flaky_test_history_changes_the_label_without_granting_an_infra_retry() 
                 "failed-test".into(),
                 "FAIL: //pkg:test (Exit 1)\nassertion failed".into(),
             )]),
-            passing_test_evidence: Some("//pkg:test PASSED in build 32181, commit=base".into()),
+            passing_test_evidence: Some(TestPassEvidence::same_commit_only(
+                "//pkg:test",
+                "//pkg:test PASSED in build 32181, commit=same-head",
+            )),
             ..Default::default()
         });
         let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
@@ -1909,7 +1912,7 @@ async fn flaky_test_history_changes_the_label_without_granting_an_infra_retry() 
                     .log_excerpt
                     .as_deref()
                     .unwrap()
-                    .contains("build 32181, commit=base")
+                    .contains("build 32181, commit=same-head")
             );
         }
         let mut concrete = false;
@@ -1919,4 +1922,71 @@ async fn flaky_test_history_changes_the_label_without_granting_an_infra_retry() 
         assert!(unclear.is_empty());
         assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn other_commit_pass_stays_deterministic_and_does_not_grant_an_infra_retry() {
+    let (_dir, db) = open_temp_db();
+    let pr_url = "https://github.com/spinyfin/mono/pull/4299";
+    let candidate = setup_in_review_chore(&db, pr_url, "test-head");
+    let mock = install_mock(MockBuildkiteState {
+        build: Some(BuildkiteBuild {
+            number: 32182,
+            jobs: vec![BuildkiteJob {
+                id: "failed-test".into(),
+                outcome: JobOutcome {
+                    state: "failed".into(),
+                    exit_status: Some(1),
+                    signal_reason: None,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        logs: HashMap::from([(
+            "failed-test".into(),
+            "FAIL: //pkg:test (Exit 1)\nassertion failed".into(),
+        )]),
+        passing_test_evidence: Some(TestPassEvidence::other_commit_only(
+            "//pkg:test",
+            "//pkg:test PASSED in build 32181, commit=other-pr",
+        )),
+        ..Default::default()
+    });
+    let (probe, failures) = failing_probe(pr_url, "test-head", bk_failure(32182, "failed-test"));
+    let mut publisher = FlagPublisher::infra(true);
+    publisher.test_history_enabled = true;
+    assert!(
+        on_ci_failure_detected(
+            &db,
+            &publisher,
+            &StaticPrStateChecker(PrOpenState::Open),
+            &candidate,
+            &probe,
+            &failures,
+        )
+        .await
+    );
+    crate::ci_watch::ci_log_reader_hooks::reset();
+    assert!(mock.lock().unwrap().retried_jobs.is_empty());
+    assert_eq!(db.get_ci_attempts_used(&candidate.work_item_id).unwrap(), 1);
+    let records = db
+        .list_ci_failure_classifications_for_work_item(&candidate.work_item_id, 10)
+        .unwrap();
+    let record = records.iter().find(|r| r.job_id == "failed-test").unwrap();
+    assert_eq!(record.verdict, "deterministic");
+    assert_eq!(record.decision, "dispatch_fix");
+    let excerpt = record.log_excerpt.as_deref().unwrap();
+    assert!(
+        excerpt.contains("Baseline context from a different commit:"),
+        "{excerpt}"
+    );
+    assert!(excerpt.contains("commit=other-pr"), "{excerpt}");
+    assert!(!excerpt.contains("Contradicting passing results:"), "{excerpt}");
+    let mut concrete = false;
+    let mut unclear = Vec::new();
+    record_settled_existing_verdict(record, &mut concrete, &mut unclear);
+    assert!(concrete);
+    assert!(unclear.is_empty());
+    assert!(db.list_active_ci_infra_classifications().unwrap().is_empty());
 }

@@ -428,8 +428,9 @@ async fn merge_flow_topics_route_and_coalesce_per_work_item() {
             EventKind::DirectMergeAttemptFailed,
             EventKind::PrMergeabilityConflicting,
             EventKind::MergeIntentReadyToSettle,
+            EventKind::MergeIntentWaitSatisfied,
         ]),
-        4,
+        5,
     );
 
     // Two queue-departure events for the same work item coalesce newest-wins.
@@ -455,13 +456,26 @@ async fn merge_flow_topics_route_and_coalesce_per_work_item() {
         pr_url: "https://github.com/example/repo/pull/4".into(),
         head_sha: Some("sha-4".into()),
     });
-    // Mailbox is now full (4/4); a second MergeIntentLeftQueue for item-1
-    // coalesces in place rather than dropping.
+    bus.publish(Event::MergeIntentWaitSatisfied {
+        work_item_id: "item-5".into(),
+        pr_url: "https://github.com/example/repo/pull/5".into(),
+        reason: "review_skipped".into(),
+        head_sha: Some("sha-5".into()),
+    });
+    // Mailbox is now full (5/5); a second MergeIntentLeftQueue for item-1 and
+    // a second MergeIntentWaitSatisfied for item-5 both coalesce in place rather
+    // than dropping.
     bus.publish(Event::MergeIntentLeftQueue {
         work_item_id: "item-1".into(),
         pr_url: "https://github.com/example/repo/pull/1".into(),
         reason: "merge_conflict".into(),
         head_sha: Some("sha-1b".into()),
+    });
+    bus.publish(Event::MergeIntentWaitSatisfied {
+        work_item_id: "item-5".into(),
+        pr_url: "https://github.com/example/repo/pull/5".into(),
+        reason: "review_verdict_applied".into(),
+        head_sha: Some("sha-5b".into()),
     });
 
     assert_eq!(
@@ -496,6 +510,15 @@ async fn merge_flow_topics_route_and_coalesce_per_work_item() {
             work_item_id: "item-4".into(),
             pr_url: "https://github.com/example/repo/pull/4".into(),
             head_sha: Some("sha-4".into()),
+        })
+    );
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: "item-5".into(),
+            pr_url: "https://github.com/example/repo/pull/5".into(),
+            reason: "review_verdict_applied".into(),
+            head_sha: Some("sha-5b".into()),
         })
     );
 }

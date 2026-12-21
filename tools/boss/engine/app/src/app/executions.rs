@@ -159,6 +159,16 @@ pub(super) async fn handle_request_execution(ctx: Dispatch, req: FrontendRequest
         let result = coordinator.request_execution_via_db(input, live_states);
         match result {
             Ok(execution) => {
+                if let Ok(item) = work_db.get_work_item(&execution.work_item_id) {
+                    super::coordinator_thread_reconciliation::observe_rpc(
+                        &server_state,
+                        peer_pid,
+                        &item,
+                        "start",
+                        true,
+                    )
+                    .await;
+                }
                 if force {
                     // If the request landed on an existing
                     // non-terminal execution (idempotent path
