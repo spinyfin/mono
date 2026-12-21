@@ -1,8 +1,8 @@
-//! Unstarted agy review members re-resolve from the live descriptor when
-//! `agy_helium_default` is turned off; started executions keep the family they
-//! launched with.
+//! Agy review members re-resolve from the live descriptor at compose time when
+//! `agy_helium_default` is turned off, including after `start_execution_run`
+//! has already stamped `started_at`.
 
-use super::{WorkerSpawnOpts, compose_worker_spawn, resolve_batch_reviewer_spawn, resolve_batch_reviewer_spawn_for};
+use super::{WorkerSpawnOpts, compose_worker_spawn, resolve_batch_reviewer_spawn};
 use crate::test_support::{create_test_chore_manual, create_test_product, open_db};
 use crate::work::{RetryDeadReviewBatchMember, ReviewBatchCreateInput, ReviewBatchDispatch, WorkDb};
 use boss_protocol::{
@@ -120,19 +120,6 @@ fn recovery_moved_agy_member_uses_the_review_tier_even_in_a_solo_batch() {
 }
 
 #[test]
-fn started_agy_leaf_keeps_the_family_it_launched_with() {
-    let pending = pending_member(ReviewBatchMemberRole::AgyReviewer, "agy", "gemini-helium");
-    let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
-    let registry = crate::driver::DriverRegistry::default();
-    assert_eq!(
-        resolve_batch_reviewer_spawn_for(&registry, &pending, None, None, false, Some("1"))
-            .unwrap()
-            .model,
-        "gemini-helium-high"
-    );
-}
-
-#[test]
 fn turning_agy_helium_default_off_retries_a_helium_agy_leaf_onto_neon() {
     let (_dir, db) = open_db();
     let _on = boss_engine_driver::test_support::agy_helium_default_override(true);
@@ -212,13 +199,13 @@ async fn compose_worker_spawn_persists_the_live_agy_family_when_helium_default_i
 }
 
 #[tokio::test]
-async fn started_agy_leaf_compose_keeps_the_family_it_launched_with() {
+async fn started_execution_compose_follows_the_live_descriptor_when_helium_default_turns_off() {
     let workspace = TempDir::new().unwrap();
     let (_dir, db) = open_db();
     let _on = boss_engine_driver::test_support::agy_helium_default_override(true);
     db.set_review_drivers(ReviewDrivers::new("claude", "agy")).unwrap();
     let product = create_test_product(&db);
-    let root = create_test_chore_manual(&db, product.id, "agy helium started");
+    let root = create_test_chore_manual(&db, product.id, "agy helium started compose");
     let ReviewBatchDispatch::Created { batch, .. } = db
         .create_pre_merge_review_batch(batch_input(&root.id), "git@github.com:o/r.git")
         .unwrap()
@@ -231,15 +218,22 @@ async fn started_agy_leaf_compose_keeps_the_family_it_launched_with() {
         .into_iter()
         .find(|member| member.role == ReviewBatchMemberRole::AgyReviewer)
         .expect("agy leaf");
+    assert_eq!(agy.resolved_model, "gemini-helium");
     let execution_id = agy.execution_id.as_deref().unwrap().to_owned();
-    db.connect()
-        .unwrap()
-        .execute("UPDATE work_executions SET started_at='1' WHERE id=?1", [&execution_id])
-        .unwrap();
 
     drop(_on);
     let _off = boss_engine_driver::test_support::agy_helium_default_override(false);
-    let execution = db.get_execution(&execution_id).unwrap();
+    let (execution, _run) = db
+        .start_execution_run(
+            &execution_id,
+            "worker-1",
+            "repo-1",
+            "lease-1",
+            "ws-1",
+            workspace.path().to_str().unwrap(),
+        )
+        .unwrap();
+    assert!(execution.started_at.is_some());
     let composed = compose_worker_spawn(
         &db,
         "worker-1",
@@ -251,10 +245,10 @@ async fn started_agy_leaf_compose_keeps_the_family_it_launched_with() {
     )
     .await
     .unwrap();
-    assert_eq!(composed.spawn_config.model, "gemini-helium-high");
+    assert_eq!(composed.spawn_config.model, "gemini-4-neon-high");
     assert_eq!(
         db.review_batch_member(&agy.id).unwrap().unwrap().resolved_model,
-        "gemini-helium"
+        "gemini-4-neon"
     );
 }
 

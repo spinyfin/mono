@@ -2210,20 +2210,15 @@ impl WorkDb {
         review_batch_members_in(&conn, batch_id)
     }
 
-    /// Stamp the live family onto an unstarted review member so history and
-    /// launch records agree on the model that will actually run. Members stay
-    /// `pending` while their execution runs, so this also requires the bound
-    /// execution to have no `started_at`.
+    /// Stamp the live family onto a pending review member so history and
+    /// launch records agree on the model that will actually run. Compose is
+    /// the launch, so this is allowed after `start_execution_run` has already
+    /// set `started_at`.
     pub fn record_unstarted_review_member_resolved_model(&self, member_id: &str, resolved_model: &str) -> Result<()> {
         let now = now_string();
         self.connect()?.execute(
             "UPDATE pr_review_batch_members SET resolved_model = ?2, updated_at = ?3
-             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2
-               AND EXISTS (
-                   SELECT 1 FROM work_executions
-                   WHERE work_executions.id = pr_review_batch_members.execution_id
-                     AND work_executions.started_at IS NULL
-               )",
+             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2",
             params![member_id, resolved_model, now],
         )?;
         Ok(())
