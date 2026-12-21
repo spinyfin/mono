@@ -1141,6 +1141,7 @@ async fn merge_intent_bounce_respects_keep_minor_review_fix_off_for_waiting_hold
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
                 repair_return_to_ready: false,
+                review_wakeup: false,
             },
         )
         .await
@@ -1195,6 +1196,7 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
             delta_ai_review: true,
             keep_minor_review_fix: true,
             repair_return_to_ready: false,
+            review_wakeup: false,
         },
     )
     .await
@@ -1245,6 +1247,7 @@ async fn merge_intent_bounce_runs_significance_gate_for_waiting_review_fix_when_
             delta_ai_review: true,
             keep_minor_review_fix: true,
             repair_return_to_ready: false,
+            review_wakeup: false,
         },
     )
     .await
@@ -1282,6 +1285,7 @@ async fn merge_intent_bounce_owner_judgement_escalation_with_durable_chain() {
             delta_ai_review: true,
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
+            review_wakeup: false,
         },
     )
     .await
@@ -1327,6 +1331,7 @@ async fn merge_intent_bounce_repair_return_to_ready_with_durable_chain() {
             delta_ai_review: true,
             repair_return_to_ready: true,
             keep_minor_review_fix: false,
+            review_wakeup: false,
         },
     )
     .await
