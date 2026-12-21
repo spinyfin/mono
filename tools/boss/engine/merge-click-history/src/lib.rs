@@ -63,35 +63,48 @@ impl Window {
 /// Which clicks to keep. An empty scope keeps every click.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scope {
+    /// Items explicitly named by `--item`. When `pr_exclusive` is false, these
+    /// items match on any PR so a rebound item keeps its earlier-PR presses
+    /// and receipts.
+    pub requested_work_item_ids: BTreeSet<String>,
+    /// All work items in scope: explicitly requested items plus historical
+    /// owners and revisions discovered through `prs`.
     pub work_item_ids: BTreeSet<String>,
     /// PRs as `owner/repo#n` (see [`pr_label`]).
     pub prs: BTreeSet<String>,
-    /// When true, a click with a parseable PR is kept only when that PR is in
-    /// `prs` (an explicit `--pr` query). When false, an item match always keeps
-    /// the click, so `--item` still sees presses on an earlier PR.
+    /// When true, a click or receipt with a parseable PR is kept only when that
+    /// PR is in `prs` (an explicit `--pr` query). When false, clicks and
+    /// receipts for `requested_work_item_ids` are kept regardless of PR, while
+    /// items discovered only through `prs` still require a parseable PR to be
+    /// in `prs`.
     pub pr_exclusive: bool,
 }
 
 impl Scope {
     pub fn is_unscoped(&self) -> bool {
-        self.work_item_ids.is_empty() && self.prs.is_empty()
+        self.requested_work_item_ids.is_empty() && self.work_item_ids.is_empty() && self.prs.is_empty()
+    }
+
+    /// Whether `work_item_id` was explicitly requested and is not restricted to
+    /// `self.prs` (`--item` without `--pr`).
+    pub fn includes_any_pr_for_item(&self, work_item_id: &str) -> bool {
+        !self.pr_exclusive && self.requested_work_item_ids.contains(work_item_id)
     }
 
     pub fn matches(&self, work_item_id: Option<&str>, pr_url: Option<&str>) -> bool {
         if self.is_unscoped() {
             return true;
         }
-        let item_match = work_item_id.is_some_and(|id| self.work_item_ids.contains(id));
-        if item_match && !self.pr_exclusive {
+        if work_item_id.is_some_and(|id| self.includes_any_pr_for_item(id)) {
             return true;
         }
-        if self.pr_exclusive
-            && !self.prs.is_empty()
+        if !self.prs.is_empty()
             && let Some(label) = pr_url.and_then(pr_label)
         {
             return self.prs.contains(&label);
         }
-        item_match || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
+        work_item_id.is_some_and(|id| self.work_item_ids.contains(id) || self.requested_work_item_ids.contains(id))
+            || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
     }
 }
 
@@ -143,6 +156,8 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
                 .map(|id| (id.clone(), click.click_id.clone()))
         })
         .collect();
+    let mut matched_journal: Vec<Vec<bool>> = clicks.iter().map(|click| vec![false; click.events.len()]).collect();
+    let mut needs_event_sort = vec![false; clicks.len()];
     for legacy in legacy::load(sources.legacy_ipc_dir, window, scope, &mut coverage) {
         // An explicit press identity outranks the legacy reader's inferred
         // request grouping (a dropped repeat can intervene before a resend).
@@ -160,6 +175,7 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
             });
         if let Some(index) = matched {
             let click = &mut clicks[index];
+            let journal_len = matched_journal[index].len();
             if click.kind == "orphan_events" && legacy.kind == "press" {
                 // IPC can retain the press while only later journal events
                 // survived. Count it once as inferred, never as recorded.
@@ -184,16 +200,21 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
                 }
             }
             for event in legacy.events {
-                if journal_has_equivalent(click, &event) {
+                if consume_equivalent_journal_event(&click.events[..journal_len], &mut matched_journal[index], &event) {
                     continue;
                 }
                 let mut event = event;
                 event.event = format!("legacy_{}", event.event);
                 click.events.push(event);
+                needs_event_sort[index] = true;
             }
-            click.events.sort_by_key(|event| event.ts_epoch_ms);
         } else {
             clicks.push(legacy);
+        }
+    }
+    for (index, dirty) in needs_event_sort.into_iter().enumerate() {
+        if dirty {
+            clicks[index].events.sort_by_key(|event| event.ts_epoch_ms);
         }
     }
     clicks.sort_by(|a, b| {
@@ -217,24 +238,61 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
     LoadedClicks { clicks, coverage }
 }
 
-fn journal_has_equivalent(click: &MergeClick, legacy: &MergeClickEvent) -> bool {
-    click.events.iter().any(|event| {
-        events_equivalent(&event.event, &legacy.event)
-            && request_ids_compatible(event.request_id.as_deref(), legacy.request_id.as_deref())
-    })
+fn consume_equivalent_journal_event(
+    journal_events: &[MergeClickEvent],
+    matched: &mut [bool],
+    legacy: &MergeClickEvent,
+) -> bool {
+    if is_redundant_legacy_event(journal_events, legacy) {
+        return true;
+    }
+    if let Some(index) = journal_events
+        .iter()
+        .enumerate()
+        .position(|(index, event)| !matched[index] && events_equivalent(event, legacy))
+    {
+        matched[index] = true;
+        true
+    } else {
+        false
+    }
 }
 
-fn events_equivalent(journal: &str, legacy: &str) -> bool {
-    match (journal, legacy) {
+fn is_redundant_legacy_event(journal_events: &[MergeClickEvent], legacy: &MergeClickEvent) -> bool {
+    // `awaiting_reply` is a local UI feedback marker emitted alongside
+    // `request_started`/`request_scheduled`; the journal does not write a
+    // separate event for it.
+    legacy.event == "awaiting_reply"
+        && journal_events
+            .iter()
+            .any(|event| matches!(event.event.as_str(), "requested" | "scheduled"))
+}
+
+fn events_equivalent(journal: &MergeClickEvent, legacy: &MergeClickEvent) -> bool {
+    if !request_ids_compatible(journal.request_id.as_deref(), legacy.request_id.as_deref()) {
+        return false;
+    }
+    match (journal.event.as_str(), legacy.event.as_str()) {
         ("press", "button_clicked") => true,
         ("scheduled", "request_scheduled") => true,
         ("sent", "request_sent") => true,
         ("dropped", "click_dropped") => true,
         ("requested", "request_started") => true,
-        (
-            "confirmation_confirmed" | "confirmation_cancelled" | "confirmation_stale" | "confirmation_shown",
-            "confirmation_answer",
-        ) => true,
+        ("settled", "settled_from_intent") => true,
+        ("confirmation_shown", "confirmation_accepted") => journal
+            .reason
+            .as_deref()
+            .is_none_or(|reason| reason == "open_revisions"),
+        ("confirmation_shown", "confirmation_shown") | ("confirmation_dismissed", "confirmation_dismissed") => {
+            journal.reason.is_none() || legacy.reason.is_none() || journal.reason == legacy.reason
+        }
+        ("confirmation_confirmed", "confirmation_answer") => {
+            legacy.reason.as_deref() == Some("confirm") && journal.reason.as_deref() == legacy.detail.as_deref()
+        }
+        ("confirmation_cancelled", "confirmation_answer") => {
+            legacy.reason.as_deref() == Some("cancel") && journal.reason.as_deref() == legacy.detail.as_deref()
+        }
+        ("confirmation_stale", "confirmation_answer") => journal.reason.as_deref() == legacy.detail.as_deref(),
         (a, b) => a == b,
     }
 }

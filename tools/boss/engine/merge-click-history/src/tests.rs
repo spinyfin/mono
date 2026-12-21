@@ -48,6 +48,7 @@ fn journal(dir: &Path, lines: &[Value]) {
 
 fn item_scope() -> Scope {
     Scope {
+        requested_work_item_ids: ["task_a".to_owned()].into(),
         work_item_ids: ["task_a".to_owned()].into(),
         prs: [pr_label(PR).unwrap()].into(),
         pr_exclusive: false,
@@ -836,18 +837,194 @@ fn recovered_write_failure_does_not_stay_open_in_later_windows() {
 }
 
 #[test]
-fn item_scope_keeps_clicks_on_an_earlier_pr() {
+fn item_scope_keeps_clicks_on_an_earlier_pr_only_for_requested_items() {
     let item = Scope {
-        work_item_ids: ["task_a".to_owned()].into(),
+        requested_work_item_ids: ["task_a".to_owned()].into(),
+        work_item_ids: ["task_a".to_owned(), "task_b".to_owned()].into(),
         prs: [pr_label(PR).unwrap()].into(),
         pr_exclusive: false,
     };
     assert!(item.matches(Some("task_a"), Some("https://github.com/spinyfin/mono/pull/1")));
+    assert!(item.matches(Some("task_a"), Some(PR)));
+    assert!(item.matches(Some("task_b"), Some(PR)));
+    assert!(
+        !item.matches(Some("task_b"), Some("https://github.com/spinyfin/mono/pull/99")),
+        "a PR-discovered item must not match clicks on an unrelated PR"
+    );
+    assert!(
+        item.matches(Some("task_b"), None),
+        "a PR-discovered item without a PR URL still matches legacy clicks"
+    );
     let pr = Scope {
         pr_exclusive: true,
         ..item.clone()
     };
     assert!(!pr.matches(Some("task_a"), Some("https://github.com/spinyfin/mono/pull/1")));
+    assert!(!pr.matches(Some("task_b"), Some("https://github.com/spinyfin/mono/pull/99")));
     assert!(pr.matches(Some("task_a"), Some(PR)));
-    assert!(item.matches(Some("task_a"), Some(PR)));
+    assert!(pr.matches(Some("task_b"), Some(PR)));
+}
+
+#[test]
+fn surviving_shown_event_keeps_ipc_only_confirmation_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    journal(
+        dir.path(),
+        &[
+            record(T0, "c1", "press", json!({})),
+            record(
+                T0 + 1,
+                "c1",
+                "confirmation_shown",
+                json!({"reason": "merge_when_ready"}),
+            ),
+        ],
+    );
+    write_lines(
+        &dir.path().join("ipc"),
+        "ipc-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "c1"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_confirmation_shown", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready"}}),
+            json!({"ts_epoch_ms": T0 + 2, "kind": "merge_confirmation_answer", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready", "answer": "cancel"}}),
+        ],
+    );
+    let result = report(dir.path(), MergeClickHistoryFilter::default(), &[]);
+    let legacy_events: Vec<_> = result.clicks[0]
+        .events
+        .iter()
+        .filter(|event| event.event.starts_with("legacy_"))
+        .collect();
+    assert_eq!(legacy_events.len(), 1, "{:?}", result.clicks[0].events);
+    assert_eq!(legacy_events[0].event, "legacy_confirmation_answer");
+    assert_eq!(legacy_events[0].reason.as_deref(), Some("cancel"));
+    assert_eq!(legacy_events[0].detail.as_deref(), Some("merge_when_ready"));
+}
+
+#[test]
+fn two_dialogs_on_one_click_match_answer_and_dialog_without_double_absorbing() {
+    let dir = tempfile::tempdir().unwrap();
+    journal(
+        dir.path(),
+        &[
+            record(T0, "c1", "press", json!({})),
+            record(
+                T0 + 1,
+                "c1",
+                "confirmation_shown",
+                json!({"reason": "merge_when_ready"}),
+            ),
+            record(
+                T0 + 2,
+                "c1",
+                "confirmation_confirmed",
+                json!({"reason": "merge_when_ready"}),
+            ),
+            record(T0 + 3, "c1", "requested", json!({"reason": "button"})),
+            record(T0 + 4, "c1", "scheduled", json!({"request_id": "r1"})),
+            record(T0 + 5, "c1", "sent", json!({"request_id": "r1"})),
+            record(
+                T0 + 20,
+                "c1",
+                "reply",
+                json!({"request_id": "r1", "reason": "confirmation_required"}),
+            ),
+            record(
+                T0 + 21,
+                "c1",
+                "confirmation_shown",
+                json!({"request_id": "r1", "reason": "open_revisions"}),
+            ),
+            // Journal lost the open_revisions cancel answer.
+            record(T0 + 100, "c2", "press", json!({})),
+            record(
+                T0 + 101,
+                "c2",
+                "confirmation_confirmed",
+                json!({"reason": "merge_when_ready"}),
+            ),
+        ],
+    );
+    write_lines(
+        &dir.path().join("ipc"),
+        "ipc-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "c1"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_confirmation_shown", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready"}}),
+            json!({"ts_epoch_ms": T0 + 2, "kind": "merge_confirmation_answer", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready", "answer": "confirm"}}),
+            json!({"ts_epoch_ms": T0 + 3, "kind": "merge_request_started", "body": {"work_item_id": "task_a", "origin": "button"}}),
+            json!({"ts_epoch_ms": T0 + 3, "kind": "merge_awaiting_reply", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 4, "kind": "merge_request_scheduled", "request_id": "r1", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 5, "kind": "merge_request_sent", "request_id": "r1", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 20, "kind": "merge_reply", "request_id": "r1", "body": {"work_item_id": "task_a", "type": "merge_confirmation_required"}}),
+            json!({"ts_epoch_ms": T0 + 21, "kind": "merge_confirmation_accepted", "request_id": "r1", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 25, "kind": "merge_confirmation_answer", "request_id": "r1", "body": {"work_item_id": "task_a", "dialog": "open_revisions", "answer": "cancel"}}),
+            // Two IPC answers on c2 against one journal answer: the second must survive.
+            json!({"ts_epoch_ms": T0 + 100, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "c2"}}),
+            json!({"ts_epoch_ms": T0 + 101, "kind": "merge_confirmation_answer", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready", "answer": "confirm"}}),
+            json!({"ts_epoch_ms": T0 + 102, "kind": "merge_confirmation_answer", "body": {"work_item_id": "task_a", "dialog": "merge_when_ready", "answer": "confirm"}}),
+        ],
+    );
+    let result = report(dir.path(), MergeClickHistoryFilter::default(), &[]);
+    let c1 = result.clicks.iter().find(|click| click.click_id == "c1").unwrap();
+    let c1_legacy: Vec<_> = c1
+        .events
+        .iter()
+        .filter(|event| event.event.starts_with("legacy_"))
+        .collect();
+    assert_eq!(c1_legacy.len(), 1, "{:?}", c1.events);
+    assert_eq!(c1_legacy[0].event, "legacy_confirmation_answer");
+    assert_eq!(c1_legacy[0].reason.as_deref(), Some("cancel"));
+    assert_eq!(c1_legacy[0].detail.as_deref(), Some("open_revisions"));
+
+    let c2 = result.clicks.iter().find(|click| click.click_id == "c2").unwrap();
+    let c2_legacy: Vec<_> = c2
+        .events
+        .iter()
+        .filter(|event| event.event.starts_with("legacy_"))
+        .collect();
+    assert_eq!(c2_legacy.len(), 1, "{:?}", c2.events);
+    assert_eq!(c2_legacy[0].event, "legacy_confirmation_answer");
+    assert_eq!(c2_legacy[0].ts_epoch_ms, T0 + 102);
+}
+
+#[test]
+fn settled_from_intent_and_awaiting_reply_deduplicate_against_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    journal(
+        dir.path(),
+        &[
+            record(T0, "c1", "press", json!({})),
+            record(T0 + 1, "c1", "requested", json!({"reason": "button"})),
+            record(T0 + 2, "c1", "scheduled", json!({"request_id": "r1"})),
+            record(T0 + 3, "c1", "sent", json!({"request_id": "r1"})),
+            record(
+                T0 + 40,
+                "c1",
+                "settled",
+                json!({"request_id": "r1", "detail": "intent-1"}),
+            ),
+        ],
+    );
+    write_lines(
+        &dir.path().join("ipc"),
+        "ipc-2026-12-17.jsonl",
+        &[
+            json!({"ts_epoch_ms": T0, "kind": "merge_button_clicked", "body": {"work_item_id": "task_a", "click_id": "c1"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_request_started", "body": {"work_item_id": "task_a", "origin": "button"}}),
+            json!({"ts_epoch_ms": T0 + 1, "kind": "merge_awaiting_reply", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 2, "kind": "merge_request_scheduled", "request_id": "r1", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 3, "kind": "merge_request_sent", "request_id": "r1", "body": {"work_item_id": "task_a"}}),
+            json!({"ts_epoch_ms": T0 + 40, "kind": "merge_settled_from_intent", "request_id": "r1", "body": {"work_item_id": "task_a", "intent_id": "intent-1"}}),
+        ],
+    );
+    let result = report(dir.path(), MergeClickHistoryFilter::default(), &[]);
+    assert!(
+        result.clicks[0]
+            .events
+            .iter()
+            .all(|event| !event.event.starts_with("legacy_")),
+        "{:?}",
+        result.clicks[0].events
+    );
 }

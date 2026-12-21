@@ -120,6 +120,7 @@ fn read_events(path: &Path, events: &mut Vec<LegacyEvent>, coverage: &mut MergeC
         let (reason, detail) = match event {
             "click_dropped" => (field("reason"), None),
             "confirmation_answer" => (field("answer"), field("dialog")),
+            "confirmation_shown" | "confirmation_dismissed" => (field("dialog"), None),
             "request_started" => (None, field("origin")),
             "reply" => (field("type"), field("message").or_else(|| field("action"))),
             _ => (None, None),
