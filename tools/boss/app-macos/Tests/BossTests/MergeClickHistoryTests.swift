@@ -230,6 +230,45 @@ final class MergeClickHistoryTests: XCTestCase {
         XCTAssertNotEqual(records().last?.clickID, first.clickID)
     }
 
+    func testStaleRevisionAnswerOnAnotherItemDoesNotAttachToThePendingClick() throws {
+        let model = makeModel()
+        model.engine.simulateConnectedForTesting = true
+        let first = makeTask(id: "item-a")
+        let second = makeTask(id: "item-b")
+        pressAndConfirm(model, first)
+        let firstRequest = try XCTUnwrap(model.mergeRequestIDsByTaskID[first.id])
+        reply(model, first, requestID: firstRequest, type: "merge_confirmation_required")
+        model.handleMergeConfirmation(workItemID: first.id, requestID: firstRequest,
+                                      revisions: [OpenMergeRevision(id: "r", label: "revision", status: "open")])
+        let stale = try XCTUnwrap(model.pendingMergeRevisionConfirmation)
+        model.cancelMergeRevisionConfirmation(workItemID: first.id, confirmationID: stale.id)
+        pressAndConfirm(model, second)
+        let secondRequest = try XCTUnwrap(model.mergeRequestIDsByTaskID[second.id])
+        reply(model, second, requestID: secondRequest, type: "merge_confirmation_required")
+        model.handleMergeConfirmation(workItemID: second.id, requestID: secondRequest,
+                                      revisions: [OpenMergeRevision(id: "r2", label: "revision", status: "open")])
+        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, second.id)
+        model.confirmMergeRevision(workItemID: first.id, confirmationID: stale.id)
+        XCTAssertEqual(model.pendingMergeRevisionConfirmation?.workItemID, second.id)
+        let firstClick = try XCTUnwrap(records().first { $0.event == "press" && $0.workItemID == first.id }?.clickID)
+        let secondClick = try XCTUnwrap(records().first { $0.event == "press" && $0.workItemID == second.id }?.clickID)
+        XCTAssertFalse(records().contains { $0.clickID == secondClick && $0.event == "confirmation_stale" })
+        XCTAssertEqual(records().last { $0.clickID == firstClick && $0.event.hasPrefix("confirmation_") }?.event, "confirmation_cancelled")
+    }
+
+    func testFailureEvidenceOlderThanRetentionIsRemoved() throws {
+        let failures = URL(fileURLWithPath: dir.path + ".merge-click-failures")
+        try FileManager.default.createDirectory(at: failures, withIntermediateDirectories: true)
+        let stale = failures.appendingPathComponent("merge-click-failure-2020-01-01.jsonl")
+        try "stale\n".write(to: stale, atomically: true, encoding: .utf8)
+        let today = MergeClickJournal.utcDay(Int64(Date().timeIntervalSince1970 * 1000))
+        let recent = failures.appendingPathComponent("merge-click-failure-\(today).jsonl")
+        try "recent\n".write(to: recent, atomically: true, encoding: .utf8)
+        ledger.recordBlockedPress(workItemID: "retain", surface: "board_card", reason: "disabled")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+    }
+
     func testStaleRevisionAnswerDoesNotStealTheResend() throws {
         let model = makeModel()
         let task = makeTask(id: "stale")

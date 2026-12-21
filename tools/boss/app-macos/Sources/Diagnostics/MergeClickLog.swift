@@ -231,10 +231,15 @@ final class MergeClickJournal: @unchecked Sendable {
     }
 
     private func prune(directory: String, today: Int64) {
+        pruneDayFiles(in: directory, prefix: Self.filePrefix, today: today)
+        pruneDayFiles(in: directory + ".merge-click-failures", prefix: "merge-click-failure-", today: today)
+    }
+
+    private func pruneDayFiles(in directory: String, prefix: String, today: Int64) {
         let cutoff = Self.utcDay(today - Int64(retainDays) * 86_400_000)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return }
-        for name in names where name.hasPrefix(Self.filePrefix) && name.hasSuffix(".jsonl") {
-            let day = String(name.dropFirst(Self.filePrefix.count).dropLast(".jsonl".count))
+        for name in names where name.hasPrefix(prefix) && name.hasSuffix(".jsonl") {
+            let day = String(name.dropFirst(prefix.count).dropLast(".jsonl".count))
             if day < cutoff {
                 try? FileManager.default.removeItem(atPath: (directory as NSString).appendingPathComponent(name))
             }

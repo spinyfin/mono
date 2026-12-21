@@ -98,7 +98,7 @@ fn build(
     let mut engine_requests: Vec<MergeEngineRequest> = Vec::new();
     for id in &receipt_items {
         let mut rows = work_db.list_task_field_audit(id)?;
-        if !scope.prs.is_empty() {
+        if !scope.prs.is_empty() && !scope.includes_any_pr_for_item(id) {
             rows.retain(|row| {
                 row.new_value
                     .as_deref()
@@ -123,7 +123,8 @@ fn build(
 }
 
 /// The work items and PRs a filter names. An item widens to its PR (and the
-/// PR's other items); a PR widens to every live item bound to it.
+/// PR's other items) without dropping that item's presses on an earlier PR;
+/// a PR query widens to every live item bound to it and keeps only that PR.
 fn resolve_scope(work_db: &WorkDb, item_id: Option<String>, pr: Option<&str>) -> anyhow::Result<Scope> {
     let mut scope = Scope::default();
     let mut pr_refs: Vec<String> = Vec::new();
@@ -131,10 +132,12 @@ fn resolve_scope(work_db: &WorkDb, item_id: Option<String>, pr: Option<&str>) ->
         if let Some(url) = work_item_pr_url(work_db, &id)? {
             pr_refs.push(url);
         }
+        scope.requested_work_item_ids.insert(id.clone());
         scope.work_item_ids.insert(id);
     }
     if let Some(pr) = pr.map(str::trim).filter(|pr| !pr.is_empty()) {
         pr_refs.push(pr.to_owned());
+        scope.pr_exclusive = true;
     }
     for reference in pr_refs {
         let label = boss_merge_click_history::pr_label(&reference);
@@ -261,6 +264,120 @@ mod tests {
             assert_eq!(report.engine_requests[0].request_id.as_deref(), Some("old-request"));
             assert_eq!(report.engine_requests[0].click_id.as_deref(), Some("old-click"));
             assert!(!report.clicks.iter().any(|click| click.click_id == "other-pr"));
+
+            if !deleted {
+                let item_filter = MergeClickHistoryFilter::builder().work_item_id(task.id.clone()).build();
+                let item_report = build(&db, item_filter, Some(task.id.clone()), &ipc, Some(&journal_dir)).unwrap();
+                assert!(
+                    item_report.clicks.iter().any(|click| click.click_id == "old-click"),
+                    "an item query keeps presses on an earlier PR"
+                );
+                assert!(
+                    item_report.clicks.iter().any(|click| click.click_id == "other-pr"),
+                    "an item query keeps the item's later PR presses"
+                );
+                let receipt_ids: Vec<_> = item_report
+                    .engine_requests
+                    .iter()
+                    .filter_map(|request| request.request_id.as_deref())
+                    .collect();
+                assert!(receipt_ids.contains(&"old-request"));
+                assert!(receipt_ids.contains(&"new-request"));
+            }
         }
+    }
+
+    #[test]
+    fn item_query_excludes_unrelated_pr_activity_from_pr_discovered_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("history.db")).unwrap();
+        let product = create_test_product(&db);
+        let item_a = create_test_chore_manual(&db, product.id.clone(), "requested item");
+        let item_b = create_test_chore_manual(&db, product.id, "shared-pr item");
+        let earlier_pr = "https://github.com/example/repo/pull/42";
+        let shared_pr = "https://github.com/example/repo/pull/43";
+        let unrelated_pr = "https://github.com/example/repo/pull/99";
+        // item_a moved from PR 42 to PR 43; item_b previously used PR 43 and now uses PR 99.
+        db.update_work_item(
+            &item_a.id,
+            WorkItemPatch {
+                pr_url: Some(shared_pr.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_work_item(
+            &item_b.id,
+            WorkItemPatch {
+                pr_url: Some(shared_pr.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_work_item(
+            &item_b.id,
+            WorkItemPatch {
+                pr_url: Some(unrelated_pr.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+        for (work_item_id, request, url) in [
+            (&item_a.id, "a-earlier-req", earlier_pr),
+            (&item_a.id, "a-shared-req", shared_pr),
+            (&item_b.id, "b-shared-req", shared_pr),
+            (&item_b.id, "b-unrelated-req", unrelated_pr),
+        ] {
+            conn.execute(
+                "INSERT INTO task_status_audit (work_item_id, property, new_value, actor, changed_at, basis)
+                VALUES (?1, 'merge_intent', ?2, 'human', '1797514294', ?3)",
+                rusqlite::params![
+                    work_item_id,
+                    json!({"event": "requested", "pr_url": url}).to_string(),
+                    format!("request={request}")
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let journal_dir = dir.path().join("journal");
+        let ipc = dir.path().join("ipc");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&ipc).unwrap();
+        let ts = 1_797_514_294_000_i64;
+        let journal = [
+            json!({"ts_epoch_ms": ts, "click_id": "a-earlier", "event": "press", "work_item_id": item_a.id, "pr_url": earlier_pr}),
+            json!({"ts_epoch_ms": ts + 1, "click_id": "a-earlier", "event": "sent", "request_id": "a-earlier-req"}),
+            json!({"ts_epoch_ms": ts + 2, "click_id": "a-shared", "event": "press", "work_item_id": item_a.id, "pr_url": shared_pr}),
+            json!({"ts_epoch_ms": ts + 3, "click_id": "a-shared", "event": "sent", "request_id": "a-shared-req"}),
+            json!({"ts_epoch_ms": ts + 4, "click_id": "b-shared", "event": "press", "work_item_id": item_b.id, "pr_url": shared_pr}),
+            json!({"ts_epoch_ms": ts + 5, "click_id": "b-shared", "event": "sent", "request_id": "b-shared-req"}),
+            json!({"ts_epoch_ms": ts + 6, "click_id": "b-unrelated", "event": "press", "work_item_id": item_b.id, "pr_url": unrelated_pr}),
+            json!({"ts_epoch_ms": ts + 7, "click_id": "b-unrelated", "event": "sent", "request_id": "b-unrelated-req"}),
+        ];
+        std::fs::write(
+            journal_dir.join("merge-clicks-2026-12-17.jsonl"),
+            journal.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let filter = MergeClickHistoryFilter::builder()
+            .work_item_id(item_a.id.clone())
+            .build();
+        let report = build(&db, filter, Some(item_a.id.clone()), &ipc, Some(&journal_dir)).unwrap();
+        let click_ids: Vec<&str> = report.clicks.iter().map(|click| click.click_id.as_str()).collect();
+        assert_eq!(click_ids, ["a-earlier", "a-shared", "b-shared"]);
+        let receipt_ids: Vec<&str> = report
+            .engine_requests
+            .iter()
+            .filter_map(|request| request.request_id.as_deref())
+            .collect();
+        assert_eq!(receipt_ids, ["a-earlier-req", "a-shared-req", "b-shared-req"]);
+        assert_eq!(report.totals.clicks, 3);
+        assert_eq!(report.totals.requests_sent, 3);
+        assert_eq!(report.totals.engine_requests, 3);
+        assert_eq!(report.totals.engine_requests_linked, 3);
     }
 }

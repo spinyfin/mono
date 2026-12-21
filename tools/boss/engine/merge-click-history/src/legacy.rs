@@ -79,27 +79,13 @@ pub(crate) fn load(
     }
     events.sort_by_key(|event| event.ts_epoch_ms);
 
-    let clicks: Vec<MergeClick> = group(events)
+    group(events)
         .into_iter()
         .filter(|click| {
             window.contains(click.pressed_at_epoch_ms)
                 && scope.matches(click.work_item_id.as_deref(), click.pr_url.as_deref())
         })
-        .collect();
-    if !clicks.is_empty() {
-        coverage.gaps.push(
-            MergeClickCoverageGap::builder()
-                .kind("legacy_inferred")
-                .detail(
-                    "Clicks marked legacy_ipc were reconstructed from the app's older merge diagnostics. Those \
-                     older records have no click id, so grouping events into one press can be inferred; presses on \
-                     disabled controls, keyboard or accessibility input, and presses that never reached the \
-                     merge handler were not recorded; the IPC log keeps only seven days.",
-                )
-                .build(),
-        );
-    }
-    clicks
+        .collect()
 }
 
 fn read_events(path: &Path, events: &mut Vec<LegacyEvent>, coverage: &mut MergeClickCoverage) {
@@ -134,6 +120,7 @@ fn read_events(path: &Path, events: &mut Vec<LegacyEvent>, coverage: &mut MergeC
         let (reason, detail) = match event {
             "click_dropped" => (field("reason"), None),
             "confirmation_answer" => (field("answer"), field("dialog")),
+            "confirmation_shown" | "confirmation_dismissed" => (field("dialog"), None),
             "request_started" => (None, field("origin")),
             "reply" => (field("type"), field("message").or_else(|| field("action"))),
             _ => (None, None),
@@ -238,7 +225,7 @@ fn group(events: Vec<LegacyEvent>) -> Vec<MergeClick> {
     drafts
         .into_iter()
         .map(|mut click| {
-            click.request_ids = sent_request_ids(&click.events, &["request_scheduled", "request_sent"]);
+            click.request_ids = sent_request_ids(&click.events, &["request_sent"]);
             click.outcome = outcome_of("press", &click.events);
             click
         })

@@ -6,6 +6,7 @@ workspace = "../../../.."
 
 [dependencies]
 bon = { workspace = true }
+boss-engine-utils = { path = "../utils" }
 boss-pr-reference = { path = "../../pr-reference" }
 boss-protocol = { path = "../../protocol" }
 serde = { workspace = true, features = ["derive"] }

@@ -157,6 +157,7 @@ pub(crate) fn load(
             .detail("Recording after this session's last durable checkpoint cannot be verified; unwritten presses may have been lost on restart.")
             .build());
     }
+    emit_recording_gaps(&records, window, coverage);
 
     let mut by_click: BTreeMap<String, Vec<JournalRecord>> = BTreeMap::new();
     let mut disabled_since: Option<i64> = None;
@@ -224,21 +225,6 @@ fn session_record(
     coverage: &mut MergeClickCoverage,
 ) {
     match record.event.as_str() {
-        "recording_gap" => push_gap_if_overlapping(
-            coverage,
-            window,
-            MergeClickCoverageGap::builder()
-                .kind("recording_failed")
-                .maybe_from_epoch_ms(record.gap_started_epoch_ms)
-                .maybe_until_epoch_ms((record.seq == Some(0)).then_some(record.ts_epoch_ms))
-                .detail(
-                    record
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| "The app could not write click records.".to_owned()),
-                )
-                .build(),
-        ),
         "recording_disabled" => {
             disabled_since.get_or_insert(record.ts_epoch_ms);
         }
@@ -259,6 +245,49 @@ fn session_record(
             }
         }
         _ => {}
+    }
+}
+
+/// Independent failure evidence carries the failing record's seq, not 0, so it
+/// has no `until` of its own. A later recovery record (seq 0, same
+/// `gap_started_epoch_ms`) closes that interval; an unrecovered one is bounded
+/// by the next session start so it does not match every later window.
+fn emit_recording_gaps(records: &[JournalRecord], window: Window, coverage: &mut MergeClickCoverage) {
+    let session_starts: Vec<i64> = records
+        .iter()
+        .filter(|record| record.event == "session_started")
+        .map(|record| record.ts_epoch_ms)
+        .collect();
+    let recovered: HashSet<Option<i64>> = records
+        .iter()
+        .filter(|record| record.event == "recording_gap" && record.seq == Some(0))
+        .map(|record| record.gap_started_epoch_ms)
+        .collect();
+    for record in records.iter().filter(|record| record.event == "recording_gap") {
+        let recovered_closed = record.seq == Some(0);
+        if !recovered_closed && recovered.contains(&record.gap_started_epoch_ms) {
+            continue;
+        }
+        let until = if recovered_closed {
+            Some(record.ts_epoch_ms)
+        } else {
+            session_starts.iter().copied().find(|&start| start > record.ts_epoch_ms)
+        };
+        push_gap_if_overlapping(
+            coverage,
+            window,
+            MergeClickCoverageGap::builder()
+                .kind("recording_failed")
+                .maybe_from_epoch_ms(record.gap_started_epoch_ms)
+                .maybe_until_epoch_ms(until)
+                .detail(
+                    record
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "The app could not write click records.".to_owned()),
+                )
+                .build(),
+        );
     }
 }
 
