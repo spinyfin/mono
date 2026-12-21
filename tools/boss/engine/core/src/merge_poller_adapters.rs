@@ -58,6 +58,9 @@ struct MergeServices {
     delta_review: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
     live: Option<Arc<boss_engine_merge_intent_review::LiveRepairReview>>,
     lockfile_verifier: Option<Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>>,
+    // `required` disables bon's implicit Option handling so the default is explicit.
+    #[builder(required, default = None)]
+    main_snapshot_source: Option<Arc<dyn boss_engine_merge_intent_review::MainSnapshotSource>>,
     custom_review: bool,
 }
 
@@ -68,6 +71,10 @@ impl MergeServices {
         }
         let mut live = boss_engine_merge_intent_review::LiveRepairReview::new();
         if let Some(flags) = feature_flags.cloned() {
+            let workspace_flags = flags.clone();
+            live = live.with_workspace_snapshots_enabled(move || {
+                workspace_flags.is_enabled(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG)
+            });
             let snapshot_flags = flags.clone();
             live = live.with_main_snapshot_recovery_enabled(move || {
                 snapshot_flags.is_enabled(boss_feature_flags::MERGE_MAIN_SNAPSHOT_RECOVERY_FLAG)
@@ -86,6 +93,9 @@ impl MergeServices {
         }
         if let Some(verifier) = self.lockfile_verifier.clone() {
             live = live.with_lockfile_verifier(verifier);
+        }
+        if let Some(source) = self.main_snapshot_source.clone() {
+            live = live.with_main_snapshot_source(source);
         }
         let live = Arc::new(live);
         self.live = Some(live.clone());
@@ -324,6 +334,50 @@ impl boss_engine_merge_intent_review::LockfileVerifier for CubeLockfileVerifier 
     }
 }
 
+#[async_trait]
+impl boss_engine_merge_intent_review::MainSnapshotSource for CubeLockfileVerifier {
+    async fn snapshot(
+        &self,
+        request: &boss_engine_merge_intent_review::SnapshotRequest<'_>,
+    ) -> Result<String, boss_engine_merge_intent_review::SourceError> {
+        use boss_engine_merge_intent_review::{SourceError, read_workspace_snapshot};
+        let classify = |error: anyhow::Error| {
+            let detail = format!("could not prepare main snapshot workspace: {error:#}");
+            if error
+                .downcast_ref::<boss_host_execution::cube::CubeCliError>()
+                .is_some_and(|error| !error.retryable())
+            {
+                SourceError::Incomplete(detail)
+            } else {
+                SourceError::Fetch(detail)
+            }
+        };
+        let repo = self
+            .cube_client
+            .ensure_repo(request.repository)
+            .await
+            .map_err(classify)?;
+        // Reuse the registered, cancellation-safe verification lease lifecycle.
+        let label = format!(
+            "{}{} main-snapshot",
+            crate::conflict_ladder::LOCKFILE_VERIFY_TASK_LABEL_PREFIX,
+            crate::ladder_lease_reap::engine_install_id()
+        );
+        let lease = self.lease_workspace(&repo.repo_id, &label).await.map_err(classify)?;
+        let guard = LockfileLeaseGuard::arm(self.cube_client.clone(), &lease);
+        let result = tokio::time::timeout(self.timeout, async {
+            self.position_at_repaired_head(&lease.workspace_path, request.pr_url, request.head)
+                .await
+                .map_err(classify)?;
+            read_workspace_snapshot(&lease.workspace_path, request.base, request.head, request.paths).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(SourceError::Fetch("main snapshot workspace timed out".into())));
+        guard.release().await;
+        result
+    }
+}
+
 impl CoreSweepHost {
     /// The production host: conflict remediation is handed to a bounded
     /// background queue that drives the escalation ladder.
@@ -333,7 +387,9 @@ impl CoreSweepHost {
         let slot = job.host_adapter_slot();
         let mut host = Self::with_remediation(Some(ConflictRemediationQueue::new(Arc::new(job))));
         host.host_adapters = Some(slot);
-        host.merge.lockfile_verifier = Some(Arc::new(CubeLockfileVerifier::new(verifier_cube)));
+        let verifier = Arc::new(CubeLockfileVerifier::new(verifier_cube));
+        host.merge.lockfile_verifier = Some(verifier.clone());
+        host.merge.main_snapshot_source = Some(verifier);
         host.merge.rebuild_live_review(host.feature_flags.as_ref());
         host
     }
@@ -362,6 +418,7 @@ impl CoreSweepHost {
                 )),
                 live: None,
                 lockfile_verifier: None,
+                main_snapshot_source: None,
                 custom_review: false,
             },
             feature_flags: None,
@@ -767,6 +824,12 @@ mod tests {
         active_during_run: Mutex<bool>,
     }
 
+    impl RecordingLockfileCube {
+        fn lease_id(&self) -> String {
+            format!("verify-lease-{}", self.workspace_path.display())
+        }
+    }
+
     crate::stub_cube_client! { RecordingLockfileCube {
         async fn ensure_repo(&self, origin: &str) -> Result<CubeRepoHandle> {
             self.ensured_repos.lock().unwrap().push(origin.to_owned());
@@ -789,7 +852,7 @@ mod tests {
                 return Err(anyhow!("transient lease contention"));
             }
             Ok(CubeWorkspaceLease {
-                lease_id: "lock-verify-lease-1".to_owned(),
+                lease_id: self.lease_id(),
                 workspace_id: "mono-agent-verify".to_owned(),
                 workspace_path: self.workspace_path.clone(),
                 dirty_verified: None,
@@ -834,7 +897,7 @@ mod tests {
             workspace_runner: Arc::new(ImmediateLockfileRun(move |ws: &Path, base: &str, files: &[String]| {
                 let tracked = crate::ladder_lease_registry::snapshot()
                     .iter()
-                    .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
+                    .any(|(lease_id, _)| lease_id == &cube_for_runner.lease_id());
                 *cube_for_runner.active_during_run.lock().unwrap() = tracked;
                 assert_eq!(ws, dir.path());
                 assert_eq!(base, "55eb8f643c");
@@ -865,15 +928,98 @@ mod tests {
             *cube.positioned_revs.lock().unwrap(),
             vec!["d73635507185c029f275b86269eadfc027b71da2".to_owned()]
         );
-        assert_eq!(*cube.released.lock().unwrap(), vec!["lock-verify-lease-1".to_owned()]);
+        assert_eq!(*cube.released.lock().unwrap(), vec![cube.lease_id()]);
         assert!(
             !crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+                .any(|(lease_id, _)| lease_id == &cube.lease_id())
         );
     }
 
     struct ImmediateLockfileRun<F>(F);
+
+    #[tokio::test]
+    async fn workspace_snapshot_releases_its_lease_after_permanent_object_failure() {
+        use boss_engine_merge_intent_review::{MainSnapshotSource, SnapshotRequest, SourceError};
+        let dir = tempfile::tempdir().unwrap();
+        let cube = Arc::new(RecordingLockfileCube {
+            workspace_path: dir.path().to_path_buf(),
+            fail_first_lease: Mutex::new(false),
+            fail_first_rev_goto: Mutex::new(false),
+            ensured_repos: Mutex::new(Vec::new()),
+            leased_tasks: Mutex::new(Vec::new()),
+            positioned_revs: Mutex::new(Vec::new()),
+            goto_prs: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            active_during_run: Mutex::new(false),
+        });
+        let source = CubeLockfileVerifier::new(cube.clone());
+        let paths = std::collections::BTreeSet::from(["feature.rs"]);
+        let result = source
+            .snapshot(&SnapshotRequest {
+                pr_url: "https://github.com/acme/widget/pull/1",
+                repository: "acme/widget",
+                base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                paths: &paths,
+            })
+            .await;
+        assert!(matches!(result, Err(SourceError::Incomplete(_))), "{result:?}");
+        assert_eq!(*cube.released.lock().unwrap(), [cube.lease_id()]);
+        assert!(
+            !crate::ladder_lease_registry::snapshot()
+                .iter()
+                .any(|(id, _)| id == &cube.lease_id())
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_treats_non_cube_cli_ensure_repo_and_lease_failures_as_transient() {
+        use boss_engine_merge_intent_review::{MainSnapshotSource, SnapshotRequest, SourceError};
+
+        struct FailingCube {
+            fail_ensure_repo: bool,
+        }
+        crate::stub_cube_client! { FailingCube {
+            async fn ensure_repo(&self, _origin: &str) -> Result<CubeRepoHandle> {
+                if self.fail_ensure_repo {
+                    return Err(anyhow!("command timed out waiting for cube repo ensure"));
+                }
+                Ok(CubeRepoHandle { repo_id: "mono".to_owned() })
+            }
+            async fn lease_workspace(
+                &self,
+                _repo_id: &str,
+                _task: &str,
+                _prefer_workspace_id: Option<&str>,
+                _allow_dirty: bool,
+                _exclude_workspace_ids: &[&str],
+            ) -> Result<CubeWorkspaceLease> {
+                Err(anyhow!("failed to decode cube lease JSON"))
+            }
+        } }
+
+        let paths = std::collections::BTreeSet::from(["feature.rs"]);
+        let request = SnapshotRequest {
+            pr_url: "https://github.com/acme/widget/pull/1",
+            repository: "acme/widget",
+            base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            paths: &paths,
+        };
+
+        let ensure_err = CubeLockfileVerifier::new(Arc::new(FailingCube { fail_ensure_repo: true }))
+            .snapshot(&request)
+            .await;
+        assert!(matches!(ensure_err, Err(SourceError::Fetch(_))), "{ensure_err:?}");
+
+        let lease_err = CubeLockfileVerifier::new(Arc::new(FailingCube {
+            fail_ensure_repo: false,
+        }))
+        .snapshot(&request)
+        .await;
+        assert!(matches!(lease_err, Err(SourceError::Fetch(_))), "{lease_err:?}");
+    }
 
     #[async_trait]
     impl<F> WorkspaceLockfileRun for ImmediateLockfileRun<F>
@@ -975,7 +1121,7 @@ mod tests {
         assert!(
             crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+                .any(|(lease_id, _)| lease_id == &cube.lease_id())
         );
         handle.abort();
         let _ = handle.await;
@@ -984,8 +1130,8 @@ mod tests {
             let released_ids = cube.released.lock().unwrap().clone();
             let still_registered = crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
-            if released_ids == ["lock-verify-lease-1".to_owned()] && !still_registered {
+                .any(|(lease_id, _)| lease_id == &cube.lease_id());
+            if released_ids == [cube.lease_id()] && !still_registered {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -998,7 +1144,7 @@ mod tests {
     #[tokio::test]
     async fn host_flag_off_does_not_invoke_lockfile_verifier() {
         let dir = tempfile::tempdir().unwrap();
-        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        let store = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
         store.load().unwrap();
         store
             .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
@@ -1006,7 +1152,7 @@ mod tests {
         let verifier = Arc::new(RecordingLockfileVerifier::default());
         let host = CoreSweepHost::with_remediation(None)
             .with_lockfile_verifier(verifier.clone())
-            .with_feature_flags(Arc::new(store));
+            .with_feature_flags(store.clone());
         let live = host.merge.live.clone().expect("live review wired through the host");
         let patchless = serde_json::json!({
             "merge_base_commit": {"sha": "new-main"},
@@ -1032,6 +1178,22 @@ mod tests {
             before: patchless.clone(),
             after: patchless,
         };
+        let decision = live
+            .assess_with(
+                &fetcher,
+                "https://github.com/spinyfin/mono/pull/3839",
+                "approved",
+                "repaired",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            "PR comparison failures must stay ComparisonUnavailable rather than CannotVerifyRebase, got {decision:?}"
+        );
+        store
+            .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
+            .unwrap();
         let decision = live
             .assess_with(
                 &fetcher,

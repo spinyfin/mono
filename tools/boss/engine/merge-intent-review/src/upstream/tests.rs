@@ -172,7 +172,9 @@ impl SourceFetcher for Fetcher {
 async fn runtime_flag_restores_legacy_evidence_and_review_policy() {
     let enabled = Arc::new(AtomicBool::new(true));
     let flag = enabled.clone();
-    let live = LiveRepairReview::new().with_main_aware_enabled(move || flag.load(Ordering::Relaxed));
+    let live = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_main_aware_enabled(move || flag.load(Ordering::Relaxed));
     let fetcher = Fetcher {
         upstream: Ok(diff("old-main", Some(DELETED))),
         requests: Mutex::new(vec![]),
@@ -220,6 +222,7 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
     };
     assert!(matches!(
         LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
             .await,
         Err(SourceError::MainSnapshotUnavailable(_))
@@ -244,6 +247,7 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
             requests: Mutex::new(vec![]),
         };
         let result = LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
             .repair_comparison_with(&fetcher, "url", "approved", "repaired")
             .await;
         assert!(matches!(result, Err(SourceError::MainSnapshotUnavailable(_))));
@@ -252,7 +256,11 @@ async fn missing_or_unrelated_main_evidence_cannot_authorize_merge() {
 
 #[tokio::test]
 async fn missing_or_unrelated_main_evidence_cannot_authorize_merge_with_recovery_off() {
-    let review = || LiveRepairReview::new().with_main_snapshot_recovery_enabled(|| false);
+    let review = || {
+        LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
+            .with_main_snapshot_recovery_enabled(|| false)
+    };
     let fetcher = Fetcher {
         upstream: Err(SourceError::Fetch("upstream unavailable".into())),
         requests: Mutex::new(vec![]),
@@ -317,6 +325,7 @@ async fn unrelated_binary_main_change_does_not_hide_relevant_evidence() {
         requests: Mutex::new(vec![]),
     };
     let comparison = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .repair_comparison_with(&fetcher, "url", "approved", "repaired")
         .await
         .unwrap();

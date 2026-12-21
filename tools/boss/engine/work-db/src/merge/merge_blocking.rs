@@ -1387,8 +1387,10 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
             intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
         });
     let owed_by_queue = owed_by_github_queue || owed_by_trunk_queue;
-    (!stopped && (owed_by_queue || (checks_failing && under_repair)))
-        .then(|| repairing_checks(owed_by_queue || queue_eviction))
+    if !stopped && (owed_by_queue || (checks_failing && under_repair)) {
+        return Some(repairing_checks(owed_by_queue || queue_eviction));
+    }
+    None
 }
 
 /// `queue_rejected` is false when only the pull request's own checks failed,
@@ -1637,6 +1639,28 @@ pub(crate) fn resolve(task: &Task, signals: Option<&MergeBlockingSignals>) -> Op
                 next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
                 next_step: Some(next_step),
                 popover_title: None,
+                conflict_fix_failed: false,
+                active_revision_id: None,
+            });
+        }
+        if intent.is_active()
+            && intent.reason.as_deref() == Some("waiting_for_main_snapshot")
+            && !is_pr_conflicting
+            && !is_conflict_blocked
+        {
+            let detail = intent
+                .detail
+                .clone()
+                .unwrap_or_else(|| "Boss is checking the rebase against main.".into());
+            let next_step = "Nothing for you to do: Boss will retry collecting the main snapshot.".to_owned();
+            return Some(MergeBlockingState {
+                kind: MERGE_BLOCKING_KIND_MERGE_PAUSED.into(),
+                badge_label: "Checking rebase".into(),
+                tooltip: format!("{detail}\n{next_step}"),
+                status_line: detail,
+                next_actor: Some(NEXT_ACTOR_BOSS.into()),
+                next_step: Some(next_step),
+                popover_title: Some("Merge: checking rebase".into()),
                 conflict_fix_failed: false,
                 active_revision_id: None,
             });

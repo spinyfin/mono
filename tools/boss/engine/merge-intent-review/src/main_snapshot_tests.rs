@@ -79,7 +79,9 @@ impl SourceFetcher for LargeMainFetcher {
 #[tokio::test]
 async fn main_beyond_json_cap_recovers_pr_path_and_preserves_approval() {
     let fetcher = LargeMainFetcher::new();
-    let review = LiveRepairReview::new().with_lockfile_verification_enabled(|| false);
+    let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_lockfile_verification_enabled(|| false);
     let model = reviewer("needs_review", "must not be called", &["src/feature.rs"]);
     let comparison = review
         .repair_comparison_with(&fetcher, "url", "approved", "repaired")
@@ -112,7 +114,9 @@ async fn main_beyond_json_cap_recovers_pr_path_and_preserves_approval() {
 #[tokio::test]
 async fn main_fetch_failure_is_precise_and_a_later_assessment_refetches() {
     let fetcher = LargeMainFetcher::new();
-    let review = LiveRepairReview::new().with_lockfile_verification_enabled(|| false);
+    let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_lockfile_verification_enabled(|| false);
     fetcher.unavailable.store(true, Ordering::SeqCst);
     let result = review
         .assess_for_ready_with(&fetcher, "url", "approved", "repaired", &RepairReviewContext::default())
@@ -134,7 +138,9 @@ async fn main_fetch_failure_is_precise_and_a_later_assessment_refetches() {
 async fn snapshot_recovery_runtime_switch_restores_missing_main_ending() {
     let enabled = Arc::new(AtomicBool::new(true));
     let flag = enabled.clone();
-    let review = LiveRepairReview::new().with_main_snapshot_recovery_enabled(move || flag.load(Ordering::SeqCst));
+    let review = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
+        .with_main_snapshot_recovery_enabled(move || flag.load(Ordering::SeqCst));
     let fetcher = LargeMainFetcher::new();
     assert!(matches!(
         review
@@ -166,6 +172,7 @@ async fn binary_pr_path_beyond_json_cap_is_recorded_like_the_capped_path() {
         "diff --git a/src/feature.rs b/src/feature.rs\nBinary files a/src/feature.rs and b/src/feature.rs differ\n",
     );
     let comparison = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .with_lockfile_verification_enabled(|| false)
         .repair_comparison_with(&fetcher, "url", "approved", "repaired")
         .await
@@ -186,6 +193,7 @@ async fn incomplete_or_unsupported_main_diff_never_grants_approval() {
         fetcher.diff.push_str("diff --git a/src/feature.rs b/src/feature.rs\n");
         fetcher.diff.push_str(suffix);
         let result = LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
             .assess_for_ready_with(&fetcher, "url", "approved", "repaired", &RepairReviewContext::default())
             .await
             .unwrap();
@@ -199,6 +207,7 @@ async fn incomplete_or_unsupported_main_diff_never_grants_approval() {
         .unwrap()
         .into();
     let result = LiveRepairReview::new()
+        .with_workspace_snapshots_enabled(|| false)
         .assess_for_ready_with(&fetcher, "url", "approved", "repaired", &RepairReviewContext::default())
         .await
         .unwrap();

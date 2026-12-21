@@ -11,15 +11,17 @@ use crate::lockfile::{LockfileVerification, LockfileVerifier, LockfileVerifyRequ
 pub enum SourceError {
     Fetch(String),
     MainSnapshotUnavailable(String),
+    MainSnapshotInvalid(String),
     Incomplete(String),
 }
 
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Fetch(detail) | Self::Incomplete(detail) | Self::MainSnapshotUnavailable(detail) => {
-                f.write_str(detail)
-            }
+            Self::Fetch(detail)
+            | Self::Incomplete(detail)
+            | Self::MainSnapshotUnavailable(detail)
+            | Self::MainSnapshotInvalid(detail) => f.write_str(detail),
         }
     }
 }
@@ -239,7 +241,7 @@ pub(super) fn comparison_endpoints<'a>(
     repaired: &'a str,
 ) -> Result<(&'a str, &'a str, [&'a str; 2]), SourceError> {
     if metadata.head_sha != repaired {
-        return Err(SourceError::Incomplete(
+        return Err(SourceError::Fetch(
             "PR changed while collecting its repair review".into(),
         ));
     }

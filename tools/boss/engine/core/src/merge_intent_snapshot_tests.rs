@@ -1,8 +1,221 @@
 use super::*;
 
+struct WorkspaceSnapshot {
+    result: std::sync::Mutex<Result<String, boss_engine_merge_intent_review::SourceError>>,
+    calls: AtomicUsize,
+}
+
+fn latest_wait(f: &DeltaReviewScene) -> String {
+    f.db.connect().unwrap().query_row(
+        "SELECT reason_code FROM task_status_audit WHERE work_item_id = ?1 AND property = 'merge_intent' AND json_extract(new_value, '$.event') = 'deferred' ORDER BY id DESC LIMIT 1",
+        [&f.candidate.work_item_id], |row| row.get(0),
+    ).unwrap()
+}
+
+#[async_trait::async_trait]
+impl boss_engine_merge_intent_review::MainSnapshotSource for WorkspaceSnapshot {
+    async fn snapshot(
+        &self,
+        request: &boss_engine_merge_intent_review::SnapshotRequest<'_>,
+    ) -> Result<String, boss_engine_merge_intent_review::SourceError> {
+        assert_eq!((request.base, request.head), ("base-old", "base-new"));
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.result.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn permanent_snapshot_failure_holds_the_same_request_without_retries_or_delta_review() {
+    use boss_engine_merge_intent_review::SourceError;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let original = f.standing().unwrap();
+    let source = Arc::new(WorkspaceSnapshot {
+        result: std::sync::Mutex::new(Err(SourceError::Fetch("503 Service Unavailable".into()))),
+        calls: AtomicUsize::new(0),
+    });
+    let mut review = review();
+    review.inner = review
+        .inner
+        .with_workspace_snapshots_enabled(|| true)
+        .with_main_snapshot_source(source.clone());
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some("waiting_for_main_snapshot")
+    );
+    assert_eq!(latest_wait(&f), "waiting_for_main_snapshot");
+    let card = ending_card(&f);
+    let popover = card.merge_popover_status.as_ref().unwrap();
+    assert_eq!(popover.summary, "Merge: checking rebase");
+    assert!(popover.detail.contains("503"));
+    let blocking = card.merge_blocking_state.unwrap();
+    assert_eq!(blocking.badge_label, "Checking rebase");
+    assert_eq!(blocking.next_actor.as_deref(), Some("boss"));
+    assert!(blocking.status_line.contains("503"));
+    capture_fixture(&f, "workspace-snapshot-retrying");
+    *source.result.lock().unwrap() = Err(SourceError::Incomplete("invalid or truncated unified patch".into()));
+    retry_due(&f);
+    settle(&f, &review, &dispatcher).await;
+    let held = f.standing().unwrap();
+    assert_eq!(held.id, original.id);
+    assert_eq!(held.approved_head_sha, original.approved_head_sha);
+    assert_eq!(
+        held.reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_OWNER_DECISION)
+    );
+    assert!(
+        held.detail
+            .as_deref()
+            .unwrap()
+            .contains("Can't verify rebase equivalence")
+    );
+    assert!(
+        !f.db
+            .is_merge_intent_recoverable_diff_check_hold(&held, Some(FIXED))
+            .unwrap()
+    );
+    assert_eq!(f.open_decision_chores().len(), 1);
+    let card = ending_card(&f);
+    assert_eq!(card.status, boss_protocol::TaskStatus::InReview);
+    let popover = card.merge_popover_status.as_ref().unwrap();
+    assert_eq!(popover.summary, "Merge: can't verify rebase equivalence");
+    assert!(popover.detail.contains("confirm or decline"));
+    assert!(!popover.detail.contains("request the merge again"));
+    assert!(
+        card.merge_blocking_state
+            .unwrap()
+            .status_line
+            .contains("Can't verify rebase equivalence")
+    );
+    capture_fixture(&f, "workspace-snapshot-unverifiable");
+    for _ in 0..5 {
+        retry_due(&f);
+        settle(&f, &review, &dispatcher).await;
+    }
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(latest_wait(&f), "cannot_verify_rebase_equivalence");
+    assert!(f.github.merges().is_empty());
+    assert!(dispatcher.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn workspace_snapshot_recovers_and_continues_the_original_request() {
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let source = Arc::new(WorkspaceSnapshot {
+        result: std::sync::Mutex::new(Err(boss_engine_merge_intent_review::SourceError::Fetch("503".into()))),
+        calls: AtomicUsize::new(0),
+    });
+    let mut review = review();
+    review.inner = review
+        .inner
+        .with_workspace_snapshots_enabled(|| true)
+        .with_main_snapshot_source(source.clone());
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    *source.result.lock().unwrap() = Ok("diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+b\n".into());
+    retry_due(&f);
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(f.github.merges(), [FIXED]);
+    assert!(f.open_decision_chores().is_empty());
+    assert_ne!(
+        f.standing().unwrap().reason.as_deref(),
+        Some("waiting_for_main_snapshot")
+    );
+}
+
+#[tokio::test]
+async fn pr_comparison_failure_still_dispatches_delta_review_with_workspace_snapshots_enabled() {
+    use boss_engine_merge_intent_review::SourceError;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let mut review = review();
+    review.inner = review.inner.with_workspace_snapshots_enabled(|| true);
+    *review.fetcher.prerequisite_failure.lock().unwrap() = Some((
+        Prerequisite::After,
+        SourceError::Incomplete("PR comparison reached GitHub's 300-file cap".into()),
+    ));
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(
+        dispatcher.dispatched(),
+        [FIXED],
+        "PR comparison failures without an outstanding main check must still dispatch delta AI review"
+    );
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert!(f.open_decision_chores().is_empty());
+}
+
+#[tokio::test]
+async fn stale_waiting_for_main_snapshot_reason_clears_after_head_moves() {
+    use boss_engine_merge_intent_review::SourceError;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let source = Arc::new(WorkspaceSnapshot {
+        result: std::sync::Mutex::new(Err(SourceError::Fetch("503 Service Unavailable".into()))),
+        calls: AtomicUsize::new(0),
+    });
+    let mut review = review();
+    review.inner = review
+        .inner
+        .with_workspace_snapshots_enabled(|| true)
+        .with_main_snapshot_source(source.clone());
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some("waiting_for_main_snapshot")
+    );
+
+    // Push a second repaired head H2, then let H2 verify cleanly.
+    const SECOND_FIXED: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    let ci =
+        f.db.insert_ci_remediation(
+            boss_work_db::CiRemediationInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(&f.candidate.work_item_id)
+                .pr_url(PR)
+                .pr_number(4652)
+                .head_branch("fix")
+                .head_sha_at_trigger(FIXED)
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[\"test\"]")
+                .failure_kind("ci_failure")
+                .before_commit_sha(FIXED)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    f.db.mark_ci_remediation_succeeded(&ci.id, Some(SECOND_FIXED)).unwrap();
+    f.probe_with_prior_review(SECOND_FIXED, "success");
+    review.fetcher.repaired_head = SECOND_FIXED.into();
+    *source.result.lock().unwrap() = Ok(
+        "diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+b\n"
+            .into(),
+    );
+
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(f.github.merges(), [SECOND_FIXED]);
+    let standing = f.standing().unwrap();
+    assert_eq!(standing.decided_head_sha.as_deref(), Some(SECOND_FIXED));
+    assert_eq!(standing.reason, None);
+    let card = ending_card(&f);
+    assert!(
+        card.merge_blocking_state
+            .as_ref()
+            .is_none_or(|state| state.badge_label != "Checking rebase"),
+        "card must not keep Checking rebase after head moves and verifies: {:?}",
+        card.merge_blocking_state
+    );
+}
+
 fn review() -> FetcherBackedRepairReview {
     FetcherBackedRepairReview {
-        inner: boss_engine_merge_intent_review::LiveRepairReview::new().with_lockfile_verification_enabled(|| false),
+        inner: boss_engine_merge_intent_review::LiveRepairReview::new()
+            .with_workspace_snapshots_enabled(|| false)
+            .with_lockfile_verification_enabled(|| false),
         fetcher: FailingMainFetcher {
             repaired_head: FIXED.into(),
             recovered: std::sync::atomic::AtomicBool::new(false),
@@ -132,6 +345,7 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
     let errors = [
         SourceError::Fetch("502 Bad Gateway".into()),
         SourceError::Incomplete("HTTP 404: Not Found".into()),
+        SourceError::Incomplete("invalid or truncated unified patch".into()),
     ];
     for (delta_ai_review, error) in [true, false]
         .into_iter()
@@ -166,6 +380,12 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
                 assert!(f.github.merges().is_empty());
                 assert!(dispatcher.dispatched().is_empty());
                 assert!(f.open_decision_chores().is_empty());
+            }
+            if delta_ai_review
+                && matches!(failing, Prerequisite::After)
+                && error.to_string() == "invalid or truncated unified patch"
+            {
+                capture_fixture(&f, "legacy-snapshot-unverifiable");
             }
             *review.fetcher.prerequisite_failure.lock().unwrap() = None;
             review.fetcher.recovered.store(true, Ordering::SeqCst);

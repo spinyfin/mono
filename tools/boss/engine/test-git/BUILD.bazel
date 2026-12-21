@@ -18,6 +18,7 @@ rust_library(
         "//tools/boss/engine/dispatch:__pkg__",
         "//tools/boss/engine/host-execution:__pkg__",
         "//tools/boss/engine/jj-divergence:__pkg__",
+        "//tools/boss/engine/merge-intent-review:__pkg__",
         "//tools/boss/engine/recovery:__pkg__",
         "//tools/boss/engine/review-guide-workspace:__pkg__",
         "//tools/cube:__pkg__",
