@@ -465,6 +465,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG
+                && let Err(err) = server_state.work_db.set_forwarded_question_rewrites(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG
                 && let Err(err) = server_state.work_db.set_human_prerequisite_answers(enabled)
             {
@@ -872,6 +878,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG
                 && let Err(err) = server_state.work_db.set_owner_question_placement(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::FORWARDED_QUESTION_REWRITES_FLAG
+                && let Err(err) = server_state.work_db.set_forwarded_question_rewrites(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

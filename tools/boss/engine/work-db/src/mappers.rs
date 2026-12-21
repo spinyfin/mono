@@ -250,13 +250,15 @@ pub(crate) fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
             let index = row.as_ref().column_index("operator_question")?;
             row.get::<_, Option<String>>(index)?
                 .map(|json| {
-                    serde_json::from_str(&json).map_err(|err| {
+                    crate::forwarded_question::parse(&json).map_err(|err| {
                         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
                     })
                 })
                 .transpose()?
                 .map(|mut view| {
-                    crate::finding_confirmation::present_operator_question_view(&mut view);
+                    if !view.provenance.as_ref().is_some_and(|p| p.forwarded_rewrite) {
+                        crate::finding_confirmation::present_operator_question_view(&mut view);
+                    }
                     view
                 })
         },
@@ -1208,7 +1210,7 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         .map(|json| serde_json::from_str::<boss_protocol::SupersedeCloseAuthorization>(&json))
         .transpose()
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?;
-    Ok(OperatorQuestionRecord::builder()
+    let mut record = OperatorQuestionRecord::builder()
         .question(
             OperatorQuestionView::builder()
                 .id(row.get::<_, String>("id")?)
@@ -1241,12 +1243,25 @@ pub(super) fn map_question(row: &Row<'_>) -> rusqlite::Result<OperatorQuestionRe
         .maybe_supersede_close(supersede_close)
         .maybe_gatekeeper_event_id(row.get::<_, Option<String>>("gatekeeper_event_id")?)
         .complete_item_on_yes(row.get::<_, i64>("complete_item_on_yes")? != 0)
-        .build())
+        .build();
+    if let Some(json) = row.get::<_, Option<String>>("open_view_json")? {
+        let mut projected = crate::forwarded_question::parse(&json)
+            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err)))?;
+        if projected.provenance.as_ref().is_some_and(|p| p.forwarded_rewrite) {
+            projected.preparing = record.question.preparing;
+            record.question = projected;
+        }
+    }
+    Ok(record)
 }
 
 /// The one select `map_question` reads: every `operator_questions` column
 /// plus the declaring run's summary. Append a `WHERE` clause.
-pub(super) const OPERATOR_QUESTION_RECORD_SELECT: &str = "SELECT *, (SELECT json_extract(payload_json, '$.summary') \
+pub(super) const OPERATOR_QUESTION_RECORD_SELECT: &str = "SELECT *, \
+     (SELECT view_json FROM open_operator_questions \
+      WHERE json_extract(view_json, '$.id') = operator_questions.id \
+        AND work_item_id = operator_questions.work_item_id) AS open_view_json, \
+     (SELECT json_extract(payload_json, '$.summary') \
      FROM worker_proposals WHERE worker_proposals.id = operator_questions.proposal_id) AS run_summary, \
      EXISTS(SELECT 1 FROM finding_decision_explanations d WHERE d.question_id = operator_questions.id AND COALESCE(d.finished, 0) = 0) AS preparing \
      FROM operator_questions";

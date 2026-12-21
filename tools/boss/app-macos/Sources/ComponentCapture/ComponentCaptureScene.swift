@@ -96,6 +96,7 @@ enum ComponentCaptureRegistry {
         ExperimentReadoutComponentScene.scene,
         CoordinatorChatComposerComponentScene.scene,
         DeclaredIncompleteComponentScene.scene,
+        ForwardedDecisionComponentScene.scene,
         CrossProductDependencyComponentScene.scene,
         WorkOriginComponentScene.scene,
         WorkBoardCardComponentScene.scene,

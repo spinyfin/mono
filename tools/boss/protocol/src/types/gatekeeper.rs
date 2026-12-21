@@ -1265,6 +1265,10 @@ pub struct OperatorQuestionOriginalSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
 pub struct OperatorQuestionProvenance {
+    /// Primary text comes from the stored forward resolution; audit text is secondary.
+    #[serde(default)]
+    #[builder(default)]
+    pub forwarded_rewrite: bool,
     pub gatekeeper_event_id: String,
     pub origin: OperatorQuestionProvenanceOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]

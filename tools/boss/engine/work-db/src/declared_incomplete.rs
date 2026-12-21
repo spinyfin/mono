@@ -296,6 +296,11 @@ pub(crate) fn begin_edit(tx: &Connection, task: &Task, question: &OperatorQuesti
                 question
                     .run_summary
                     .as_deref()
+                    .or_else(|| question
+                        .provenance
+                        .as_ref()
+                        .and_then(|provenance| provenance.original_question.as_ref())
+                        .and_then(|original| original.run_summary.as_deref()))
                     .unwrap_or("Review the worker's explanation before editing.")
             )
         ],

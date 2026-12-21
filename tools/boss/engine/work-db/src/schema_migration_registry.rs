@@ -793,6 +793,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: schema_gatekeeper::migrate_followup_materializations,
         },
         Migration {
+            id: crate::forwarded_question::MIGRATION_ID.into(),
+            legacy_version: None,
+            apply: crate::forwarded_question::migrate,
+        },
+        Migration {
             id: driver_allocation::traffic_split_migration::MIGRATION_ID.into(),
             legacy_version: None,
             apply: driver_allocation::traffic_split_migration::migrate,
