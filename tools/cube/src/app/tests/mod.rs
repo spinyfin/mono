@@ -48,3 +48,5 @@ mod stuck_prune_tests;
 mod support;
 
 mod cleanup_source_tests;
+
+mod transport_lock_tests;

@@ -2,7 +2,7 @@
 //! refuses to discard unpushed work on release.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use git_utils::repo_slug::parse_github_remote;
 use serde::Serialize;
@@ -14,7 +14,7 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::git_transport_lock::is_git_transport_lock_timeout;
 use crate::app::health::{audit_jj_op, read_head_status, read_head_status_stepped};
-use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network, run_jj_network_within_opts, run_jj_within};
+use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network_within_opts, run_jj_within};
 use crate::app::repo::is_unresolved_remote_target;
 
 /// Resolve the GitHub remote name and `owner/repo` slug from `jj git remote
@@ -61,13 +61,18 @@ pub(super) fn reset_workspace_guarded(
 ) -> Result<()> {
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], prior_expired);
     let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
-    let lease_lock_wait = config::load_config()
-        .unwrap_or_default()
-        .pool
-        .git_transport_lock_wait_lease();
-    coalesced_fetch(database_path, &fetch, None, || {
-        run_jj_network_within_opts(runner, database_path, &fetch, None, Some(lease_lock_wait))
-    })?;
+    if let Err(err) = fetch_for_lease(runner, database_path, &fetch) {
+        if !is_git_transport_lock_timeout(&err) && !matches!(err, CubeError::DeadlineExceeded { .. }) {
+            return Err(err);
+        }
+        audit!(
+            database_path,
+            "workspace.lease_reset_cached_upstream",
+            workspace_path = workspace_path.display().to_string(),
+            main_branch = main_branch,
+            fetch_error = err.to_string(),
+        );
+    }
 
     if let Some(prior) = prior_expired {
         let head_status = read_head_status(runner, database_path, workspace_path, main_branch)?;
@@ -95,6 +100,26 @@ pub(super) fn reset_workspace_guarded(
     }
 
     reset_workspace_after_fetch(runner, database_path, workspace_path, main_branch, prior_expired)
+}
+
+/// Bound leaders and followers by the same lease fetch deadline, reserving
+/// time for the reclaimed-work guard and local reset inside the 90s lease bound.
+pub(super) fn fetch_for_lease(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    fetch: &crate::command_runner::CommandInvocation,
+) -> Result<()> {
+    let lease_lock_wait = config::load_config()
+        .unwrap_or_default()
+        .pool
+        .git_transport_lock_wait_lease();
+    let fetch_budget = lease_lock_wait
+        .saturating_add(super::jj::network_cmd_timeout())
+        .min(Duration::from_secs(60));
+    let deadline = Some(Instant::now() + fetch_budget);
+    coalesced_fetch(database_path, fetch, deadline, || {
+        run_jj_network_within_opts(runner, database_path, fetch, deadline, Some(lease_lock_wait))
+    })
 }
 
 /// `last_release_reason` recorded when the release-time reuse guard preserves
@@ -379,10 +404,15 @@ pub(super) fn reset_workspace_on_release(
     main_branch: &str,
     force_reset: bool,
 ) -> std::result::Result<ReleaseResetOutcome, ReleaseResetError> {
+    // The tightest engine release bound is 30s. Reserve 10s for local
+    // safety checks/reset and 5s for persisting release state and IPC.
+    let started = Instant::now();
+    let deadline = Some(started + Duration::from_secs(25));
+    let fetch_deadline = Some(started + Duration::from_secs(15));
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], None);
     let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
-    let fetch_result = coalesced_fetch(database_path, &fetch, None, || {
-        run_jj_network(runner, database_path, &fetch)
+    let fetch_result = coalesced_fetch(database_path, &fetch, fetch_deadline, || {
+        run_jj_network_within_opts(runner, database_path, &fetch, fetch_deadline, None)
     });
 
     if let Err(fetch_err) = fetch_result {
@@ -390,7 +420,11 @@ pub(super) fn reset_workspace_on_release(
             .unwrap_or_default()
             .pool
             .release_cached_upstream_fallback();
-        if !fallback_enabled || !(is_retryable_network_error(&fetch_err) || is_git_transport_lock_timeout(&fetch_err)) {
+        if !fallback_enabled
+            || !(is_retryable_network_error(&fetch_err)
+                || is_git_transport_lock_timeout(&fetch_err)
+                || matches!(fetch_err, CubeError::DeadlineExceeded { .. }))
+        {
             return Err(ReleaseResetError::new(ResetStep::Fetch, fetch_err));
         }
 
@@ -401,7 +435,7 @@ pub(super) fn reset_workspace_on_release(
         // bookmark). If `@` is non-empty and not locally known-pushed, fail
         // closed so the workspace is marked dirty and nothing can be lost.
         if !force_reset {
-            match read_head_status_stepped(runner, database_path, workspace_path, main_branch, None) {
+            match read_head_status_stepped(runner, database_path, workspace_path, main_branch, deadline) {
                 Ok(head_status) if head_status.is_reusable() => {}
                 Ok(_) | Err(_) => {
                     return Err(ReleaseResetError::new(ResetStep::Fetch, fetch_err));
@@ -409,7 +443,7 @@ pub(super) fn reset_workspace_on_release(
             }
         }
 
-        reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, None)?;
+        reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, deadline)?;
         audit!(
             database_path,
             "workspace.release_reset_cached_upstream",
@@ -426,7 +460,7 @@ pub(super) fn reset_workspace_on_release(
         // asks "is this work on any remote?", and a stale remote view would
         // call already-pushed work unpushed and preserve the pool into
         // uselessness.
-        let head_status = read_head_status_stepped(runner, database_path, workspace_path, main_branch, None)?;
+        let head_status = read_head_status_stepped(runner, database_path, workspace_path, main_branch, deadline)?;
         if !head_status.is_reusable() {
             audit!(
                 database_path,
@@ -446,7 +480,7 @@ pub(super) fn reset_workspace_on_release(
         }
     }
 
-    reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, None)?;
+    reset_workspace_after_fetch_stepped(runner, database_path, workspace_path, main_branch, None, deadline)?;
     Ok(ReleaseResetOutcome::Reset)
 }
 

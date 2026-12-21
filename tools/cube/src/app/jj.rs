@@ -37,8 +37,7 @@ const NETWORK_CMD_RETRIES: u32 = 2;
 /// `CUBE_NETWORK_TIMEOUT_SECS` override (clamped to a sane floor so an
 /// operator typo can't reintroduce a near-zero/no timeout).
 pub(super) fn network_cmd_timeout() -> Duration {
-    let secs = std::env::var("CUBE_NETWORK_TIMEOUT_SECS")
-        .ok()
+    let secs = config::config_env_var("CUBE_NETWORK_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s >= 5)
         .unwrap_or(DEFAULT_NETWORK_CMD_TIMEOUT_SECS);
@@ -85,9 +84,8 @@ const PUSH_CMD_RETRIES: u32 = 1;
 /// Resolve the per-attempt `jj git push` timeout, honouring the
 /// `CUBE_PUSH_TIMEOUT_SECS` override (clamped to a sane floor so an
 /// operator typo can't reintroduce a near-zero/no timeout).
-fn push_cmd_timeout() -> Duration {
-    let secs = std::env::var("CUBE_PUSH_TIMEOUT_SECS")
-        .ok()
+pub(super) fn push_cmd_timeout() -> Duration {
+    let secs = config::config_env_var("CUBE_PUSH_TIMEOUT_SECS")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s >= 5)
         .unwrap_or(DEFAULT_PUSH_CMD_TIMEOUT_SECS);
@@ -219,9 +217,8 @@ pub(super) fn track_untracked_remote_bookmark(
 /// bounded retry) rather than a hard error like an auth or merge failure.
 /// Matched case-insensitively against a failed command's stderr.
 ///
-/// [`LEGACY_TRANSIENT_NETWORK_SIGNATURES`] is the list used before this
-/// change; `[pool] expanded-network-retry = false` / `CUBE_EXPANDED_NETWORK_RETRY=0`
-/// restores it.
+/// `[pool] expanded-network-retry = false` / `CUBE_EXPANDED_NETWORK_RETRY=0`
+/// selects the narrower [`LEGACY_TRANSIENT_NETWORK_SIGNATURES`] list.
 const LEGACY_TRANSIENT_NETWORK_SIGNATURES: &[&str] = &[
     "connection reset",
     "connection timed out",
