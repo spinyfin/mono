@@ -66,7 +66,6 @@ pub fn idle_catchup_lock_path() -> Result<PathBuf, CubeError> {
     Ok(idle_catchup_lock_path_in(&data_dir()?))
 }
 
-
 pub fn audit_dir() -> Result<PathBuf, CubeError> {
     Ok(audit_dir_in(&data_dir()?))
 }

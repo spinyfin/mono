@@ -78,7 +78,6 @@ pub(super) fn idle_catchup_lock_path(database_path: Option<&Path>) -> Result<Pat
     }
 }
 
-
 thread_local! {
     /// A test-pinned "now" for this thread. `None` in production, always.
     static PINNED_EPOCH_S: Cell<Option<i64>> = const { Cell::new(None) };

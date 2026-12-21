@@ -512,7 +512,6 @@ impl FakeRunner {
         self
     }
 
-
     /// The detached spawns requested so far, in call order.
     pub(super) fn detached_spawns(&self) -> Vec<CommandInvocation> {
         self.detached_spawns.borrow().clone()
