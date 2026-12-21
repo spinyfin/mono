@@ -111,15 +111,7 @@ pub(super) async fn reconcile(
     let assessment = if waiting_for_review_fix {
         continuation::assess_review_fix(db, intent, head, review).await?
     } else {
-        continuation::assess(
-            db,
-            intent,
-            head,
-            review,
-            Some(dispatcher),
-            options.repair_return_to_ready,
-        )
-        .await?
+        continuation::assess(db, intent, head, review, Some(dispatcher), options).await?
     };
     let mut progress = bounce_changed;
     if assessment == continuation::Assessment::Approved {

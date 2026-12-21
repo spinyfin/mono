@@ -1803,6 +1803,47 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
 }
 
 #[tokio::test]
+async fn failed_batch_pacing_obeys_review_wakeup_switch() {
+    for review_wakeup in [true, false] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        let options = SettleOptions {
+            delta_ai_review: true,
+            review_wakeup,
+            ..SettleOptions::default()
+        };
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
+            .unwrap();
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        assert_eq!(dispatcher.dispatched().len(), if review_wakeup { 1 } else { 2 });
+        if review_wakeup {
+            conn.execute(
+                "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+                [],
+            )
+            .unwrap();
+            settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+                .await
+                .unwrap();
+            assert_eq!(dispatcher.dispatched().len(), 2);
+        }
+        assert!(f.github.merges().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn failed_batches_exhaust_as_operational_failure() {
     let f = DeltaReviewScene::new(APPROVED, FIXED);
     let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));

@@ -712,14 +712,16 @@ async fn recheck_sweep_converges_after_archiving_a_blocked_refused_revision() {
     let item = refused_blocked_revision(&db);
     let now = boss_engine_utils::epoch_time::now_epoch_secs().to_string();
     assert_eq!(
-        crate::work::archive_revision_task(
+        crate::work::archive_revision_task_as_actor(
             &db.connect().unwrap(),
+            &mut boss_work_db::event_publish::PendingEvents::new(),
             &item,
             &now,
             crate::work::ArchiveProvenance::new(
                 crate::work::ARCHIVE_MECHANISM_MANUAL_STATUS_CHANGE,
                 "archived after positioning refusal",
             ),
+            "engine",
         )
         .unwrap(),
         1

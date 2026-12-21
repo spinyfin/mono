@@ -878,10 +878,6 @@ async fn dropping_findings_revision_wakes_waiting_merge_request() {
     let findings_revision = f.apply_findings_review_verdict(&batch_id, RESOLVED);
     f.wait_until("intent waits on the open findings revision", |f| {
         f.has_merge_deferral("waiting_for_review_findings_remediation")
-            || f.db
-                .active_merge_intent(&f.id, &f.pr)
-                .unwrap()
-                .is_some_and(|i| i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW))
     })
     .await;
     assert!(

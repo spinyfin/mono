@@ -461,19 +461,9 @@ fn abandon_pending_executions_filtered(
 /// a second call for an already-archived revision reports 0 rows changed, so
 /// callers can use the return value to suppress duplicate logging / attention
 /// items.
-pub fn archive_revision_task(
-    conn: &Connection,
-    rev_id: &str,
-    now: &str,
-    provenance: ArchiveProvenance<'_>,
-) -> Result<usize> {
-    archive_revision_task_as_actor(conn, &mut PendingEvents::new(), rev_id, now, provenance, "engine")
-}
-
-/// [`archive_revision_task`] recording `actor` as the writer. A progression run
-/// that retires a dead revision passes `"progression"`. Callers that already
-/// own a [`PendingEvents`] buffer pass it so dropping a review-findings
-/// revision can wake a standing merge request in the same transaction.
+/// Stages events in the caller's buffer, which must be committed and published
+/// with the transaction so dropping a findings revision wakes its merge request.
+/// A progression run that retires a dead revision passes `"progression"`.
 pub fn archive_revision_task_as_actor(
     conn: &Connection,
     pending: &mut PendingEvents,
@@ -772,7 +762,7 @@ pub fn resolve_revision_on_parent_close(
 /// reach the same conclusion.
 ///
 /// Archiving a revision here also tombstones it (`deleted_at`, see
-/// [`archive_revision_task`]). Because the tombstone lands in the same
+/// [`archive_revision_task_as_actor`]). Because the tombstone lands in the same
 /// UPDATE as the archive, [`collect_chain_revision_ids`]'s
 /// `deleted_at IS NULL` filter can no longer find these rows after this
 /// function returns — callers that must still locate a just-archived

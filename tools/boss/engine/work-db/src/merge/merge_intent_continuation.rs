@@ -1474,15 +1474,18 @@ impl WorkDb {
     /// Real dispatch failures and failed batches are durable and backed off.
     /// Admission deferrals, the first hold (`attempts = 0`), and a significance
     /// claim that has not yet recorded a batch (`detail` empty) spend no delay.
-    pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str) -> Result<bool> {
+    /// Batch pacing is runtime-switchable; batch exhaustion is reported by the
+    /// failed-status caller, never silently capped here.
+    pub fn merge_intent_delta_dispatch_due(&self, intent_id: &str, head: &str, pace_batches: bool) -> Result<bool> {
         Ok(self.connect()?.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM merge_intent_review_attempts
              WHERE intent_id = ?1 AND head_sha = ?2
-               AND error_class IN ('delta_dispatch_error', 'awaiting_delta_review')
-               AND attempts > 0
-               AND NULLIF(detail, '') IS NOT NULL
-               AND (attempts >= 3 OR last_attempt > unixepoch() - 60 * attempts))",
-            params![intent_id, head],
+               AND ((error_class = 'delta_dispatch_error'
+                     AND (attempts >= 3 OR last_attempt > unixepoch() - 60 * attempts))
+                 OR (?3 AND error_class = 'awaiting_delta_review'
+                     AND attempts > 0 AND NULLIF(detail, '') IS NOT NULL
+                     AND last_attempt > unixepoch() - 60 * attempts)))",
+            params![intent_id, head, pace_batches],
             |row| row.get(0),
         )?)
     }
