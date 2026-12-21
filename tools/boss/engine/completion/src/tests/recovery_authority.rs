@@ -280,6 +280,24 @@ struct ActivatingEnqueuer {
 
 #[async_trait]
 impl ReviewBatchEnqueuer for ActivatingEnqueuer {
+    async fn enqueue_guarded(
+        &self,
+        db: &WorkDb,
+        work_item_id: &str,
+        repo_remote_url: &str,
+        pr_url: &str,
+        review_pool_size: usize,
+        admission: boss_observation_contracts::ReviewAdmission<'_>,
+    ) -> anyhow::Result<Option<crate::work::ReviewBatchDispatch>> {
+        self.alive.store(true, Ordering::Release);
+        if admission.eligible.is_some_and(|check| !check()) {
+            return Ok(None);
+        }
+        self.enqueue(db, work_item_id, repo_remote_url, pr_url, review_pool_size)
+            .await
+            .map(Some)
+    }
+
     async fn enqueue(
         &self,
         db: &WorkDb,
@@ -288,17 +306,13 @@ impl ReviewBatchEnqueuer for ActivatingEnqueuer {
         pr_url: &str,
         review_pool_size: usize,
     ) -> anyhow::Result<crate::work::ReviewBatchDispatch> {
-        self.alive.store(true, Ordering::Release);
         let input = crate::review_batch_input_from_metadata(
             db,
             work_item_id,
             pr_url,
             serde_json::json!({
-                "baseRefOid": "base-sha",
-                "headRefOid": "head-sha",
-                "files": [{"path": "src/lib.rs"}],
-                "additions": 12,
-                "deletions": 3
+                "baseRefOid": "base-sha", "headRefOid": "head-sha",
+                "files": [{"path": "src/lib.rs"}], "additions": 12, "deletions": 3
             }),
         )?;
         db.create_pre_merge_review_batch_for_pool(input, repo_remote_url, review_pool_size)
@@ -308,7 +322,7 @@ impl ReviewBatchEnqueuer for ActivatingEnqueuer {
 #[tokio::test]
 async fn final_transition_rechecks_liveness_after_external_io() {
     let workspace = tempdir().unwrap();
-    let (_dir, db, _product_id, _chore_id, execution_id) = fixture(workspace.path());
+    let (_dir, db, _product_id, chore_id, execution_id) = fixture(workspace.path());
     let alive = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(Registry::new());
     register_metrics(&metrics);
@@ -329,6 +343,9 @@ async fn final_transition_rechecks_liveness_after_external_io() {
         matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
         "a worker that appeared after the early check must still block completion; got {outcome:?}",
     );
+    assert!(db.review_batches_for_cycle_root(&chore_id).unwrap().is_empty());
+    assert!(db.get_revision_stop_contributed_head(&execution_id).unwrap().is_none());
+    assert!(db.list_attention_items(&execution_id).unwrap().is_empty());
     assert!(db.get_execution(&execution_id).unwrap().status.is_live());
     assert_eq!(
         metrics.counter_value("completion_recovery.poller.worker_active.deferred"),
@@ -481,6 +498,15 @@ async fn non_delivered_declaration_does_not_finalize_a_captured_pr_as_delivery()
                     "stop={at_stop} blocked={blocked}: expected the declaration backstop, got {outcome:?}",
                 );
                 assert!(pane.calls.lock().await.is_empty());
+            }
+            if blocked || !at_stop {
+                let source = if at_stop { "hook" } else { "poller" };
+                assert_eq!(
+                    handler.metrics.counter_value(&format!(
+                        "completion_recovery.{source}.non_delivery_declaration.deferred"
+                    )),
+                    Some(1),
+                );
             }
             assert_eq!(detector.call_count(), 0, "captured evidence must bypass cold lookup");
         }
@@ -738,4 +764,177 @@ async fn bound_revision_stop_paths_require_authority_and_preserve_contribution()
             }
         }
     }
+}
+
+#[tokio::test]
+async fn restarted_wait_and_worker_signal_block_direct_and_automatic_completion() {
+    for signal in [false, true] {
+        for automatic in [false, true] {
+            let workspace = tempdir().unwrap();
+            let (_dir, db, _, _, execution_id) = revision_fixture(workspace.path(), PR, "old-head");
+            let registry = crate::wait_registry::WaitRegistry::with_work_db(db.clone());
+            let now = boss_engine_utils::epoch_time::now_epoch_secs();
+            if signal {
+                db.create_attention_item(CreateAttentionItemInput {
+                    work_item_id: None,
+                    kind: worker_escalation::WORKER_BLOCKED_ATTENTION_KIND.into(),
+                    title: "Worker needs direction".into(),
+                    body_markdown: "An unresolved worker signal must survive restart.".into(),
+                    execution_id: Some(execution_id.clone()),
+                    status: None,
+                    resolved_at: None,
+                })
+                .unwrap();
+            } else {
+                registry
+                    .declare(&execution_id, "waiting for CI".into(), None, 1800, now)
+                    .unwrap();
+            }
+            // Reconstruct the handler without any in-memory wait or worker state.
+            let TestHarness {
+                handler, pane, cube, ..
+            } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+            let handler = handler
+                .with_feature_flags(recovery_flags(workspace.path()))
+                .with_wait_registry(Arc::new(crate::wait_registry::WaitRegistry::with_work_db(db.clone())))
+                .with_recovery_liveness(Arc::new(FixedLiveness(RecoveryWorkerLiveness::Dead)));
+            assert!(handler.wait_registry.active(&execution_id, now).is_none());
+            let outcome = if automatic {
+                handler
+                    .finalize_automatic_pr_transition(
+                        &execution_id,
+                        PR.into(),
+                        WorkerPrCompletionTarget::InReview,
+                        "pr_recheck_metadata",
+                    )
+                    .await
+            } else {
+                handler
+                    .finalize_pr_transition(
+                        &execution_id,
+                        PR.into(),
+                        WorkerPrCompletionTarget::InReview,
+                        "stop_conflict_cleared",
+                    )
+                    .await
+            };
+            assert!(db.get_execution(&execution_id).unwrap().status.is_live(), "{outcome:?}");
+            let source = if automatic { "poller" } else { "bound_pr" };
+            assert_eq!(
+                handler
+                    .metrics
+                    .counter_value(&format!("completion_recovery.{source}.worker_wait.deferred")),
+                Some(1)
+            );
+            assert!(pane.calls.lock().await.is_empty());
+            assert!(cube.release_calls.lock().await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_undeclared_conflicting_revision_defers_before_conflict_failure() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, _, _, execution_id, _) = conflict_revision_fixture(workspace.path(), PR, "old-head");
+    let states = active_states(&execution_id);
+    states.apply_event(
+        1,
+        &boss_protocol::WorkerEvent::PreToolUse {
+            session_id: "session".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::Value::Null,
+        },
+    );
+    let TestHarness {
+        handler, pane, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_feature_flags(recovery_flags(workspace.path()))
+        .with_live_worker_states(states.clone())
+        .with_recovery_liveness(registry_liveness(&states))
+        .with_merge_probe(Arc::new(ConflictingRecoveryProbe))
+        .with_staged_pr_mid_turn_defer_secs(0);
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution_id,
+            PR.into(),
+            WorkerPrCompletionTarget::InReview,
+            "pr_recheck",
+        )
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "{outcome:?}"
+    );
+    let execution = db.get_execution(&execution_id).unwrap();
+    assert!(execution.status.is_live());
+    assert!(execution.pr_head_after.is_none());
+    assert_eq!(
+        handler
+            .metrics
+            .counter_value("completion_recovery.poller.tool_in_flight.deferred"),
+        Some(1)
+    );
+    assert!(pane.calls.lock().await.is_empty());
+    assert!(cube.release_calls.lock().await.is_empty());
+}
+
+struct ConflictingRecoveryProbe;
+#[async_trait]
+impl MergeProbe for ConflictingRecoveryProbe {
+    async fn probe(&self, url: &str) -> anyhow::Result<PrLifecycleProbe> {
+        Ok(PrLifecycleProbe::builder()
+            .url(url)
+            .head_ref_oid("new-head")
+            .state(PrLifecycleState::Open(boss_observation_contracts::OpenPrStatus {
+                mergeability: boss_observation_contracts::OpenPrMergeability::Conflict,
+                ..boss_observation_contracts::OpenPrStatus::clean()
+            }))
+            .labels(Vec::new())
+            .review(boss_observation_contracts::PrReviewState::Unknown)
+            .in_merge_queue(false)
+            .build())
+    }
+}
+
+struct UnavailableDescendants;
+impl crate::background_children::BackgroundActivityProbe for UnavailableDescendants {
+    fn live_delegated_descendant_count(&self, _: &str) -> Result<usize, String> {
+        Err("descendant probe unavailable".into())
+    }
+}
+
+#[tokio::test]
+async fn descendant_probe_error_cannot_authorize_dead_worker_recovery() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, _, chore_id, execution_id) = fixture(workspace.path());
+    let TestHarness {
+        handler, pane, cube, ..
+    } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_feature_flags(recovery_flags(workspace.path()))
+        .with_recovery_liveness(Arc::new(FixedLiveness(RecoveryWorkerLiveness::Dead)))
+        .with_background_activity_probe(Arc::new(UnavailableDescendants));
+    let outcome = handler
+        .finalize_pr_transition(
+            &execution_id,
+            PR.into(),
+            WorkerPrCompletionTarget::InReview,
+            "pr_recheck",
+        )
+        .await;
+    assert!(
+        matches!(outcome, StopOutcome::AwaitingRunDoneDeclaration { .. }),
+        "{outcome:?}"
+    );
+    assert!(db.get_execution(&execution_id).unwrap().status.is_live());
+    assert!(db.review_batches_for_cycle_root(&chore_id).unwrap().is_empty());
+    assert_eq!(
+        handler
+            .metrics
+            .counter_value("completion_recovery.poller.live_descendants.deferred"),
+        Some(1)
+    );
+    assert!(pane.calls.lock().await.is_empty());
+    assert!(cube.release_calls.lock().await.is_empty());
 }

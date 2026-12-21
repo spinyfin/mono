@@ -1044,7 +1044,11 @@ impl WorkerCompletionHandler {
                     )
                 })
                 .await;
-            } else if !self.primary_staged_url_may_finalize(execution_id) {
+            } else if !self.primary_staged_url_may_finalize(
+                execution_id,
+                &proposed_pr_url,
+                crate::recovery::RecoverySource::Proposal,
+            ) {
                 // A declared PR URL is evidence the PR exists, never that
                 // the worker declared the run over. Same gate the staged-URL
                 // arm below enforces for a primary execution.
@@ -1178,7 +1182,11 @@ impl WorkerCompletionHandler {
                 // PR exists, never that the worker declared the run over.
                 // Mirrors `recheck_for_pr`'s identical primary-arm gate and
                 // `evaluate_satisfied_deliverable_on_stop`'s health-alone gate.
-                if !self.primary_staged_url_may_finalize(execution_id) {
+                if !self.primary_staged_url_may_finalize(
+                    execution_id,
+                    &staged_url,
+                    crate::recovery::RecoverySource::Hook,
+                ) {
                     tracing::info!(
                         execution_id,
                         pr_url = %staged_url,

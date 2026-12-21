@@ -1147,7 +1147,7 @@ impl WorkerCompletionHandler {
             return StaleNoPr::Handled(Some(Box::pin(self.recheck_for_pr(&execution.id)).await));
         }
         if execution.kind != ExecutionKind::RevisionImplementation
-            && !self.primary_staged_url_may_finalize(&execution.id)
+            && !self.primary_staged_url_may_finalize(&execution.id, &pr_url, crate::recovery::RecoverySource::Poller)
         {
             return StaleNoPr::Handled(Some(self.await_run_done_declaration(execution, &pr_url, false).await));
         }

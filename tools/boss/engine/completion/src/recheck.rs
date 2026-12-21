@@ -123,7 +123,11 @@ impl WorkerCompletionHandler {
             // `on_stop_inner`'s identical proposal-arm gate and the staged-URL
             // arm below.
             if execution.kind != ExecutionKind::RevisionImplementation
-                && !self.primary_staged_url_may_finalize(execution_id)
+                && !self.primary_staged_url_may_finalize(
+                    execution_id,
+                    &proposed_pr_url,
+                    crate::recovery::RecoverySource::Poller,
+                )
             {
                 tracing::info!(
                     execution_id,
@@ -229,7 +233,11 @@ impl WorkerCompletionHandler {
             // instead (see the `RevisionImplementation` branch above this
             // arm in `on_stop_inner`).
             if execution.kind != ExecutionKind::RevisionImplementation
-                && !self.primary_staged_url_may_finalize(execution_id)
+                && !self.primary_staged_url_may_finalize(
+                    execution_id,
+                    &staged_url,
+                    crate::recovery::RecoverySource::Poller,
+                )
             {
                 tracing::info!(
                     execution_id,

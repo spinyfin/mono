@@ -664,7 +664,12 @@ impl WorkerCompletionHandler {
     /// no-op and this always returns `true` — the legacy inference-only
     /// behaviour. With the seam on, only a `delivered` declaration may
     /// carry a primary execution's staged-URL finalize.
-    pub(super) fn primary_staged_url_may_finalize(&self, execution_id: &str) -> bool {
+    pub(super) fn primary_staged_url_may_finalize(
+        &self,
+        execution_id: &str,
+        pr_url: &str,
+        source: crate::recovery::RecoverySource,
+    ) -> bool {
         let recovery_only = self.feature_flags.worker_terminal_policy().inference_recovery_only;
         let declaration_required = self.feature_flags.worker_terminal_policy().run_done;
         match self.work_db.execution_run_done_outcome(execution_id) {
@@ -674,7 +679,17 @@ impl WorkerCompletionHandler {
                     // A non-delivery stamp must not: Blocked / no-changes-needed
                     // / waiting-prerequisites are answers that the run is not a
                     // successful delivery.
-                    return outcome == Some(boss_protocol::RunDoneOutcome::Delivered) || outcome.is_none();
+                    let allowed = outcome == Some(boss_protocol::RunDoneOutcome::Delivered) || outcome.is_none();
+                    if !allowed {
+                        crate::recovery::record_deferred(
+                            &self.metrics,
+                            source,
+                            crate::recovery::RecoveryReason::NonDeliveryDeclaration,
+                            execution_id,
+                            pr_url,
+                        );
+                    }
+                    return allowed;
                 }
                 if !declaration_required {
                     return true;

@@ -342,10 +342,12 @@ impl WorkerCompletionHandler {
         if self.hold_registry.get(&execution.id).is_some() {
             return Err(RecoveryReason::OperatorHold);
         }
-        if self
-            .wait_registry
-            .active(&execution.id, boss_engine_utils::epoch_time::now_epoch_secs())
-            .is_some()
+        if !self
+            .active_completion_wait(&execution.id)
+            .is_ok_and(|wait| wait.is_none())
+            || !self
+                .try_unresolved_worker_signal_reason(execution)
+                .is_ok_and(|signal| signal.is_none())
         {
             return Err(RecoveryReason::WorkerWait);
         }
@@ -357,11 +359,10 @@ impl WorkerCompletionHandler {
         {
             return Err(RecoveryReason::ToolInFlight);
         }
-        if self
+        if !self
             .background_activity_probe
             .live_delegated_descendant_count(&execution.id)
-            .unwrap_or(0)
-            > 0
+            .is_ok_and(|count| count == 0)
         {
             return Err(RecoveryReason::LiveDescendants);
         }
