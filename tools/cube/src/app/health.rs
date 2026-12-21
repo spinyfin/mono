@@ -13,6 +13,7 @@ use crate::app::jj::{
     budgeted_timeout, jj_needs_colocate_init, jj_update_stale_recovery_kind, network_cmd_timeout,
     run_jj_network_within, run_jj_within,
 };
+use crate::app::reset::{ReleaseResetError, ResetStep};
 
 /// Outcome of a pre-lease health check on a free workspace.
 #[derive(Debug, Clone)]
@@ -230,6 +231,20 @@ pub(super) fn read_head_status_within(
     main_branch: &str,
     deadline: Option<Instant>,
 ) -> Result<HeadStatus> {
+    read_head_status_stepped(runner, database_path, workspace_path, main_branch, deadline)
+        .map_err(ReleaseResetError::into_source)
+}
+
+/// Like [`read_head_status_within`], attributing a failure to either the
+/// initial `@` head-status read ([`ResetStep::HeadStatus`]) or the follow-up
+/// unpushed-commit revset walk ([`ResetStep::UnpushedProbe`]).
+pub(super) fn read_head_status_stepped(
+    runner: &dyn CommandRunner,
+    database_path: Option<&Path>,
+    workspace_path: &Path,
+    main_branch: &str,
+    deadline: Option<Instant>,
+) -> std::result::Result<HeadStatus, ReleaseResetError> {
     let output = run_jj_within(
         runner,
         database_path,
@@ -239,7 +254,8 @@ pub(super) fn read_head_status_within(
             &["log", "--no-graph", "-r", "@", "-T", reuse_guard::HEAD_STATUS_TEMPLATE],
         ),
         deadline,
-    )?;
+    )
+    .map_err(|err| ReleaseResetError::new(ResetStep::HeadStatus, err))?;
     let head = reuse_guard::parse_head_status(&output, main_branch);
 
     // Only ask jj the expensive question when the cheap one didn't settle it:
@@ -264,7 +280,8 @@ pub(super) fn read_head_status_within(
                 ],
             ),
             deadline,
-        )?;
+        )
+        .map_err(|err| ReleaseResetError::new(ResetStep::UnpushedProbe, err))?;
         reuse_guard::parse_unpushed_commits(&output)
     } else {
         Vec::new()
