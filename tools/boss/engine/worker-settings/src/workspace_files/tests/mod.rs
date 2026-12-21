@@ -1,4 +1,4 @@
-//! Test suite for `worker_setup`, split into behavior-area modules to keep
+//! Test suite for `workspace_files`, split into behavior-area modules to keep
 //! each file well under the repo's file-size cap.
 //!
 //! Shared fixtures (`sample_input`, `claude_md_for`, `ClaudeConfigGuard`,

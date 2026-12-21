@@ -550,7 +550,7 @@ fn progress_observation_is_driver_owned_not_settings_merge() {
             // Destination is DriverOwned, so the engine never merges this
             // into the settings file regardless of content (see
             // `merges_hooks_into_worker_settings` in
-            // `core/src/worker_setup.rs`) — but the map itself should
+            // `worker-settings/src/workspace_files.rs`) — but the map itself should
             // reflect the real forwarder wiring `write_permission_config`
             // installs, not an empty placeholder.
             assert!(!w.hooks.is_empty(), "hooks map must mirror the real forwarder wiring");

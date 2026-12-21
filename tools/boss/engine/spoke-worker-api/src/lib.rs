@@ -3,7 +3,7 @@
 //! Command inventory. Every prompt source was searched for the commands a
 //! worker is told to run: `execution-runner/src/runner/prompt.rs`, `prompt/`
 //! and `prompt_fragments.rs` (including the CI-remediation, conflict-resolution
-//! and progression fragments), `worker_setup.rs`, `review_prompt.rs`,
+//! and progression fragments), `worker-settings/src/worker_prompt.rs`, `review_prompt.rs`,
 //! `review_guide_prompt.rs`, `progression_prompt.rs`, `answer_agent*.rs`,
 //! `automation_triage.rs`, `ci_failure.rs` and `operator_question.rs`.
 //!

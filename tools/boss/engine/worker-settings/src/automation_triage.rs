@@ -57,8 +57,8 @@ fn task_short_ref(task: &Task) -> String {
 }
 
 impl TriageContext {
-    /// Build the context from the raw rows [`boss_work_db::WorkDb::list_open_automation_tasks_for_product`]
-    /// and [`boss_work_db::WorkDb::list_recently_completed_automation_tasks_for_product`] return.
+    /// Build the context from the raw rows `boss_work_db::WorkDb::list_open_automation_tasks_for_product`
+    /// and `boss_work_db::WorkDb::list_recently_completed_automation_tasks_for_product` return.
     /// Tasks with no `pr_url` in the recently-merged list are skipped — the
     /// query already filters on a non-empty `pr_url`, so this is defensive.
     pub fn from_rows(open_tasks: Vec<Task>, merged_tasks: Vec<Task>) -> Self {
@@ -322,7 +322,10 @@ the latest call's outcome is used.\n"
 /// flag (see [`render_triage_preamble`]'s doc) — it decides whether the
 /// already-tracked skip example teaches the legacy `automation: skip`
 /// marker or `boss propose automation-outcome --skip`.
-fn render_already_tracked_section(siblings: &[crate::work::AutomationSiblingTask], seam_enabled: bool) -> String {
+fn render_already_tracked_section(
+    siblings: &[boss_engine_storage_values::AutomationSiblingTask],
+    seam_enabled: bool,
+) -> String {
     if siblings.is_empty() {
         return String::new();
     }
@@ -380,13 +383,13 @@ run.\n\n",
     section
 }
 
-/// Render the CLAUDE.md for a triage worker ([`crate::worker_setup::WorkerKind::Triage`]).
+/// Render the CLAUDE.md for a triage worker ([`crate::workspace_files::WorkerKind::Triage`]).
 ///
 /// A triage worker is **not** an implementer: its deliverable is a decision
 /// marker, never a pull request. It therefore MUST NOT receive the standard
 /// implementation-worker CLAUDE.md (rendered by
-/// [`crate::worker_setup::render_claude_md`] for
-/// [`crate::worker_setup::WorkerKind::Standard`]), which states "a task is not
+/// [`crate::workspace_files::render_claude_md`] for
+/// [`crate::workspace_files::WorkerKind::Standard`]), which states "a task is not
 /// complete until a PR exists / PR creation is your terminal act / print the
 /// PR URL as the last line of your final response". Those instructions
 /// directly contradict the triage marker contract in
@@ -621,13 +624,13 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 ///
 /// `siblings` is what this automation is already tracking (open tasks plus
 /// recently-resolved ones — see
-/// [`crate::work::WorkDb::list_automation_sibling_tasks`]). Without it a
+/// `crate::work::WorkDb::list_automation_sibling_tasks`). Without it a
 /// triage agent has no way to know a sibling row exists: it is spawned
 /// fresh on every fire against the same instruction and the same repo, so
 /// it re-derives the same finding and files it again, in slightly
 /// different words each time. That is the mechanism behind every audited
 /// duplicate cluster. The hard gate in
-/// [`crate::work::WorkDb::create_automation_task`] is the backstop; this
+/// `crate::work::WorkDb::create_automation_task` is the backstop; this
 /// list is what lets the agent make the right call on its own — and, when
 /// it does, skip with a citation instead of burning a worker on a
 /// duplicate that then has to be closed by hand.
@@ -655,7 +658,7 @@ fn claude_md_decision_contract(seam_enabled: bool) -> String {
 pub fn render_triage_preamble(
     automation: &Automation,
     product_name: &str,
-    siblings: &[crate::work::AutomationSiblingTask],
+    siblings: &[boss_engine_storage_values::AutomationSiblingTask],
     context: &TriageContext,
     decision_artifact_path: &str,
     automation_outcome_proposals_seam_enabled: bool,

@@ -55,6 +55,7 @@ rust_library(
         "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/work-item-history:__pkg__",
+        "//tools/boss/engine/worker-settings:__pkg__",
         "//tools/boss/github_tracker:__pkg__",
         "//tools/boss/log-files:__pkg__",
     ],

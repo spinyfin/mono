@@ -269,7 +269,7 @@ This is the one place the design's isolation claim ("per-worker `CODEX_HOME` is 
 
 ### Sandbox and approval — and what Boss's deny rules become
 
-Codex offers **three sandbox modes** and **four approval policies**. There is **no per-tool rule grammar** — nothing corresponding to Boss's `Bash(...)` / `Read(...)` deny strings emitted today by `engine/core/src/worker_setup.rs`.
+Codex offers **three sandbox modes** and **four approval policies**. There is **no per-tool rule grammar** — nothing corresponding to Boss's `Bash(...)` / `Read(...)` deny strings emitted today by `engine/worker-settings/src/workspace_files.rs`.
 
 What Codex offers instead is arguably stronger for the _filesystem_ half and absent for the _command_ half:
 
@@ -421,7 +421,7 @@ The abstraction lesson generalises past Codex: a driver that owns per-run state 
 
 ### G-3 `PermissionPolicy`
 
-`ClaudeDriver::write_permission_config` is still `unimplemented!()` (`engine/driver/src/claude.rs:547`), and the real rendering still lives in `engine/core/src/worker_setup.rs`. Its signature has already moved to `PermissionArtifacts` (`engine/driver/src/lib.rs:901-905`), so T1479 is now extraction-only. The remaining blocker is the one-way `core -> driver` dependency: the settings and deny-rule rendering in `worker_setup` must first be ported into the driver crate.
+`ClaudeDriver::write_permission_config` is still `unimplemented!()` (`engine/driver/src/claude.rs:547`), and the real rendering still lives in `engine/worker-settings/src/workspace_files.rs`. Its signature has already moved to `PermissionArtifacts` (`engine/driver/src/lib.rs:901-905`), so the remaining work is extraction-only. The remaining blocker is the one-way `core -> driver` dependency: the settings and deny-rule rendering in `worker_setup` must first be ported into the driver crate.
 
 The former Claude-shaped `PathBuf` signature is gone. For Codex the policy is `--sandbox <mode>`, `--ignore-rules` / `--strict-config`, `[sandbox_workspace_write] writable_roots`, and `CODEX_HOME` — argv and config as well as files. (`-a/--ask-for-approval` used to belong on that list; it was removed from `codex exec` between 0.137.0 and 0.145.0 — see [D-1](#deltas-that-change-the-design) — which does not weaken the point, since what remains is still argv plus config plus a directory.)
 
@@ -649,7 +649,7 @@ Unused in v1 for any driver, as P1422 intended. Codex has a rich surface here (M
 
 ### G-12 `PromptComposition`
 
-Only the preamble is driver-supplied (`engine/driver/src/claude.rs:602-604`). The shared prompt body still asserts Claude's _mechanism_ — `"A PreToolUse hook blocks these"` at `engine/core/src/worker_setup.rs:309` and `:372`, plus `engine/core/src/runner.rs` and the editorial-enforcement sentence.
+Only the preamble is driver-supplied (`engine/driver/src/claude.rs:602-604`). The shared prompt body still asserts Claude's _mechanism_ — `"A PreToolUse hook blocks these"` at `engine/worker-settings/src/workspace_files.rs:309` and `:372`, plus `engine/core/src/runner.rs` and the editorial-enforcement sentence.
 
 The original pass rated this a correctness defect on the grounds that these sentences assert a guarantee that is false for a Codex worker. **Under the chosen hook-based mechanism they are true.** A Codex worker really is running behind a `PreToolUse` hook that blocks these commands, so the existing wording is accurate for both drivers as they stand, and the [operator decision](#operator-decision) removes the urgency here entirely.
 
@@ -1110,7 +1110,7 @@ Move `editorial_hook.rs` evaluation from the `PreToolUse` hook to a `gh` shim, p
 
 Extract the remaining Claude permission rendering behind the existing `PermissionArtifacts { config_files, extra_args, env }` shape; port `worker_setup`'s settings and deny-rule rendering into the driver crate before completing that extraction.
 
-**Still open, and its failure mode got quieter rather than louder.** `ClaudeDriver::write_permission_config` no longer panics — it returns `PermissionArtifacts::default()` so that generic call sites shared with Codex do not blow up — while `render_settings_json` and the deny-rule builders stay in `engine/core/src/worker_setup.rs`. Codex genuinely uses the trait method (it is where the sandbox args, hook TOML and trust attestation are produced); Claude silently produces nothing through the same method and is served by the old path. That is a live trap for the next driver author, who will read the trait method as the contract.
+**Still open, and its failure mode got quieter rather than louder.** `ClaudeDriver::write_permission_config` no longer panics — it returns `PermissionArtifacts::default()` so that generic call sites shared with Codex do not blow up — while `render_settings_json` and the deny-rule builders stay in `engine/worker-settings/src/workspace_files.rs`. Codex genuinely uses the trait method (it is where the sandbox args, hook TOML and trust attestation are produced); Claude silently produces nothing through the same method and is served by the old path. That is a live trap for the next driver author, who will read the trait method as the contract.
 
 - **Effort:** `medium`
 - **Depends on:** none

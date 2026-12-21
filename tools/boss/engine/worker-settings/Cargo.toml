@@ -1,0 +1,31 @@
+[package]
+name = "boss-worker-settings"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-support = []
+
+[dependencies]
+bazel-support = { path = "../../../../lib/rust/bazel_support" }
+boss-engine-driver = { path = "../driver" }
+boss-engine-structured-output = { path = "../structured-output" }
+boss-engine-storage-values = { path = "../storage-values" }
+boss-engine-utils = { path = "../utils" }
+boss-engine-worker-bin = { path = "../worker-bin" }
+boss-feature-flags = { path = "../feature-flags" }
+boss-pr-review = { path = "../pr-review" }
+boss-ssh-transport = { path = "../ssh-transport" }
+boss-protocol = { path = "../../protocol" }
+bon = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+boss-prose-vocabulary = { path = "../prose-vocabulary" }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -284,7 +284,7 @@ The cost of a resolution is dominated by what surrounds the merge: queueing, lea
 
 #### Telemetry gaps
 
-[code] Workers are told to record a mid-task conflict only after `cube workspace rebase` reports one (`execution-runner/src/worker_setup.rs:440`), but the pre-push instruction tells them to use `cube workspace local-rebase` (`execution-runner/src/prompt_fragments.rs:47`). Conflicts resolved during the mandated pre-push rebase are therefore likely unreported. The 243 self-reported rows are a floor; their top file is also `MODULE.bazel.lock` (38).
+[code] Workers are told to record a mid-task conflict only after `cube workspace rebase` reports one (`worker-settings/src/worker_prompt.rs:440`), but the pre-push instruction tells them to use `cube workspace local-rebase` (`worker-settings/src/prompt_fragments.rs:47`). Conflicts resolved during the mandated pre-push rebase are therefore likely unreported. The 243 self-reported rows are a floor; their top file is also `MODULE.bazel.lock` (38).
 
 #### What was not measured
 

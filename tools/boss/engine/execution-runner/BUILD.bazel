@@ -4,6 +4,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 exports_files(["Cargo.toml"])
 
 RUNNER_DEPS = [
+    "//tools/boss/engine/worker-settings",
     "//tools/boss/engine/ci-log-reader",
     "//tools/boss/engine/conflict-diagnosis",
     "//tools/boss/engine/design-doc-fetcher",
@@ -75,6 +76,7 @@ rust_library(
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [d for d in RUNNER_DEPS if d not in [
+        "//tools/boss/engine/worker-settings",
         "//tools/boss/engine/pane-summary",
         "//tools/boss/engine/work-db",
         "//tools/boss/engine/execution-contracts",
@@ -84,6 +86,7 @@ rust_library(
         "//tools/boss/engine/pane-summary:pane_summary_test_support",
         "//tools/boss/engine/progression-brief:progression_brief_test_support",
         "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/engine/worker-settings:worker_settings_test_support",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

@@ -119,7 +119,7 @@ fn spoke_replaces_hub_forwarders_without_removing_policy() {
 fn spoke_replaces_bare_hub_forwarder_for_bare_and_absolute_spoke_binaries() {
     use boss_engine_driver::{ProgressIngress, ProgressObservationConfig, hook_settings};
     let input = WorkerSetupInput {
-        boss_event_path: PathBuf::from(crate::hub_spawn::REMOTE_BOSS_EVENT_BIN),
+        boss_event_path: PathBuf::from("boss-event"),
         ..sample_input()
     };
     for binary in ["boss-event", "/spoke/bin/boss-event"] {

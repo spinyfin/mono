@@ -65,17 +65,21 @@ TEST_DEPS = [
 CORE_TEST_ALIASES = TEST_ALIASES | {
     "//tools/boss/engine/coordinator-usage": "boss_coordinator_usage_production",
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support": "boss_coordinator_usage",
+    "//tools/boss/engine/worker-settings": "boss_worker_settings_production",
+    "//tools/boss/engine/worker-settings:worker_settings_test_support": "boss_worker_settings",
     "//tools/boss/engine/progression-network-gate": "boss_progression_network_gate_production",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support": "boss_progression_network_gate",
 }
 
 CORE_TEST_SWAPS = TEST_SWAPS + [
     "//tools/boss/engine/coordinator-usage",
+    "//tools/boss/engine/worker-settings",
     "//tools/boss/engine/progression-network-gate",
 ]
 
 CORE_TEST_DEPS = TEST_DEPS + [
     "//tools/boss/engine/coordinator-usage:coordinator_usage_test_support",
+    "//tools/boss/engine/worker-settings:worker_settings_test_support",
     "//tools/boss/engine/progression-network-gate:progression_network_gate_test_support",
 ]
 
@@ -211,7 +215,7 @@ def runtime_libraries():
             # entries, read by the planner parser regression test.
             "BOSS_ENGINE_APP_RPC_DESIGN_DOC": "$(execpath //tools/boss/docs:engine_app_rpc_design_doc)",
             # Canonical `bazel run` command for the engine target, so worker-facing
-            # guidance (worker_setup.rs, agent_launch_guard.rs) can't drift from
+            # guidance (worker_prompt.rs, agent_launch_guard.rs) can't drift from
             # the real target label the way the pre-split `//tools/boss/engine:engine`
             # string did.
             "BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND,
@@ -226,6 +230,7 @@ def runtime_libraries():
         deps = [
             "//lib/rust/bazel_support",
             "//tools/boss/engine/execution-runner",
+            "//tools/boss/engine/worker-settings",
             "//tools/boss/engine/host-execution",
             "//tools/boss/engine/execution-contracts",
             "//tools/boss/engine/observation-contracts",
