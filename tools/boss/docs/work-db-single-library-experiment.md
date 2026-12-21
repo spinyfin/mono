@@ -101,6 +101,12 @@ The first two rows are the only gates that changed the body of an existing opera
 
 The focused Bazel test run, with the same Clippy aspect, passed all three targets: `work_db_test` (5,048 tests across eight shards), `storage_behavior_test` (9 tests), and `work-db-test-support_test` (5 tests). The storage behavior fixture now depends on the legacy alias while using the production `WorkDbFixtures` extension trait, checking type interoperability through compilation and behavior. The new startup test compares actual schema and migration-ledger contents across production file/memory and cached memory databases and verifies persistence after reopening. Existing cached-fixture tests cover independent state, WAL/foreign-key settings, existing files, orphan journals and concurrent seeders.
 
+## Additional test observation
+
+The full test run observed one failing attempt of `spoke-adapter:integration_test`: `regressions::unanswered_sweep_queries_reuse_their_commands` saw zero status commands at the peer instead of one (exit 101). The automatic second attempt passed on the same head. An isolated `bazel test //tools/boss/engine/spoke-adapter:integration_test --test_filter=regressions::unanswered_sweep_queries_reuse_their_commands` also exited 0 and executed the test successfully.
+
+Classified as an unrelated, nontrivial test-synchronization issue: the unchanged test waits for `command_waits_for` to report an armed wait before advancing virtual time, then reads `Peer::commands` without establishing peer delivery. Database creation finishes before these command waits begin. The passing same-head attempts establish that the failure is intermittent; they do not prove the synchronization is correct. A separate synchronization fix is proposed rather than changing transport tests in this storage compilation experiment. No retry setting, timeout or assertion was changed.
+
 ## Measurement invocation IDs
 
 These identify the six Bazel profiles and JSON execution logs used above; the report contains their extracted measurements.
