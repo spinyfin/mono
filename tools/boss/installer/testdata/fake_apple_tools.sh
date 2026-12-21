@@ -1,9 +1,8 @@
 #!/bin/bash
 #
-# Stand-ins for the Apple command line tools sign-boss-app.sh drives:
-# codesign, security, xcrun (notarytool, stapler), spctl, ditto and plutil.
-# It also stands in for base64, which the signer takes from the system and the
-# test sandbox does not provide; that one does the real encoding and decoding.
+# Stand-ins for the Apple and system command line tools sign-boss-app.sh drives:
+# codesign, security, xcrun (notarytool, stapler), spctl, ditto, plutil, base64
+# and openssl.
 #
 # A test copies this one file into a directory on PATH once per tool name; it
 # behaves as the tool it was invoked as. The real tools are not available in
@@ -15,15 +14,18 @@
 # thing that was signed (and inside a signed bundle), so they follow a copy
 # the way a real signature does.
 #
-# Keychains. ${FAKE_STATE}/identities is what `security find-identity` lists
-# for the user's own keychains: the identities installed on the machine.
-# ${FAKE_STATE}/search-list is the user keychain search list, one path per
-# line. A keychain made with `security create-keychain` is a text file at the
-# path it was given, holding its password, whether it is unlocked, the
-# identities imported into it and who may use their keys; codesign will only
-# sign from one that is unlocked, on the search list, and whose key codesign
-# is allowed to use without asking. A fake .p12 is a text file: a first line
-# "fake-p12 <password>", then one "<sha-1> <name>" line per identity.
+# Keychains and intermediate certificates. ${FAKE_STATE}/identities (and
+# optional ${FAKE_STATE}/records for invalid/certificate-only entries) is what
+# `security find-identity` lists for the user's own keychains. ${FAKE_STATE}/search-list
+# is the user keychain search list, one path per line. A keychain made with
+# `security create-keychain` is a text file at the path it was given, holding
+# its password, whether it is unlocked, the certificates/identities imported
+# into it, and who may use their keys. Like macOS SecTrust, a Developer ID
+# Application leaf identity is only valid when its issuing Developer ID
+# intermediate certificate (G1 or G2) is either pre-installed on the host
+# (${FAKE_STATE}/host-intermediates) or present in a keychain currently on
+# ${FAKE_STATE}/search-list; both `security find-identity -v` and `codesign`
+# enforce this.
 #
 # Knobs (environment):
 #   FAKE_FIND_IDENTITY_RC      exit code of `security find-identity`
@@ -31,7 +33,10 @@
 #                              keychain this tool did not create
 #   FAKE_CREATE_KEYCHAIN_RC    exit code of `security create-keychain`
 #   FAKE_PARTITION_LIST_RC     exit code of `security set-key-partition-list`
+#   FAKE_ADD_CERTIFICATES_RC   exit code of `security add-certificates`
 #   FAKE_LIST_KEYCHAINS_RC     exit code of `security list-keychains`
+#   FAKE_IGNORE_LIST_KEYCHAINS_SET non-empty: `list-keychains -s` exits 0
+#                              without updating the search list
 #   FAKE_PRIVATE_VAR           non-empty: the search list reports every path
 #                              under /private, as macOS does for /var
 #   FAKE_CODESIGN_HANG         non-empty: signing never returns
@@ -42,6 +47,7 @@
 #   FAKE_DISPLAY_TEAM          team reported for a signature
 #   FAKE_DISPLAY_FLAGS         code directory flags reported, e.g. 0x0(none)
 #   FAKE_DISPLAY_NO_TIMESTAMP  non-empty: report no secure timestamp
+#   FAKE_OMIT_INTERMEDIATE_AUTHORITY non-empty: omit intermediate Authority line
 #   FAKE_REQUIREMENT_TEXT      designated requirement reported
 #   FAKE_NOTARY_HISTORY_RC     exit code of `notarytool history`
 #   FAKE_NOTARY_STATUS         status `notarytool submit` reports
@@ -53,6 +59,9 @@
 # with.
 
 set -euo pipefail
+
+readonly G1_SHA256="7afc9d01a62f03a2de9637936d4afe68090d2de18d03f29c88cfb0b1ba63587f"
+readonly G2_SHA256="f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a"
 
 tool="$(basename "$0")"
 state="${FAKE_STATE:?FAKE_STATE must name a directory}"
@@ -112,10 +121,23 @@ knob_applies() {
   [[ "${target}" == *"${FAKE_KNOB_MATCH:-}" ]]
 }
 
+# Resolve a search-list path that may carry a simulated /private prefix on a
+# non-macOS test runner.
+resolve_keychain_path() {
+  local candidate="$1"
+  if [[ ! -f "${candidate}" && "${candidate}" == /private/* && -f "${candidate#/private}" ]]; then
+    printf '%s' "${candidate#/private}"
+    return 0
+  fi
+  printf '%s' "${candidate}"
+}
+
 # Whether <path> is a keychain `security create-keychain` made.
 created_keychain() {
-  [[ -n "$1" && -f "$1" && -f "${state}/created-keychains" ]] &&
-    grep -qxF -- "$1" "${state}/created-keychains"
+  local resolved
+  resolved="$(resolve_keychain_path "${1:-}")"
+  [[ -n "${resolved}" && -f "${resolved}" && -f "${state}/created-keychains" ]] &&
+    grep -qxF -- "${resolved}" "${state}/created-keychains"
 }
 
 keychain_has() {
@@ -126,22 +148,380 @@ keychain_password_is() {
   keychain_has "$1" "password $2"
 }
 
-# The identities in a created keychain, in `security find-identity` form.
-keychain_identities() {
-  local keychain="$1" count=0 line
-  while IFS= read -r line; do
-    if [[ "${line}" == "identity "* ]]; then
-      line="${line#identity }"
-      count=$((count + 1))
-      printf '  %d) %s "%s"\n' "${count}" "${line%% *}" "${line#* }"
-    fi
-  done <"${keychain}"
-  printf '     %d valid identities found\n' "${count}"
-}
-
 on_search_list() {
   [[ -f "${state}/search-list" ]] || return 1
   grep -qxF -- "$1" "${state}/search-list" || grep -qxF -- "/private$1" "${state}/search-list"
+}
+
+# Unpack a `record<TAB>key=val...` line into REC_* globals.
+REC_SHA1=""
+REC_SHA256=""
+REC_CN=""
+REC_OU=""
+REC_O=""
+REC_C=""
+REC_ISSUER_TAG=""
+REC_ISSUER_CN=""
+REC_ISSUER_OU=""
+REC_ISSUER_O=""
+REC_ISSUER_C=""
+REC_NOT_BEFORE=""
+REC_NOT_AFTER=""
+REC_STATUS=""
+REC_HAS_KEY=""
+REC_CA_GEN=""
+
+load_record_line() {
+  local rest="${1#record	}" field
+  REC_SHA1=""
+  REC_SHA256=""
+  REC_CN=""
+  REC_OU=""
+  REC_O=""
+  REC_C=""
+  REC_ISSUER_TAG=""
+  REC_ISSUER_CN=""
+  REC_ISSUER_OU=""
+  REC_ISSUER_O=""
+  REC_ISSUER_C=""
+  REC_NOT_BEFORE=""
+  REC_NOT_AFTER=""
+  REC_STATUS="valid"
+  REC_HAS_KEY="yes"
+  REC_CA_GEN=""
+  while [[ -n "${rest}" ]]; do
+    if [[ "${rest}" == *$'\t'* ]]; then
+      field="${rest%%$'\t'*}"
+      rest="${rest#*$'\t'}"
+    else
+      field="${rest}"
+      rest=""
+    fi
+    case "${field}" in
+      sha1=*) REC_SHA1="${field#sha1=}" ;;
+      sha256=*) REC_SHA256="${field#sha256=}" ;;
+      cn=*) REC_CN="${field#cn=}" ;;
+      ou=*) REC_OU="${field#ou=}" ;;
+      o=*) REC_O="${field#o=}" ;;
+      c=*) REC_C="${field#c=}" ;;
+      issuer_tag=*) REC_ISSUER_TAG="${field#issuer_tag=}" ;;
+      issuer_cn=*) REC_ISSUER_CN="${field#issuer_cn=}" ;;
+      issuer_ou=*) REC_ISSUER_OU="${field#issuer_ou=}" ;;
+      issuer_o=*) REC_ISSUER_O="${field#issuer_o=}" ;;
+      issuer_c=*) REC_ISSUER_C="${field#issuer_c=}" ;;
+      not_before=*) REC_NOT_BEFORE="${field#not_before=}" ;;
+      not_after=*) REC_NOT_AFTER="${field#not_after=}" ;;
+      status=*) REC_STATUS="${field#status=}" ;;
+      has_key=*) REC_HAS_KEY="${field#has_key=}" ;;
+      ca_gen=*) REC_CA_GEN="${field#ca_gen=}" ;;
+    esac
+  done
+}
+
+# Build one `record<TAB>...` line from an entry spec:
+#   intermediate g1|g2
+#   [cert-only ]<40-hex> <name>[<TAB>issuer=...<TAB>status=...<TAB>not_before=...<TAB>not_after=...]
+format_record_spec() {
+  local spec="$1"
+  if [[ "${spec}" == "intermediate g1" ]]; then
+    printf 'record\tsha1=3B166C3B7DC4B751C9FE2AFAB9135641E388E186\tsha256=%s\tcn=Developer ID Certification Authority\tou=Apple Certification Authority\to=Apple Inc.\tc=US\tissuer_tag=apple_root\tissuer_cn=Apple Root CA\tissuer_ou=Apple Certification Authority\tissuer_o=Apple Inc.\tissuer_c=US\tnot_before=Feb  1 22:12:15 2012 GMT\tnot_after=Feb  1 22:12:15 2027 GMT\tstatus=valid\thas_key=no\tca_gen=g1\n' "${G1_SHA256}"
+    return 0
+  fi
+  if [[ "${spec}" == "intermediate g2" ]]; then
+    printf 'record\tsha1=5B45F61068B29FCC8FFFF1A7E99B78DA9E9C4635\tsha256=%s\tcn=Developer ID Certification Authority\tou=G2\to=Apple Inc.\tc=US\tissuer_tag=apple_root\tissuer_cn=Apple Root CA\tissuer_ou=Apple Certification Authority\tissuer_o=Apple Inc.\tissuer_c=US\tnot_before=Sep 22 18:55:10 2021 GMT\tnot_after=Sep 17 00:00:00 2031 GMT\tstatus=valid\thas_key=no\tca_gen=g2\n' "${G2_SHA256}"
+    return 0
+  fi
+
+  local head opts=""
+  if [[ "${spec}" == *$'\t'* ]]; then
+    head="${spec%%$'\t'*}"
+    opts="${spec#*$'\t'}"
+  else
+    head="${spec}"
+  fi
+
+  local has_key="yes"
+  if [[ "${head}" == "cert-only "* ]]; then
+    has_key="no"
+    head="${head#cert-only }"
+  fi
+  local sha1="${head%% *}"
+  local cn="${head#* }"
+  sha1="$(printf '%s' "${sha1}" | tr 'a-f' 'A-F')"
+  local sha256
+  sha256="$(printf '%s000000000000000000000000' "${sha1}" | tr 'A-F' 'a-f')"
+
+  local ou="Example"
+  if [[ "${cn}" == *"("*")" ]]; then
+    ou="${cn##*(}"
+    ou="${ou%)}"
+  fi
+
+  local issuer_tag="wwdr"
+  if [[ "${cn}" == "Developer ID Application: "* ]]; then
+    issuer_tag="g2"
+  fi
+  local status="valid"
+  local not_before="Dec  2 04:44:49 2026 GMT"
+  local not_after="Jan  1 04:44:48 2028 GMT"
+  local not_after_set=false
+
+  local field
+  while [[ -n "${opts}" ]]; do
+    if [[ "${opts}" == *$'\t'* ]]; then
+      field="${opts%%$'\t'*}"
+      opts="${opts#*$'\t'}"
+    else
+      field="${opts}"
+      opts=""
+    fi
+    case "${field}" in
+      issuer=*) issuer_tag="${field#issuer=}" ;;
+      status=*) status="${field#status=}" ;;
+      not_before=*) not_before="${field#not_before=}" ;;
+      not_after=*)
+        not_after="${field#not_after=}"
+        not_after_set=true
+        ;;
+    esac
+  done
+  if [[ "${status}" == "expired" ]] && ! "${not_after_set}"; then
+    not_after="Jan  1 00:00:00 2025 GMT"
+  fi
+
+  local issuer_cn="" issuer_ou="" issuer_o="" issuer_c="US"
+  case "${issuer_tag}" in
+    g2)
+      issuer_cn="Developer ID Certification Authority"
+      issuer_ou="G2"
+      issuer_o="Apple Inc."
+      ;;
+    g1)
+      issuer_cn="Developer ID Certification Authority"
+      issuer_ou="Apple Certification Authority"
+      issuer_o="Apple Inc."
+      ;;
+    g3)
+      issuer_cn="Developer ID Certification Authority"
+      issuer_ou="G3"
+      issuer_o="Apple Inc."
+      ;;
+    custom)
+      issuer_cn="Custom Unrecognized CA"
+      issuer_ou="Testing"
+      issuer_o="Example Org"
+      ;;
+    *)
+      issuer_cn="Apple Worldwide Developer Relations Certification Authority"
+      issuer_ou="G3"
+      issuer_o="Apple Inc."
+      ;;
+  esac
+
+  printf 'record\tsha1=%s\tsha256=%s\tcn=%s\tou=%s\to=Example Org\tc=US\tissuer_tag=%s\tissuer_cn=%s\tissuer_ou=%s\tissuer_o=%s\tissuer_c=%s\tnot_before=%s\tnot_after=%s\tstatus=%s\thas_key=%s\tca_gen=\n' \
+    "${sha1}" "${sha256}" "${cn}" "${ou}" "${issuer_tag}" \
+    "${issuer_cn}" "${issuer_ou}" "${issuer_o}" "${issuer_c}" \
+    "${not_before}" "${not_after}" "${status}" "${has_key}"
+}
+
+# Whether an intermediate generation (g1, g2, ...) is available to SecTrust via
+# pre-installed host intermediates or a keychain currently on the user search
+# list.
+intermediate_available() {
+  local gen="$1"
+  case "${gen}" in
+    wwdr | apple_root | "") return 0 ;;
+  esac
+  if [[ -f "${state}/host-intermediates" ]] && grep -qxF -- "${gen}" "${state}/host-intermediates"; then
+    return 0
+  fi
+  if [[ -f "${state}/search-list" ]]; then
+    local entry resolved
+    while IFS= read -r entry; do
+      resolved="$(resolve_keychain_path "${entry}")"
+      if [[ -f "${resolved}" ]] && grep -qF -- $'\tca_gen='"${gen}" "${resolved}"; then
+        return 0
+      fi
+    done <"${state}/search-list"
+  fi
+  return 1
+}
+
+EVAL_IS_IDENTITY="no"
+EVAL_VALID="no"
+EVAL_CSSM=""
+EVAL_VERIFY_TAG=""
+
+evaluate_current_record() {
+  if [[ "${REC_HAS_KEY}" != "yes" || -n "${REC_CA_GEN}" || "${REC_STATUS}" == "wrong_eku" ]]; then
+    EVAL_IS_IDENTITY="no"
+  else
+    EVAL_IS_IDENTITY="yes"
+  fi
+
+  case "${REC_STATUS}" in
+    revoked)
+      EVAL_VALID="no"
+      EVAL_CSSM="CSSMERR_TP_CERT_REVOKED"
+      EVAL_VERIFY_TAG="[Revocation]"
+      return 0
+      ;;
+    not_valid_yet)
+      EVAL_VALID="no"
+      EVAL_CSSM="CSSMERR_TP_CERT_NOT_VALID_YET"
+      EVAL_VERIFY_TAG="[TemporalValidity]"
+      return 0
+      ;;
+    expired)
+      EVAL_VALID="no"
+      EVAL_CSSM="CSSMERR_TP_CERT_EXPIRED"
+      EVAL_VERIFY_TAG="[TemporalValidity]"
+      return 0
+      ;;
+    wrong_eku)
+      EVAL_VALID="no"
+      EVAL_CSSM="CSSMERR_TP_NOT_TRUSTED"
+      EVAL_VERIFY_TAG="[ExtendedKeyUsage]"
+      return 0
+      ;;
+    untrusted_root)
+      EVAL_VALID="no"
+      EVAL_CSSM="CSSMERR_TP_INVALID_ANCHOR_CERT"
+      EVAL_VERIFY_TAG="[AnchorTrusted]"
+      return 0
+      ;;
+  esac
+
+  if ! intermediate_available "${REC_ISSUER_TAG}"; then
+    EVAL_VALID="no"
+    EVAL_CSSM="CSSMERR_TP_NOT_TRUSTED"
+    EVAL_VERIFY_TAG="[MissingIntermediate]"
+    return 0
+  fi
+
+  EVAL_VALID="yes"
+  EVAL_CSSM=""
+  EVAL_VERIFY_TAG=""
+}
+
+# Print `security find-identity [-v] -p codesigning` output from a file holding
+# `record<TAB>...` lines.
+print_records_identities() {
+  local records_file="$1" valid_only="$2" line
+  local all_count=0 valid_count=0
+  local all_lines=() valid_lines=()
+  if [[ -f "${records_file}" ]]; then
+    while IFS= read -r line; do
+      [[ "${line}" == $'record\t'* ]] || continue
+      load_record_line "${line}"
+      evaluate_current_record
+      [[ "${EVAL_IS_IDENTITY}" == "yes" ]] || continue
+      all_count=$((all_count + 1))
+      if [[ "${EVAL_VALID}" == "yes" ]]; then
+        valid_count=$((valid_count + 1))
+        all_lines+=("  ${all_count}) ${REC_SHA1} \"${REC_CN}\"")
+        valid_lines+=("  ${valid_count}) ${REC_SHA1} \"${REC_CN}\"")
+      else
+        all_lines+=("  ${all_count}) ${REC_SHA1} \"${REC_CN}\" (${EVAL_CSSM})")
+      fi
+    done <"${records_file}"
+  fi
+
+  if [[ "${valid_only}" == "true" ]]; then
+    for line in ${valid_lines[@]+"${valid_lines[@]}"}; do
+      printf '%s\n' "${line}"
+    done
+    printf '     %d valid identities found\n' "${valid_count}"
+  else
+    printf 'Policy: Code Signing\n  Matching identities\n'
+    for line in ${all_lines[@]+"${all_lines[@]}"}; do
+      printf '%s\n' "${line}"
+    done
+    printf '     %d identities found\n\n  Valid identities only\n' "${all_count}"
+    for line in ${valid_lines[@]+"${valid_lines[@]}"}; do
+      printf '%s\n' "${line}"
+    done
+    printf '     %d valid identities found\n' "${valid_count}"
+  fi
+}
+
+# Print PEM blocks for every certificate record in <records_file>.
+print_records_pem() {
+  local records_file="$1" line
+  [[ -f "${records_file}" ]] || return 0
+  while IFS= read -r line; do
+    [[ "${line}" == $'record\t'* ]] || continue
+    load_record_line "${line}"
+    printf '%s\n' \
+      "-----BEGIN CERTIFICATE-----" \
+      "sha1=${REC_SHA1}" \
+      "sha256=${REC_SHA256}" \
+      "cn=${REC_CN}" \
+      "ou=${REC_OU}" \
+      "o=${REC_O}" \
+      "c=${REC_C}" \
+      "issuer_tag=${REC_ISSUER_TAG}" \
+      "issuer_cn=${REC_ISSUER_CN}" \
+      "issuer_ou=${REC_ISSUER_OU}" \
+      "issuer_o=${REC_ISSUER_O}" \
+      "issuer_c=${REC_ISSUER_C}" \
+      "not_before=${REC_NOT_BEFORE}" \
+      "not_after=${REC_NOT_AFTER}" \
+      "status=${REC_STATUS}" \
+      "-----END CERTIFICATE-----"
+  done <"${records_file}"
+}
+
+colon_hex() {
+  local hex="$1" out="" i=0
+  while [[ "${i}" -lt "${#hex}" ]]; do
+    if [[ -n "${out}" ]]; then
+      out="${out}:${hex:i:2}"
+    else
+      out="${hex:i:2}"
+    fi
+    i=$((i + 2))
+  done
+  printf '%s' "${out}"
+}
+
+load_pem_file() {
+  local pem_file="$1" line
+  REC_SHA1=""
+  REC_SHA256=""
+  REC_CN=""
+  REC_OU=""
+  REC_O=""
+  REC_C=""
+  REC_ISSUER_TAG=""
+  REC_ISSUER_CN=""
+  REC_ISSUER_OU=""
+  REC_ISSUER_O=""
+  REC_ISSUER_C=""
+  REC_NOT_BEFORE=""
+  REC_NOT_AFTER=""
+  REC_STATUS="valid"
+  REC_HAS_KEY="yes"
+  REC_CA_GEN=""
+  while IFS= read -r line; do
+    case "${line}" in
+      sha1=*) REC_SHA1="${line#sha1=}" ;;
+      sha256=*) REC_SHA256="${line#sha256=}" ;;
+      cn=*) REC_CN="${line#cn=}" ;;
+      ou=*) REC_OU="${line#ou=}" ;;
+      o=*) REC_O="${line#o=}" ;;
+      c=*) REC_C="${line#c=}" ;;
+      issuer_tag=*) REC_ISSUER_TAG="${line#issuer_tag=}" ;;
+      issuer_cn=*) REC_ISSUER_CN="${line#issuer_cn=}" ;;
+      issuer_ou=*) REC_ISSUER_OU="${line#issuer_ou=}" ;;
+      issuer_o=*) REC_ISSUER_O="${line#issuer_o=}" ;;
+      issuer_c=*) REC_ISSUER_C="${line#issuer_c=}" ;;
+      not_before=*) REC_NOT_BEFORE="${line#not_before=}" ;;
+      not_after=*) REC_NOT_AFTER="${line#not_after=}" ;;
+      status=*) REC_STATUS="${line#status=}" ;;
+    esac
+  done <"${pem_file}"
+  [[ -n "${REC_SHA1}" ]]
 }
 
 fake_codesign() {
@@ -204,17 +584,22 @@ fake_codesign() {
       fi
       local name="" line identities="${state}/identities"
       if created_keychain "${keychain}"; then
+        local resolved_kc
+        resolved_kc="$(resolve_keychain_path "${keychain}")"
         # A key in a keychain that is locked, off the search list, or not
         # authorized for codesign cannot be used by an unattended job.
-        if ! keychain_has "${keychain}" "unlocked" ||
-          ! keychain_has "${keychain}" "trusted-app /usr/bin/codesign" ||
-          ! grep -q '^partition .*codesign:' "${keychain}" ||
-          ! on_search_list "${keychain}"; then
+        if ! keychain_has "${resolved_kc}" "unlocked" ||
+          ! keychain_has "${resolved_kc}" "trusted-app /usr/bin/codesign" ||
+          ! grep -q '^partition .*codesign:' "${resolved_kc}" ||
+          ! on_search_list "${resolved_kc}"; then
           echo "${target}: errSecInternalComponent" >&2
           exit 1
         fi
         identities="${state}/keychain-identities.$$"
-        keychain_identities "${keychain}" >"${identities}"
+        print_records_identities "${resolved_kc}" true >"${identities}"
+      elif [[ -f "${state}/records" ]]; then
+        identities="${state}/keychain-identities.$$"
+        print_records_identities "${state}/records" true >"${identities}"
       fi
       if [[ "${identity}" != "-" ]]; then
         while IFS= read -r line; do
@@ -313,7 +698,9 @@ fake_codesign() {
           echo "TeamIdentifier=not set"
         else
           echo "Authority=${signed_name}"
-          echo "Authority=Developer ID Certification Authority"
+          if [[ -z "${FAKE_OMIT_INTERMEDIATE_AUTHORITY:-}" ]]; then
+            echo "Authority=Developer ID Certification Authority"
+          fi
           echo "Authority=Apple Root CA"
           if [[ "${stamp}" == "secure" ]]; then
             echo "Timestamp=1 Dec 2026 at 09:00:00"
@@ -364,27 +751,146 @@ print_search_list() {
 fake_security() {
   local action="${1:-}"
   shift || true
-  # The keychain a subcommand works on is its last argument.
   local last=""
   if [[ $# -gt 0 ]]; then
     last="${!#}"
   fi
   case "${action}" in
     find-identity)
-      if created_keychain "${last}"; then
-        keychain_identities "${last}"
-      else
-        cat "${state}/identities"
+      local valid_only=false target_kc=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -v) valid_only=true ;;
+          -p) shift ;;
+          -*) ;;
+          *) target_kc="$1" ;;
+        esac
+        shift
+      done
+      if [[ "${FAKE_FIND_IDENTITY_RC:-0}" -ne 0 ]]; then
+        exit "${FAKE_FIND_IDENTITY_RC}"
       fi
-      exit "${FAKE_FIND_IDENTITY_RC:-0}"
+      if created_keychain "${target_kc}"; then
+        print_records_identities "$(resolve_keychain_path "${target_kc}")" "${valid_only}"
+      elif [[ -f "${state}/records" ]]; then
+        print_records_identities "${state}/records" "${valid_only}"
+      elif "${valid_only}"; then
+        cat "${state}/identities"
+      else
+        printf 'Policy: Code Signing\n  Matching identities\n'
+        if [[ -f "${state}/identities" ]]; then
+          sed 's/ valid identities found$/ identities found/' "${state}/identities"
+          printf '\n  Valid identities only\n'
+          cat "${state}/identities"
+        else
+          printf '     0 identities found\n\n  Valid identities only\n     0 valid identities found\n'
+        fi
+      fi
+      exit 0
+      ;;
+    find-certificate)
+      local target_kc=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -a | -p) ;;
+          -c) shift ;;
+          -*) ;;
+          *) target_kc="$1" ;;
+        esac
+        shift
+      done
+      if created_keychain "${target_kc}"; then
+        print_records_pem "$(resolve_keychain_path "${target_kc}")"
+      elif [[ -f "${state}/records" ]]; then
+        print_records_pem "${state}/records"
+      fi
+      exit 0
+      ;;
+    add-certificates)
+      if [[ "${FAKE_ADD_CERTIFICATES_RC:-0}" -ne 0 ]]; then
+        exit "${FAKE_ADD_CERTIFICATES_RC}"
+      fi
+      local keychain="" certs=()
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -k)
+            keychain="$2"
+            shift
+            ;;
+          -*)
+            echo "fake security: unsupported add-certificates option $1" >&2
+            exit 2
+            ;;
+          *) certs+=("$1") ;;
+        esac
+        shift
+      done
+      if ! created_keychain "${keychain}" || [[ "${#certs[@]}" -eq 0 ]]; then
+        echo "fake security: add-certificates needs -k <created keychain> and at least one cert" >&2
+        exit 2
+      fi
+      local resolved_kc cer actual_sha256
+      resolved_kc="$(resolve_keychain_path "${keychain}")"
+      for cer in "${certs[@]}"; do
+        [[ -f "${cer}" ]] || {
+          echo "security: ${cer}: No such file or directory" >&2
+          exit 1
+        }
+        actual_sha256="$(shasum -a 256 "${cer}" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+        if grep -qF -- $'\tsha256='"${actual_sha256}"$'\t' "${resolved_kc}"; then
+          echo "security: ${cer}: already in ${resolved_kc}" >&2
+          exit 1
+        fi
+        case "${actual_sha256}" in
+          "${G2_SHA256}") format_record_spec "intermediate g2" >>"${resolved_kc}" ;;
+          "${G1_SHA256}") format_record_spec "intermediate g1" >>"${resolved_kc}" ;;
+          *)
+            echo "fake security: unrecognized intermediate certificate ${cer} (${actual_sha256})" >&2
+            exit 1
+            ;;
+        esac
+      done
+      exit 0
+      ;;
+    verify-cert)
+      local cert_file=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -c)
+            cert_file="$2"
+            shift
+            ;;
+          -p | -k | -d | -R) shift ;;
+          -L | -v | -q | -N) ;;
+          *)
+            echo "fake security: unsupported verify-cert option $1" >&2
+            exit 2
+            ;;
+        esac
+        shift
+      done
+      [[ -f "${cert_file}" ]] || exit 2
+      load_pem_file "${cert_file}" || exit 2
+      evaluate_current_record
+      if [[ "${EVAL_VALID}" == "yes" ]]; then
+        echo "...certificate verification successful."
+        exit 0
+      fi
+      echo "Certificate errors"
+      echo " 0: ${REC_CN}"
+      echo "    Verification failed ${EVAL_VERIFY_TAG}"
+      echo "Cert Verify Result: ${EVAL_CSSM}" >&2
+      exit 1
       ;;
     unlock-keychain)
       if created_keychain "${last}"; then
-        if [[ "${1:-}" != "-p" ]] || ! keychain_password_is "${last}" "${2:-}"; then
+        local resolved_kc
+        resolved_kc="$(resolve_keychain_path "${last}")"
+        if [[ "${1:-}" != "-p" ]] || ! keychain_password_is "${resolved_kc}" "${2:-}"; then
           echo "security: SecKeychainUnlock ${last}: The user name or passphrase you entered is not correct." >&2
           exit 51
         fi
-        echo "unlocked" >>"${last}"
+        echo "unlocked" >>"${resolved_kc}"
         exit 0
       fi
       exit "${FAKE_UNLOCK_RC:-0}"
@@ -403,15 +909,14 @@ fake_security() {
       ;;
     set-keychain-settings)
       created_keychain "${last}" || exit 50
-      # Everything before the keychain: -l, -u or -t <seconds> would make it
-      # lock by itself.
-      local settings="" arg
+      local resolved_kc settings="" arg
+      resolved_kc="$(resolve_keychain_path "${last}")"
       for arg in "$@"; do
         if [[ "${arg}" != "${last}" ]]; then
           settings="${settings} ${arg}"
         fi
       done
-      printf '%s\n' "settings${settings}" >>"${last}"
+      printf '%s\n' "settings${settings}" >>"${resolved_kc}"
       ;;
     import)
       local p12="${1:-}" keychain="" password="" trusted="" format=""
@@ -445,6 +950,8 @@ fake_security() {
         echo "fake security: import needs a .p12 file and -k <created keychain>" >&2
         exit 2
       fi
+      local resolved_kc
+      resolved_kc="$(resolve_keychain_path "${keychain}")"
       # Record how the .p12 was held on disk, so a test can check it was
       # private and did not outlive the run.
       printf '%s\n' "${p12}" >"${state}/seen-p12-path"
@@ -467,14 +974,14 @@ fake_security() {
       local line imported=0
       while IFS= read -r line; do
         if [[ "${line}" != "fake-p12 "* && -n "${line}" ]]; then
-          printf '%s\n' "identity ${line}" >>"${keychain}"
+          format_record_spec "${line}" >>"${resolved_kc}"
           imported=$((imported + 1))
         fi
       done <"${p12}"
       if [[ -n "${trusted}" ]]; then
-        printf '%s\n' "trusted-app ${trusted}" >>"${keychain}"
+        printf '%s\n' "trusted-app ${trusted}" >>"${resolved_kc}"
       fi
-      echo "${imported} identity imported."
+      echo "${imported} item(s) imported."
       ;;
     set-key-partition-list)
       if [[ "${FAKE_PARTITION_LIST_RC:-0}" -ne 0 ]]; then
@@ -500,12 +1007,13 @@ fake_security() {
         esac
         shift
       done
-      if ! created_keychain "${last}" || ! keychain_password_is "${last}" "${password}"; then
+      local resolved_kc
+      resolved_kc="$(resolve_keychain_path "${last}")"
+      if ! created_keychain "${resolved_kc}" || ! keychain_password_is "${resolved_kc}" "${password}"; then
         echo "security: SecKeychainItemSetAccessWithPassword: The user name or passphrase you entered is not correct." >&2
         exit 1
       fi
-      printf '%s\n' "partition ${partitions}" >>"${last}"
-      # The real tool prints the key's attributes here.
+      printf '%s\n' "partition ${partitions}" >>"${resolved_kc}"
       echo "keychain: \"${last}\""
       ;;
     list-keychains)
@@ -526,6 +1034,9 @@ fake_security() {
         exit 2
       fi
       shift
+      if [[ -n "${FAKE_IGNORE_LIST_KEYCHAINS_SET:-}" ]]; then
+        exit 0
+      fi
       : >"${state}/search-list.new"
       local entry
       for entry in "$@"; do
@@ -537,11 +1048,13 @@ fake_security() {
       mv -f "${state}/search-list.new" "${state}/search-list"
       ;;
     delete-keychain)
-      created_keychain "${last}" || exit 50
-      rm -f "${last}"
-      printf '%s\n' "${last}" >>"${state}/deleted-keychains"
+      local resolved_kc
+      resolved_kc="$(resolve_keychain_path "${last}")"
+      created_keychain "${resolved_kc}" || exit 50
+      rm -f "${resolved_kc}"
+      printf '%s\n' "${resolved_kc}" >>"${state}/deleted-keychains"
       if [[ -f "${state}/search-list" ]]; then
-        grep -vxF -e "${last}" -e "/private${last}" "${state}/search-list" >"${state}/search-list.new" || true
+        grep -vxF -e "${resolved_kc}" -e "/private${resolved_kc}" "${state}/search-list" >"${state}/search-list.new" || true
         mv -f "${state}/search-list.new" "${state}/search-list"
       fi
       ;;
@@ -552,14 +1065,71 @@ fake_security() {
   esac
 }
 
+fake_openssl() {
+  if [[ "${1:-}" != "x509" ]]; then
+    echo "fake openssl: unsupported subcommand ${1:-}" >&2
+    exit 2
+  fi
+  shift
+  local in_file="" want_fp=false digest="sha1" want_subj=false want_issuer=false want_dates=false checkend=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -in)
+        in_file="$2"
+        shift
+        ;;
+      -noout) ;;
+      -fingerprint) want_fp=true ;;
+      -sha1) digest="sha1" ;;
+      -sha256) digest="sha256" ;;
+      -subject) want_subj=true ;;
+      -issuer) want_issuer=true ;;
+      -dates) want_dates=true ;;
+      -nameopt) shift ;;
+      -checkend)
+        checkend="$2"
+        shift
+        ;;
+      *)
+        echo "fake openssl: unsupported x509 option $1" >&2
+        exit 2
+        ;;
+    esac
+    shift
+  done
+  [[ -f "${in_file}" ]] || exit 1
+  load_pem_file "${in_file}" || exit 1
+  if [[ -n "${checkend}" ]]; then
+    if [[ "${REC_STATUS}" == "expired" ]]; then
+      exit 1
+    fi
+    exit 0
+  fi
+  if "${want_fp}"; then
+    if [[ "${digest}" == "sha256" ]]; then
+      printf 'SHA256 Fingerprint=%s\n' "$(colon_hex "$(printf '%s' "${REC_SHA256}" | tr 'a-f' 'A-F')")"
+    else
+      printf 'SHA1 Fingerprint=%s\n' "$(colon_hex "${REC_SHA1}")"
+    fi
+  fi
+  if "${want_subj}"; then
+    printf 'subject= \n    C=%s\n    O=%s\n    OU=%s\n    CN=%s\n' \
+      "${REC_C}" "${REC_O}" "${REC_OU}" "${REC_CN}"
+  fi
+  if "${want_issuer}"; then
+    printf 'issuer= \n    C=%s\n    O=%s\n    OU=%s\n    CN=%s\n' \
+      "${REC_ISSUER_C}" "${REC_ISSUER_O}" "${REC_ISSUER_OU}" "${REC_ISSUER_CN}"
+  fi
+  if "${want_dates}"; then
+    printf 'notBefore=%s\nnotAfter=%s\n' "${REC_NOT_BEFORE}" "${REC_NOT_AFTER}"
+  fi
+}
+
 fake_xcrun() {
   local family="${1:-}" action="${2:-}"
   shift 2 || true
   case "${family} ${action}" in
     "notarytool history" | "notarytool submit" | "notarytool log")
-      # Record what the caller handed over as the API key, so a test can
-      # check its content and that it was private, without it ever being on
-      # a command line.
       local previous="" arg
       for arg in "$@"; do
         if [[ "${previous}" == "--key" && -f "${arg}" ]]; then
@@ -735,6 +1305,7 @@ else:
 case "${tool}" in
   base64) fake_base64 "$@" ;;
   codesign) fake_codesign "$@" ;;
+  openssl) fake_openssl "$@" ;;
   security) fake_security "$@" ;;
   xcrun) fake_xcrun "$@" ;;
   spctl) fake_spctl "$@" ;;

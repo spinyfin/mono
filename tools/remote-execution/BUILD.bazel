@@ -164,6 +164,7 @@ sh_test(
         "nativelink/install-macos-worker.sh",
         "//tools/boss/installer:sign-boss-app.sh",
         "//tools/boss/installer:sign-standalone-tool.sh",
+        "//tools/boss/installer:signing_certs",
         "//tools/boss/installer:signing_test_tools",
     ],
 )
