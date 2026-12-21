@@ -1289,14 +1289,16 @@
       "id": 116,
       "options": {
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "showThresholdMarkers": false
       },
       "targets": [
         {
           "expr": "100 * nativelink_hub_cache_used_bytes / nativelink_hub_cache_filesystem_bytes",
+          "instant": true,
           "legendFormat": "volume",
+          "range": false,
           "refId": "A"
         }
       ],

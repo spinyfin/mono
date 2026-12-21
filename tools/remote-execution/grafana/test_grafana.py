@@ -77,7 +77,7 @@ class DashboardsTest(unittest.TestCase):
 
     def test_overview_stats_query_current_samples(self):
         for panel in self.bundle["nativelink-overview.json"]["panels"]:
-            if panel["type"] != "stat":
+            if panel["type"] not in {"stat", "gauge"}:
                 continue
             with self.subTest(panel=panel["title"]):
                 self.assertEqual(["last"], panel["options"]["reduceOptions"]["calcs"])
