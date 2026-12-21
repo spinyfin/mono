@@ -1115,6 +1115,9 @@ pub struct MergeIntent {
     /// One plain sentence for the card: why the intent ended and what to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Specific cause recorded when automatic fixes supersede approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_bounce: Option<super::MergeHeadBounce>,
     /// Automatic retry deadline in epoch seconds, separate from display prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,

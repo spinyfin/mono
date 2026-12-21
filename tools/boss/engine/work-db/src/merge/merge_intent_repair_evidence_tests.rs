@@ -3,7 +3,7 @@
 //! of that revision, and a run whose own record is incomplete.
 
 use super::*;
-use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX};
+use boss_protocol::{CREATED_VIA_CI_FIX_PREFIX, CREATED_VIA_MERGE_CONFLICT_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX};
 
 use MergeIntentRepairEvidenceGap as Gap;
 
@@ -231,6 +231,29 @@ impl Fixture {
 
     fn switch_off(&self) {
         self.db.set_merge_intent_durable_repair_evidence(false).unwrap();
+    }
+
+    /// A completed `pr_review:` findings revision that pushed `before` → `after`.
+    fn findings_run(&self, before: &str, after: &str) {
+        let revision = self.revision(format!("{CREATED_VIA_PR_REVIEW_PREFIX}prp_findings"));
+        let run = self
+            .db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(&revision)
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Running)
+                    .build(),
+            )
+            .unwrap()
+            .id;
+        self.db.set_execution_pr_head_before(&run, before).unwrap();
+        self.complete(&run, after);
+        self.db
+            .connect()
+            .unwrap()
+            .execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&revision])
+            .unwrap();
     }
 }
 
@@ -643,4 +666,24 @@ fn cyclic_run_records_do_not_manufacture_an_approved_start() {
     f.run(&fix, FIX_3, FIX_2);
     f.run(&fix, FIX_2, FIX_3);
     assert!(!f.accounts_for(FIX_3));
+}
+
+#[test]
+fn a_findings_revision_links_the_automatic_repair_chain() {
+    let f = fixture();
+    let fix = f.ci_fix(APPROVED);
+    f.run(&fix, APPROVED, FIX_1);
+    f.db.mark_ci_remediation_succeeded(&fix.attempt, Some(FIX_1)).unwrap();
+    f.findings_run(FIX_1, FIX_2);
+    assert!(f.accounts_for(FIX_2), "a completed findings revision is a durable link");
+    assert_eq!(f.gap(FIX_2), None);
+
+    let later = f.ci_fix(FIX_2);
+    f.run(&later, FIX_2, FIX_3);
+    f.db.mark_ci_remediation_succeeded(&later.attempt, Some(FIX_3)).unwrap();
+    assert!(
+        f.accounts_for(FIX_3),
+        "a later CI repair walks through the findings revision"
+    );
+    assert_eq!(f.gap(FIX_3), None);
 }

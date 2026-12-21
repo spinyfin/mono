@@ -12,8 +12,10 @@
 //! This module reads the run's own record instead. A run accounts for a commit
 //! only when it completed and its record shows the PR moving from a different
 //! starting commit to that one, and that start connects to approval through
-//! durable repair receipts or other verified runs. Nothing here reads `tasks`, so archiving the
-//! repair revision afterwards does not hide what it pushed.
+//! durable repair receipts, completed `pr_review:` findings revisions, or other
+//! verified runs. Archiving a repair revision afterwards does not hide what it
+//! pushed: the run row remains. Findings-revision links still require the
+//! revision task itself.
 //! Timing, branch names and the mere existence of a repair prove nothing: a
 //! run that cannot show its own push leaves the review gate in place and
 //! [`MergeIntentRepairEvidenceGap`] names the record that is missing.
@@ -194,6 +196,15 @@ pub(crate) fn run_pushed_head(conn: &Connection, intent: &MergeIntent, head: &st
     Ok(false)
 }
 
+/// Old repair receipts predate pinned run baselines. Keep their existing
+/// scope-review path; a run with a baseline must instead prove its whole chain.
+pub(crate) fn legacy_receipt_without_run_baseline(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<bool> {
+    Ok(
+        crate::merge_intent_continuation::attempt_recorded_head(conn, intent, head)?
+            && !runs_naming(conn, intent, head)?.iter().any(|run| run.start.is_some()),
+    )
+}
+
 /// Walk durable links backwards; cycles cannot manufacture an approved root.
 fn connected(
     conn: &Connection,
@@ -297,6 +308,46 @@ fn runs_naming(conn: &Connection, intent: &MergeIntent, head: &str) -> Result<Ve
         for row in rows {
             runs.push(row?);
         }
+    }
+    let mut findings = conn.prepare(&format!(
+        "SELECT e.status = 'completed',
+                e.finished_at IS NOT NULL
+                  AND CAST(e.finished_at AS INTEGER) >= CAST(?2 AS INTEGER)
+                  AND NOT EXISTS (SELECT 1 FROM merge_intents mi WHERE mi.id = ?4
+                      AND mi.last_dequeue_at IS NOT NULL
+                      AND CAST(e.finished_at AS INTEGER) < mi.last_dequeue_at),
+                NULLIF(TRIM(e.pr_head_before), ''),
+                e.pr_head_baseline_absorbed != 0,
+                TRIM(e.pr_head_after)
+         FROM tasks t JOIN work_executions e ON e.work_item_id = t.id
+         WHERE t.parent_task_id = ?1
+           AND t.kind = 'revision'
+           AND t.deleted_at IS NULL
+           AND t.archived_at IS NULL
+           AND t.created_via LIKE '{pr_review}%'
+           AND t.created_via NOT LIKE 'pr_review:scope%'
+           AND t.created_via NOT LIKE '{post_merge}%'
+           AND CAST(t.created_at AS INTEGER) >= CAST(?2 AS INTEGER)
+           AND e.kind = 'revision_implementation'
+           AND e.status = 'completed'
+           AND NULLIF(TRIM(e.pr_head_after), '') = ?3",
+        pr_review = boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+        post_merge = boss_protocol::CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX,
+    ))?;
+    let rows = findings.query_map(
+        params![intent.work_item_id, intent.requested_at, head.trim(), intent.id],
+        |row| {
+            Ok(RunRecord {
+                completed: row.get(0)?,
+                current: row.get(1)?,
+                start: row.get(2)?,
+                start_replaced: row.get(3)?,
+                finish: row.get(4)?,
+            })
+        },
+    )?;
+    for row in rows {
+        runs.push(row?);
     }
     Ok(runs)
 }

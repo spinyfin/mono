@@ -1241,7 +1241,8 @@ pub(crate) fn approve_merge_intent_after_delta_review_in_tx(
              reason = NULL,
              detail = 'Merge requested: automatic fix passed AI review',
              fix_owed_since = NULL,
-             automatic_merges = 0
+             automatic_merges = 0,
+             head_bounce = NULL
          WHERE id = ?1 AND status = 'active' AND reason = ?3",
         params![
             intent_id,
