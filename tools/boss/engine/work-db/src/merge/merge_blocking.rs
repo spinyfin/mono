@@ -1428,12 +1428,12 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
                 detail,
                 "Open the review findings and push an authored fix, or request a fresh AI review of the pull request.",
             )
-        } else if let Some(detail) = task
-            .merge_intent
-            .as_ref()
-            .and_then(|i| i.detail.as_deref())
-            .filter(|d| d.starts_with("The review-fix merge request remains held"))
-        {
+        } else {
+            let detail = task
+                .merge_intent
+                .as_ref()
+                .and_then(|i| i.detail.as_deref())
+                .filter(|d| d.starts_with("The review-fix merge request remains held"))?;
             return Some(MergeBlockingState {
                 kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
                 badge_label: "held for review fix".to_owned(),
@@ -1445,8 +1445,6 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
                 conflict_fix_failed: false,
                 active_revision_id: None,
             });
-        } else {
-            return None;
         };
         return Some(MergeBlockingState {
             kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
