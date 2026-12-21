@@ -1313,17 +1313,19 @@ fn prepare_workspace_teardown(state: &Arc<ServerState>, execution: &str) {
 fn live_chore_execution_with_pr_status(
     status: boss_engine_completion::PrStatus,
 ) -> (Arc<ServerState>, tempfile::TempDir, String, String) {
-    // The `delivered` path resolves an unbound PR by the execution's own
-    // branch. A detector that definitively finds none there is what makes
-    // "no resolvable PR" a visible failure; the sandbox's denied `gh` would
-    // instead read as "GitHub unreachable", which the engine (correctly)
-    // defers rather than fails.
-    //
+    // Model a worker that reports its published PR before declaring delivery.
+    // Verify its execution branch without reaching GitHub from the sandbox.
     // This fixture tests proposal lifecycle, not the jj subprocess. Supply
     // the same explicit empty-workspace evidence as the completion fixtures.
-    let (server_state, dir) = test_server_state_with_fakes_and_pr_detector(
+    let report_url = match &status {
+        boss_engine_completion::PrStatus::Fresh { url } => Some(url.clone()),
+        _ => None,
+    };
+    let verifier = Arc::new(SettableHeadRefVerifier::default());
+    let (server_state, dir) = test_server_state_with_fakes_pr_detector_and_verifier(
         Arc::new(FixedPrDetector(status)),
         Some(Arc::new(EmptyProposalWorkspace)),
+        Some(verifier.clone()),
     );
     // Every test using this fixture exercises the `run_done` synchronous
     // finalize path, which `handle_submit_proposal` only takes with both
@@ -1332,6 +1334,7 @@ fn live_chore_execution_with_pr_status(
     server_state.feature_flags.set("worker_proposals", true).unwrap();
     server_state.feature_flags.set("run_done_proposals_seam", true).unwrap();
     let (execution_id, work_item_id) = new_execution(&server_state, "Run-done target");
+    verifier.set_head_ref(&format!("boss/{execution_id}"));
     server_state
         .work_db
         .start_execution_run(
@@ -1343,6 +1346,9 @@ fn live_chore_execution_with_pr_status(
             dir.path().to_str().unwrap(),
         )
         .unwrap();
+    if let Some(url) = report_url {
+        boss_engine_completion::tests::report_pr_created(&server_state.work_db, &execution_id, &url);
+    }
     server_state
         .worker_registry
         .register(std::process::id() as libc::pid_t, execution_id.clone());
@@ -1559,7 +1565,7 @@ async fn mandated_check_approval_stop_fails_visibly_without_replacement_workers(
 }
 
 /// Submitting delivered reaps a real worker process immediately after the
-/// branch-keyed detector identifies its PR. GitHub discovery is stubbed;
+/// association verifier identifies its reported PR. GitHub reads are stubbed;
 /// the process teardown and the submission path remain real.
 /// Mirrors `accepted_review_report_reaps_a_real_worker_process`.
 #[tokio::test]

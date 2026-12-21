@@ -1,6 +1,5 @@
 //! A completion park must survive the real cadence reap deadline.
 use super::*;
-use crate::structured_output;
 use boss_engine_completion::StopOutcome;
 use boss_engine_completion::tests::{StubBranchVerifier, StubPrDetector, TestHarness, fixture};
 use std::time::{Duration, Instant};
@@ -9,16 +8,7 @@ use std::time::{Duration, Instant};
 async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_sweep() {
     let workspace = tempfile::tempdir().unwrap();
     let (_db_dir, db, _, chore, execution) = fixture(workspace.path());
-    let output = tempfile::tempdir().unwrap();
-    std::fs::write(
-        structured_output::path_for(
-            output.path(),
-            &execution,
-            structured_output::StructuredOutputKind::PrUrl,
-        ),
-        r#"{"pr_url":"https://github.com/spinyfin/mono/pull/7001"}"#,
-    )
-    .unwrap();
+    boss_engine_completion::tests::report_pr_created(&db, &execution, "https://github.com/spinyfin/mono/pull/7001");
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
         flags_dir.path().join("flags.toml"),
@@ -42,7 +32,6 @@ async fn completed_tool_without_stop_is_asked_parked_and_survives_the_stale_swee
     let mut harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     harness.handler = harness
         .handler
-        .with_structured_output_dir(output.path().to_path_buf())
         .with_live_worker_states(states.clone())
         .with_feature_flags(flags.clone())
         .with_now_fn(now_fn)

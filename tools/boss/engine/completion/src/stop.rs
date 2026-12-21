@@ -1021,7 +1021,7 @@ impl WorkerCompletionHandler {
                 Ok(Some(boss_protocol::RunDoneOutcome::Delivered))
             )
         {
-            return Box::pin(self.finalize_declared_delivery(&execution)).await;
+            return on_heap(|| self.finalize_declared_delivery(&execution)).await;
         }
 
         if let Some(proposed_pr_url) = proposed_pr_url {
