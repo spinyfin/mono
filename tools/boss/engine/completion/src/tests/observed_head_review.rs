@@ -490,6 +490,7 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
         if declared {
+            report_pr_created(&db, &execution, PR);
             handler
                 .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                 .await;
