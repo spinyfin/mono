@@ -106,6 +106,7 @@ fn coordinator_chat_turn_bursts_preserve_delivery_text_and_the_next_turn() {
             client_message_id: Some("client-1".to_owned()),
             images: Vec::new(),
             thread_filter: None,
+            queue_only: false,
         },
     });
     let mut expected = replay(
