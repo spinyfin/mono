@@ -48,6 +48,7 @@ pub use failure_detail::{
     TargetHistoryStatus, collect_failure_detail, control_excerpt, format_detailed_brief,
     format_detailed_brief_from_detail,
 };
+pub use flaky::TestPassEvidence;
 pub use test_failures::{FAILING_TESTS_HEADING, brief_log_excerpt, gather_brief_excerpt};
 
 /// One prior failed job from a bounded provider history lookup.
@@ -98,8 +99,10 @@ pub trait CiLogReader: Send + Sync {
         Ok(None)
     }
 
-    /// Actual passing target results from comparable recent builds, if available.
-    async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> Result<Option<String>> {
+    /// Passing target results from comparable recent builds, if available.
+    /// Same-commit passes can prove flakiness; different-commit passes are
+    /// baseline context only and never grant an infrastructure retry.
+    async fn test_pass_evidence(&self, _job_id: &str, _targets: &[String]) -> Result<Option<TestPassEvidence>> {
         Ok(None)
     }
 
@@ -245,7 +248,7 @@ impl CiLogReader for BuildkiteLogReader {
         .await
     }
 
-    async fn test_pass_evidence(&self, job_id: &str, targets: &[String]) -> Result<Option<String>> {
+    async fn test_pass_evidence(&self, job_id: &str, targets: &[String]) -> Result<Option<TestPassEvidence>> {
         flaky::buildkite_pass_evidence(self, job_id, targets).await
     }
 

@@ -138,7 +138,7 @@ pub enum Verdict {
     },
     /// The log carries a concrete failure marker; history may refine test failures.
     Deterministic { summary: String, evidence: String },
-    /// A test failure contradicted by actual passing target results. Never retried.
+    /// A test failure contradicted by a same-commit passing target result. Never retried.
     Flaky { summary: String, evidence: String },
     /// No positive evidence either way. Never retried.
     Indeterminate { reason: String },

@@ -1,6 +1,10 @@
 //! Evidence-based refinement of test failures. History never grants an infra retry.
+//!
+//! A pass on the same commit can prove the current failure is flaky. A pass on
+//! a different commit is baseline context only: the other commit may simply
+//! lack this PR's change.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration};
@@ -11,10 +15,59 @@ use crate::{BuildkiteLogReader, CiLogReader, PROVIDER_CALL_TIMEOUT, run_capture}
 
 const RECENT_BUILD_WINDOW: Duration = Duration::hours(24);
 const MAX_HISTORY_LOGS: usize = 5;
+const CONTRADICTING_RESULTS_HEADING: &str = "Contradicting passing results:";
+const BASELINE_CONTEXT_HEADING: &str = "Baseline context from a different commit:";
 
-/// Keep the original verdict on missing, slow, or incomplete history. Every
-/// persistently failed target needs contradicting history; a green step alone
-/// proves nothing.
+/// Passing target results from comparable recent builds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestPassEvidence {
+    /// Formatted citations keyed by target, from the same commit. A flaky
+    /// verdict requires one of these for every persistently failed target.
+    pub same_commit: BTreeMap<String, String>,
+    /// Formatted citations keyed by target, from a different commit. Shown as
+    /// baseline context; never enough on their own to call the failure flaky.
+    pub other_commit: BTreeMap<String, String>,
+}
+
+impl TestPassEvidence {
+    /// One same-commit citation for a single target.
+    pub fn same_commit_only(target: impl Into<String>, citation: impl Into<String>) -> Self {
+        let target = target.into();
+        Self {
+            same_commit: BTreeMap::from([(target, citation.into())]),
+            other_commit: BTreeMap::new(),
+        }
+    }
+
+    /// One different-commit citation for a single target.
+    pub fn other_commit_only(target: impl Into<String>, citation: impl Into<String>) -> Self {
+        let target = target.into();
+        Self {
+            same_commit: BTreeMap::new(),
+            other_commit: BTreeMap::from([(target, citation.into())]),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.same_commit.is_empty() && self.other_commit.is_empty()
+    }
+
+    fn same_commit_covers(&self, labels: &[String]) -> bool {
+        !labels.is_empty() && labels.iter().all(|label| self.same_commit.contains_key(label))
+    }
+
+    fn same_commit_display(&self) -> String {
+        self.same_commit.values().cloned().collect::<Vec<_>>().join("; ")
+    }
+
+    fn other_commit_display(&self) -> String {
+        self.other_commit.values().cloned().collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// Keep the original verdict on missing, slow, or incomplete history. A
+/// different-commit pass is not contradicting evidence; every persistently
+/// failed target needs a same-commit pass before the verdict becomes flaky.
 pub async fn refine_test_failure(verdict: Verdict, reader: &dyn CiLogReader, job_id: &str, log: &str) -> Verdict {
     if !matches!(&verdict, Verdict::Deterministic { summary, .. } if summary == "test target failed" || summary == "test target timed out")
     {
@@ -26,15 +79,42 @@ pub async fn refine_test_failure(verdict: Verdict, reader: &dyn CiLogReader, job
     let Some(labels) = reconciled_failed_targets(log) else {
         return verdict;
     };
-    if let Ok(Ok(Some(passes))) =
+    let Ok(Ok(Some(passes))) =
         tokio::time::timeout(PROVIDER_CALL_TIMEOUT, reader.test_pass_evidence(job_id, &labels)).await
-    {
+    else {
+        return verdict;
+    };
+    if passes.same_commit_covers(&labels) {
+        let mut evidence = format!(
+            "{}\n{CONTRADICTING_RESULTS_HEADING} {}",
+            verdict.evidence(),
+            passes.same_commit_display()
+        );
+        if !passes.other_commit.is_empty() {
+            evidence.push_str(&format!(
+                "\n{BASELINE_CONTEXT_HEADING} {}",
+                passes.other_commit_display()
+            ));
+        }
         return Verdict::Flaky {
             summary: "flaky test failure".into(),
-            evidence: format!("{}\nContradicting passing results: {passes}", verdict.evidence()),
+            evidence,
         };
     }
-    verdict
+    if passes.other_commit.is_empty() {
+        return verdict;
+    }
+    append_evidence_note(verdict, BASELINE_CONTEXT_HEADING, &passes.other_commit_display())
+}
+
+fn append_evidence_note(verdict: Verdict, heading: &str, note: &str) -> Verdict {
+    match verdict {
+        Verdict::Deterministic { summary, evidence } => Verdict::Deterministic {
+            summary,
+            evidence: format!("{evidence}\n{heading} {note}"),
+        },
+        other => other,
+    }
 }
 
 /// Reconcile per-target statuses across the full log without the brief's
@@ -71,8 +151,8 @@ enum Comparability {
     /// contradicting evidence by itself.
     SameCommit,
     /// Different commit in the same pipeline and step within 24 hours.
-    /// An exact-target pass is contradicting evidence, not proof that the
-    /// current change is correct and never permission for an infra retry.
+    /// An exact-target pass is baseline context, not proof that the current
+    /// failure is flaky, and never permission for an infra retry.
     RecentBuildWindow,
 }
 
@@ -95,13 +175,14 @@ struct CandidateJob {
     build_number: u64,
     job_id: String,
     citation: String,
+    comparability: Comparability,
 }
 
 pub(crate) async fn buildkite_pass_evidence(
     reader: &BuildkiteLogReader,
     job_id: &str,
     targets: &[String],
-) -> Result<Option<String>> {
+) -> Result<Option<TestPassEvidence>> {
     if targets.is_empty() {
         return Ok(None);
     }
@@ -183,13 +264,36 @@ pub(crate) async fn buildkite_pass_evidence(
                 build_number: number,
                 job_id: id.to_owned(),
                 citation,
+                comparability: comp,
             });
         }
     }
     candidates.sort_by_key(|c| c.priority);
 
-    let mut per_target: HashMap<&str, Option<String>> = targets.iter().map(|t| (t.as_str(), None)).collect();
+    struct PerTarget {
+        same_commit: Option<String>,
+        other_commit: Option<String>,
+    }
+    let mut per_target: BTreeMap<&str, PerTarget> = targets
+        .iter()
+        .map(|t| {
+            (
+                t.as_str(),
+                PerTarget {
+                    same_commit: None,
+                    other_commit: None,
+                },
+            )
+        })
+        .collect();
     for candidate in candidates.into_iter().take(MAX_HISTORY_LOGS) {
+        // Same-commit candidates sort first. Remaining recent-window logs are
+        // unused once every target already has other-commit baseline context.
+        if candidate.comparability == Comparability::RecentBuildWindow
+            && targets.iter().all(|t| per_target[t.as_str()].other_commit.is_some())
+        {
+            break;
+        }
         let history_reader = BuildkiteLogReader::with_binary(
             &reader.binary,
             &reader.pipeline_slug,
@@ -202,7 +306,11 @@ pub(crate) async fn buildkite_pass_evidence(
         let citation = &candidate.citation;
         for target in targets {
             let entry = per_target.get_mut(target.as_str()).expect("target initialized");
-            if entry.is_some() {
+            let slot = match candidate.comparability {
+                Comparability::SameCommit => &mut entry.same_commit,
+                Comparability::RecentBuildWindow => &mut entry.other_commit,
+            };
+            if slot.is_some() {
                 continue;
             }
             if let Some(kind) = target_pass_kind(&log, target) {
@@ -210,15 +318,24 @@ pub(crate) async fn buildkite_pass_evidence(
                     TargetPassKind::Passed => "",
                     TargetPassKind::Flaky => " (FLAKY)",
                 };
-                *entry = Some(format!("{target}{suffix} in {citation}"));
+                *slot = Some(format!("{target}{suffix} in {citation}"));
             }
         }
-        if targets.iter().all(|t| per_target[t.as_str()].is_some()) {
-            let evidence: Vec<String> = targets.iter().filter_map(|t| per_target[t.as_str()].clone()).collect();
-            return Ok(Some(evidence.join("; ")));
+        if targets.iter().all(|t| per_target[t.as_str()].same_commit.is_some()) {
+            break;
         }
     }
-    Ok(None)
+    let mut evidence = TestPassEvidence::default();
+    for target in targets {
+        let entry = &per_target[target.as_str()];
+        if let Some(citation) = &entry.same_commit {
+            evidence.same_commit.insert(target.clone(), citation.clone());
+        }
+        if let Some(citation) = &entry.other_commit {
+            evidence.other_commit.insert(target.clone(), citation.clone());
+        }
+    }
+    Ok((!evidence.is_empty()).then_some(evidence))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +390,13 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
 
-    struct History(Option<String>);
+    enum History {
+        SameCommit(&'static str),
+        OtherCommit(&'static str),
+        None,
+        Unavailable,
+    }
+
     #[async_trait]
     impl CiLogReader for History {
         async fn read_log_tail(&self, _: &str, _: usize) -> Result<String> {
@@ -288,14 +411,30 @@ mod tests {
         fn worker_cli_invocation_hint(&self, _: &str) -> String {
             unreachable!()
         }
-        async fn test_pass_evidence(&self, _: &str, _: &[String]) -> Result<Option<String>> {
-            Ok(self.0.clone())
+        async fn test_pass_evidence(&self, _: &str, _: &[String]) -> Result<Option<TestPassEvidence>> {
+            match self {
+                Self::SameCommit(citation) => Ok(Some(TestPassEvidence::same_commit_only("//pkg:test", *citation))),
+                Self::OtherCommit(citation) => Ok(Some(TestPassEvidence::other_commit_only("//pkg:test", *citation))),
+                Self::None => Ok(None),
+                Self::Unavailable => Err(anyhow::anyhow!("history unavailable")),
+            }
         }
     }
 
     struct TargetFilteredHistory {
         known_passing: Vec<String>,
         citation: String,
+        same_commit: bool,
+    }
+
+    impl TargetFilteredHistory {
+        fn same_commit(known_passing: Vec<String>, citation: &str) -> Self {
+            Self {
+                known_passing,
+                citation: citation.to_owned(),
+                same_commit: true,
+            }
+        }
     }
 
     #[async_trait]
@@ -312,12 +451,20 @@ mod tests {
         fn worker_cli_invocation_hint(&self, _: &str) -> String {
             unreachable!()
         }
-        async fn test_pass_evidence(&self, _: &str, targets: &[String]) -> Result<Option<String>> {
-            if !targets.is_empty() && targets.iter().all(|t| self.known_passing.contains(t)) {
-                Ok(Some(format!("{} in {}", targets.join(", "), self.citation)))
-            } else {
-                Ok(None)
+        async fn test_pass_evidence(&self, _: &str, targets: &[String]) -> Result<Option<TestPassEvidence>> {
+            if targets.is_empty() || !targets.iter().all(|t| self.known_passing.contains(t)) {
+                return Ok(None);
             }
+            let mut evidence = TestPassEvidence::default();
+            for target in targets {
+                let citation = format!("{target} in {}", self.citation);
+                if self.same_commit {
+                    evidence.same_commit.insert(target.clone(), citation);
+                } else {
+                    evidence.other_commit.insert(target.clone(), citation);
+                }
+            }
+            Ok(Some(evidence))
         }
     }
 
@@ -331,14 +478,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passing_history_refines_tests_without_authorizing_infra_retry() {
-        let history = History(Some("//pkg:test PASSED in build 42, commit=abc".into()));
+    async fn same_commit_pass_refines_tests_without_authorizing_infra_retry() {
+        let history = History::SameCommit("//pkg:test PASSED in build 42, commit=abc");
         for log in ["FAIL: //pkg:test (Exit 1)", "TIMEOUT: //pkg:test (Summary)"] {
             let evidence = failure(log);
             let original = classify_job(&evidence);
             let ambiguous = is_ambiguous_for_coordinator(&evidence, &original);
             let verdict = refine_test_failure(original, &history, "job", log).await;
             assert_eq!(verdict.kind(), "flaky");
+            assert!(verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
             assert!(verdict.evidence().contains("build 42, commit=abc"));
             assert!(verdict.evidence().contains(log));
             assert!(!matches!(verdict, Verdict::Transient { .. }));
@@ -347,10 +495,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pr_regression_with_passing_main_stays_deterministic() {
+        let history = History::OtherCommit(
+            "//pkg:test in https://buildkite.com/org/p/builds/99#passed-job (branch=trunk, commit=main-base, current_commit=pr-commit)",
+        );
+        let log = "FAIL: //pkg:test (Exit 1)";
+        let original = classify_job(&failure(log));
+        let verdict = refine_test_failure(original.clone(), &history, "job", log).await;
+        assert_eq!(verdict.kind(), "deterministic");
+        assert_eq!(verdict.summary(), original.summary());
+        assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
+        assert!(verdict.evidence().contains("commit=main-base"));
+        assert!(!verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
+        assert!(!matches!(verdict, Verdict::Transient { .. }));
+    }
+
+    #[tokio::test]
+    async fn pr_regression_with_other_pr_branch_pass_stays_deterministic() {
+        let history = History::OtherCommit(
+            "//pkg:test in https://buildkite.com/org/p/builds/99#passed-job (branch=another-pr, commit=other-sha, current_commit=pr-commit)",
+        );
+        let log = "FAIL: //pkg:test (Exit 1)";
+        let verdict = refine_test_failure(classify_job(&failure(log)), &history, "job", log).await;
+        assert_eq!(verdict.kind(), "deterministic");
+        assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
+        assert!(verdict.evidence().contains("branch=another-pr"));
+        assert!(!verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
+    }
+
+    #[tokio::test]
     async fn missing_history_and_mixed_compile_failure_stay_deterministic() {
         let log = "FAIL: //pkg:test (Exit 1)";
         assert_eq!(
-            refine_test_failure(classify_job(&failure(log)), &History(None), "j", log)
+            refine_test_failure(classify_job(&failure(log)), &History::None, "j", log)
+                .await
+                .kind(),
+            "deterministic"
+        );
+        assert_eq!(
+            refine_test_failure(classify_job(&failure(log)), &History::Unavailable, "j", log)
                 .await
                 .kind(),
             "deterministic"
@@ -363,7 +546,7 @@ mod tests {
         ] {
             let original = classify_job(&failure(log));
             assert_eq!(
-                refine_test_failure(original.clone(), &History(Some("passed".into())), "j", log).await,
+                refine_test_failure(original.clone(), &History::SameCommit("passed"), "j", log).await,
                 original
             );
         }
@@ -379,10 +562,7 @@ FAIL: //pkg:recovered (Exit 1)
 FAIL: //pkg:broken (Exit 1)
 //pkg:recovered FLAKY, failed in 1 out of 2 in 1.2s
 //pkg:broken FAILED in 0.5s";
-        let history = TargetFilteredHistory {
-            known_passing: vec!["//pkg:broken".into()],
-            citation: "build 42, commit=abc".into(),
-        };
+        let history = TargetFilteredHistory::same_commit(vec!["//pkg:broken".into()], "build 42, commit=abc");
         let original = classify_job(&failure(log));
         let verdict = refine_test_failure(original, &history, "job", log).await;
         assert_eq!(verdict.kind(), "flaky");
@@ -391,10 +571,7 @@ FAIL: //pkg:broken (Exit 1)
 
     #[tokio::test]
     async fn failures_before_classifier_window_still_veto_refinement() {
-        let history = TargetFilteredHistory {
-            known_passing: vec!["//pkg:recent".into()],
-            citation: "build 42".into(),
-        };
+        let history = TargetFilteredHistory::same_commit(vec!["//pkg:recent".into()], "build 42");
         let tail = "FAIL: //pkg:recent (Exit 1)";
         for early in ["FAIL: //pkg:unknown (Exit 1)", "ERROR: //pkg:broken: build failed"] {
             let log = format!("{early}\n{}\n{tail}", "progress\n".repeat(6_000));
@@ -486,7 +663,7 @@ FAIL: //pkg:broken (Exit 1)
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn recent_default_branch_pass_refines_test_failure() {
+    async fn recent_default_branch_pass_is_baseline_not_flaky() {
         let dir = tempfile::tempdir().unwrap();
         let reader = write_fake_bk(
             dir.path(),
@@ -502,20 +679,22 @@ case "$*" in
 esac
 "##,
         );
-        // A recent exact-target pass on main contradicts the current failure.
+        let evidence = reader
+            .test_pass_evidence("current-job", &["//pkg:test".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(evidence.same_commit.is_empty(), "{evidence:?}");
         assert!(
-            reader
-                .test_pass_evidence("current-job", &["//pkg:test".into()])
-                .await
-                .unwrap()
-                .is_some()
+            evidence.other_commit["//pkg:test"].contains("builds/99#passed-job"),
+            "{evidence:?}"
         );
         let log = "FAIL: //pkg:test (Exit 1)";
         let original = classify_job(&failure(log));
-        assert_eq!(
-            refine_test_failure(original, &reader, "current-job", log).await.kind(),
-            "flaky"
-        );
+        let verdict = refine_test_failure(original, &reader, "current-job", log).await;
+        assert_eq!(verdict.kind(), "deterministic");
+        assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
+        assert!(!verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
     }
 
     #[cfg(unix)]
@@ -541,8 +720,15 @@ esac
             .await
             .unwrap()
             .unwrap();
-        assert!(evidence.contains("builds/99#passed-job"));
-        assert!(evidence.contains("commit=same-sha"));
+        assert!(
+            evidence.same_commit["//pkg:test"].contains("builds/99#passed-job"),
+            "{evidence:?}"
+        );
+        assert!(
+            evidence.same_commit["//pkg:test"].contains("commit=same-sha"),
+            "{evidence:?}"
+        );
+        assert!(evidence.other_commit.is_empty(), "{evidence:?}");
         assert!(
             reader
                 .test_pass_evidence("current-job", &["//pkg:missing".into()])
@@ -550,18 +736,23 @@ esac
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            reader
-                .test_pass_evidence("current-job", &["//pkg:test".into(), "//pkg:missing".into()])
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let mixed = reader
+            .test_pass_evidence("current-job", &["//pkg:test".into(), "//pkg:missing".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mixed.same_commit.contains_key("//pkg:test"), "{mixed:?}");
+        assert!(!mixed.same_commit.contains_key("//pkg:missing"), "{mixed:?}");
+        let log = "FAIL: //pkg:test (Exit 1)";
+        let verdict = refine_test_failure(classify_job(&failure(log)), &reader, "current-job", log).await;
+        assert_eq!(verdict.kind(), "flaky");
+        assert!(verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
+        assert!(!matches!(verdict, Verdict::Transient { .. }));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn default_branch_flaky_summary_proves_flakiness_with_citation() {
+    async fn default_branch_flaky_summary_is_baseline_context() {
         let dir = tempfile::tempdir().unwrap();
         let reader = write_fake_bk(
             dir.path(),
@@ -582,13 +773,24 @@ esac
             .await
             .unwrap()
             .unwrap();
-        assert!(evidence.contains("builds/99#flaky-job"), "{evidence}");
-        assert!(evidence.contains("commit=main-base"), "{evidence}");
+        assert!(evidence.same_commit.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("builds/99#flaky-job"),
+            "{evidence:?}"
+        );
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("commit=main-base"),
+            "{evidence:?}"
+        );
+        let log = "FAIL: //pkg:test (Exit 1)";
+        let verdict = refine_test_failure(classify_job(&failure(log)), &reader, "current-job", log).await;
+        assert_eq!(verdict.kind(), "deterministic");
+        assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn recent_other_branch_pass_refines_test_failure() {
+    async fn recent_other_branch_pass_is_baseline_not_flaky() {
         let dir = tempfile::tempdir().unwrap();
         let reader = write_fake_bk(
             dir.path(),
@@ -611,7 +813,62 @@ esac
             .await
             .unwrap()
             .unwrap();
-        assert!(evidence.contains("builds/99#passed-job"), "{evidence}");
-        assert!(evidence.contains("branch=another-pr"), "{evidence}");
+        assert!(evidence.same_commit.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("builds/99#passed-job"),
+            "{evidence:?}"
+        );
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("branch=another-pr"),
+            "{evidence:?}"
+        );
+        let log = "FAIL: //pkg:test (Exit 1)";
+        let verdict = refine_test_failure(classify_job(&failure(log)), &reader, "current-job", log).await;
+        assert_eq!(verdict.kind(), "deterministic");
+        assert!(verdict.evidence().contains(BASELINE_CONTEXT_HEADING));
+        assert!(!verdict.evidence().contains(CONTRADICTING_RESULTS_HEADING));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn later_recent_window_logs_are_not_fetched_once_other_commit_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = dir.path().join("fetched-logs");
+        let fetched_path = fetched.display();
+        let reader = write_fake_bk(
+            dir.path(),
+            &format!(
+                r##"#!/bin/sh
+case "$*" in
+  'api /pipelines/p/builds/100')
+    echo '{{"number":100,"commit":"pr-commit","branch":"pr","created_at":"2026-12-14T01:00:00Z","pipeline":{{"default_branch":"trunk"}},"web_url":"https://buildkite.com/org/p/builds/100","jobs":[{{"id":"current-job","type":"script","step_key":"branch-test","command":"run-tests.sh","state":"failed"}}]}}' ;;
+  'api /pipelines/p/builds?'*)
+    echo '[{{"number":99,"commit":"main-base","branch":"trunk","created_at":"2026-12-14T00:45:00Z","web_url":"https://buildkite.com/org/p/builds/99","jobs":[{{"id":"first-pass","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}}]}},{{"number":98,"commit":"main-older","branch":"trunk","created_at":"2026-12-14T00:30:00Z","web_url":"https://buildkite.com/org/p/builds/98","jobs":[{{"id":"later-fail","type":"script","step_key":"release-test","command":"run-tests.sh","state":"failed","retried":false}}]}},{{"number":97,"commit":"main-oldest","branch":"trunk","created_at":"2026-12-14T00:15:00Z","web_url":"https://buildkite.com/org/p/builds/97","jobs":[{{"id":"later-pass","type":"script","step_key":"release-test","command":"run-tests.sh","state":"passed","retried":false}}]}}]' ;;
+  'job log --pipeline p --build-number 99 first-pass')
+    printf '%s\n' '99 first-pass' >> '{fetched_path}'
+    echo '//pkg:test PASSED in 0.1s' ;;
+  'job log --pipeline p --build-number 98 later-fail')
+    printf '%s\n' '98 later-fail' >> '{fetched_path}'
+    echo 'FAIL: //pkg:test (Exit 1)' ;;
+  'job log --pipeline p --build-number 97 later-pass')
+    printf '%s\n' '97 later-pass' >> '{fetched_path}'
+    echo '//pkg:test PASSED in 0.2s' ;;
+  *) exit 1 ;;
+esac
+"##
+            ),
+        );
+        let evidence = reader
+            .test_pass_evidence("current-job", &["//pkg:test".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(evidence.same_commit.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.other_commit["//pkg:test"].contains("builds/99#first-pass"),
+            "{evidence:?}"
+        );
+        let fetched_logs = std::fs::read_to_string(&fetched).unwrap_or_default();
+        assert_eq!(fetched_logs.trim(), "99 first-pass", "{fetched_logs}");
     }
 }
