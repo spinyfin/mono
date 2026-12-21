@@ -119,6 +119,10 @@ rust_test(
     crate_root = "tests/jobs.rs",
     data = ["//tools/capture-service/runner:capture-runner"],
     edition = "2024",
+    # One thread: each case takes exclusive flock on its service.lock, and the
+    # crash-before-publish case unwinds that lock via catch_unwind. Overlapping
+    # those in one process makes a later open() fail with WouldBlock.
+    env = {"RUST_TEST_THREADS": "1"},
     rustc_env = {"RUNNER_BIN": "$(rootpath //tools/capture-service/runner:capture-runner)"},
     deps = [
         ":capture_service",
