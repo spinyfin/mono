@@ -58,7 +58,8 @@ struct MergeServices {
     delta_review: Arc<dyn crate::merge_intent::DeltaReviewDispatcher>,
     live: Option<Arc<boss_engine_merge_intent_review::LiveRepairReview>>,
     lockfile_verifier: Option<Arc<dyn boss_engine_merge_intent_review::LockfileVerifier>>,
-    #[builder(default)]
+    // `required` disables bon's implicit Option handling so the default is explicit.
+    #[builder(required, default = None)]
     main_snapshot_source: Option<Arc<dyn boss_engine_merge_intent_review::MainSnapshotSource>>,
     custom_review: bool,
 }
