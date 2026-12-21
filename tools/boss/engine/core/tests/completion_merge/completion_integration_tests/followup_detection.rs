@@ -9,7 +9,7 @@ use super::*;
 async fn deferred_scope_proposal_records_once_even_when_transcript_repeats_the_marker() {
     let workspace = tempdir().unwrap();
     let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
-    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+    db.submit_worker_proposal(boss_engine_runtime::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::DeferredScope,
@@ -78,7 +78,7 @@ async fn deferred_scope_transcript_marker_is_not_recorded() {
     assert_eq!(
         items
             .iter()
-            .filter(|i| i.kind == crate::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
+            .filter(|i| i.kind == boss_engine_runtime::deferred_scope::DEFERRED_SCOPE_ATTENTION_KIND)
             .count(),
         0,
         "transcript [deferred-scope] markers must not be recorded; got {items:?}",
@@ -97,10 +97,10 @@ async fn deferred_scope_transcript_marker_is_not_recorded() {
 fn write_followups_artifact(dir: &Path, execution_id: &str, payload: &str) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
-        crate::structured_output::path_for(
+        boss_engine_runtime::structured_output::path_for(
             dir,
             execution_id,
-            crate::structured_output::StructuredOutputKind::Followups,
+            boss_engine_runtime::structured_output::StructuredOutputKind::Followups,
         ),
         payload,
     )
@@ -117,7 +117,7 @@ fn write_followups_artifact(dir: &Path, execution_id: &str, payload: &str) {
 async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_new_entry() {
     let workspace = tempdir().unwrap();
     let (_dir, db, product_id, chore_id, execution_id) = fixture(workspace.path());
-    db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+    db.submit_worker_proposal(boss_engine_runtime::work::SubmitWorkerProposalInput {
         execution_id: &execution_id,
         work_item_id: &chore_id,
         kind: ProposalKind::FollowupTask,
@@ -134,7 +134,7 @@ async fn followup_artifact_dedupes_the_proposal_covered_item_but_still_lands_a_n
     );
 
     let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
@@ -192,7 +192,7 @@ async fn followup_artifact_lands_when_no_proposal_exists_and_counts_the_hit() {
     );
 
     let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();
@@ -240,7 +240,7 @@ async fn followup_artifact_lands_with_seam_off_without_counting_fallback_hit() {
     );
 
     let flags_dir = tempdir().unwrap();
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.load().unwrap();

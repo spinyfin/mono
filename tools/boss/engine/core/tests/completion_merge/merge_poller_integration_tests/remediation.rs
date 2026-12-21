@@ -17,8 +17,10 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::*;
-use crate::conflict_remediation::{ConflictRemediationJob, ConflictRemediationQueue, RemediationDisposition};
-use crate::work::ConflictResolution;
+use boss_engine_runtime::conflict_remediation::{
+    ConflictRemediationJob, ConflictRemediationQueue, RemediationDisposition,
+};
+use boss_engine_runtime::work::ConflictResolution;
 
 struct ManualClock {
     origin: Instant,
@@ -127,7 +129,7 @@ fn handler_with_ladder_enabled(
     publisher: Arc<RecordingPublisher>,
     flags_dir: &tempfile::TempDir,
 ) -> WorkerCompletionHandler {
-    let flags = Arc::new(crate::feature_flags::FeatureFlagsStore::new(
+    let flags = Arc::new(boss_engine_runtime::feature_flags::FeatureFlagsStore::new(
         flags_dir.path().join("feature-flags.toml"),
     ));
     flags.set("conflict_ladder_mechanical_rebase", true).unwrap();
@@ -142,7 +144,7 @@ fn handler_with_ladder_enabled(
         publisher,
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     )
     .with_feature_flags(flags)
 }

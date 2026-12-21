@@ -483,7 +483,7 @@ impl ConflictRemediationQueue {
 
     /// [`with_limits`] with an explicit clock so cooldown tests can advance
     /// time without sleeping. Production uses [`Instant::now`].
-    pub(crate) fn with_clock(
+    pub fn with_clock(
         job: Arc<dyn ConflictRemediationJob>,
         max_concurrent: usize,
         cooldown: Duration,

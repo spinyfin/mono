@@ -59,14 +59,14 @@ fn review_guide_execution_fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb
     db.record_execution_launch_config(&execution.id, "codex", "gpt-6-astra", None)
         .unwrap();
     assert_eq!(
-        crate::driver_transcript::driver_for_execution(&db, &execution.id)
+        boss_engine_runtime::driver_transcript::driver_for_execution(&db, &execution.id)
             .unwrap()
             .descriptor()
             .name,
         "codex"
     );
     assert_eq!(
-        crate::driver_transcript::driver_for_spawned_execution(&db, &execution.id)
+        boss_engine_runtime::driver_transcript::driver_for_spawned_execution(&db, &execution.id)
             .unwrap()
             .descriptor()
             .name,
@@ -270,11 +270,12 @@ fn submit_guide_outcome(
     db: &WorkDb,
     execution_id: &str,
     markdown: &str,
-) -> std::result::Result<crate::work::SubmitWorkerProposalOutcome, boss_protocol::ProposalSubmissionError> {
+) -> std::result::Result<boss_engine_runtime::work::SubmitWorkerProposalOutcome, boss_protocol::ProposalSubmissionError>
+{
     let execution = db.get_execution(execution_id).unwrap();
-    crate::review_guide_validation::submit_worker_proposal_with_flags(
+    boss_engine_runtime::review_guide_validation::submit_worker_proposal_with_flags(
         db,
-        crate::work::SubmitWorkerProposalInput {
+        boss_engine_runtime::work::SubmitWorkerProposalInput {
             execution_id,
             work_item_id: &execution.work_item_id,
             kind: boss_protocol::ProposalKind::ReviewGuide,

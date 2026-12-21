@@ -12,10 +12,10 @@ async fn blocked_dependency_parent_with_conflicting_pr_still_mints() {
     let (_product, chore) = make_chore_in_review(&db, "C-dep-conflict", pr);
     db.update_work_item(
         &chore,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("blocked".into()),
             blocked_reason: Some("dependency".into()),
-            ..crate::work::WorkItemPatch::default()
+            ..boss_engine_runtime::work::WorkItemPatch::default()
         },
     )
     .unwrap();
@@ -31,8 +31,8 @@ async fn blocked_dependency_parent_with_conflicting_pr_still_mints() {
     let outcome = run_one_pass(&db, probe.as_ref(), publisher.as_ref(), None, None, Some(&core_host())).await;
     assert_eq!(outcome.conflict_flagged, 1);
     match db.get_work_item(&chore).unwrap() {
-        crate::work::WorkItem::Chore(t) => {
-            assert_eq!(t.status, crate::work::TaskStatus::Blocked);
+        boss_engine_runtime::work::WorkItem::Chore(t) => {
+            assert_eq!(t.status, boss_engine_runtime::work::TaskStatus::Blocked);
             assert_eq!(t.blocked_reason.as_deref(), Some("dependency"));
         }
         other => panic!("expected chore, got {other:?}"),
@@ -76,7 +76,7 @@ async fn conflicting_pr_with_open_in_review_revisions_mints_a_runnable_fix() {
     let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1508";
     let (_product, chore) = make_chore_in_review(&db, "C-conflict-siblings", pr);
-    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let checker = boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Open);
     let prior = db
         .create_revision(
             boss_protocol::CreateRevisionInput::builder()
@@ -88,9 +88,9 @@ async fn conflicting_pr_with_open_in_review_revisions_mints_a_runnable_fix() {
         .unwrap();
     db.update_work_item(
         &prior.id,
-        crate::work::WorkItemPatch {
+        boss_engine_runtime::work::WorkItemPatch {
             status: Some("in_review".into()),
-            ..crate::work::WorkItemPatch::default()
+            ..boss_engine_runtime::work::WorkItemPatch::default()
         },
     )
     .unwrap();

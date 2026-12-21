@@ -26,13 +26,13 @@ use boss_protocol::{BranchNaming, ExecutionKind, ExecutionStatus, ProposalKind, 
 use tempfile::{TempDir, tempdir};
 use tokio::sync::Mutex;
 
-use crate::test_support::*;
-use crate::work::{
+use boss_engine_runtime::work::{
     ConflictResolutionInsertInput, CreateExecutionInput, FakePrStateChecker, PendingMergeCheck, PrOpenState,
     PrStateChecker, ReviewBatchCreateInput, ReviewBatchMemberCreateInput, ReviewBatchMemberRole,
     ReviewBatchMemberStatus, ReviewBatchPhase, ReviewClassification, SubmitWorkerProposalInput, TaskStatus, WorkDb,
     WorkItem, WorkItemPatch, WorkerPrCompletionTarget,
 };
+use boss_engine_test_support::*;
 
 /// The completion fixture harness, wired to the engine's real detectors and
 /// validators rather than the crate fixtures' no-op collaborators.
@@ -40,13 +40,14 @@ fn engine_harness(db: Arc<WorkDb>, detector: Arc<dyn PrDetector>) -> TestHarness
     let mut harness = TestHarness::new(db, detector);
     harness.handler = harness
         .handler
-        .with_collaborators(crate::completion_adapters::completion_collaborators());
+        .with_collaborators(boss_engine_runtime::completion_adapters::completion_collaborators());
     harness
 }
 
 /// [`integration_handler`] with the engine's real collaborators.
 fn engine_integration_handler(db: Arc<WorkDb>, pr_url: &str) -> WorkerCompletionHandler {
-    integration_handler(db, pr_url).with_collaborators(crate::completion_adapters::completion_collaborators())
+    integration_handler(db, pr_url)
+        .with_collaborators(boss_engine_runtime::completion_adapters::completion_collaborators())
 }
 
 mod conflict_watch;

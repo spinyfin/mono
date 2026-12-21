@@ -18,9 +18,9 @@ use boss_work_db::{GithubMergeIntentInsertInput, PrPollStateInput, WorkerPrCompl
 use tempfile::tempdir;
 
 use super::*;
-use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
-use crate::merge_flow_test_stubs::RecordingQueue;
-use crate::work::CreateExecutionInput;
+use boss_engine_runtime::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
+use boss_engine_runtime::merge_flow_test_stubs::RecordingQueue;
+use boss_engine_runtime::work::CreateExecutionInput;
 
 const REJECTED: &str = "rejected-head";
 const RESOLVED: &str = "resolved-head";

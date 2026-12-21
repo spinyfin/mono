@@ -7,7 +7,7 @@ async fn merged_pr_redispatches_leaseless_review_revision_converted_in_place() {
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let pr = "https://github.com/foo/bar/pull/1502";
     let (product_id, parent_id) = make_chore_in_review(&db, "leaseless-review-followup", pr);
-    let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
+    let checker = boss_engine_runtime::work::FakePrStateChecker::always(boss_engine_runtime::work::PrOpenState::Open);
     let revision = db
         .create_revision(
             boss_protocol::CreateRevisionInput::builder()
@@ -59,7 +59,7 @@ async fn merged_pr_redispatches_leaseless_review_revision_converted_in_place() {
         publisher.clone(),
         Arc::new(NoopPaneReleaser),
         Arc::new(NoopProbeQueuer),
-        crate::completion_adapters::completion_collaborators(),
+        boss_engine_runtime::completion_adapters::completion_collaborators(),
     );
     let mut outcome = SweepOutcome::default();
     // Exercise the post-transaction merge step directly: no periodic

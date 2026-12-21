@@ -9,7 +9,7 @@ use crate::work::WorkDb;
 use boss_work_db::ReviewBatchDispatch;
 
 #[derive(Default)]
-pub(crate) struct RecordingQueue {
+pub struct RecordingQueue {
     pub submitted: Mutex<Vec<String>>,
 }
 
@@ -33,14 +33,14 @@ impl DirectMergeExecutor for RecordingQueue {
 /// Stub delta review dispatcher that mirrors [`crate::merge_intent::LiveDeltaReviewDispatcher`]:
 /// creates a real pre-merge batch in `WorkDb` with `single_reviewer_light = false`
 /// (normal reviewer pair) using `request_delta_review_batch_for_pool`.
-pub(crate) struct StubDeltaReviewDispatcher {
+pub struct StubDeltaReviewDispatcher {
     base_sha: String,
     dispatched_heads: Mutex<Vec<String>>,
     pub pool_size: usize,
 }
 
 impl StubDeltaReviewDispatcher {
-    pub(crate) fn new(base_sha: &str) -> Self {
+    pub fn new(base_sha: &str) -> Self {
         Self {
             base_sha: base_sha.to_owned(),
             dispatched_heads: Mutex::new(Vec::new()),
@@ -48,7 +48,7 @@ impl StubDeltaReviewDispatcher {
         }
     }
 
-    pub(crate) fn dispatched(&self) -> Vec<String> {
+    pub fn dispatched(&self) -> Vec<String> {
         self.dispatched_heads.lock().unwrap().clone()
     }
 }
