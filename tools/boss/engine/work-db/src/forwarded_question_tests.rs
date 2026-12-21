@@ -778,6 +778,7 @@ fn rewrite_refusals_restore_when_forwarded_question_rewrites_is_off() {
         GatekeeperResolution::Forward {
             text: "Line one\nLine two".into(),
             explanation: "Context:\nThis work is already tracked in a follow-up task.".into(),
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();
