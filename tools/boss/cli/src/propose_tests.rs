@@ -288,6 +288,119 @@ fn multiple_choice_flags_build_the_typed_question_and_enforce_the_choice_rules()
 }
 
 #[test]
+fn prerequisite_answer_types_parse_with_each_explanation_source_without_a_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("explanation.txt");
+    std::fs::write(&file, explanation::tests::VALID).unwrap();
+    let sources = [
+        vec!["--explanation", explanation::tests::VALID],
+        vec!["--explanation-file", file.to_str().unwrap()],
+        std::iter::once("--explanation")
+            .chain(explanation::tests::VALID.lines())
+            .collect(),
+    ];
+    let references = [
+        vec![],
+        vec!["--prerequisite-id", "task_example"],
+        vec!["--prerequisite-pr", "https://github.com/acme/widget/pull/9"],
+        vec!["--prerequisite-pr", "acme/widget#9"],
+        vec!["--prerequisite-pr", "9"],
+        vec!["--prerequisite-id", "task_example", "--prerequisite-pr", "9"],
+    ];
+    for kind in ["link-prerequisite-task", "create-prerequisite-task"] {
+        for reference in &references {
+            if kind == "link-prerequisite-task" && reference.is_empty() {
+                continue;
+            }
+            for source in &sources {
+                let mut argv = vec![
+                    "boss",
+                    "propose",
+                    "done",
+                    "--outcome",
+                    "blocked",
+                    "--summary",
+                    "Need other work first",
+                    "--answer-type",
+                    kind,
+                ];
+                if kind == "create-prerequisite-task" {
+                    argv.extend([
+                        "--prerequisite-name",
+                        "Fix fixture",
+                        "--prerequisite-brief",
+                        "Repair fixture",
+                    ]);
+                }
+                argv.extend(reference);
+                argv.extend(source);
+                let Commands::Propose(args) = Cli::try_parse_from(&argv)
+                    .unwrap_or_else(|error| panic!("{argv:?}: {error}"))
+                    .command
+                else {
+                    panic!("expected propose")
+                };
+                payload_for(args.command.unwrap()).unwrap();
+
+                argv.extend(["--question", "Wait for the other work?"]);
+                let Commands::Propose(args) = Cli::try_parse_from(&argv).unwrap().command else {
+                    panic!("expected propose")
+                };
+                let error = payload_for(args.command.unwrap()).unwrap_err();
+                let expected = match kind {
+                    "link-prerequisite-task" => {
+                        "--question does not apply to --answer-type link-prerequisite-task; the engine words the question from the existing task it resolves"
+                    }
+                    _ => {
+                        "--question does not apply to --answer-type create-prerequisite-task; the engine words the question from --prerequisite-name"
+                    }
+                };
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn question_bearing_answer_types_require_question_at_parse_time() {
+    for kind in ["yes-no", "yes-no-wait", "multiple-choice"] {
+        let mut argv = vec![
+            "boss",
+            "propose",
+            "done",
+            "--outcome",
+            "blocked",
+            "--summary",
+            "Need a decision",
+            "--answer-type",
+            kind,
+            "--explanation",
+            explanation::tests::VALID,
+        ];
+        match kind {
+            "yes-no-wait" => argv.extend([
+                "--prerequisite-name",
+                "Confirm window",
+                "--prerequisite-brief",
+                "Confirm maintenance window",
+            ]),
+            "multiple-choice" => argv.extend([
+                "--choices",
+                "Gradual",
+                "Immediate",
+                "--dispositions",
+                "resume",
+                "resume",
+            ]),
+            _ => {}
+        }
+        let error = Cli::try_parse_from(argv).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--question <QUESTION>"), "{error}");
+    }
+}
+
+#[test]
 fn prerequisite_question_flags_travel_together_and_build_the_typed_question() {
     let base = [
         "boss",
