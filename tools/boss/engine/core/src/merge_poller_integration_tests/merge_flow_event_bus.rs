@@ -7,7 +7,7 @@
 //! without waiting for a periodic merge-poller sweep tick — and that turning
 //! off the `merge_flow_event_bus` kill switch restores sweep-only behaviour.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,33 +19,11 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, report_conflict};
-use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
+use crate::merge_flow_test_stubs::RecordingQueue;
 use crate::work::CreateExecutionInput;
 
 const REJECTED: &str = "rejected-head";
 const RESOLVED: &str = "resolved-head";
-
-#[derive(Default)]
-struct RecordingQueue {
-    submitted: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl DirectMergeExecutor for RecordingQueue {
-    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
-        panic!("a resumed merge must pin its repaired head")
-    }
-
-    async fn execute_matching_head(&self, _: &str, head: Option<&str>) -> Result<DirectMergeSuccess> {
-        let head = head.expect("pinned head");
-        self.submitted.lock().unwrap().push(head.into());
-        Ok(DirectMergeSuccess { head_sha: head.into() })
-    }
-
-    async fn disarm(&self, _: &str) -> Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct EquivalentRepairReview;

@@ -461,8 +461,9 @@ pub(crate) fn answer_in_tx(
             // against the rest of the chain, not against a revision about to
             // disappear. Review-finding revisions queued on the PR wait
             // behind the port.
-            archive_revision_task(
+            archive_revision_task_as_actor(
                 tx,
+                pending,
                 &asker.id,
                 now,
                 ArchiveProvenance::new(
@@ -472,6 +473,7 @@ pub(crate) fn answer_in_tx(
                         crate::answer_blocks::AnswerAuthor::from_actor(attribution.actor).display_actor()
                     ),
                 ),
+                "engine",
             )?;
             let port = assert_parent_revisable_and_insert_as_actor_with_provenance(
                 pending,

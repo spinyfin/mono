@@ -891,6 +891,7 @@ impl WorkDb {
                         attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
                         &task.updated_at,
                     )?;
+                    crate::merge_intent::stage_findings_revision_dropped_if_active_in_tx(tx, pending, id)?;
                 }
                 _ => {}
             }

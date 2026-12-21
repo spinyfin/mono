@@ -703,6 +703,7 @@ pub(crate) fn apply_bound_in_tx(
             );
             let archived = crate::chain_helpers::archive_revision_task_as_actor(
                 conn,
+                pending,
                 &revision.id,
                 &now,
                 ArchiveProvenance::new(ARCHIVE_MECHANISM_OWNER_ANSWER, &reason),

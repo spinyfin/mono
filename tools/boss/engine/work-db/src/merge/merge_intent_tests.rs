@@ -1341,3 +1341,51 @@ fn the_review_clears_a_head_only_with_a_clean_verdict_or_a_no_op_skip() {
     verdict(&f, "head-1", REVIEW_GATE_OUTCOME_SKIPPED_NOOP);
     assert_eq!(clearance(&f), MergeIntentReviewClearance::NotCleared);
 }
+
+#[test]
+fn delta_dispatch_due_paces_failed_batches_but_not_the_first_hold() {
+    let f = fixture();
+    let intent = f.request();
+    assert!(
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "missing attempt row is due"
+    );
+
+    assert!(f.db.hold_merge_intent_for_delta_review(&intent.id, "head-1").unwrap());
+    assert!(
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "first hold with attempts=0 must still be due"
+    );
+
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET attempts = 1, last_attempt = unixepoch()
+             WHERE intent_id = ?1 AND head_sha = 'head-1'",
+            [&intent.id],
+        )
+        .unwrap();
+    assert!(
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "a significance-review claim with empty detail must still be due"
+    );
+
+    f.db.record_merge_intent_delta_review_batch(&intent.id, "head-1", "batch-1")
+        .unwrap();
+    assert!(
+        !f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "a just-recorded batch must wait out the attempt-scaled delay"
+    );
+
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000 WHERE intent_id = ?1",
+            [&intent.id],
+        )
+        .unwrap();
+    assert!(
+        f.db.merge_intent_delta_dispatch_due(&intent.id, "head-1").unwrap(),
+        "after the delay the next batch is due"
+    );
+}
