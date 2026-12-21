@@ -949,6 +949,21 @@ pub fn finish_run_worker_pane_alive(db: &WorkDb, execution_id: &str, run_id: &st
     crate::test_support::finish_run_worker_pane_alive(db, execution_id, run_id, result_summary);
 }
 
+pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
+    let execution = db.get_execution(execution_id).unwrap();
+    let report = db
+        .submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
+            execution_id,
+            work_item_id: &execution.work_item_id,
+            kind: ProposalKind::PrCreated,
+            payload_json: &serde_json::json!({"pr_url": pr_url}).to_string(),
+            idempotency_key: "published-pr",
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.proposal.state, ProposalState::Applied);
+}
+
 pub fn fixture(workspace_path: &Path) -> (TempDir, Arc<WorkDb>, String, String, String) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("boss.db");

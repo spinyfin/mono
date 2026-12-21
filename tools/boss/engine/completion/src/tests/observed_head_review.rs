@@ -381,6 +381,7 @@ async fn delivering_a_review_fix_admits_a_review_only_in_the_control_arm() {
                 .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
             if declared {
+                report_pr_created(&db, &execution, PR);
                 handler
                     .finalize_declared_run_done(&execution, boss_protocol::RunDoneOutcome::Delivered)
                     .await;

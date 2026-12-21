@@ -1962,6 +1962,7 @@ async fn finalize_closed_superseded_delivery(
             [chore_id, SUPERSEDE_CLOSED_PR],
         )
         .unwrap();
+    report_pr_created(&db, &exec.id, SUPERSEDE_CLOSED_PR);
     let done_payload = serde_json::json!({
         "outcome": "delivered",
         "summary": "Closed PR #2927 as superseded by #2977 per owner approval.",
@@ -1995,6 +1996,7 @@ async fn sweep_pending_finalizes_parks_a_confirmed_refusal_without_reprobing() {
     use crate::work::{FakePrStateChecker, PrBaseVerdict, PrOpenState};
     let workspace = tempdir().unwrap();
     let (_dir, db, _, chore_id, execution_id) = followup_fixture(workspace.path());
+    report_pr_created(&db, &execution_id, OWN_PR);
     stamp_delivered(&db, &execution_id);
     let checker = Arc::new(RecordingBaseChecker {
         inner: FakePrStateChecker::always(PrOpenState::Open).with_base(PrBaseVerdict::Refused("feature base".into())),
@@ -2292,9 +2294,12 @@ async fn detector_closed_without_supersede_declaration_still_fails() {
     let detector = StubPrDetector::ok_status(PrStatus::Closed {
         url: SUPERSEDE_CLOSED_PR.to_owned(),
     });
+    // Cold declared-delivery fallback is retained only for runtime rollback.
+    let flags = flags_on_run_done(workspace.path());
+    flags.set("proposal_only_pr_reports", false).unwrap();
     let handler = TestHarness::new(db.clone(), detector)
         .handler
-        .with_feature_flags(flags_on_run_done(workspace.path()))
+        .with_feature_flags(flags)
         .with_branch_verifier(StubBranchVerifier::ok(&own_branch(&execution_id)));
     let outcome = handler
         .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
@@ -2320,6 +2325,7 @@ async fn unexplained_closed_unmerged_pr_without_supersede_declaration_still_fail
         .unwrap()
         .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", [&chore_id, closed_pr])
         .unwrap();
+    report_pr_created(&db, &execution_id, closed_pr);
     stamp_delivered(&db, &execution_id);
 
     let handler = TestHarness::new(db.clone(), StubPrDetector::ok(None))
@@ -2353,6 +2359,7 @@ async fn open_pr_with_superseded_declaration_is_refused() {
         .unwrap()
         .execute("UPDATE tasks SET pr_url = ?2 WHERE id = ?1", [&chore_id, open_pr])
         .unwrap();
+    report_pr_created(&db, &execution_id, open_pr);
     let done_payload = serde_json::json!({
         "outcome": "delivered",
         "summary": "Claimed superseded while PR is still open",

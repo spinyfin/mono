@@ -167,6 +167,7 @@ struct Scene {
 /// else queued for it: what dispatch leaves behind in production.
 fn scene(workspace: &std::path::Path) -> Scene {
     let (dir, db, _product, revision_id, execution_id) = revision_fixture(workspace, PR, REVIEWED);
+    report_pr_created(&db, &execution_id, PR);
     db.connect()
         .unwrap()
         .execute(
