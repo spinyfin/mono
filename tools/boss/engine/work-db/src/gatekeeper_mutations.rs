@@ -779,6 +779,87 @@ impl WorkDb {
             .context("reading recorded owner-approved retry_ci_job gatekeeper action")?;
         Ok(action_id)
     }
+
+    /// Mirror `owner_approved_ci_rerun` into the transactional read model.
+    /// Missing metadata defaults to `true` (matching the default-on kill switch).
+    pub fn set_owner_approved_ci_rerun(&self, enabled: bool) -> Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![OWNER_APPROVED_CI_RERUN_METADATA_KEY, enabled.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the mirrored `owner_approved_ci_rerun` kill switch from the
+    /// transactional read model (defaults to `true` when absent).
+    pub fn owner_approved_ci_rerun_enabled(&self) -> Result<bool> {
+        let conn = self.connect()?;
+        owner_approved_ci_rerun_enabled(&conn)
+    }
+}
+
+/// Metadata key mirroring the `owner_approved_ci_rerun` kill switch.
+pub(crate) const OWNER_APPROVED_CI_RERUN_METADATA_KEY: &str = "owner_approved_ci_rerun";
+
+pub(crate) fn owner_approved_ci_rerun_enabled(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [OWNER_APPROVED_CI_RERUN_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() != Some("false"))
+}
+
+/// Shared post-update sequence for returning an item to `in_review` after a
+/// CI retry (or retiring a stale CI-rerun card): clears the chain root's
+/// `ci_failure_exhausted` signal, moves a `ci_failure_exhausted`-blocked root
+/// back to `in_review`, stages board changes, and queues
+/// `PrReconcileRequested`. Returns the root id if a distinct root was touched.
+pub(crate) fn complete_ci_retry_return_to_review(
+    tx: &rusqlite::Transaction<'_>,
+    pending: &mut PendingEvents,
+    work_item_id: &str,
+    pr_url: String,
+    basis: &str,
+    actor: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    let root_id = crate::chain_helpers::chain_root(tx, work_item_id)?;
+    tx.execute(
+        "UPDATE task_blocked_signals
+            SET cleared_at = ?2
+          WHERE work_item_id = ?1
+            AND reason = 'ci_failure_exhausted'
+            AND cleared_at IS NULL",
+        params![root_id, now],
+    )?;
+    let touched_root = if root_id != work_item_id {
+        crate::task_status_audit::execute(
+            tx,
+            basis,
+            actor,
+            "UPDATE tasks
+                SET status = 'in_review',
+                    blocked_reason = NULL,
+                    blocked_detail = NULL,
+                    blocked_attempt_id = NULL,
+                    updated_at = ?2,
+                    last_status_actor = ?3
+              WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
+            params![root_id, now, actor],
+        )?;
+        stage_task_board_change(pending, tx, &root_id)?;
+        Some(root_id)
+    } else {
+        None
+    };
+    stage_task_board_change(pending, tx, work_item_id)?;
+    pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
+    Ok(touched_root)
 }
 
 /// Verified human owner approval for re-running a specific CI check on a

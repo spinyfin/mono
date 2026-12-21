@@ -565,33 +565,15 @@ fn finish_ci_retry_gate(
               WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_gatekeeper'",
             params![event.work_item_id, now, ACTOR, autostart],
         )?;
-        tx.execute(
-            "UPDATE task_blocked_signals
-                SET cleared_at = ?2
-              WHERE work_item_id = ?1
-                AND reason = 'ci_failure_exhausted'
-                AND cleared_at IS NULL",
-            params![root.id, now],
+        crate::gatekeeper_mutations::complete_ci_retry_return_to_review(
+            tx,
+            pending,
+            &event.work_item_id,
+            pr_url,
+            "gatekeeper_ci_retry",
+            ACTOR,
+            now,
         )?;
-        if root.id != event.work_item_id {
-            crate::task_status_audit::execute(
-                tx,
-                "gatekeeper_ci_retry",
-                ACTOR,
-                "UPDATE tasks
-                    SET status = 'in_review',
-                        blocked_reason = NULL,
-                        blocked_detail = NULL,
-                        blocked_attempt_id = NULL,
-                        updated_at = ?2,
-                        last_status_actor = ?3
-                  WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'ci_failure_exhausted'",
-                params![root.id, now, ACTOR],
-            )?;
-            stage_task_board_change(pending, tx, &root.id)?;
-        }
-        stage_task_board_change(pending, tx, &event.work_item_id)?;
-        pending.push(boss_event_bus::Event::PrReconcileRequested { pr_url });
     } else {
         crate::task_status_audit::execute(
             tx,
@@ -826,10 +808,10 @@ fn validate_ci_rerun_on_yes_in_tx(
         ));
     }
     let head_sha = spec.head_sha.trim();
-    if head_sha.is_empty() || head_sha.chars().any(char::is_whitespace) {
+    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(refuse(
             Refusal::InvalidResolution,
-            "Retry-CI-on-yes requires a non-empty PR head commit SHA without whitespace.",
+            "Retry-CI-on-yes requires a full 40-character hex PR head commit SHA.",
         ));
     }
     let pr_url = if spec.pr_url.trim().is_empty() {

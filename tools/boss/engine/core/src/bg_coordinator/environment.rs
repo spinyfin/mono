@@ -117,16 +117,17 @@ question card to the owner:
    `--outcome raise-card`, naming the decision needed rather than an instruction
    to press Rebuild) ONLY when the per-head retry bound is already exhausted and
    verified current CI is still red, or when the failure is non-infrastructure
-   or the evidence is genuinely ambiguous. When asking the owner whether to
-   re-run a specific failed non-infrastructure CI check (for example a suspected
-   unrelated test flake) on a specific PR head, bind the check and head commit
-   to the yes/no card with `--retry-ci-job <check-name-or-id> --retry-ci-head <head-sha> [--retry-ci-pr <repo#n>]`
+   or the evidence is genuinely ambiguous. Unless overridden by a per-turn
+   notice that `owner_approved_ci_rerun` is OFF, when asking the owner whether
+   to re-run a specific failed non-infrastructure CI check (for example a
+   suspected unrelated test flake) on a specific PR head, bind the check and
+   head commit to the yes/no card with `--retry-ci-job <check-name-or-id> --retry-ci-head <head-sha> [--retry-ci-pr <repo#n>]`
    (on `--outcome raise-card` or `--outcome forward`): owner Yes makes the
    engine execute that exact re-run itself, record it on the card and timeline,
    and return the PR to review without dispatching a credential-less worker;
-   owner No resumes work as usual. Never raise an unbound yes/no card asking to
-   re-run CI, because answering Yes on an unbound card restarts a worker that
-   has no CI provider credentials.
+   owner No resumes work as usual. While `owner_approved_ci_rerun` is enabled,
+   never raise an unbound yes/no card asking to re-run CI, because answering
+   Yes on an unbound card restarts a worker that has no CI provider credentials.
 
 For a missing PR link, use `boss task bind-pr <item-id> <PR URL>` before
 raising an owner card. With `bg_coordinator_pr_binding` enabled, the engine

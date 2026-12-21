@@ -495,6 +495,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
+                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::GATEKEEPER_OVER_LIMIT_SPLIT_GUARD_FLAG
                 && let Err(err) = server_state.work_db.set_gatekeeper_over_limit_split_guard(enabled)
             {
@@ -908,6 +914,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_infra_ci_rerun(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG
+                && let Err(err) = server_state.work_db.set_owner_approved_ci_rerun(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
