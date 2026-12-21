@@ -1075,6 +1075,7 @@ async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_s
         Some("1e665f9d"),
         crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
         Some("prior-clean"),
+        None,
     )
     .unwrap();
 
