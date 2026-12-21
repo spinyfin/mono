@@ -822,6 +822,12 @@ mod tests {
         active_during_run: Mutex<bool>,
     }
 
+    impl RecordingLockfileCube {
+        fn lease_id(&self) -> String {
+            format!("verify-lease-{}", self.workspace_path.display())
+        }
+    }
+
     crate::stub_cube_client! { RecordingLockfileCube {
         async fn ensure_repo(&self, origin: &str) -> Result<CubeRepoHandle> {
             self.ensured_repos.lock().unwrap().push(origin.to_owned());
@@ -844,7 +850,7 @@ mod tests {
                 return Err(anyhow!("transient lease contention"));
             }
             Ok(CubeWorkspaceLease {
-                lease_id: "lock-verify-lease-1".to_owned(),
+                lease_id: self.lease_id(),
                 workspace_id: "mono-agent-verify".to_owned(),
                 workspace_path: self.workspace_path.clone(),
                 dirty_verified: None,
@@ -889,7 +895,7 @@ mod tests {
             workspace_runner: Arc::new(ImmediateLockfileRun(move |ws: &Path, base: &str, files: &[String]| {
                 let tracked = crate::ladder_lease_registry::snapshot()
                     .iter()
-                    .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
+                    .any(|(lease_id, _)| lease_id == &cube_for_runner.lease_id());
                 *cube_for_runner.active_during_run.lock().unwrap() = tracked;
                 assert_eq!(ws, dir.path());
                 assert_eq!(base, "55eb8f643c");
@@ -920,11 +926,11 @@ mod tests {
             *cube.positioned_revs.lock().unwrap(),
             vec!["d73635507185c029f275b86269eadfc027b71da2".to_owned()]
         );
-        assert_eq!(*cube.released.lock().unwrap(), vec!["lock-verify-lease-1".to_owned()]);
+        assert_eq!(*cube.released.lock().unwrap(), vec![cube.lease_id()]);
         assert!(
             !crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+                .any(|(lease_id, _)| lease_id == &cube.lease_id())
         );
     }
 
@@ -955,11 +961,11 @@ mod tests {
             })
             .await;
         assert!(matches!(result, Err(SourceError::Incomplete(_))), "{result:?}");
-        assert_eq!(*cube.released.lock().unwrap(), ["lock-verify-lease-1"]);
+        assert_eq!(*cube.released.lock().unwrap(), [cube.lease_id()]);
         assert!(
             !crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(id, _)| id == "lock-verify-lease-1")
+                .any(|(id, _)| id == &cube.lease_id())
         );
     }
 
