@@ -237,7 +237,9 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
             return;
         }
         FrontendRequest::ResolveGatekeeperEvent {
-            resolution, outcome, ..
+            mut resolution,
+            outcome,
+            ..
         } => {
             let is_retry_workspace = matches!(resolution, boss_protocol::GatekeeperResolution::RetryWorkspace { .. });
             if is_retry_workspace
@@ -256,6 +258,46 @@ pub(super) async fn handle(ctx: Dispatch, request: FrontendRequest) {
                     ),
                 );
                 return;
+            }
+            let retry_ci_spec = match &mut resolution {
+                boss_protocol::GatekeeperResolution::RaiseCard { retry_ci_on_yes, .. }
+                | boss_protocol::GatekeeperResolution::Forward { retry_ci_on_yes, .. } => retry_ci_on_yes.as_mut(),
+                _ => None,
+            };
+            if let Some(spec) = retry_ci_spec {
+                if !ctx
+                    .server_state
+                    .feature_flags
+                    .is_enabled(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG)
+                {
+                    send_response(
+                        &ctx.sink,
+                        &ctx.request_id,
+                        rejection(
+                            Some(binding.event_id),
+                            GatekeeperRefusal::HumanOnly,
+                            "Owner-approved CI re-run cards are disabled (`owner_approved_ci_rerun` is off).",
+                        ),
+                    );
+                    return;
+                }
+                if !spec.pr_url.trim().is_empty() {
+                    match ci_jobs::resolve_pr_url(&ctx.work_db, &spec.pr_url) {
+                        Ok(url) => spec.pr_url = url,
+                        Err(err) => {
+                            send_response(
+                                &ctx.sink,
+                                &ctx.request_id,
+                                rejection(
+                                    Some(binding.event_id),
+                                    GatekeeperRefusal::InvalidResolution,
+                                    &format!("{err:#}"),
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
             }
             if let Err(err) = ci_jobs::verify_all_failed_checks_retried_if_applicable(&ctx, &binding, &resolution).await
             {

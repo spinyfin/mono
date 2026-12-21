@@ -2781,6 +2781,23 @@ pub struct SupersedeCloseAuthorization {
     pub superseding_pr: String,
 }
 
+/// Structured CI check re-run action bound to a Yes/No owner card.
+///
+/// Bounded to one specific failed check (`job`) on one specific PR (`pr_url`)
+/// and head commit (`head_sha`). When the repo owner answers Yes, the engine
+/// executes the re-run itself through its CI retry path, records it on the
+/// card and in the gatekeeper audit timeline, and returns the PR to review
+/// without dispatching a worker.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CiRerunOnYes {
+    pub pr_url: String,
+    pub head_sha: String,
+    pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Immutable question and durable answer/withdrawal history.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, bon::Builder)]
 #[builder(on(String, into))]
@@ -2802,6 +2819,8 @@ pub struct OperatorQuestionRecord {
     #[serde(default)]
     #[builder(default)]
     pub complete_item_on_yes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_rerun_on_yes: Option<CiRerunOnYes>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

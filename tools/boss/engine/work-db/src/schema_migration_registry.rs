@@ -1018,6 +1018,16 @@ pub(super) fn all() -> Vec<Migration> {
             apply: conflict_mismatch::migrate_operator_forced_admission,
         },
         Migration {
+            id: "20261215_0600_operator_question_ci_rerun".into(),
+            legacy_version: None,
+            apply: |conn| {
+                if !table_has_column(conn, "operator_questions", "ci_rerun_json")? {
+                    conn.execute_batch("ALTER TABLE operator_questions ADD COLUMN ci_rerun_json TEXT")?;
+                }
+                Ok(())
+            },
+        },
+        Migration {
             id: "20261117_0210_operator_question_dismissal".into(),
             legacy_version: None,
             apply: pr_flow::question_dismissal::migrate,
@@ -1932,6 +1942,38 @@ mod tests {
         let applied: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261204_1815_launch_evidence_instructions_and_options'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 1);
+        drop(dir);
+    }
+
+    #[test]
+    fn operator_question_ci_rerun_migration_adds_column_on_upgrade() {
+        let (dir, db) = crate::test_support::open_db();
+        let path = db.path().to_path_buf();
+        {
+            let conn = db.connect().unwrap();
+            assert!(
+                super::table_has_column(&conn, "operator_questions", "ci_rerun_json").unwrap(),
+                "fresh DB should have operator_questions.ci_rerun_json"
+            );
+            conn.execute_batch(
+                "ALTER TABLE operator_questions DROP COLUMN ci_rerun_json;
+                 DELETE FROM schema_migrations WHERE id = '20261215_0600_operator_question_ci_rerun';",
+            )
+            .unwrap();
+            assert!(!super::table_has_column(&conn, "operator_questions", "ci_rerun_json").unwrap());
+        }
+        drop(db);
+        let upgraded = crate::WorkDb::open(path).unwrap();
+        let conn = upgraded.connect().unwrap();
+        assert!(super::table_has_column(&conn, "operator_questions", "ci_rerun_json").unwrap());
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE id = '20261215_0600_operator_question_ci_rerun'",
                 [],
                 |row| row.get(0),
             )

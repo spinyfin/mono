@@ -2133,7 +2133,6 @@ async fn non_ci_multiple_choice_resume_card_cannot_be_withdrawn_by_ci_retry() {
         "non-CI MultipleChoice resume card must remain pending"
     );
 }
-
 #[tokio::test]
 async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
     let citation = "//tools/boss/engine/app:app_test in https://buildkite.com/spinyfin/mono/builds/499#passed-job";
@@ -2187,3 +2186,595 @@ async fn bg_retry_refusal_skips_history_even_when_flag_enabled() {
 }
 
 mod worker_reads;
+
+const OWNER_CI_RERUN_EXPLANATION: &str = "\
+Context:\n\
+The macOS app test check failed on pull request 42 with an unrelated test flake.\n\
+Yes:\n\
+Re-run the failed macOS app test check on this commit and return the pull request to review.\n\
+No:\n\
+Keep investigating and fix the failure in code.\n\
+Recommendation:\n\
+Choose Yes to re-run the failed check once on this commit.";
+
+#[tokio::test]
+async fn owner_approved_ci_rerun_executes_retry_directly_records_card_and_timeline_and_returns_pr_to_review_without_dispatching_worker()
+ {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![
+            bk_failure("buildkite/mono/mac-app-build", "job-mac-flake"),
+            bk_failure("buildkite/mono/checks", "job-other"),
+        ],
+        vec![
+            bk_job("job-mac-flake", "mac-app-build", "empiricist", 1),
+            bk_job("job-other", "checks", "empiricist", 1),
+        ],
+    );
+    // `create_revision` auto-mints an initial `ready` execution; retire it to
+    // match a real `declared_blocked` CI-fix revision whose worker has ended.
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
+    let parent_id = fx.item.parent_task_id.clone().expect("PR owner parent");
+
+    // 1. Without an owner approval, the background coordinator is still refused
+    //    on deterministic test failures.
+    let refused = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/mac-app-build",
+            "reason": "Suspected unrelated flake without owner approval"
+        }))
+        .await;
+    assert_eq!(refused["type"], "gatekeeper_rejected", "{refused}");
+    assert_eq!(refused["reason"], "non_infra_failure", "{refused}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Gatekeeper raises a Yes/No owner card bound to that exact check and head commit.
+    let raised = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "outcome": placeholder_outcome("Ask owner whether to re-run failed macOS app test"),
+            "resolution": {
+                "outcome": "raise_card",
+                "on_item": fx.item.id,
+                "question": {
+                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
+                    "explanation": OWNER_CI_RERUN_EXPLANATION,
+                    "answer_type": {"kind": "yes_no"}
+                },
+                "complete_item_on_yes": false,
+                "retry_ci_on_yes": {
+                    "pr_url": "mono#42",
+                    "head_sha": "sha-head-42",
+                    "job": "buildkite/mono/mac-app-build",
+                    "reason": "Owner-approved flake re-run"
+                }
+            }
+        }))
+        .await;
+    assert_eq!(raised["type"], "gatekeeper_event", "{raised}");
+    assert_eq!(raised["detail"]["event"]["disposition"], "raised_card");
+
+    let questions = fx.state.work_db.list_operator_questions(&fx.item.id).unwrap();
+    assert_eq!(questions.len(), 1);
+    let card_id = questions[0].question.id.clone();
+    assert_eq!(questions[0].status, boss_protocol::OperatorQuestionStatus::Open);
+    assert_eq!(
+        questions[0].ci_rerun_on_yes.as_ref().map(|s| s.pr_url.as_str()),
+        Some(fx.pr_url.as_str())
+    );
+    assert_eq!(
+        questions[0].ci_rerun_on_yes.as_ref().map(|s| s.head_sha.as_str()),
+        Some("sha-head-42")
+    );
+    assert_eq!(
+        questions[0].ci_rerun_on_yes.as_ref().map(|s| s.job.as_str()),
+        Some("buildkite/mono/mac-app-build")
+    );
+
+    let execs_before = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    let mut reconcile_sub = fx.state.event_bus.subscribe(boss_event_bus::TopicFilter::kind(
+        boss_event_bus::EventKind::PrReconcileRequested,
+    ));
+
+    // 3. Repo owner answers Yes on the card.
+    fx.state.set_bg_coordinator_pid(None);
+    let answered = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": true}
+        }))
+        .await;
+    assert_eq!(answered["type"], "work_item_updated", "{answered}");
+
+    // Engine executed the re-run itself for ONLY the approved check, without
+    // retrying the sibling check or dispatching any worker.
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*fx.retried_job_ids.lock().unwrap(), vec!["job-mac-flake"]);
+    let execs_after = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    assert_eq!(
+        execs_after, execs_before,
+        "owner-approved CI re-run must not dispatch a credential-less worker"
+    );
+
+    // Revision returned to `in_review` and PR reconcile was triggered.
+    let boss_protocol::WorkItem::Task(updated_rev) = fx.state.work_db.get_work_item(&fx.item.id).unwrap() else {
+        panic!("expected task/revision");
+    };
+    assert_eq!(updated_rev.status, boss_protocol::TaskStatus::InReview);
+    assert_eq!(updated_rev.blocked_reason, None);
+    assert!(updated_rev.description.contains("## Repo owner approval"));
+
+    let bus_event = tokio::time::timeout(std::time::Duration::from_secs(2), reconcile_sub.recv())
+        .await
+        .expect("PrReconcileRequested event")
+        .expect("event bus open");
+    assert!(
+        matches!(bus_event, boss_event_bus::Event::PrReconcileRequested { ref pr_url } if pr_url == &fx.pr_url),
+        "expected PrReconcileRequested for {}, got {bus_event:?}",
+        fx.pr_url
+    );
+
+    // Card classification recorded on the PR owner card preserving true
+    // `deterministic` verdict (never relabeled as infra or success).
+    let boss_protocol::WorkItem::Chore(updated_parent) = fx.state.work_db.get_work_item(&parent_id).unwrap() else {
+        panic!("expected chore");
+    };
+    assert!(
+        updated_parent.ci_failure_classifications.iter().any(|c| {
+            c.job_id == "job-mac-flake"
+                && c.verdict == "deterministic"
+                && c.decision == "retried"
+                && c.matched_signature.as_deref() == Some(boss_protocol::OWNER_APPROVED_CI_RETRY_SIGNATURE)
+                && c.retry_job_id.as_deref() == Some("job-mac-flake-retry")
+                && c.summary_line().contains("Owner approved CI re-run")
+        }),
+        "PR card must carry the owner-approved retry classification: {:?}",
+        updated_parent.ci_failure_classifications
+    );
+
+    // Gatekeeper audit timeline carries the succeeded `retry_ci_job` action.
+    let digest = fx
+        .state
+        .work_db
+        .gatekeeper_digest_filtered(None, Some(&fx.item.id), 10)
+        .unwrap();
+    let event_detail = digest
+        .events
+        .iter()
+        .find(|e| e.event.id == "gk_ci")
+        .expect("gk_ci in timeline digest");
+    let retry_action = event_detail
+        .actions
+        .iter()
+        .find(|a| a.action_kind == GatekeeperActionKind::RetryCiJob)
+        .expect("retry_ci_job action in gatekeeper timeline");
+    let detail: Value = serde_json::from_str(&retry_action.detail_json).unwrap();
+    assert_eq!(detail["status"], "succeeded");
+    assert_eq!(detail["approved_by"], "human");
+    assert_eq!(detail["owner_question_id"], card_id);
+    assert_eq!(detail["head_sha"], "sha-head-42");
+    assert_eq!(detail["job_id"], "job-mac-flake");
+    assert_eq!(detail["retry_job_id"], "job-mac-flake-retry");
+    assert_eq!(detail["verdict"], "deterministic");
+    assert!(
+        retry_action
+            .detail_summary()
+            .as_deref()
+            .is_some_and(|s| s.contains("owner-approved")),
+        "timeline summary should note owner approval: {:?}",
+        retry_action.detail_summary()
+    );
+
+    // 4. Idempotent repeat Yes must not trigger a second Buildkite retry.
+    let repeat = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": true}
+        }))
+        .await;
+    assert_eq!(repeat["type"], "work_item_updated", "{repeat}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn owner_approved_ci_rerun_enforces_head_sha_bound_no_answer_and_human_only_guard() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+    );
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
+
+    let raised = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "outcome": placeholder_outcome("Ask owner about re-running test check"),
+            "resolution": {
+                "outcome": "raise_card",
+                "on_item": fx.item.id,
+                "question": {
+                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
+                    "explanation": OWNER_CI_RERUN_EXPLANATION,
+                    "answer_type": {"kind": "yes_no"}
+                },
+                "complete_item_on_yes": false,
+                "retry_ci_on_yes": {
+                    "pr_url": "mono#42",
+                    "head_sha": "sha-head-42",
+                    "job": "buildkite/mono/mac-app-build"
+                }
+            }
+        }))
+        .await;
+    assert_eq!(raised["type"], "gatekeeper_event", "{raised}");
+    let card_id = fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0]
+        .question
+        .id
+        .clone();
+
+    // Moving the PR head to a newer commit refuses owner Yes without retrying Buildkite.
+    {
+        let mut map = fx.probes.lock().unwrap();
+        map.get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-43".into());
+    }
+    fx.state.set_bg_coordinator_pid(None);
+    let moved_head = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": true}
+        }))
+        .await;
+    assert_eq!(moved_head["type"], "operator_question_error", "{moved_head}");
+    assert_eq!(moved_head["error"]["code"], "validation_failed", "{moved_head}");
+    assert!(
+        moved_head["error"]["message"].as_str().unwrap().contains("sha-head-43"),
+        "{moved_head}"
+    );
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open,
+        "question stays open when head moved and retry was not performed"
+    );
+
+    // Answering No does not call Buildkite and resumes the worker so it fixes the test.
+    let execs_before = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    let declined = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": false}
+        }))
+        .await;
+    assert_eq!(declined["type"], "work_item_updated", "{declined}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+    let execs_after = fx.state.work_db.list_executions(Some(&fx.item.id)).unwrap().len();
+    assert!(
+        execs_after > execs_before,
+        "declining flake re-run with No should resume worker investigation"
+    );
+}
+
+#[tokio::test]
+async fn bg_coordinator_ci_retry_honors_unused_structured_owner_approval_once_and_refuses_prose_or_mismatched_scope() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![
+            bk_failure("buildkite/mono/mac-app-build", "job-mac-flake"),
+            bk_failure("buildkite/mono/checks", "job-other"),
+        ],
+        vec![
+            bk_job("job-mac-flake", "mac-app-build", "empiricist", 1),
+            bk_job("job-other", "checks", "empiricist", 1),
+        ],
+    );
+
+    // 1. Prose approval in the task description without a structured human-answered
+    //    `ci_rerun_on_yes` card must still be refused as NonInfraFailure.
+    {
+        let conn = fx.state.work_db.connect().unwrap();
+        let new_desc = format!("{}\n\n## Repo owner approval\nAnswer: Yes", fx.item.description);
+        let new_sha = boss_work_db::gatekeeper::task_description_sha256(&new_desc);
+        conn.execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![fx.item.id, new_desc],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE gatekeeper_events SET task_description_sha256 = ?1 WHERE id = 'gk_ci'",
+            params![new_sha],
+        )
+        .unwrap();
+    }
+    let prose_only = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/mac-app-build",
+            "reason": "Brief prose mentions approval"
+        }))
+        .await;
+    assert_eq!(prose_only["type"], "gatekeeper_rejected", "{prose_only}");
+    assert_eq!(prose_only["reason"], "non_infra_failure", "{prose_only}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Seed an answered human `ci_rerun_on_yes` card whose retry has not yet
+    //    executed (e.g. a recovery turn after an earlier failure).
+    {
+        let conn = fx.state.work_db.connect().unwrap();
+        let q = boss_protocol::OperatorQuestion {
+            text: "Re-run the failed macOS app test on PR #42 as an unrelated flake?".into(),
+            explanation: OWNER_CI_RERUN_EXPLANATION.into(),
+            answer_type: boss_protocol::OperatorAnswerType::YesNo,
+        };
+        let spec = boss_protocol::CiRerunOnYes {
+            pr_url: fx.pr_url.clone(),
+            head_sha: "sha-head-42".into(),
+            job: "buildkite/mono/mac-app-build".into(),
+            reason: Some("Owner-approved flake re-run".into()),
+        };
+        conn.execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status,
+             answer_json, answered_by, answered_at, created_at, gatekeeper_event_id, complete_item_on_yes, ci_rerun_json)
+             VALUES ('oq_approved_1', ?1, NULL, NULL, ?2, 'answered', ?3, 'human', strftime('%s', 'now'),
+             strftime('%s', 'now'), 'gk_ci', 0, ?4)",
+            params![
+                fx.item.id,
+                serde_json::to_string(&q).unwrap(),
+                serde_json::to_string(&boss_protocol::OperatorAnswer::YesNo { value: true }).unwrap(),
+                serde_json::to_string(&spec).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // 2a. Different check on the same head is still refused.
+    let wrong_check = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/checks",
+            "reason": "Different check than approved"
+        }))
+        .await;
+    assert_eq!(wrong_check["type"], "gatekeeper_rejected", "{wrong_check}");
+    assert_eq!(wrong_check["reason"], "non_infra_failure", "{wrong_check}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2b. Different head commit for the same check is still refused.
+    {
+        let mut map = fx.probes.lock().unwrap();
+        map.get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-99".into());
+    }
+    let wrong_head = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/mac-app-build",
+            "reason": "Head commit changed"
+        }))
+        .await;
+    assert_eq!(wrong_head["type"], "gatekeeper_rejected", "{wrong_head}");
+    assert_eq!(wrong_head["reason"], "non_infra_failure", "{wrong_head}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+
+    // 2c. Exact check and exact head commit succeeds ONCE.
+    {
+        let mut map = fx.probes.lock().unwrap();
+        map.get_mut(&fx.pr_url).unwrap().head_ref_oid = Some("sha-head-42".into());
+    }
+    let approved_retry = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/mac-app-build",
+            "reason": "Executing owner-approved re-run on sha-head-42"
+        }))
+        .await;
+    assert_eq!(approved_retry["type"], "ci_job_retried", "{approved_retry}");
+    assert_eq!(approved_retry["receipt"]["job_id"], "job-mac-flake");
+    assert_eq!(approved_retry["receipt"]["classification_verdict"], "deterministic");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+
+    // 2d. A second retry attempt is refused (the approval is single-use and the
+    //     per-head retry bound is already spent).
+    let second_try = fx
+        .send(json!({
+            "type": "retry_ci_job",
+            "pr": "mono#42",
+            "job": "buildkite/mono/mac-app-build",
+            "reason": "Trying to reuse consumed owner approval"
+        }))
+        .await;
+    assert_eq!(second_try["type"], "gatekeeper_rejected", "{second_try}");
+    assert_eq!(second_try["reason"], "rate_limited", "{second_try}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn owner_approved_ci_rerun_kill_switch_disables_card_binding_and_coordinator_override() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+    );
+    fx.state
+        .feature_flags
+        .set(boss_feature_flags::OWNER_APPROVED_CI_RERUN_FLAG, false)
+        .unwrap();
+
+    let blocked_raise = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "outcome": placeholder_outcome("Try raising CI rerun card while kill switch is off"),
+            "resolution": {
+                "outcome": "raise_card",
+                "on_item": fx.item.id,
+                "question": {
+                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
+                    "explanation": OWNER_CI_RERUN_EXPLANATION,
+                    "answer_type": {"kind": "yes_no"}
+                },
+                "complete_item_on_yes": false,
+                "retry_ci_on_yes": {
+                    "pr_url": "mono#42",
+                    "head_sha": "sha-head-42",
+                    "job": "buildkite/mono/mac-app-build"
+                }
+            }
+        }))
+        .await;
+    assert_eq!(blocked_raise["type"], "gatekeeper_rejected", "{blocked_raise}");
+    assert_eq!(blocked_raise["reason"], "human_only", "{blocked_raise}");
+}
+
+async fn raise_owner_rerun_card(fx: &BgCiFixture) -> String {
+    fx.state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'failed' WHERE work_item_id = ?1 AND status = 'ready'",
+            [&fx.item.id],
+        )
+        .unwrap();
+    let raised = fx
+        .send(json!({
+            "type": "resolve_gatekeeper_event",
+            "event_id": "gk_ci",
+            "outcome": placeholder_outcome("Ask owner about re-running test check"),
+            "resolution": {
+                "outcome": "raise_card",
+                "on_item": fx.item.id,
+                "question": {
+                    "text": "Re-run the failed macOS app test on PR #42 as an unrelated flake?",
+                    "explanation": OWNER_CI_RERUN_EXPLANATION,
+                    "answer_type": {"kind": "yes_no"}
+                },
+                "complete_item_on_yes": false,
+                "retry_ci_on_yes": {
+                    "pr_url": "mono#42",
+                    "head_sha": "sha-head-42",
+                    "job": "buildkite/mono/mac-app-build"
+                }
+            }
+        }))
+        .await;
+    assert_eq!(raised["type"], "gatekeeper_event", "{raised}");
+    fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0]
+        .question
+        .id
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_approved_ci_rerun_provider_timeout_closes_reservation_so_the_owner_can_answer_yes_again() {
+    let fx = BgCiFixture::with_behavior(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+        Arc::new(ReaderBehavior {
+            retry_delay: true,
+            ..Default::default()
+        }),
+    );
+    let card_id = raise_owner_rerun_card(&fx).await;
+    fx.state.set_bg_coordinator_pid(None);
+    let yes = json!({
+        "type": "answer_operator_question",
+        "id": card_id,
+        "answer": {"kind": "yes_no", "value": true}
+    });
+    let timed_out = fx.send(yes.clone()).await;
+    assert_eq!(timed_out["type"], "work_error", "{timed_out}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Open
+    );
+    assert_eq!(
+        fx.state.work_db.owner_question_ci_retry_action(&card_id).unwrap(),
+        None,
+        "a timed-out owner retry must not leave a pending reservation"
+    );
+    // A second Yes is not refused as "already used": it reaches the provider again.
+    let again = fx.send(yes).await;
+    assert_eq!(again["type"], "work_error", "{again}");
+    assert!(!again.to_string().contains("already requested"), "{again}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn owner_approved_ci_rerun_resumes_open_card_whose_retry_already_succeeded_without_calling_the_provider() {
+    let fx = BgCiFixture::new(
+        DETERMINISTIC_TEST_LOG,
+        vec![bk_failure("buildkite/mono/mac-app-build", "job-mac-flake")],
+        vec![bk_job("job-mac-flake", "mac-app-build", "empiricist", 1)],
+    );
+    let card_id = raise_owner_rerun_card(&fx).await;
+    let question = fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].clone();
+    // The provider retry succeeded, but the answer transaction never landed.
+    let action_id = fx
+        .state
+        .work_db
+        .reserve_owner_approved_ci_retry(
+            question.gatekeeper_event_id.as_deref(),
+            &question.work_item_id,
+            &card_id,
+            &boss_work_db::OwnerCiRetryTarget {
+                pr_url: &fx.pr_url,
+                head_sha: "sha-head-42",
+                job_key: "mac-app-build",
+                build_scope: None,
+            },
+            json!({}),
+        )
+        .unwrap()
+        .expect("action reserved");
+    fx.state
+        .work_db
+        .complete_gatekeeper_ci_retry(
+            &action_id,
+            json!({"status": "succeeded", "retry_job_id": "job-mac-flake-retry"}),
+        )
+        .unwrap();
+
+    fx.state.set_bg_coordinator_pid(None);
+    let answered = fx
+        .send(json!({
+            "type": "answer_operator_question",
+            "id": card_id,
+            "answer": {"kind": "yes_no", "value": true}
+        }))
+        .await;
+    assert_eq!(answered["type"], "work_item_updated", "{answered}");
+    assert_eq!(fx.retry_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fx.state.work_db.list_operator_questions(&fx.item.id).unwrap()[0].status,
+        boss_protocol::OperatorQuestionStatus::Answered
+    );
+}

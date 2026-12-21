@@ -91,6 +91,7 @@ impl StalledReviewFix {
             &self.binding,
             "Asking the owner",
             GatekeeperResolution::RaiseCard {
+                retry_ci_on_yes: None,
                 on_item: self.review_fix.clone(),
                 question: Box::new(question.clone()),
                 complete_item_on_yes: false,
@@ -234,6 +235,7 @@ fn forward(fx: &StalledReviewFix, question: &OperatorQuestion) -> Result<()> {
         &fx.binding,
         "Forwarding to the owner",
         GatekeeperResolution::Forward {
+            retry_ci_on_yes: None,
             text: question.text.clone(),
             explanation: question.explanation.clone(),
         },

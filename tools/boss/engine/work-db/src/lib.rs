@@ -1037,7 +1037,9 @@ pub use gatekeeper::{
     MAX_CONSECUTIVE_AUTONOMOUS_RESOLUTIONS, MAX_GATEKEEPER_EVALUATION_ATTEMPTS, MAX_GATEKEEPER_EVENTS_PER_ITEM_HOUR,
     MAX_LIVE_GATEKEEPER_TURNS_PER_EXECUTION,
 };
-pub use gatekeeper_mutations::GatekeeperMutationResult;
+pub use gatekeeper_mutations::{
+    GatekeeperMutationResult, OwnerCiRerunApproval, OwnerCiRetryAction, OwnerCiRetryTarget,
+};
 pub use gatekeeper_resolution::{BG_COORDINATOR_NOTES_KEY, MAX_GATEKEEPER_NOTES_BYTES};
 pub use github_api_usage_db::{GithubApiCallRow, GithubApiUsageBucket};
 pub use github_merge_intents::{GithubMergeIntent, GithubMergeIntentInsertInput, GithubMergeIntentRecordOutcome};
@@ -1093,10 +1095,10 @@ pub use planner_runs::RunningPlannerRun;
 pub use pr_binding::{BLOCKED_REASON_PR_BINDING_UNRESOLVED, PrBindingRepairCandidate, PrBindingSuspicion};
 pub use pr_flow::DeferredReviewAdmissionCandidate;
 pub use pr_flow::MERGE_FLOW_EVENT_CALLER;
-pub use pr_flow::OperatorAnswerOutcome;
 pub use pr_flow::QueuedMergeQueueMember;
 pub use pr_flow::WorkerFailureBasis;
 pub use pr_flow::WorkerPrCompletionExtras;
+pub use pr_flow::{AnswerFlags, OperatorAnswerOutcome};
 pub use pr_state::GhPrStateChecker;
 pub use pr_state::PR_QUERY_TIMEOUT;
 pub use pr_state::PrBaseVerdict;

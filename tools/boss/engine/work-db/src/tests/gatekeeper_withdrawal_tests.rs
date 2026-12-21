@@ -109,11 +109,13 @@ fn withdrawn_question_terminalizes_event_and_refuses_all_resolutions() {
         GatekeeperResolution::Forward {
             text: question.text.clone(),
             explanation: question.explanation.clone(),
+            retry_ci_on_yes: None,
         },
         GatekeeperResolution::RaiseCard {
             on_item: chore.id.clone(),
             question: Box::new(question.clone()),
             complete_item_on_yes: false,
+            retry_ci_on_yes: None,
         },
     ] {
         assert_eq!(
@@ -418,6 +420,7 @@ fn forwarding_or_raising_a_card_on_a_closed_item_withdraws_it() {
         GatekeeperResolution::Forward {
             text: question.text.clone(),
             explanation: question.explanation.clone(),
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();

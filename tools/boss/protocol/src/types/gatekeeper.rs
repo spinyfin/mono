@@ -253,12 +253,16 @@ pub enum GatekeeperResolution {
     Forward {
         text: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ci_on_yes: Option<super::proposal::CiRerunOnYes>,
     },
     RaiseCard {
         on_item: String,
         question: Box<super::proposal::OperatorQuestion>,
         #[serde(default)]
         complete_item_on_yes: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ci_on_yes: Option<super::proposal::CiRerunOnYes>,
     },
     #[serde(rename = "split")]
     EnactSplit {
@@ -1126,7 +1130,12 @@ impl GatekeeperAction {
                 Some("failed") => "retry failed for",
                 _ => "retried",
             };
-            let mut out = format!("{outcome} {job} ({signal})");
+            let owner_approved = parsed.get("approved_by").and_then(serde_json::Value::as_str) == Some("human");
+            let mut out = if owner_approved {
+                format!("{outcome} {job} (owner-approved; {signal})")
+            } else {
+                format!("{outcome} {job} ({signal})")
+            };
             if !reason.is_empty() {
                 out.push_str(&format!(": {reason}"));
             }

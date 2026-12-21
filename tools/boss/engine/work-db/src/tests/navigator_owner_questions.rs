@@ -66,6 +66,7 @@ fn forward_question(db: &WorkDb, asked: &str, question: &OperatorQuestion) {
         },
         "Forward this decision to the owner",
         GatekeeperResolution::Forward {
+            retry_ci_on_yes: None,
             text: question.text.clone(),
             explanation: question.explanation.clone(),
         },

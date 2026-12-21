@@ -483,8 +483,13 @@ fn has_succeeded_ci_retry_in_tx(conn: &Connection, event_id: &str) -> Result<boo
     )?)
 }
 
-fn ci_retry_matches_answer(answer_type: &OperatorAnswerType, answer: &OperatorAnswer, complete_on_yes: bool) -> bool {
-    if complete_on_yes || answer_type.file_count_bypass().is_some() {
+fn ci_retry_matches_answer(
+    answer_type: &OperatorAnswerType,
+    answer: &OperatorAnswer,
+    complete_on_yes: bool,
+    has_ci_rerun_on_yes: bool,
+) -> bool {
+    if complete_on_yes || has_ci_rerun_on_yes || answer_type.file_count_bypass().is_some() {
         return false;
     }
     match (answer_type, answer) {
@@ -496,7 +501,7 @@ fn ci_retry_matches_answer(answer_type: &OperatorAnswerType, answer: &OperatorAn
     }
 }
 
-fn restored_autostart_after_ci_retry(conn: &Connection, task: &Task, execution_id: &str) -> Result<i64> {
+pub(crate) fn restored_autostart_after_ci_retry(conn: &Connection, task: &Task, execution_id: &str) -> Result<i64> {
     if !execution_id.is_empty() {
         if let Some(prior) = conn
             .query_row(
@@ -728,7 +733,7 @@ fn withdraw_pending_question(conn: &Connection, event: &boss_protocol::Gatekeepe
         || (replacing
             && crate::operator_disposition::card_effect_guard_enabled(conn)?
             && refused_card_option(conn, &event.work_item_id, &record.question.answer_type)?.is_some());
-    if !replaceable || record.complete_item_on_yes {
+    if !replaceable || record.complete_item_on_yes || record.ci_rerun_on_yes.is_some() {
         return Err(refuse(
             Refusal::HumanOnly,
             "A card with bound answers must retain its original decision.",
@@ -762,7 +767,10 @@ fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::Ga
         return Ok(());
     }
     let record = pending_question(conn, event)?;
-    if record.complete_item_on_yes || record.question.answer_type.file_count_bypass().is_some() {
+    if record.complete_item_on_yes
+        || record.ci_rerun_on_yes.is_some()
+        || record.question.answer_type.file_count_bypass().is_some()
+    {
         return Err(refuse(
             Refusal::HumanOnly,
             "A card with bound answers must retain its original decision.",
@@ -802,6 +810,51 @@ fn withdraw_question_after_ci_retry(conn: &Connection, event: &boss_protocol::Ga
         [&record.question.id],
     )?;
     Ok(())
+}
+
+fn validate_ci_rerun_on_yes_in_tx(
+    conn: &Connection,
+    event: &boss_protocol::GatekeeperEvent,
+    target_item_id: &str,
+    spec: boss_protocol::CiRerunOnYes,
+) -> Result<boss_protocol::CiRerunOnYes> {
+    let job = spec.job.trim();
+    if job.is_empty() {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Retry-CI-on-yes requires a specific non-empty CI check or job selector.",
+        ));
+    }
+    let head_sha = spec.head_sha.trim();
+    if head_sha.is_empty() || head_sha.chars().any(char::is_whitespace) {
+        return Err(refuse(
+            Refusal::InvalidResolution,
+            "Retry-CI-on-yes requires a non-empty PR head commit SHA without whitespace.",
+        ));
+    }
+    let pr_url = if spec.pr_url.trim().is_empty() {
+        crate::gatekeeper_mutations::pr_url_for_item_or_chain(conn, target_item_id)?.ok_or_else(|| {
+            refuse(
+                Refusal::InvalidResolution,
+                "Retry-CI-on-yes requires a pull request on the item or its revision chain.",
+            )
+        })?
+    } else {
+        boss_github::pr_url::canonical_pr_url(spec.pr_url.trim()).ok_or_else(|| {
+            refuse(
+                Refusal::InvalidResolution,
+                format!("Invalid pull request URL `{}` for retry-CI-on-yes.", spec.pr_url),
+            )
+        })?
+    };
+    crate::gatekeeper_mutations::check_ci_rerun_pr_scope_for_item(conn, event, target_item_id, &pr_url)?;
+    let reason = spec.reason.map(|r| r.trim().to_owned()).filter(|r| !r.is_empty());
+    Ok(boss_protocol::CiRerunOnYes {
+        pr_url,
+        head_sha: head_sha.to_owned(),
+        job: job.to_owned(),
+        reason,
+    })
 }
 
 /// Metadata key storing explicitly cross-cutting background session notes.
@@ -967,10 +1020,12 @@ impl WorkDb {
                 {
                     return Ok(false);
                 }
-                Ok(
-                    ci_retry_matches_answer(&record.question.answer_type, answer, record.complete_item_on_yes)
-                        && !has_bound_proposal_answer_actions(&conn, &event)?,
-                )
+                Ok(ci_retry_matches_answer(
+                    &record.question.answer_type,
+                    answer,
+                    record.complete_item_on_yes,
+                    record.ci_rerun_on_yes.is_some(),
+                ) && !has_bound_proposal_answer_actions(&conn, &event)?)
             }
             _ => Ok(false),
         }
@@ -1581,7 +1636,7 @@ impl WorkDb {
                 (disposition, raised_question_id, Kind::ResolveEvent, event.work_item_id.clone())
             } else {
                 match resolution {
-                GatekeeperResolution::Forward { mut text, mut explanation } => {
+                GatekeeperResolution::Forward { mut text, mut explanation, retry_ci_on_yes } => {
                     let record = pending_question(tx, event)?;
                     let submitted_text = text.clone();
                     let submitted_explanation = explanation.clone();
@@ -1604,6 +1659,21 @@ impl WorkDb {
                         }
                     }
                     let mut answer_type = record.question.answer_type.clone();
+                    let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
+                        if answer_type != OperatorAnswerType::YesNo
+                            || record.complete_item_on_yes
+                            || answer_type.file_count_bypass().is_some()
+                            || has_bound_proposal_answer_actions(tx, event)?
+                        {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                "Retry-CI-on-yes can only be bound to an unbound yes/no decision card.",
+                            ));
+                        }
+                        Some(validate_ci_rerun_on_yes_in_tx(tx, event, &event.work_item_id, spec)?)
+                    } else {
+                        None
+                    };
                     let probe_q = OperatorQuestion {
                         text: text.clone(),
                         explanation: explanation.clone(),
@@ -1684,8 +1754,24 @@ impl WorkDb {
                         }
                         // Patch text, explanation, and refreshed answer_type while keeping
                         // option keys, dispositions, proposal id, and on-answer actions intact.
-                        tx.execute("UPDATE operator_questions SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)), status = 'open' WHERE id = ?1 AND status = 'pending_gatekeeper'",
-                            params![record.question.id, question.text, question.explanation, serde_json::to_string(&question.answer_type)?])?;
+                        let ci_rerun_json = validated_ci_rerun
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?;
+                        tx.execute(
+                            "UPDATE operator_questions
+                                SET question_json = json_set(question_json, '$.text', ?2, '$.explanation', ?3, '$.answer_type', json(?4)),
+                                    ci_rerun_json = COALESCE(?5, ci_rerun_json),
+                                    status = 'open'
+                              WHERE id = ?1 AND status = 'pending_gatekeeper'",
+                            params![
+                                record.question.id,
+                                question.text,
+                                question.explanation,
+                                serde_json::to_string(&question.answer_type)?,
+                                ci_rerun_json
+                            ],
+                        )?;
                         // The row's detail holds a declared-incomplete
                         // worker's explanation, which the card text would erase.
                         let detail = crate::declared_incomplete::is_decision(&record.question)
@@ -1697,7 +1783,7 @@ impl WorkDb {
                         (Disposition::Forwarded, Some(record.question.id), Kind::ForwardCard, event.work_item_id.clone())
                     }
                 }
-                GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes } => {
+                GatekeeperResolution::RaiseCard { on_item, question, complete_item_on_yes, retry_ci_on_yes } => {
                     let id = crate::revision_helpers::resolve_task_id_from_selector(tx, &on_item)?;
                     let task = scoped_task(tx, event, &id)?;
                     boss_protocol::validate_gatekeeper_card(&question).map_err(|e| refuse(Refusal::InvalidResolution, e))?;
@@ -1717,6 +1803,23 @@ impl WorkDb {
                         )
                         .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     }
+                    if complete_item_on_yes && retry_ci_on_yes.is_some() {
+                        return Err(refuse(
+                            Refusal::InvalidResolution,
+                            "Complete-on-yes and retry-CI-on-yes cannot be combined on the same card.",
+                        ));
+                    }
+                    let validated_ci_rerun = if let Some(spec) = retry_ci_on_yes {
+                        if question.answer_type != OperatorAnswerType::YesNo {
+                            return Err(refuse(
+                                Refusal::InvalidResolution,
+                                "Retry-CI-on-yes requires a yes/no card.",
+                            ));
+                        }
+                        Some(validate_ci_rerun_on_yes_in_tx(tx, event, &id, spec)?)
+                    } else {
+                        None
+                    };
                     if closed_item_card_guard_enabled(tx)? && item_is_closed_for_worker_card(tx, &id)? {
                         if let Some(pending_id) = event.operator_question_id.as_deref() {
                             withdraw_card_for_closed_item(tx, pending_id)?;
@@ -1746,8 +1849,12 @@ impl WorkDb {
                     crate::operator_disposition::validate_gatekeeper_card_effects(tx, &task, &question)?
                         .map_err(|e| refuse(Refusal::InvalidResolution, e))?;
                     let question_id = next_id("oq");
-                    tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes)
-                        VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes])?;
+                    let ci_rerun_json = validated_ci_rerun
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?;
+                    tx.execute("INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at, gatekeeper_event_id, complete_item_on_yes, ci_rerun_json)
+                        VALUES (?1, ?2, NULL, NULL, ?3, 'open', ?4, ?5, ?6, ?7)", params![question_id, id, serde_json::to_string(&question)?, now, event.id, complete_item_on_yes, ci_rerun_json])?;
                     publish_card(tx, &id, &question.text, &now)?;
                     (Disposition::RaisedCard, Some(question_id), Kind::RaiseCard, id)
                     }
@@ -1808,7 +1915,12 @@ impl WorkDb {
                     let answer_type = &record.question.answer_type;
                     if infra_ci_rerun_enabled(tx)?
                         && has_succeeded_ci_retry_in_tx(tx, &event.id)?
-                        && ci_retry_matches_answer(answer_type, &answer, record.complete_item_on_yes)
+                        && ci_retry_matches_answer(
+                            answer_type,
+                            &answer,
+                            record.complete_item_on_yes,
+                            record.ci_rerun_on_yes.is_some(),
+                        )
                         && !has_bound_proposal_answer_actions(tx, event)?
                     {
                         withdraw_question_after_ci_retry(tx, event)?;
@@ -1821,7 +1933,9 @@ impl WorkDb {
                         answer_type: answer_type.clone(),
                     });
                     let disposition_requires_human = owner_disposition_requires_human(tx, answer_type, &answer)?;
-                    if answer_type.file_count_bypass().is_some() || record.complete_item_on_yes
+                    if answer_type.file_count_bypass().is_some()
+                        || record.complete_item_on_yes
+                        || record.ci_rerun_on_yes.is_some()
                         || (matches!(answer_type, OperatorAnswerType::PerItemChoice { .. }) && !scope_card)
                         || disposition_requires_human {
                         let wants_retry_ci = match &answer {
@@ -2180,6 +2294,7 @@ impl WorkDb {
         if event.operator_question_id.is_some() {
             let record = pending_question(tx, event)?;
             if record.complete_item_on_yes
+                || record.ci_rerun_on_yes.is_some()
                 || record.question.answer_type.file_count_bypass().is_some()
                 || has_non_self_start_bound_actions(tx, event)?
             {

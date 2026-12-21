@@ -2,9 +2,9 @@ mod merge_queue;
 mod operator_questions;
 mod poll;
 pub use merge_queue::QueuedMergeQueueMember;
-pub use operator_questions::OperatorAnswerOutcome;
 #[cfg(any(test, feature = "test-support"))]
 pub use operator_questions::insert_question;
+pub use operator_questions::{AnswerFlags, OperatorAnswerOutcome};
 pub(crate) use operator_questions::{
     OPERATOR_QUESTION_RECORD_SELECT, OPERATOR_QUESTION_STUCK_CLASSIFICATION_MIGRATION_ID, QuestionInsertOutcome,
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
