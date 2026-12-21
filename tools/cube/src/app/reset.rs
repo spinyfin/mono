@@ -14,7 +14,9 @@ use crate::app::errors::{CubeError, Result};
 use crate::app::fetch_coalesce::coalesced_fetch;
 use crate::app::git_transport_lock::is_git_transport_lock_timeout;
 use crate::app::health::{audit_jj_op, read_head_status, read_head_status_stepped};
-use crate::app::jj::{is_retryable_network_error, run_jj, run_jj_network_within_opts, run_jj_within};
+use crate::app::jj::{
+    is_retryable_network_error, is_time_budget_error, run_jj, run_jj_network_within_opts, run_jj_within,
+};
 use crate::app::repo::is_unresolved_remote_target;
 
 /// Resolve the GitHub remote name and `owner/repo` slug from `jj git remote
@@ -62,7 +64,7 @@ pub(super) fn reset_workspace_guarded(
     audit_jj_op(database_path, workspace_path, "git", &["fetch"], prior_expired);
     let fetch = RealCommandRunner::invocation(workspace_path, "jj", &["git", "fetch"]);
     if let Err(err) = fetch_for_lease(runner, database_path, &fetch) {
-        if !is_git_transport_lock_timeout(&err) && !matches!(err, CubeError::DeadlineExceeded { .. }) {
+        if !is_git_transport_lock_timeout(&err) && !is_time_budget_error(&err) {
             return Err(err);
         }
         audit!(

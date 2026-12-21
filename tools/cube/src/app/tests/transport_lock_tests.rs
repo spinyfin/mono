@@ -8,6 +8,7 @@ use super::support::{
 use crate::app::dispatch::run_with_dependencies;
 use crate::app::errors::{CubeError, Result};
 use crate::app::git_transport_lock::{acquire_for_cwd, acquire_if_needed_with, run_locked};
+use crate::app::jj::run_jj_within;
 use crate::app::pr::pr_push_at;
 use crate::app::reset::reset_workspace_guarded;
 use crate::app::workspace_ops::{RebaseOpts, rebase_workspace_branch, workspace_push_at};
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant};
 #[builder(on(String, into))]
 struct FixtureRunner {
     hold_on_bookmark: bool,
+    fetch_timed_out: bool,
     held: RefCell<Option<RepoLock>>,
     pushes: Cell<usize>,
     fetches: Cell<usize>,
@@ -46,6 +48,13 @@ impl CommandRunner for FixtureRunner {
         match args.as_slice() {
             ["git", "fetch", ..] => {
                 self.fetches.set(self.fetches.get() + 1);
+                if self.fetch_timed_out {
+                    return Err(CubeError::CommandTimedOut {
+                        program: inv.program.clone(),
+                        args: inv.args.clone(),
+                        timeout_secs: 60,
+                    });
+                }
             }
             ["git", "push", ..] | ["push", ..] => {
                 self.pushes.set(self.pushes.get() + 1);
@@ -233,8 +242,11 @@ fn release_deadline_includes_lock_wait_and_leaves_cleanup_margin() {
     )
     .unwrap();
     assert_eq!(outcome.payload["reset_failed"], false);
-    assert!(audit_text(dir.path()).contains("lease.released"));
-    assert!(audit_text(dir.path()).contains("\"reset_used_cached_upstream\":true"));
+    let events = audit_text(dir.path());
+    assert!(events.contains("lease.released"));
+    assert!(events.contains("\"reset_used_cached_upstream\":true"));
+    assert!(events.contains("workspace.git_transport_lock_wait"));
+    assert!(events.contains("\"acquired\":false"));
     assert!(runner.checked_out.get());
     assert_eq!(runner.fetches.get(), 0);
     assert!(start.elapsed() < Duration::from_secs(25));
@@ -285,6 +297,191 @@ fn uncontended_acquisition_does_not_emit_lock_wait_event() {
         .unwrap();
     assert!(matches!(err, CubeError::GitTransportLockTimeout { .. }));
     drop(held);
+    let events = audit_text(dir.path());
+    assert_eq!(events.matches("workspace.git_transport_lock_wait").count(), 1);
+    assert!(events.contains("\"acquired\":false"));
+}
+
+#[test]
+fn lease_leader_fetch_timeout_falls_back_to_cached_upstream() {
+    let _backoff = ScopedTestConfigEnv::set("CUBE_NETWORK_RETRY_BACKOFF_MS", "0");
+    let (dir, database) = with_database_path();
+    let root = dir.path().join("workspaces");
+    let workspace = root.join("mono-agent-001");
+    drop(held_lock(&workspace));
+    seed_mono_repo(&root, &database);
+    let runner = FixtureRunner {
+        fetch_timed_out: true,
+        ..Default::default()
+    };
+    let result = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "leader-timeout-test"]),
+        Some(&database),
+        &runner,
+    )
+    .unwrap();
+    assert!(result.payload["workspace"]["lease_id"].is_string());
+    assert!(runner.fetches.get() >= 1);
+    assert!(runner.checked_out.get());
+    assert!(audit_text(dir.path()).contains("workspace.lease_reset_cached_upstream"));
+}
+
+struct HungStaleRecoveryRunner;
+impl CommandRunner for HungStaleRecoveryRunner {
+    fn run(&self, inv: &CommandInvocation) -> Result<String> {
+        panic!("release recovery must run with a deadline: {inv:?}")
+    }
+    fn run_with_timeout(&self, inv: &CommandInvocation, timeout: Duration) -> Result<String> {
+        let args: Vec<&str> = inv.args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["git", "fetch"] => Err(CubeError::CommandFailed {
+                program: inv.program.clone(),
+                args: inv.args.clone(),
+                status: Some(1),
+                stderr: "Error: The working copy is stale (not updated since operation abc123)".into(),
+            }),
+            ["workspace", "update-stale"] => {
+                assert!(
+                    timeout <= Duration::from_secs(15),
+                    "expected release fetch deadline, got {timeout:?}"
+                );
+                let child = RealCommandRunner::invocation(&inv.cwd, "sh", &["-c", "exec sleep 60"]);
+                RealCommandRunner
+                    .run_with_timeout(&child, timeout)
+                    .map_err(|err| match err {
+                        CubeError::CommandTimedOut { timeout_secs, .. } => CubeError::CommandTimedOut {
+                            program: inv.program.clone(),
+                            args: inv.args.clone(),
+                            timeout_secs,
+                        },
+                        other => other,
+                    })
+            }
+            _ => panic!("unexpected invocation: {inv:?}"),
+        }
+    }
+}
+
+#[test]
+fn release_bounds_hung_stale_recovery_to_release_deadline() {
+    let _fallback_off = ScopedTestConfigEnv::set("CUBE_RELEASE_CACHED_UPSTREAM_FALLBACK", "0");
+    let _backoff = ScopedTestConfigEnv::set("CUBE_NETWORK_RETRY_BACKOFF_MS", "0");
+    let (dir, database) = with_database_path();
+    let root = dir.path().join("workspaces");
+    let workspace = root.join("mono-agent-001");
+    drop(held_lock(&workspace));
+    seed_mono_repo(&root, &database);
+    let leased = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "lease", "mono", "--task", "stale-recovery-bound"]),
+        Some(&database),
+        &FixtureRunner::default(),
+    )
+    .unwrap();
+    let lease = leased.payload["workspace"]["lease_id"].as_str().unwrap();
+
+    let start = Instant::now();
+    let outcome = run_with_dependencies(
+        Cli::parse_from(["cube", "workspace", "release", "--lease", lease, "--force-reset"]),
+        Some(&database),
+        &HungStaleRecoveryRunner,
+    )
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(outcome.payload["reset_failed"], true);
+    assert_eq!(outcome.payload["reset_failure"]["step"], "fetch");
+    assert_eq!(outcome.payload["reset_failure"]["command"], "jj workspace update-stale");
+    assert_eq!(outcome.payload["reset_failure"]["outcome"], "timeout");
+    assert_eq!(outcome.payload["reset_failure"]["timed_out"], true);
+    assert!(audit_text(dir.path()).contains("lease.released"));
+}
+
+struct BudgetExhaustingRecoveryRunner {
+    initial_stderr: &'static str,
+    delay: Duration,
+    recovery_called: Cell<bool>,
+}
+impl CommandRunner for BudgetExhaustingRecoveryRunner {
+    fn run(&self, inv: &CommandInvocation) -> Result<String> {
+        panic!("recovery must not use unbounded run(): {inv:?}")
+    }
+    fn run_with_timeout(&self, inv: &CommandInvocation, _timeout: Duration) -> Result<String> {
+        let args: Vec<&str> = inv.args.iter().map(String::as_str).collect();
+        if matches!(
+            args.as_slice(),
+            ["workspace", "update-stale"] | ["git", "init", "--colocate"]
+        ) {
+            self.recovery_called.set(true);
+            return Ok(String::new());
+        }
+        std::thread::sleep(self.delay);
+        Err(CubeError::CommandFailed {
+            program: inv.program.clone(),
+            args: inv.args.clone(),
+            status: Some(1),
+            stderr: self.initial_stderr.into(),
+        })
+    }
+}
+
+#[test]
+fn recovery_subprocesses_return_deadline_exceeded_when_budget_is_gone() {
+    for (stderr, create_git, expected_args) in [
+        (
+            "Error: The working copy is stale (not updated since operation abc123)",
+            false,
+            vec!["workspace".to_string(), "update-stale".to_string()],
+        ),
+        (
+            "Error: There is no jj repo in \".\"",
+            true,
+            vec!["git".to_string(), "init".to_string(), "--colocate".to_string()],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if create_git {
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        }
+        let runner = BudgetExhaustingRecoveryRunner {
+            initial_stderr: stderr,
+            delay: Duration::from_millis(250),
+            recovery_called: Cell::new(false),
+        };
+        let inv = RealCommandRunner::invocation(dir.path(), "jj", &["status"]);
+        let deadline = Some(Instant::now() + Duration::from_millis(1150));
+        let err = run_jj_within(&runner, None, &inv, deadline).unwrap_err();
+        assert!(
+            matches!(err, CubeError::DeadlineExceeded { ref args, .. } if args == &expected_args),
+            "unexpected error for {expected_args:?}: {err:?}"
+        );
+        assert!(!runner.recovery_called.get());
+    }
+}
+
+#[test]
+fn contended_deadline_exit_records_lock_wait_event() {
+    let (dir, database) = with_database_path();
+    let workspace = dir.path().join("workspace");
+    let _held = held_lock(&workspace);
+    let inv = RealCommandRunner::invocation(&workspace, "jj", &["git", "fetch"]);
+
+    // Already-expired deadline before trying the lock is not contended.
+    let err = acquire_if_needed_with(
+        &inv,
+        Some(Instant::now()),
+        Some(&database),
+        Some(Duration::from_secs(300)),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, CubeError::DeadlineExceeded { .. }));
+    assert!(!dir.path().join("audit").exists());
+
+    // Deadline expiring after contention records the lock-wait event.
+    let deadline = Some(Instant::now() + Duration::from_millis(1150));
+    let err = acquire_if_needed_with(&inv, deadline, Some(&database), Some(Duration::from_secs(300)))
+        .err()
+        .unwrap();
+    assert!(matches!(err, CubeError::DeadlineExceeded { .. }));
     let events = audit_text(dir.path());
     assert_eq!(events.matches("workspace.git_transport_lock_wait").count(), 1);
     assert!(events.contains("\"acquired\":false"));

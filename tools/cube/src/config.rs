@@ -535,8 +535,8 @@ impl PoolConfig {
 
     /// Whether cube uses the expanded transient-network signature list and
     /// returns post-`update-stale` command errors raw. On by default.
-    /// `CUBE_EXPANDED_NETWORK_RETRY=0` (or `false`/`off`) restores the previous
-    /// signature list and `StaleRecoveryFailed` wrapping.
+    /// `CUBE_EXPANDED_NETWORK_RETRY=0` (or `false`/`off`) selects the narrower
+    /// transient signature list and `StaleRecoveryFailed` wrapping.
     pub fn expanded_network_retry(&self) -> bool {
         let from_env = config_env_var("CUBE_EXPANDED_NETWORK_RETRY").and_then(|value| parse_switch(&value));
         from_env.or(self.expanded_network_retry).unwrap_or(true)

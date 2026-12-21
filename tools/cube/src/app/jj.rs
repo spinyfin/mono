@@ -571,12 +571,18 @@ fn run_jj_within_opts(
             // Sibling heal: workspace has .git but no .jj — colocate-init jj.
             // This is workspace-local and must not hold the shared-store lock.
             if jj_needs_colocate_init(&err, &invocation.cwd) {
+                let init = RealCommandRunner::invocation(&invocation.cwd, "jj", &["git", "init", "--colocate"]);
+                let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                    return Err(deadline_exceeded(&init));
+                };
                 eprintln!(
                     "cube: initialised jj on existing git workspace {}",
                     invocation.cwd.display()
                 );
-                let init = RealCommandRunner::invocation(&invocation.cwd, "jj", &["git", "init", "--colocate"]);
-                if runner.run(&init).is_err() {
+                if let Err(init_err) = runner.run_with_timeout(&init, timeout) {
+                    if is_time_budget_error(&init_err) {
+                        return Err(init_err);
+                    }
                     return Err(err);
                 }
                 audit!(
@@ -588,6 +594,7 @@ fn run_jj_within_opts(
                 );
                 return match run_invocation() {
                     Ok(out) => Ok(out),
+                    Err(retry_err) if is_time_budget_error(&retry_err) => Err(retry_err),
                     Err(_) => Err(err),
                 };
             }
@@ -618,7 +625,13 @@ fn run_jj_within_opts(
             // shared-store lock so a slow recovery cannot block every other
             // workspace's fetch/push.
             let update_stale = RealCommandRunner::invocation(&invocation.cwd, "jj", &["workspace", "update-stale"]);
-            if let Err(update_err) = runner.run(&update_stale) {
+            let Some(timeout) = budgeted_timeout(deadline, network_cmd_timeout()) else {
+                return Err(deadline_exceeded(&update_stale));
+            };
+            if let Err(update_err) = runner.run_with_timeout(&update_stale, timeout) {
+                if is_time_budget_error(&update_err) {
+                    return Err(update_err);
+                }
                 return Err(CubeError::StaleRecoveryFailed {
                     workspace_path: invocation.cwd.clone(),
                     cause: Box::new(update_err),

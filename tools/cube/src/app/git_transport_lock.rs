@@ -144,6 +144,9 @@ fn acquire_for_cwd_with_heartbeat(
         if let Some(deadline) = deadline
             && deadline.saturating_duration_since(Instant::now()) < MIN_SUBPROCESS_BUDGET
         {
+            if contended {
+                record_lock_wait(database_path, cwd, invocation, started.elapsed(), max_wait, false);
+            }
             return Err(CubeError::DeadlineExceeded {
                 program: invocation.program.clone(),
                 args: invocation.args.clone(),
