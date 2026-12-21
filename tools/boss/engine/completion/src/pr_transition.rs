@@ -650,9 +650,10 @@ impl WorkerCompletionHandler {
         // Reject undeclared PR-state completion before admitting reviewers or
         // writing any other completion side effect. The final transition
         // repeats this check after every external await below.
-        if let Err(outcome) = self
-            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
-            .await
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
         {
             return outcome;
         }
@@ -713,9 +714,10 @@ impl WorkerCompletionHandler {
 
         // Contribution verification can await GitHub too. Revalidate before
         // conflict handling can stamp a head or fail a conflicting revision.
-        if let Err(outcome) = self
-            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
-            .await
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
         {
             return outcome;
         }
@@ -813,9 +815,10 @@ impl WorkerCompletionHandler {
             self.fetch_pr_head_after(&execution, &pr_url).await
         };
 
-        if let Err(outcome) = self
-            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
-            .await
+        if let Err(outcome) = on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
+        })
+        .await
         {
             return outcome;
         }
@@ -971,9 +974,17 @@ impl WorkerCompletionHandler {
                             .await
                         }
                     };
-                    if let Err(outcome) = self
-                        .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, false)
-                        .await
+                    if let Err(outcome) = on_heap(|| {
+                        self.enforce_completion_authority(
+                            &execution,
+                            &pr_url,
+                            recovery_source,
+                            eligible,
+                            at_stop,
+                            false,
+                        )
+                    })
+                    .await
                     {
                         return outcome;
                     }
@@ -1000,8 +1011,8 @@ impl WorkerCompletionHandler {
                         } else {
                             None
                         };
-                        if let Err(outcome) = self
-                            .enforce_completion_authority(
+                        if let Err(outcome) = on_heap(|| {
+                            self.enforce_completion_authority(
                                 &execution,
                                 &pr_url,
                                 recovery_source,
@@ -1009,7 +1020,8 @@ impl WorkerCompletionHandler {
                                 at_stop,
                                 false,
                             )
-                            .await
+                        })
+                        .await
                         {
                             return outcome;
                         }
@@ -1161,8 +1173,8 @@ impl WorkerCompletionHandler {
                                 .await
                             {
                                 Ok(None) => {
-                                    if let Err(outcome) = self
-                                        .enforce_completion_authority(
+                                    if let Err(outcome) = on_heap(|| {
+                                        self.enforce_completion_authority(
                                             &execution,
                                             &pr_url,
                                             recovery_source,
@@ -1170,7 +1182,8 @@ impl WorkerCompletionHandler {
                                             at_stop,
                                             false,
                                         )
-                                        .await
+                                    })
+                                    .await
                                     {
                                         return outcome;
                                     }
@@ -1267,8 +1280,8 @@ impl WorkerCompletionHandler {
                                     true
                                 }
                                 Err(error) => {
-                                    if let Err(outcome) = self
-                                        .enforce_completion_authority(
+                                    if let Err(outcome) = on_heap(|| {
+                                        self.enforce_completion_authority(
                                             &execution,
                                             &pr_url,
                                             recovery_source,
@@ -1276,7 +1289,8 @@ impl WorkerCompletionHandler {
                                             at_stop,
                                             false,
                                         )
-                                        .await
+                                    })
+                                    .await
                                     {
                                         return outcome;
                                     }
@@ -1416,9 +1430,10 @@ impl WorkerCompletionHandler {
         // reviewer admission is behind this point; a
         // worker that was live at discovery but declared in the meantime is
         // honored, and one that appeared during the awaits is not reaped.
-        let recovery_authority = match self
-            .enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, true)
-            .await
+        let recovery_authority = match on_heap(|| {
+            self.enforce_completion_authority(&execution, &pr_url, recovery_source, eligible, at_stop, true)
+        })
+        .await
         {
             Ok(authority) => authority,
             Err(outcome) => return outcome,

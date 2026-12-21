@@ -414,7 +414,13 @@ impl WorkerCompletionHandler {
             }
             Err(reason) => {
                 record_deferred(&self.metrics, source, reason, &execution.id, pr_url);
-                let outcome = self.await_run_done_declaration(execution, pr_url, at_stop).await;
+                // The declaration backstop already owns this attempt. A wait
+                // or resumed activity during its reads is retryable; re-entering
+                // the backstop here can restart its ask/park decision recursively.
+                if source == RecoverySource::UndeclaredBackstop {
+                    return Err(Self::undeclared_close_deferred());
+                }
+                let outcome = on_heap(|| self.await_run_done_declaration(execution, pr_url, at_stop)).await;
                 Err(outcome)
             }
         }
