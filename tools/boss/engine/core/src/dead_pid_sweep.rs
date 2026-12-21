@@ -665,7 +665,7 @@ async fn reap_dead_execution(
 
     // Capture any remaining on-disk transcript usage before driver teardown
     // removes per-run state outside the workspace.
-    crate::run_cost::capture_final_run_cost_for_execution(
+    crate::run_cost::capture_reconcile_final_run_cost_for_execution(
         work_db,
         execution_id,
         crate::run_cost::process_run_cost_capture(),

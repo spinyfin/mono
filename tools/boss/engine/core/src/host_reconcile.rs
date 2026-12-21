@@ -238,7 +238,7 @@ async fn drain_execution(
     }
     outcome.reaped += 1;
 
-    crate::run_cost::capture_final_run_cost_for_execution(
+    crate::run_cost::capture_reconcile_final_run_cost_for_execution(
         work_db,
         &execution.id,
         crate::run_cost::process_run_cost_capture(),

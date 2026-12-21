@@ -1289,6 +1289,14 @@ impl RunCostCaptureCore {
             .remove(execution_id);
     }
 
+    /// Whether this instance still holds an incremental tail for `execution_id`.
+    pub fn has_tail(&self, execution_id: &str) -> bool {
+        self.tails
+            .lock()
+            .expect("run cost capture mutex poisoned")
+            .contains_key(execution_id)
+    }
+
     /// Settlement state of the parent transcript's latest turn.
     /// Teardown uses this after capture to decide whether to drain a pending
     /// Claude native `turn_duration` row or interrupt a live open turn.

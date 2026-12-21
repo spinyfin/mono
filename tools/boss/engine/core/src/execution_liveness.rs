@@ -255,7 +255,7 @@ pub async fn finalize_gone_execution(
 ) -> bool {
     match work_db.mark_execution_orphaned(&execution.id, reason) {
         Ok(_) => {
-            crate::run_cost::capture_final_run_cost_for_execution(
+            crate::run_cost::capture_reconcile_final_run_cost_for_execution(
                 work_db,
                 &execution.id,
                 crate::run_cost::process_run_cost_capture(),
@@ -734,5 +734,48 @@ mod tests {
         assert_eq!(records[0].cache_creation_tokens, Some(10));
         assert_eq!(records[0].cache_read_tokens, Some(300));
         assert_eq!(records[0].model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[tokio::test]
+    async fn finalize_gone_execution_skips_final_run_cost_when_kill_switch_is_off() {
+        let (dir, db) = open_db();
+        db.set_metadata(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG, "false")
+            .unwrap();
+        let product = create_product(&db);
+        let automation = create_automation(&db, &product);
+        let exec = db.create_automation_triage_execution(&automation, TEST_REPO).unwrap();
+        db.create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&exec.id)
+                .agent_id("worker")
+                .status("running")
+                .build(),
+        )
+        .unwrap();
+        let transcript_path = dir.path().join("claude-transcript-off.jsonl");
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-sonnet-5-5","usage":{"input_tokens":120,"output_tokens":45}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        db.set_run_transcript_path(&exec.id, transcript_path.to_str().unwrap())
+            .unwrap();
+
+        let sink = RecordingDispatchEventSink::new();
+        let reconciled = finalize_gone_execution(
+            &db,
+            &sink,
+            &exec,
+            "reconcile with kill switch off",
+            "its pane died",
+            Stage::LostWorkspaceReconcile,
+            reap_details(),
+        )
+        .await;
+        assert!(reconciled);
+        assert!(db.cost_records_for_window(0, i64::MAX).unwrap().is_empty());
     }
 }

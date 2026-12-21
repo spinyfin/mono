@@ -974,7 +974,7 @@ pub(crate) async fn finish_reap(
         return ReapOutcome::Skipped;
     }
 
-    crate::run_cost::capture_final_run_cost_for_execution(
+    crate::run_cost::capture_reconcile_final_run_cost_for_execution(
         ctx.work_db,
         execution_id,
         crate::run_cost::process_run_cost_capture(),
