@@ -157,6 +157,7 @@ mod metadata_gate;
 mod no_op;
 mod nudge;
 mod pending_finalize;
+mod pr_metadata_followup;
 pub mod review_guide_single_call;
 mod review_guide_wait;
 mod review_interdiff;

@@ -321,6 +321,11 @@ impl StubBranchVerifier {
         *self.body_result.lock().await = body;
     }
 
+    /// Override the title returned by `fetch_pr_title_and_body`.
+    pub async fn set_title(&self, title: Result<String, String>) {
+        *self.title_result.lock().await = title;
+    }
+
     /// Override the `baseRefName` returned by `fetch_pr_base_ref`.
     pub async fn set_base_ref(&self, base_ref: Result<String, String>) {
         *self.base_ref_result.lock().await = base_ref;
@@ -2430,6 +2435,8 @@ mod nudge_staged_pr;
 mod observed_head_review;
 #[cfg(test)]
 mod pr_created_seam;
+#[cfg(test)]
+mod pr_metadata_followup;
 #[cfg(test)]
 mod project_plan_completion;
 #[cfg(test)]

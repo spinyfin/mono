@@ -451,8 +451,8 @@ impl WorkDb {
             crate::review_scope_gate::render_previously_rejected_section(&previously_rejected);
         let (title, instructions) = if batch.phase == boss_protocol::ReviewBatchPhase::PostMerge {
             let title = boss_pr_review::render_post_merge_followup_title(origin, review_result.findings.len());
-            let mut instructions = boss_pr_review::render_post_merge_followup_provenance(&batch.pr_url);
-            instructions.push_str(&boss_pr_review::render_revision_instructions(&review_result, origin));
+            let mut instructions =
+                boss_pr_review::render_post_merge_followup_brief(&review_result, origin, &batch.pr_url);
             instructions.push_str(&previously_rejected_section);
             (title, instructions)
         } else {

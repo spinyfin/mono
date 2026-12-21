@@ -170,6 +170,16 @@ pub struct WorkerPrCompletionExtras<'a> {
     pub completion_source: Option<&'a str>,
 }
 
+/// Optional trailing inputs for a worker no-op completion write, grouped
+/// so the inner write stays under clippy's `too_many_arguments` threshold.
+struct WorkerNoOpCompletionOpts<'a> {
+    declaration_id: Option<&'a str>,
+    confirmed_merged_pr: Option<&'a str>,
+    completion_source: Option<&'a str>,
+    skip_review_outcomes: bool,
+    accept_delivered_declaration: bool,
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     /// Record that a worker produced a PR for `execution_id`. In a single
@@ -589,7 +599,18 @@ impl WorkDb {
         detail: &str,
         attention: Option<CreateAttentionItemInput>,
     ) -> Result<Option<WorkerPrCompletion>> {
-        self.record_worker_no_op_completion_inner(execution_id, detail, attention, None, None, None)
+        self.record_worker_no_op_completion_inner(
+            execution_id,
+            detail,
+            attention,
+            WorkerNoOpCompletionOpts {
+                declaration_id: None,
+                confirmed_merged_pr: None,
+                completion_source: None,
+                skip_review_outcomes: false,
+                accept_delivered_declaration: false,
+            },
+        )
     }
 
     /// Complete only while this exact proposal remains the applied no-op
@@ -607,9 +628,37 @@ impl WorkDb {
             execution_id,
             detail,
             attention,
-            Some(declaration_id),
-            confirmed_merged_pr,
-            Some(boss_protocol::execution_completion_source::PROPOSAL),
+            WorkerNoOpCompletionOpts {
+                declaration_id: Some(declaration_id),
+                confirmed_merged_pr,
+                completion_source: Some(boss_protocol::execution_completion_source::PROPOSAL),
+                skip_review_outcomes: false,
+                accept_delivered_declaration: false,
+            },
+        )
+    }
+
+    /// Close a description-only post-merge follow-up after origin-PR text
+    /// was independently verified. Accepts either `no_changes_needed` or
+    /// `delivered` (no new PR). Review-outcome submission is skipped: those
+    /// findings have no remediation commit SHA to publish.
+    pub fn record_verified_pr_metadata_followup_completion(
+        &self,
+        execution_id: &str,
+        declaration_id: &str,
+        detail: &str,
+    ) -> Result<Option<WorkerPrCompletion>> {
+        self.record_worker_no_op_completion_inner(
+            execution_id,
+            detail,
+            None,
+            WorkerNoOpCompletionOpts {
+                declaration_id: Some(declaration_id),
+                confirmed_merged_pr: None,
+                completion_source: Some(boss_protocol::execution_completion_source::PROPOSAL),
+                skip_review_outcomes: true,
+                accept_delivered_declaration: true,
+            },
         )
     }
 
@@ -618,22 +667,32 @@ impl WorkDb {
         execution_id: &str,
         detail: &str,
         attention: Option<CreateAttentionItemInput>,
-        declaration_id: Option<&str>,
-        confirmed_merged_pr: Option<&str>,
-        completion_source: Option<&str>,
+        opts: WorkerNoOpCompletionOpts<'_>,
     ) -> Result<Option<WorkerPrCompletion>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(declaration_id) = declaration_id {
-            let authorized: bool = tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
-                    WHERE p.id = ?1 AND e.id = ?2 AND p.kind = 'run_done' AND p.state = 'applied'
-                      AND e.run_done_outcome = 'no_changes_needed'
-                )",
-                params![declaration_id, execution_id],
-                |row| row.get(0),
-            )?;
+        if let Some(declaration_id) = opts.declaration_id {
+            let authorized: bool = if opts.accept_delivered_declaration {
+                tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
+                        WHERE p.id = ?1 AND e.id = ?2 AND p.kind = 'run_done' AND p.state = 'applied'
+                          AND e.run_done_outcome IN ('no_changes_needed', 'delivered')
+                    )",
+                    params![declaration_id, execution_id],
+                    |row| row.get(0),
+                )?
+            } else {
+                tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM worker_proposals p JOIN work_executions e ON e.id = p.execution_id
+                        WHERE p.id = ?1 AND e.id = ?2 AND p.kind = 'run_done' AND p.state = 'applied'
+                          AND e.run_done_outcome = 'no_changes_needed'
+                    )",
+                    params![declaration_id, execution_id],
+                    |row| row.get(0),
+                )?
+            };
             if !authorized {
                 return Ok(None);
             }
@@ -642,10 +701,12 @@ impl WorkDb {
         if execution.status.is_terminal() {
             return Ok(None);
         }
-        if confirmed_merged_pr.is_none() && self.design_plan_completion_gate {
+        if opts.confirmed_merged_pr.is_none() && self.design_plan_completion_gate {
             super::project_plans::require_complete(&tx, execution_id)?;
         }
-        super::review_outcomes::require_complete(&tx, execution_id)?;
+        if !opts.skip_review_outcomes {
+            super::review_outcomes::require_complete(&tx, execution_id)?;
+        }
         if !execution.status.is_live() {
             bail!(
                 "execution {execution_id} cannot complete from worker no-op signal in status `{}`",
@@ -715,11 +776,12 @@ impl WorkDb {
         )?;
 
         let mut pending = PendingEvents::new();
-        if let Some(pr_url) = confirmed_merged_pr {
+        if let Some(pr_url) = opts.confirmed_merged_pr {
             merge_evidence::record_and_stage(&mut pending, &tx, &task.id, pr_url, &now)?;
         }
         if new_status != task.status && new_status == TaskStatus::Done {
-            if confirmed_merged_pr.is_some() && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem) {
+            if opts.confirmed_merged_pr.is_some() && matches!(task.kind, TaskKind::Design | TaskKind::DesignPostmortem)
+            {
                 attentions::lifecycle::resolve_design_doc_question_groups_for_merge_in_tx(&tx, &task, &now)?;
             } else {
                 attentions::lifecycle::dismiss_open_question_groups_for_task_in_tx(
@@ -741,7 +803,7 @@ impl WorkDb {
             comments::reconcile_comments_for_task(&tx, &task.id, comments::CommentReconcileOutcome::Resolved, &now)?;
         }
 
-        let normalized_completion_source = normalize_optional_text(completion_source.map(str::to_owned));
+        let normalized_completion_source = normalize_optional_text(opts.completion_source.map(str::to_owned));
         tx.execute(
             "UPDATE work_executions
              SET status = 'completed',
