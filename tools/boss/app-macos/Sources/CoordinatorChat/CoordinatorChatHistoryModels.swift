@@ -114,6 +114,8 @@ struct CoordinatorChatHistoryPage: Equatable, Sendable {
     let items: [CoordinatorChatHistoricalItem]
     let sessionDividers: [CoordinatorChatSessionDivider]
     let nextCursor: String?
+    /// Thread tags for the items in this page.
+    var itemThreads: [CoordinatorChatItemThreadTags] = []
 
     static let empty = CoordinatorChatHistoryPage(items: [], sessionDividers: [], nextCursor: nil)
 }

@@ -114,6 +114,7 @@ enum ComponentCaptureRegistry {
         DriverTrafficLevelsComponentScene.scene,
         CoordinatorAgentModesComponentScene.scene,
         CoordinatorThreadNoticeComponentScene.scene,
+        CoordinatorThreadsPaneComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

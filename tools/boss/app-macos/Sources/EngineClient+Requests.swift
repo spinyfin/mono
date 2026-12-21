@@ -1634,6 +1634,69 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
+    /// Wire body of one `CoordinatorChat` thread operation (`list_threads`,
+    /// `close_thread`, `reopen_thread`, `mark_thread_seen`). Empty optional
+    /// fields are omitted.
+    static func coordinatorChatThreadPayload(
+        op: String,
+        threadId: String? = nil,
+        productId: String? = nil,
+        includeClosed: Bool? = nil,
+        search: String? = nil,
+        seenTsMs: UInt64? = nil
+    ) -> [String: Any] {
+        var payload: [String: Any] = ["type": "coordinator_chat", "op": op]
+        if let threadId, !threadId.isEmpty { payload["thread_id"] = threadId }
+        if let productId, !productId.isEmpty { payload["product_id"] = productId }
+        if let includeClosed { payload["include_closed"] = includeClosed }
+        if let search, !search.isEmpty { payload["search"] = search }
+        if let seenTsMs { payload["seen_ts_ms"] = NSNumber(value: seenTsMs) }
+        return payload
+    }
+
+    /// List coordinator threads for `productId`. With `includeClosed` the
+    /// answer also carries resolved, closed, and expired threads, optionally
+    /// narrowed by a title/status `search`. Engine replies with a `threads`
+    /// outcome.
+    @discardableResult
+    func sendCoordinatorChatListThreads(
+        productId: String?,
+        includeClosed: Bool = false,
+        search: String? = nil
+    ) -> String? {
+        sendLine(Self.coordinatorChatThreadPayload(
+            op: "list_threads", productId: productId, includeClosed: includeClosed, search: search
+        ), queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Manually close `threadId`; it stays searchable under "Closed".
+    @discardableResult
+    func sendCoordinatorChatCloseThread(threadId: String) -> String? {
+        sendLine(
+            Self.coordinatorChatThreadPayload(op: "close_thread", threadId: threadId),
+            queueIfDisconnected: false, reportIfDisconnected: false
+        )
+    }
+
+    /// Reopen a resolved, closed, or expired thread.
+    @discardableResult
+    func sendCoordinatorChatReopenThread(threadId: String) -> String? {
+        sendLine(
+            Self.coordinatorChatThreadPayload(op: "reopen_thread", threadId: threadId),
+            queueIfDisconnected: false, reportIfDisconnected: false
+        )
+    }
+
+    /// Report that the owner has seen `threadId` (or, with no id, every thread
+    /// in the engine's selected product) as of `seenTsMs`.
+    @discardableResult
+    func sendCoordinatorChatMarkThreadSeen(threadId: String?, seenTsMs: UInt64) -> String? {
+        sendLine(
+            Self.coordinatorChatThreadPayload(op: "mark_thread_seen", threadId: threadId, seenTsMs: seenTsMs),
+            queueIfDisconnected: false, reportIfDisconnected: false
+        )
+    }
+
     /// Queue an operator message for the coordinator. `clientMessageId` is the
     /// idempotency key: sending the same id again never queues a second copy.
     /// Not queued across a disconnect — the chat model resends whatever is

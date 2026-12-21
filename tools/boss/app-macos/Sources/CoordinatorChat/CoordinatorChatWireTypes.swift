@@ -397,6 +397,9 @@ struct CoordinatorChatFetchOutcome: Equatable, Sendable {
     let lastSeq: UInt64
     let state: CoordinatorChatConnectionState
     let inProgress: CoordinatorChatInProgressMessage?
+    /// Threads for the product the engine had selected, open and closed.
+    var threads: [CoordinatorThreadSummary] = []
+    var itemThreads: [CoordinatorChatItemThreadTags] = []
 }
 
 /// Outcome of `FrontendRequest::CoordinatorChat`.
@@ -409,6 +412,8 @@ enum CoordinatorChatOutcome: Equatable, Sendable {
     case permissionAnswered(requestId: String)
     case fetch(CoordinatorChatFetchOutcome)
     case history(CoordinatorChatHistoryPage)
+    /// Thread list, or the snapshots changed by a close, reopen, or seen mark.
+    case threads(threads: [CoordinatorThreadSummary], threadsEnabled: Bool)
 }
 
 /// Body of a `TopicEventPayload::CoordinatorChat` push.
@@ -416,6 +421,12 @@ enum CoordinatorChatTopicUpdate: Equatable, Sendable {
     case item(CoordinatorChatItem)
     case delta(CoordinatorChatMessageDelta)
     case state(CoordinatorChatConnectionState)
+    case threads(
+        upserted: [CoordinatorThreadSummary],
+        removedIds: [String],
+        itemThreads: [CoordinatorChatItemThreadTags],
+        threadsEnabled: Bool
+    )
 }
 
 /// Full `TopicEventPayload::CoordinatorChat` event envelope.
