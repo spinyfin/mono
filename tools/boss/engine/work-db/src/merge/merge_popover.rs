@@ -1095,7 +1095,12 @@ fn resolve_with_admission_and_note(
     }
     if let Some(blocking) = blocking {
         if blocking.next_actor.as_deref() == Some("boss") {
-            if let Some(title) = blocking.popover_title.as_deref() {
+            if let Some(title) = blocking.popover_title.as_deref()
+                && task
+                    .merge_intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.reason.as_deref() == Some("waiting_for_main_snapshot"))
+            {
                 return status(
                     title,
                     &with_action(&blocking.status_line, blocking.next_step.as_deref().unwrap_or("")),

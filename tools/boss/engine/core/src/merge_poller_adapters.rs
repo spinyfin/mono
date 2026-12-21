@@ -1069,7 +1069,7 @@ mod tests {
         assert!(
             crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1")
+                .any(|(lease_id, _)| lease_id == &cube.lease_id())
         );
         handle.abort();
         let _ = handle.await;
@@ -1078,8 +1078,8 @@ mod tests {
             let released_ids = cube.released.lock().unwrap().clone();
             let still_registered = crate::ladder_lease_registry::snapshot()
                 .iter()
-                .any(|(lease_id, _)| lease_id == "lock-verify-lease-1");
-            if released_ids == ["lock-verify-lease-1".to_owned()] && !still_registered {
+                .any(|(lease_id, _)| lease_id == &cube.lease_id());
+            if released_ids == [cube.lease_id()] && !still_registered {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1092,7 +1092,7 @@ mod tests {
     #[tokio::test]
     async fn host_flag_off_does_not_invoke_lockfile_verifier() {
         let dir = tempfile::tempdir().unwrap();
-        let store = FeatureFlagsStore::new(dir.path().join("feature-flags.toml"));
+        let store = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
         store.load().unwrap();
         store
             .set(boss_feature_flags::MERGE_INTENT_LOCKFILE_VERIFICATION_FLAG, false)
@@ -1100,7 +1100,7 @@ mod tests {
         let verifier = Arc::new(RecordingLockfileVerifier::default());
         let host = CoreSweepHost::with_remediation(None)
             .with_lockfile_verifier(verifier.clone())
-            .with_feature_flags(Arc::new(store));
+            .with_feature_flags(store.clone());
         let live = host.merge.live.clone().expect("live review wired through the host");
         let patchless = serde_json::json!({
             "merge_base_commit": {"sha": "new-main"},
@@ -1126,6 +1126,22 @@ mod tests {
             before: patchless.clone(),
             after: patchless,
         };
+        let decision = live
+            .assess_with(
+                &fetcher,
+                "https://github.com/spinyfin/mono/pull/3839",
+                "approved",
+                "repaired",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, boss_engine_merge_intent_review::Decision::CannotVerifyRebase(ref detail) if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            "incomplete evidence must hold the request without retries, got {decision:?}"
+        );
+        store
+            .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
+            .unwrap();
         let decision = live
             .assess_with(
                 &fetcher,
