@@ -25,8 +25,6 @@ pub struct OpencodeProvisionOptions {
     pub host_home: PathBuf,
     pub token_file: PathBuf,
     pub bedrock_endpoint: Option<String>,
-    #[builder(default)]
-    pub inherited_env_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
@@ -100,32 +98,7 @@ pub(crate) fn assert_safe_to_delete_in(root: &Path, path: &Path) -> anyhow::Resu
 pub fn provision(workspace: &Path, run_id: &str) -> anyhow::Result<OpencodeRuntimeState> {
     let token = crate::read_bedrock_bearer_token()
         .ok_or_else(|| crate::DriverCredentialsUnavailable::new("bedrock", "bearer token is missing or empty"))?;
-    let root = homes_root();
-    let home = home_for_run_in(&root, run_id)?;
-    ensure!(home.is_absolute(), "opencode homes root must be absolute");
-    fs::create_dir_all(&root)?;
-    match fs::symlink_metadata(&home) {
-        Ok(_) => reclaim_interrupted_home_in(&root, None, &home)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("statting opencode run home {}", home.display())),
-    }
-    fs::create_dir(&home).context("creating fresh opencode run home")?;
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-    assert_safe_to_delete_in(&root, &home)?;
-    // Record the intended runtime state before provisioning can be
-    // interrupted, so a later engine can distinguish this run's home from a
-    // live host and safely reclaim an unstarted attempt.
-    let sessions = crate::transcript_store::provision_durable_sessions(&home, "bedrock", run_id)?;
-    let state = runtime_state_for_in(None, &home, workspace, sessions.join("acp-journal.jsonl"));
-    crate::initial_prompt::write_private(
-        &home.join(RUNTIME_STATE_FILE),
-        &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
-    )?;
-    let result = provision_in(&home, workspace, run_id, &token);
-    if result.is_err() {
-        let _ = reclaim_in(&root, &home);
-    }
-    result
+    provision_home(&homes_root(), workspace, run_id, &token, &ProvisionContext::resolve()?)
 }
 
 /// Provision an isolated OpenCode run home using explicit `options` rather than
@@ -137,38 +110,50 @@ pub fn provision_with(
 ) -> anyhow::Result<OpencodeRuntimeState> {
     let token = crate::read_bedrock_bearer_token_from(&options.token_file)
         .ok_or_else(|| crate::DriverCredentialsUnavailable::new("bedrock", "bearer token is missing or empty"))?;
-    let root = &options.homes_root;
+    let context = ProvisionContext {
+        host_tools: crate::scoped_home::HostToolPaths::from_isolated_home(&options.host_home),
+        scoped_jj_repo_config_dir: Some(options.host_home.join(".config/jj/repos")),
+        transcripts_root: options.transcripts_root.clone(),
+        scoped_socket_homes_root: Some(options.homes_root.clone()),
+        endpoint_override: options.bedrock_endpoint.clone(),
+    };
+    provision_home(&options.homes_root, workspace, run_id, &token, &context)
+}
+
+fn provision_home(
+    root: &Path,
+    workspace: &Path,
+    run_id: &str,
+    token: &str,
+    context: &ProvisionContext,
+) -> anyhow::Result<OpencodeRuntimeState> {
     let home = home_for_run_in(root, run_id)?;
     ensure!(home.is_absolute(), "opencode homes root must be absolute");
     fs::create_dir_all(root)?;
     match fs::symlink_metadata(&home) {
-        Ok(_) => reclaim_interrupted_home_in(root, Some(root), &home)?,
+        Ok(_) => reclaim_interrupted_home_in(root, context.scoped_socket_homes_root.as_deref(), &home)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("statting opencode run home {}", home.display())),
     }
     fs::create_dir(&home).context("creating fresh opencode run home")?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     assert_safe_to_delete_in(root, &home)?;
+    // Record the intended runtime state before provisioning can be
+    // interrupted, so a later engine can distinguish this run's home from a
+    // live host and safely reclaim an unstarted attempt.
     let sessions =
-        crate::transcript_store::provision_durable_sessions_in(&home, &options.transcripts_root, "bedrock", run_id)?;
-    let state = runtime_state_for_in(Some(root), &home, workspace, sessions.join("acp-journal.jsonl"));
+        crate::transcript_store::provision_durable_sessions_in(&home, &context.transcripts_root, "bedrock", run_id)?;
+    let state = runtime_state_for_in(
+        context.scoped_socket_homes_root.as_deref(),
+        &home,
+        workspace,
+        sessions.join("acp-journal.jsonl"),
+    );
     crate::initial_prompt::write_private(
         &home.join(RUNTIME_STATE_FILE),
         &serde_json::to_vec(&state).context("serializing opencode runtime state")?,
     )?;
-    let host_tools = crate::scoped_home::HostToolPaths::from_isolated_home(&options.host_home);
-    let jj_repos = options.host_home.join(".config/jj/repos");
-    let result = provision_in_with(
-        &home,
-        workspace,
-        run_id,
-        &token,
-        &host_tools,
-        Some(jj_repos.as_path()),
-        &options.transcripts_root,
-        Some(root.as_path()),
-        options.bedrock_endpoint.as_deref(),
-    );
+    let result = provision_in_with(&home, workspace, run_id, token, context);
     if result.is_err() {
         let _ = reclaim_in(root, &home);
     }
@@ -306,44 +291,48 @@ fn remove_socket_artifacts(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+struct ProvisionContext {
+    host_tools: crate::scoped_home::HostToolPaths,
+    scoped_jj_repo_config_dir: Option<PathBuf>,
+    transcripts_root: PathBuf,
+    scoped_socket_homes_root: Option<PathBuf>,
+    endpoint_override: Option<String>,
+}
+
+impl ProvisionContext {
+    fn resolve() -> anyhow::Result<Self> {
+        Ok(Self {
+            host_tools: crate::scoped_home::HostToolPaths::resolve()?,
+            scoped_jj_repo_config_dir: None,
+            transcripts_root: crate::transcript_store::transcript_store_root()?,
+            scoped_socket_homes_root: None,
+            endpoint_override: super::config::default_endpoint_override(),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn provision_in(
     home: &Path,
     workspace: &Path,
     run_id: &str,
     token: &str,
 ) -> anyhow::Result<OpencodeRuntimeState> {
-    let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
-    let transcripts_root = crate::transcript_store::transcript_store_root()?;
-    let endpoint = super::config::default_endpoint_override();
-    provision_in_with(
-        home,
-        workspace,
-        run_id,
-        token,
-        &host_tools,
-        None,
-        &transcripts_root,
-        None,
-        endpoint.as_deref(),
-    )
+    provision_in_with(home, workspace, run_id, token, &ProvisionContext::resolve()?)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn provision_in_with(
     home: &Path,
     workspace: &Path,
     run_id: &str,
     token: &str,
-    host_tools: &crate::scoped_home::HostToolPaths,
-    scoped_jj_repo_config_dir: Option<&Path>,
-    transcripts_root: &Path,
-    scoped_socket_homes_root: Option<&Path>,
-    endpoint_override: Option<&str>,
+    context: &ProvisionContext,
 ) -> anyhow::Result<OpencodeRuntimeState> {
+    let host_tools = &context.host_tools;
     for leaf in ["home", "xdg/config/opencode", "xdg/data", "xdg/cache", "xdg/state"] {
         fs::create_dir_all(home.join(leaf))?;
     }
-    match scoped_jj_repo_config_dir {
+    match context.scoped_jj_repo_config_dir.as_deref() {
         Some(jj_repos) => {
             host_tools.provision_into_with_repo_config(&home.join("home"), Some(jj_repos))?;
             host_tools.provision_jj_xdg_config_into_with_repo_config(&home.join("xdg/config"), Some(jj_repos))?;
@@ -364,13 +353,17 @@ fn provision_in_with(
     let config = home.join("xdg/config/opencode");
     crate::initial_prompt::write_private(
         &config.join("opencode.json"),
-        &serde_json::to_vec_pretty(&super::config::render_with_endpoint(home, endpoint_override))?,
+        &serde_json::to_vec_pretty(&super::config::render_with_endpoint(
+            home,
+            context.endpoint_override.as_deref(),
+        ))?,
     )?;
     crate::initial_prompt::write_private(&config.join(".gitignore"), b"*\n")?;
     // A writable config directory makes 1.19.6 install npm dependencies.
     fs::set_permissions(&config, fs::Permissions::from_mode(0o500))?;
-    let sessions = crate::transcript_store::provision_durable_sessions_in(home, transcripts_root, "bedrock", run_id)?;
-    let socket_path = socket_path_in(scoped_socket_homes_root, home);
+    let sessions =
+        crate::transcript_store::provision_durable_sessions_in(home, &context.transcripts_root, "bedrock", run_id)?;
+    let socket_path = socket_path_in(context.scoped_socket_homes_root.as_deref(), home);
     let socket_dir = socket_path.parent().context("socket parent")?;
     fs::create_dir_all(socket_dir)
         .with_context(|| format!("creating ACP socket directory {}", socket_dir.display()))?;
@@ -380,7 +373,7 @@ fn provision_in_with(
     );
     fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700))?;
     Ok(runtime_state_for_in(
-        scoped_socket_homes_root,
+        context.scoped_socket_homes_root.as_deref(),
         home,
         workspace,
         sessions.join("acp-journal.jsonl"),

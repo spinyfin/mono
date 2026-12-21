@@ -72,27 +72,18 @@ pub fn telemetry_home(home: &Path) -> std::path::PathBuf {
 
 pub fn environment(home: &Path) -> anyhow::Result<Vec<EnvDirective>> {
     let host_tools = crate::scoped_home::HostToolPaths::resolve()?;
-    Ok(environment_with(home, &host_tools, &[]))
+    Ok(environment_with(home, &host_tools))
 }
 
-pub(crate) fn environment_with(
-    home: &Path,
-    host_tools: &crate::scoped_home::HostToolPaths,
-    extra_inherited_keys: &[String],
-) -> Vec<EnvDirective> {
+pub(crate) fn environment_with(home: &Path, host_tools: &crate::scoped_home::HostToolPaths) -> Vec<EnvDirective> {
     let mut env = host_tools.env_directives();
     // Never inherit another provider, endpoint, profile, or plugin override.
-    let mut unset_keys: std::collections::BTreeSet<String> = std::env::vars_os()
+    let unset_keys: std::collections::BTreeSet<String> = std::env::vars_os()
         .filter_map(|(key, _)| {
             let key = key.to_str()?;
             (key.starts_with("AWS_") || key.starts_with("OPENCODE_")).then(|| key.to_owned())
         })
         .collect();
-    for key in extra_inherited_keys {
-        if key.starts_with("AWS_") || key.starts_with("OPENCODE_") {
-            unset_keys.insert(key.clone());
-        }
-    }
     env.extend(unset_keys.into_iter().map(EnvDirective::Unset));
     for (key, path) in [
         ("HOME", home.join("home")),

@@ -120,7 +120,7 @@ impl OpencodeBedrockDriver {
         let env = match &self.options {
             Some(opts) => {
                 let host_tools = crate::scoped_home::HostToolPaths::from_isolated_home(&opts.host_home);
-                config::environment_with(&home, &host_tools, &opts.inherited_env_keys)
+                config::environment_with(&home, &host_tools)
             }
             None => config::environment(&home)?,
         };

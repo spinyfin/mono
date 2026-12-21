@@ -427,6 +427,10 @@ async fn isolated_engine_harness_flag_controls_trial_enrolment_across_restart() 
     })
     .await?;
     let db = WorkDb::open(engine.db_path.clone())?;
+    // Flag changes refresh automatic capabilities using real host probes. Keep
+    // the fixture's hosted drivers available even when those CLIs are absent.
+    db.add_user_host_capability("local", "driver=claude")?;
+    db.add_user_host_capability("local", "driver=bedrock")?;
     let flag = boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG;
     assert_eq!(db.get_metadata(flag)?.as_deref(), Some("true"));
     let mut client = BossClient::connect_socket(engine.socket_str()).await?;
