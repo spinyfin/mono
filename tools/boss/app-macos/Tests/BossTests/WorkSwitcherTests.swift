@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class WorkSwitcherTests: XCTestCase {
-    private func withDefaults(_ body: (UserDefaults) throws -> Void) rethrows {
+    private func withDefaults(_ body: @MainActor (UserDefaults) throws -> Void) rethrows {
         let name = "work-switcher-tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
@@ -724,6 +724,39 @@ final class WorkSwitcherTests: XCTestCase {
         XCTAssertEqual(converted.size.height, expected.size.height, accuracy: 1.0)
     }
 
+    func testFindTitlebarViewDoesNotStealAnotherWindowsFullScreenToolbar() {
+        let owner = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        owner.isReleasedWhenClosed = false
+        defer { owner.close() }
+
+        let other = FullScreenStyleMaskWindow(
+            contentRect: NSRect(x: 200, y: 80, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        other.isReleasedWhenClosed = false
+        defer { other.close() }
+
+        XCTAssertNotNil(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: other),
+            "The unrelated full-screen-named window must still expose its own titlebar"
+        )
+        XCTAssertNil(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: owner),
+            "A window must not install into another window's FullScreen-named toolbar"
+        )
+        XCTAssertNotEqual(
+            WorkSwitcherTitlebarHost.findTitlebarView(in: owner),
+            WorkSwitcherTitlebarHost.findTitlebarView(in: other)
+        )
+    }
+
     func testTitlebarHostLabelFollowsNavigatorKanbanModeSwitch() throws {
         try withDefaults { defaults in
             let alpha = product("Alpha")
@@ -750,17 +783,7 @@ final class WorkSwitcherTests: XCTestCase {
             )
             let container = try XCTUnwrap(host.installedContainerView)
 
-            @MainActor func switcherLabel() -> String? {
-                AccessibilityTestHelpers.withAccessibilityTree {
-                    pump(container.hosting)
-                    guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container) else {
-                        return nil
-                    }
-                    return AccessibilityTestHelpers.label(of: node)
-                }
-            }
-
-            XCTAssertEqual(try XCTUnwrap(switcherLabel()), "Switch product: Alpha")
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product: Alpha")
 
             model.setWorkViewMode(.navigator)
             model.presentationUpdates.flush()
@@ -769,7 +792,7 @@ final class WorkSwitcherTests: XCTestCase {
                 content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
                 isPresented: true
             )
-            XCTAssertEqual(try XCTUnwrap(switcherLabel()), "Switch product or project: Alpha · One")
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product or project: Alpha · One")
 
             model.setWorkViewMode(.kanban)
             model.presentationUpdates.flush()
@@ -778,7 +801,7 @@ final class WorkSwitcherTests: XCTestCase {
                 content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
                 isPresented: true
             )
-            XCTAssertEqual(try XCTUnwrap(switcherLabel()), "Switch product: Alpha")
+            XCTAssertEqual(try XCTUnwrap(switcherLabel(in: container)), "Switch product: Alpha")
         }
     }
 
@@ -914,6 +937,16 @@ final class WorkSwitcherTests: XCTestCase {
         return getter(node, selector)
     }
 
+    private func switcherLabel(in container: WorkSwitcherTitlebarContainer) -> String? {
+        AccessibilityTestHelpers.withAccessibilityTree {
+            pump(container.hosting)
+            guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container) else {
+                return nil
+            }
+            return AccessibilityTestHelpers.label(of: node)
+        }
+    }
+
     private func pump(_ view: NSView) {
         for _ in 0..<8 {
             view.layoutSubtreeIfNeeded()
@@ -1012,6 +1045,7 @@ private final class TitlebarHostFixture {
     }
 }
 
+@MainActor
 private final class SidebarToggleToolbarDelegate: NSObject, NSToolbarDelegate {
     let item: NSToolbarItem
 

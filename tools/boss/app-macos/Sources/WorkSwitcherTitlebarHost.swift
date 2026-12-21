@@ -362,7 +362,9 @@ final class WorkSwitcherTitlebarHost {
 
     /// Native full screen can reparent the toolbar into an
     /// `NSToolbarFullScreenWindow`. Search this window, its children, and
-    /// any full-screen toolbar window.
+    /// full-screen chrome that belongs to this window. Class-name matches
+    /// without an ownership signal are ignored so another Boss window's
+    /// toolbar is never claimed; lookup then fails and the sidebar row stays.
     static func findTitlebarView(in window: NSWindow) -> NSView? {
         for candidate in titlebarCandidateWindows(for: window) {
             if let found = titlebarView(in: candidate) {
@@ -411,12 +413,43 @@ final class WorkSwitcherTitlebarHost {
             append(child)
         }
         for other in NSApp.windows where other !== window {
-            let typeName = String(describing: type(of: other))
-            if other.parent === window || typeName.contains("FullScreen") {
+            if isOwnedTitlebarCandidate(other, of: window) {
                 append(other)
             }
         }
         return candidates
+    }
+
+    /// Parent/child always counts. Unparented windows whose class name
+    /// contains `"FullScreen"` are claimed only when this window is itself
+    /// full screen, shares a screen, and shares chrome geometry — and no
+    /// other full-screen content window on that screen could own the same
+    /// chrome. Otherwise lookup fails closed.
+    private static func isOwnedTitlebarCandidate(_ other: NSWindow, of window: NSWindow) -> Bool {
+        if other.parent === window { return true }
+        if window.parent === other { return true }
+        if (other.childWindows ?? []).contains(where: { $0 === window }) { return true }
+        if let parent = other.parent, parent !== window { return false }
+        let typeName = String(describing: type(of: other))
+        guard typeName.contains("FullScreen") else { return false }
+        guard window.styleMask.contains(.fullScreen) else { return false }
+        guard other.screen === window.screen else { return false }
+        guard framesShareFullScreenChrome(window.frame, other.frame) else { return false }
+        let hasCompetingOwner = NSApp.windows.contains { candidate in
+            guard candidate !== window, candidate !== other else { return false }
+            guard candidate.styleMask.contains(.fullScreen) else { return false }
+            guard candidate.screen === window.screen else { return false }
+            guard framesShareFullScreenChrome(candidate.frame, other.frame) else { return false }
+            return !String(describing: type(of: candidate)).contains("FullScreen")
+        }
+        return !hasCompetingOwner
+    }
+
+    private static func framesShareFullScreenChrome(_ content: NSRect, _ chrome: NSRect) -> Bool {
+        if content.equalTo(chrome) { return true }
+        let xMatch = abs(content.minX - chrome.minX) < 1
+        let widthMatch = abs(content.width - chrome.width) < 1
+        return xMatch && widthMatch && chrome.height <= content.height + 1
     }
 
     private static func titlebarView(in window: NSWindow) -> NSView? {
