@@ -13,9 +13,9 @@ use boss_protocol::{
 use boss_work_db::{
     CiRemediationInsertInput, ConflictResolutionInsertInput, PrPollStateInput,
     REVIEW_GATE_OUTCOME_COMPLETED_WITH_FINDINGS, ReviewVerdictInput, WorkDb, WorkerFailureBasis,
-    test_support::{
-        create_ready_chore_execution, create_test_chore_manual, create_test_product_named, enable_autostart, open_db,
-    },
+};
+use boss_work_db_test_support::{
+    create_ready_chore_execution, create_test_chore_manual, create_test_product_named, enable_autostart, open_db,
 };
 use regex::Regex;
 
@@ -362,13 +362,16 @@ fn start_then_fail(f: &Fixture, name: &str, basis: WorkerFailureBasis, detail: &
     if matches!(basis, WorkerFailureBasis::DeclaredBlocked) {
         let payload = serde_json::json!({"outcome":"blocked", "summary":detail}).to_string();
         let applied =
-            f.db.submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &id,
-                kind: boss_protocol::ProposalKind::RunDone,
-                payload_json: &payload,
-                idempotency_key: "blocked",
-            })
+            f.db.submit_worker_proposal_with_liveness(
+                boss_work_db::SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &id,
+                    kind: boss_protocol::ProposalKind::RunDone,
+                    payload_json: &payload,
+                    idempotency_key: "blocked",
+                },
+                &|_| false,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(applied.proposal.state, boss_protocol::ProposalState::Applied);
@@ -1225,13 +1228,16 @@ fn prior_progression_episodes_are_persisted_once_and_compared() {
         f.db.record_progression_episode(&execution.id, value, "S7_worker_failed")
             .unwrap();
         let proposal =
-            f.db.submit_worker_proposal(boss_work_db::SubmitWorkerProposalInput {
-                execution_id: &execution.id,
-                work_item_id: &id,
-                kind: boss_protocol::ProposalKind::RunDone,
-                payload_json: r#"{"outcome":"no_changes_needed","summary":"inspected episode"}"#,
-                idempotency_key: "inspection",
-            })
+            f.db.submit_worker_proposal_with_liveness(
+                boss_work_db::SubmitWorkerProposalInput {
+                    execution_id: &execution.id,
+                    work_item_id: &id,
+                    kind: boss_protocol::ProposalKind::RunDone,
+                    payload_json: r#"{"outcome":"no_changes_needed","summary":"inspected episode"}"#,
+                    idempotency_key: "inspection",
+                },
+                &|_| false,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(proposal.proposal.state, boss_protocol::ProposalState::Applied);

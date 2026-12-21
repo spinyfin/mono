@@ -20,5 +20,5 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db-test-support = { path = "../work-db-test-support" }
 regex = { workspace = true }

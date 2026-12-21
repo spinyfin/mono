@@ -46,14 +46,10 @@ rust_library(
 rust_test(
     name = "progression-network-gate_test",
     size = "small",
-    aliases = {
-        "//tools/boss/engine/work-db": "boss_work_db_production",
-        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
-    },
     crate = ":progression-network-gate",
     edition = "2024",
     deps = [
-        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/engine/work-db-test-support",
         "//tools/boss/github",
     ] + all_crate_deps(
         cargo_only = True,
