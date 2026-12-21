@@ -183,6 +183,7 @@ struct State {
     reservations: BTreeMap<String, SpoolReservation>,
     swept: Instant,
     rewatched: Instant,
+    watch_failed: BTreeSet<String>,
 }
 
 /// A validated submission, not yet accepted.
@@ -292,6 +293,7 @@ impl Jobs {
             spool_bytes: config.limits.spool_bytes,
             service_root: root.clone(),
             budget: SpoolBudget::new(),
+            publication: Default::default(),
         };
         let mut reservations = BTreeMap::new();
         for job_id in &active {
@@ -319,6 +321,7 @@ impl Jobs {
                 reservations,
                 swept: Instant::now(),
                 rewatched: Instant::now(),
+                watch_failed: BTreeSet::new(),
             }),
             requests,
             root,
@@ -332,13 +335,27 @@ impl Jobs {
     }
 
     fn recover(&self) {
-        for job_id in &self.lock().active {
-            let root = self.job_root(job_id);
-            if root.join("ownership.json").exists() {
+        let mut state = self.lock();
+        for job_id in state.active.clone() {
+            let root = self.job_root(&job_id);
+            if root.join("ownership.json").exists() && watchable(&root) {
                 tracing::info!(job_id, "reconciling in-flight job");
-                if let Err(error) = self.executor.watch(&root) {
+                if let Err(error) = self.start_watch(&mut state, &job_id, &root) {
                     tracing::error!(job_id, %error, "cannot start watchdog; will retry");
                 }
+            }
+        }
+    }
+
+    fn start_watch(&self, state: &mut State, job_id: &str, root: &Path) -> Result<()> {
+        match self.executor.watch(root) {
+            Ok(()) => {
+                state.watch_failed.remove(job_id);
+                Ok(())
+            }
+            Err(error) => {
+                state.watch_failed.insert(job_id.to_owned());
+                Err(error)
             }
         }
     }
@@ -450,7 +467,7 @@ impl Jobs {
             overlay_digest = record.overlay_digest,
             "capture job accepted"
         );
-        if let Err(error) = self.publish(&record, admitted) {
+        if let Err(error) = self.publish(&mut state, &record, admitted) {
             let root = self.job_root(&record.job_id);
             let unpublished = matches!(root.join("ownership.json").try_exists(), Ok(false));
             if unpublished {
@@ -464,7 +481,7 @@ impl Jobs {
                     %error,
                     "capture job failed after publication; keeping active for reconciliation"
                 );
-                if let Err(watch_error) = self.executor.watch(&root) {
+                if let Err(watch_error) = self.start_watch(&mut state, &job_id, &root) {
                     tracing::error!(
                         job_id,
                         error = %watch_error,
@@ -558,7 +575,7 @@ impl Jobs {
     }
 
     /// Make the job visible to the runner. Becoming visible claims the slot.
-    fn publish(&self, record: &Acceptance, admitted: Admitted) -> Result<()> {
+    fn publish(&self, state: &mut State, record: &Acceptance, admitted: Admitted) -> Result<()> {
         let supervisor = self.executor.supervise(&self.job_root(&record.job_id))?;
         let pool = admission::service_pool(&self.root)?;
         let (journal, lock, _) = Journal::publish(&self.root, &record.job_id, |staging, root| {
@@ -583,7 +600,7 @@ impl Jobs {
         if self.fail_after_publish.swap(false, std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("injected post-rename publish error");
         }
-        if let Err(error) = self.executor.watch(&journal.root) {
+        if let Err(error) = self.start_watch(state, &record.job_id, &journal.root) {
             tracing::error!(job_id = record.job_id, %error, "cannot start watchdog; will retry");
         }
         Ok(())
@@ -805,6 +822,15 @@ impl Jobs {
                 continue;
             }
             events.set_marks(index + 1);
+            if matches!(
+                events.state(),
+                Some(JobState::Cleaning | JobState::Recovering | JobState::Quarantined)
+            ) && matches!(
+                mark.step,
+                Step::Published | Step::Preparing | Step::Building | Step::Capturing
+            ) {
+                continue;
+            }
             let next = match mark.step {
                 Step::Published => JobState::Accepted,
                 Step::Preparing => JobState::Preparing,
@@ -963,8 +989,12 @@ impl Jobs {
                 };
                 self.sync(&mut state, &mut record)?;
                 let root = self.job_root(&job_id);
-                if rewatch && record.finished.is_none() && interrupted(&root) {
-                    self.executor.watch(&root)?;
+                if rewatch
+                    && record.finished.is_none()
+                    && watchable(&root)
+                    && (state.watch_failed.contains(&job_id) || interrupted(&root))
+                {
+                    self.start_watch(&mut state, &job_id, &root)?;
                 }
                 Ok(())
             });
@@ -1027,13 +1057,23 @@ fn sweep_safe(job_root: &Path) -> bool {
     }
 }
 
+fn watchable(job_root: &Path) -> bool {
+    Journal::existing(job_root).is_ok_and(|journal| {
+        journal.ensure_not_quarantined().is_ok()
+            && journal
+                .load()
+                .is_ok_and(|r| !matches!(r.phase, Phase::Complete | Phase::Quarantined))
+    })
+}
+
 /// Whether a watchdog has taken over, or must.
 fn interrupted(job_root: &Path) -> bool {
     Journal::existing(job_root)
         .and_then(|journal| journal.load())
         .is_ok_and(|ledger| {
-            ledger.phase != Phase::Complete
-                && (ledger.timeline.iter().any(|m| m.step == Step::Recovering)
+            watchable(job_root)
+                && (capture_runner::watchdog::overdue(&ledger, 30_000, capture_runner::ownership::now_ms())
+                    || ledger.timeline.iter().any(|m| m.step == Step::Recovering)
                     || !is_alive(&ledger.supervisor).unwrap_or(true))
         })
 }
@@ -1047,6 +1087,7 @@ mod tests {
     struct TestExecutor {
         modes: Vec<String>,
         watched: Arc<AtomicUsize>,
+        fail_first: bool,
     }
 
     impl Executor for TestExecutor {
@@ -1054,7 +1095,8 @@ mod tests {
             identity_of(std::process::id().try_into()?)
         }
         fn watch(&self, _job_root: &Path) -> Result<()> {
-            self.watched.fetch_add(1, Ordering::SeqCst);
+            let attempt = self.watched.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.fail_first || attempt != 0, "injected watchdog launch failure");
             Ok(())
         }
         fn capture_modes(&self) -> Result<Vec<String>> {
@@ -1110,10 +1152,65 @@ mod tests {
             Box::new(TestExecutor {
                 modes,
                 watched: watched.clone(),
+                fail_first: false,
             }),
         )
         .unwrap();
         (jobs, watched)
+    }
+
+    #[test]
+    fn cancellation_consumes_late_forward_marks_without_reverting_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (jobs, _) = open_test_jobs(dir.path(), Limits::default(), vec!["app-produced-capture/1".into()]);
+        let job = jobs.submit("client", test_request(1)).unwrap();
+        let reference = JobReference {
+            key: Some(Key::JobId(job.job_id.clone())),
+        };
+        assert_eq!(jobs.cancel("client", &reference).unwrap().state(), JobState::Cleaning);
+        let journal = Journal::existing(jobs.job_root(&job.job_id)).unwrap();
+        for phase in [Phase::Preparing, Phase::Building, Phase::Capturing] {
+            let mut ledger = journal.load().unwrap();
+            ledger.enter(phase);
+            journal.save(&ledger).unwrap();
+            let cursor = EventLog::open(&journal.root).unwrap().latest();
+            assert_eq!(jobs.cancel("client", &reference).unwrap().state(), JobState::Cleaning);
+            let events = EventLog::open(&journal.root).unwrap();
+            assert_eq!(events.latest(), cursor);
+            assert_eq!(events.marks(), ledger.timeline.len());
+        }
+    }
+
+    #[test]
+    fn watchdog_retries_failed_launches_and_overdue_live_jobs_but_not_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut jobs, watched) = open_test_jobs(dir.path(), Limits::default(), vec!["app-produced-capture/1".into()]);
+        jobs.executor = Box::new(TestExecutor {
+            modes: vec![],
+            watched: watched.clone(),
+            fail_first: true,
+        });
+        let job = jobs.submit("client", test_request(1)).unwrap();
+        let journal = Journal::existing(jobs.job_root(&job.job_id)).unwrap();
+        let retry = || {
+            jobs.lock().rewatched = Instant::now() - REWATCH_EVERY;
+            jobs.tick();
+        };
+        assert!(jobs.lock().watch_failed.contains(&job.job_id));
+        retry();
+        assert_eq!(watched.load(Ordering::SeqCst), 2);
+        assert!(!jobs.lock().watch_failed.contains(&job.job_id));
+        let mut ledger = journal.load().unwrap();
+        ledger.heartbeat_ms = 0;
+        journal.save(&ledger).unwrap();
+        retry();
+        assert_eq!(watched.load(Ordering::SeqCst), 3);
+        ledger.phase = Phase::Quarantined;
+        journal.save(&ledger).unwrap();
+        jobs.lock().watch_failed.insert(job.job_id.clone());
+        retry();
+        jobs.recover();
+        assert_eq!(watched.load(Ordering::SeqCst), 3);
     }
 
     #[test]
