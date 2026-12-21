@@ -1220,6 +1220,19 @@ fn allocate_from_task_kind(
     // no zero-share fallback exists.
     let zero_share_capability_fallback = zero_share_capability_fallback_enabled(conn)?;
     let mut eligible = eligible_drivers_for(&task_kind, &kind, model_override, design_or_investigation_tier);
+    // Both arms and treatment overflow use the same host-capable pool. A
+    // family cannot enter a trial whose candidate has no enabled host.
+    let mut host_capability_dropped = Vec::new();
+    if traffic_split_host_capability_enabled(conn)?
+        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
+    {
+        host_capability_dropped = eligible
+            .iter()
+            .copied()
+            .filter(|driver| !hosted.contains(*driver))
+            .collect();
+        eligible.retain(|driver| hosted.contains(*driver));
+    }
     let trial = trial_assignment(conn, work_item_id, &kind, &task_kind, &eligible)?;
     if let Some(assignment) = trial
         .as_ref()
@@ -1271,17 +1284,6 @@ fn allocate_from_task_kind(
             ProbeDriverRouting::new(DriverDecision::capability(driver), exhausted),
         )
         .map(|routing| stamp_trial(routing, trial));
-    }
-    let mut host_capability_dropped = Vec::new();
-    if traffic_split_host_capability_enabled(conn)?
-        && let Some(hosted) = crate::host_storage::hosted_drivers_on_enabled_hosts(conn)?
-    {
-        host_capability_dropped = eligible
-            .iter()
-            .copied()
-            .filter(|driver| !hosted.contains(*driver))
-            .collect();
-        eligible.retain(|driver| hosted.contains(*driver));
     }
     let split = load_driver_traffic_split_conn(conn)?;
     let host_capability_exclusions: Vec<String> = host_capability_dropped
@@ -2161,6 +2163,9 @@ mod levels_tests;
 
 #[cfg(test)]
 mod launch_tests;
+
+#[cfg(test)]
+mod trial_tests;
 
 #[cfg(test)]
 mod capability_tests;

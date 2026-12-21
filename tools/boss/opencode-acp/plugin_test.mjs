@@ -247,6 +247,38 @@ try {
     rmdirSync(telemetry);
     renameSync(savedTelemetry, telemetry);
   }
+  // Preserve the service exception class across the SDK's body-only error
+  // parser. Status and request identity must still describe the same response.
+  let credentialAttempts = 0;
+  globalThis.fetch = async () => {
+    credentialAttempts++;
+    return new Response(JSON.stringify({ message: "credential expired" }), {
+      status: 403,
+      headers: {
+        "x-amzn-errortype": "ExpiredTokenException",
+        "x-amzn-requestid": "expired",
+        "content-length": "32",
+      },
+    });
+  };
+  const expired = await fetcher("http://localhost");
+  assert.equal(credentialAttempts, 1);
+  assert.equal(expired.status, 403);
+  assert.equal(expired.headers.get("x-amzn-requestid"), "expired");
+  assert.equal(expired.headers.get("content-length"), null);
+  assert.deepEqual(await expired.json(), {
+    message: "credential expired",
+    type: "ExpiredTokenException",
+  });
+  const malformed = new Response("upstream failure", {
+    status: 503,
+    headers: { "x-amzn-errortype": "ServiceUnavailableException" },
+  });
+  globalThis.fetch = async () => malformed;
+  assert.equal(await fetcher("http://localhost"), malformed);
+  assert.equal(await malformed.text(), "upstream failure");
+  globalThis.fetch = throttledFetch;
+
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(() => fetcher("http://localhost", { signal: controller.signal }), /abort/i);

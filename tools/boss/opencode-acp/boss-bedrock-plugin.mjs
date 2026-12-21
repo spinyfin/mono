@@ -44,6 +44,29 @@ function sanitizeReason(reason, secrets) {
   return text.length > 4000 ? text.slice(0, 4000) + "..." : text;
 }
 
+// The qualified SDK reads body.type, while Bedrock supplies the exception
+// class in x-amzn-errortype. Keep that identity in ACP errors so expired
+// credentials cannot become an unclassified, retryable APIError.
+async function withProviderErrorType(response) {
+  const type = response.headers.get("x-amzn-errortype")?.split(":")[0];
+  if (response.ok || !type) return response;
+  try {
+    const body = await response.clone().json();
+    if (!body || typeof body !== "object" || Array.isArray(body) || body.type) return response;
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    headers.set("content-type", "application/json");
+    return new Response(JSON.stringify({ ...body, type }), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  } catch {
+    return response;
+  }
+}
+
 function parseGuardEntry(entry) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
     throw new Error("Boss PreToolUse guard entry must be an object");
@@ -285,7 +308,7 @@ export default async function BossBedrockPlugin({ client, directory }) {
               } catch {
                 console.error("Boss Bedrock response telemetry append failed");
               }
-              return response;
+              return withProviderErrorType(response);
             }
             const backoff = attempt < 6 ? retryDelay(response, attempt) : 0;
             append(home, "throttle-events.jsonl", {
@@ -297,7 +320,7 @@ export default async function BossBedrockPlugin({ client, directory }) {
               backoff_ms: backoff,
               "x-amzn-requestid": response.headers.get("x-amzn-requestid"),
             });
-            if (attempt === 6) return response;
+            if (attempt === 6) return withProviderErrorType(response);
             await response.body?.cancel();
             await sleep(backoff, undefined, { signal: init?.signal });
           }

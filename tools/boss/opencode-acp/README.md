@@ -77,9 +77,11 @@ These details differ from assuming a generic ACP implementation:
   records and already consumed parts. A later normal turn must not inherit a
   previous turn's truncation.
 - HTTP `403 ExpiredTokenException` produces JSON-RPC error `-32603`,
-  `data.errorName: "APIError"`, and `Internal error: undefined: <message>`.
-  ACP does not preserve the status, AWS error type, or request ID in this fixture;
-  credential classification cannot assume those fields exist in the ACP error.
+  `data.errorName: "APIError"`, and
+  `Internal error: ExpiredTokenException: <message>`. The plugin copies
+  `x-amzn-errortype` into the error body's `type` field before the provider SDK
+  parses it, preserving the credential class for the driver. ACP still omits
+  the HTTP status and request ID; use plugin telemetry for those fields.
 - `session/new` does **not** forward a title. The plugin disables the built-in
   title agent in its config hook; the mock asserts the expected request
   sequence without a title/model side request.
