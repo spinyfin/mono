@@ -261,6 +261,36 @@ pub(crate) fn insert_question_with_liveness(
 
 pub(crate) use crate::mappers::{OPERATOR_QUESTION_RECORD_SELECT, map_question};
 
+fn select_operator_question_for_answer(conn: &Connection, id: &str) -> Result<Option<OperatorQuestionRecord>> {
+    let order = select_open_question_by_item_order_sql();
+    let direct = conn
+        .query_row(
+            &format!(
+                "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
+                 ORDER BY {order} LIMIT 1"
+            ),
+            [id],
+            map_question,
+        )
+        .optional()?;
+    match direct {
+        Some(q) if q.status == OperatorQuestionStatus::Open => Ok(Some(q)),
+        other => {
+            if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(conn, id)? {
+                Ok(conn
+                    .query_row(
+                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
+                        [&canonical_id],
+                        map_question,
+                    )
+                    .optional()?)
+            } else {
+                Ok(other)
+            }
+        }
+    }
+}
+
 #[work_db_boundary::instrument]
 impl WorkDb {
     pub fn list_operator_questions(&self, id: &str) -> Result<Vec<OperatorQuestionRecord>> {
@@ -338,39 +368,134 @@ impl WorkDb {
     /// target for `id` (question id or work item id), without mutating state.
     pub fn find_open_operator_question_for_answer(&self, id: &str) -> Result<Option<(OperatorQuestionRecord, Task)>> {
         let conn = self.connect()?;
-        let order = select_open_question_by_item_order_sql();
-        let direct = conn
-            .query_row(
-                &format!(
-                    "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
-                     ORDER BY {order} LIMIT 1"
-                ),
-                [id],
-                map_question,
-            )
-            .optional()?;
-        let question = match direct {
-            Some(q) if q.status == OperatorQuestionStatus::Open => Some(q),
-            _ => {
-                if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(&conn, id)? {
-                    conn.query_row(
-                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
-                        [&canonical_id],
-                        map_question,
-                    )
-                    .optional()?
-                } else {
-                    None
-                }
-            }
-        };
-        let Some(question) = question.filter(|q| q.status == OperatorQuestionStatus::Open) else {
+        let Some(question) =
+            select_operator_question_for_answer(&conn, id)?.filter(|q| q.status == OperatorQuestionStatus::Open)
+        else {
             return Ok(None);
         };
         let Some(task) = query_task(&conn, &question.work_item_id)?.filter(|t| t.deleted_at.is_none()) else {
             return Ok(None);
         };
         Ok(Some((question, task)))
+    }
+
+    /// Withdraw a stale `ci_rerun_on_yes` card (for example when the PR head
+    /// moved or the bound check can no longer be resolved), record a timeline
+    /// note on its gatekeeper event, and return the blocked item to `in_review`
+    /// so CI and the gatekeeper can re-evaluate.
+    pub fn retire_stale_owner_ci_rerun_question(
+        &self,
+        question_id: &str,
+        pr_url: &str,
+        reason: &str,
+        actor: &str,
+        provenance: Option<&str>,
+    ) -> Result<Option<Vec<String>>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(question) = tx
+            .query_row(
+                &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
+                [question_id],
+                map_question,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if question.status != OperatorQuestionStatus::Open || question.ci_rerun_on_yes.is_none() {
+            return Ok(None);
+        }
+        let now = now_string();
+        let changed = tx.execute(
+            "UPDATE operator_questions
+                SET status = 'withdrawn', withdrawn_reason = 'stale_ci_rerun'
+              WHERE id = ?1 AND status = 'open'",
+            [question_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE operator_question_links
+                SET status = 'withdrawn',
+                    withdrawn_reason = 'stale_ci_rerun',
+                    resolved_at = ?2
+              WHERE canonical_question_id = ?1 AND status = 'open'",
+            params![question_id, now],
+        )?;
+        if let Some(event_id) = question
+            .gatekeeper_event_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let detail = serde_json::json!({
+                "scope": "event",
+                "body": reason,
+                "summary": reason,
+                "owner_question_id": question_id,
+                "pr_url": pr_url,
+                "retired_stale_ci_rerun": true,
+            });
+            crate::gatekeeper::record_gatekeeper_action_in_tx(
+                &tx,
+                event_id,
+                boss_protocol::GatekeeperActionKind::WriteNotes,
+                &question.work_item_id,
+                &detail.to_string(),
+                &now,
+            )?;
+        }
+        let mut pending = PendingEvents::new();
+        let mut touched = vec![question.work_item_id.clone()];
+        if let Some(task) = query_task(&tx, &question.work_item_id)?.filter(|t| t.deleted_at.is_none())
+            && task.status == TaskStatus::Blocked
+            && task.blocked_reason.as_deref() == Some("awaiting_operator_answer")
+        {
+            let mut exec_id = question.question.execution_id.clone();
+            if exec_id.is_empty()
+                && let Some(event_id) = question.gatekeeper_event_id.as_deref()
+            {
+                exec_id = tx
+                    .query_row(
+                        "SELECT execution_id FROM gatekeeper_events WHERE id = ?1",
+                        [event_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+            }
+            let autostart = crate::gatekeeper_resolution::restored_autostart_after_ci_retry(&tx, &task, &exec_id)?;
+            let basis = crate::task_status_audit::compose_basis("operator_question_stale_ci_rerun", provenance);
+            crate::task_status_audit::execute(
+                &tx,
+                &basis,
+                actor,
+                "UPDATE tasks
+                    SET status = 'in_review',
+                        blocked_reason = NULL,
+                        blocked_detail = NULL,
+                        autostart = ?4,
+                        last_status_actor = ?3,
+                        updated_at = ?2
+                  WHERE id = ?1 AND status = 'blocked' AND blocked_reason = 'awaiting_operator_answer'",
+                params![task.id, now, actor, autostart],
+            )?;
+            if let Some(root_id) = crate::gatekeeper_mutations::complete_ci_retry_return_to_review(
+                &tx,
+                &mut pending,
+                &task.id,
+                pr_url.to_owned(),
+                &basis,
+                actor,
+                &now,
+            )? {
+                touched.push(root_id);
+            }
+        }
+        commit_and_publish(tx, pending, &self.event_bus)?;
+        Ok(Some(touched))
     }
 
     /// [`Self::answer_operator_question_from`] with runtime feature flags for
@@ -420,33 +545,7 @@ impl WorkDb {
         } = flags;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let order = select_open_question_by_item_order_sql();
-        let direct = tx
-            .query_row(
-                &format!(
-                    "{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1 OR work_item_id = ?1
-                     ORDER BY {order} LIMIT 1"
-                ),
-                [id],
-                map_question,
-            )
-            .optional()?;
-        let question = match direct {
-            Some(q) if q.status == OperatorQuestionStatus::Open => q,
-            other => {
-                if let Some(canonical_id) = crate::question_dedup::open_canonical_question_id_for_item(&tx, id)? {
-                    tx.query_row(
-                        &format!("{OPERATOR_QUESTION_RECORD_SELECT} WHERE id = ?1"),
-                        [&canonical_id],
-                        map_question,
-                    )
-                    .optional()?
-                    .ok_or(OperatorQuestionError::NotFound)?
-                } else {
-                    other.ok_or(OperatorQuestionError::NotFound)?
-                }
-            }
-        };
+        let question = select_operator_question_for_answer(&tx, id)?.ok_or(OperatorQuestionError::NotFound)?;
         let question = crate::finding_confirmation::refresh_scope_question_record(&tx, question)?;
         // An option named by its label ("Bypass limit") is the same answer as
         // the Yes/No it stands for, so a retry under either spelling is idempotent.

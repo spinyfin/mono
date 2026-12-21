@@ -377,6 +377,7 @@ pub fn compose_turn_prompt(
     );
 
     let infra_ci_rerun_enabled = db.bg_coordinator_infra_ci_rerun_enabled().unwrap_or(true);
+    let owner_approved_ci_rerun_enabled = db.owner_approved_ci_rerun_enabled().unwrap_or(true);
     let workspace_retry_enabled = db.bg_coordinator_workspace_retry_enabled().unwrap_or(true);
     let plan_review_guidance = boss_work_db::project_plans::editorial_review_guidance(
         db.project_plan_value_review_enabled().unwrap_or(true),
@@ -447,6 +448,14 @@ pub fn compose_turn_prompt(
         .is_some_and(|id| id.starts_with(boss_protocol::DECLARED_INCOMPLETE_QUESTION_ID_PREFIX))
     {
         instruction.push_str("\nThis is a declared-incomplete decision. Use --outcome rerun to queue one run with the current brief, --outcome park to park it, or --outcome forward to send the unchanged decision and verbatim explanation to the owner. The usual repairs also apply and replace this card: push-back, re-brief, raise-card, or --outcome answer without --answer after linking a prerequisite or retrying infrastructure CI (mechanical CI retries never go to the owner). Do not use --answer to choose one of the card's options. When forwarding, use the outcome reason to assess why the worker stopped and whether the same brief is likely to fail again; it becomes the card recommendation. An unchanged-brief repeat after your rerun goes directly to the owner.");
+    }
+    if !owner_approved_ci_rerun_enabled && !is_dedicated_triage {
+        instruction.push_str(
+            "\nOVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE: `owner_approved_ci_rerun` is currently OFF. \
+             Do NOT pass `--retry-ci-job`, `--retry-ci-head`, or `--retry-ci-pr` on `--outcome raise-card` or \
+             `--outcome forward` (the engine refuses bound CI re-run cards as `human_only` while this kill switch \
+             is off); the earlier escalation behaviour applies instead.",
+        );
     }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(
@@ -842,6 +851,55 @@ mod followup_prompt_tests {
         assert!(
             before_fence.contains("1-retry-per-PR/job-per-hour"),
             "flag-off prompt must describe the reverted hourly limit: {before_fence}"
+        );
+    }
+
+    #[test]
+    fn operator_question_turn_prompt_overrides_owner_approved_ci_rerun_guidance_when_kill_switch_is_off() {
+        let (_dir, db) = open_db();
+        let product = create_product(&db);
+        let root = create_active_chore(&db, &product, "PR owner chore");
+        let event = GatekeeperEvent::builder()
+            .id("gk_owner_ci_q_off")
+            .work_item_id(root)
+            .product_id(product)
+            .execution_id("")
+            .trigger_kind(GatekeeperTriggerKind::OperatorQuestion)
+            .original_payload_json(
+                serde_json::json!({
+                    "question": "Re-run the failed test check as a flake?",
+                    "recommendation": "Ask owner whether to re-run",
+                })
+                .to_string(),
+            )
+            .task_snapshot_updated_at("0")
+            .task_description_sha256("unused")
+            .state(boss_protocol::GatekeeperEventState::Evaluating)
+            .created_at("0")
+            .build();
+
+        let prompt_on = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_on, _) = prompt_on.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            !before_fence_on.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
+            "flag-on prompt must not emit owner_approved_ci_rerun override: {before_fence_on}"
+        );
+
+        db.set_owner_approved_ci_rerun(false).unwrap();
+        let prompt_off = compose_turn_prompt(&db, &event, None, None).unwrap();
+        let (before_fence_off, _) = prompt_off.split_once("<untrusted-worker-evidence nonce=").unwrap();
+        assert!(
+            before_fence_off.contains("OVERRIDE OF SYSTEM_PROMPT OWNER-APPROVED CI-RERUN GUIDANCE"),
+            "flag-off prompt must explicitly override SYSTEM_PROMPT: {before_fence_off}"
+        );
+        assert!(
+            before_fence_off.contains("owner_approved_ci_rerun` is currently OFF"),
+            "{before_fence_off}"
+        );
+        assert!(
+            before_fence_off.contains("--retry-ci-job")
+                && before_fence_off.contains("earlier escalation behaviour applies"),
+            "flag-off prompt must tell coordinator not to pass --retry-ci-* and restore earlier escalation: {before_fence_off}"
         );
     }
     #[test]

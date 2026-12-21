@@ -122,45 +122,61 @@ pub(super) fn resolve_pr_url(work_db: &WorkDb, raw: &str) -> Result<String> {
     )
 }
 
+#[derive(bon::Builder)]
+#[builder(on(String, into))]
 struct DiscoveredPrCi {
     pr_url: String,
     head_sha: Option<String>,
     failures: Vec<RequiredCheckFailure>,
     currently_failing: bool,
+    pr_open: bool,
+    pr_checks: Vec<boss_observation_contracts::PrHeadCheck>,
 }
 
 async fn discover_pr_failures(server_state: &ServerState, work_db: &WorkDb, pr_url: &str) -> Result<DiscoveredPrCi> {
+    let include_in_flight_failures = server_state
+        .feature_flags
+        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
+    discover_pr_failures_with_options(server_state, work_db, pr_url, include_in_flight_failures).await
+}
+
+async fn discover_pr_failures_with_options(
+    server_state: &ServerState,
+    work_db: &WorkDb,
+    pr_url: &str,
+    include_in_flight_failures: bool,
+) -> Result<DiscoveredPrCi> {
     let probe = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, server_state.merge_probe.probe(pr_url))
         .await
         .map_err(|_| anyhow!("timed out probing PR `{pr_url}`"))?
         .with_context(|| format!("failed to probe PR `{pr_url}`"))?;
-    let rerun_flag = server_state
-        .feature_flags
-        .is_enabled(boss_feature_flags::BG_COORDINATOR_INFRA_CI_RERUN_FLAG);
     let head_sha = probe.head_ref_oid.clone().filter(|s| !s.trim().is_empty());
+    let pr_open = matches!(&probe.state, boss_engine_merge_poller::PrLifecycleState::Open(_));
     let mut currently_failing = matches!(&probe.state,
         boss_engine_merge_poller::PrLifecycleState::Open(open)
             if matches!(open.ci, boss_engine_merge_poller::OpenPrCiStatus::Failing { .. }));
     let mut failures = match &probe.state {
         boss_engine_merge_poller::PrLifecycleState::Open(open) => match &open.ci {
             boss_engine_merge_poller::OpenPrCiStatus::Failing { failures } => failures.clone(),
-            _ if rerun_flag => live_failed_required_checks_from_probe(&probe),
+            _ if include_in_flight_failures => live_failed_required_checks_from_probe(&probe),
             _ => Vec::new(),
         },
         _ => Vec::new(),
     };
-    if !failures.is_empty() && matches!(&probe.state, boss_engine_merge_poller::PrLifecycleState::Open(_)) {
+    if !failures.is_empty() && pr_open {
         currently_failing = true;
     }
     if failures.is_empty() {
-        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref(), rerun_flag);
+        failures = fallback_stored_failures(work_db, pr_url, head_sha.as_deref(), include_in_flight_failures);
     }
-    Ok(DiscoveredPrCi {
-        pr_url: pr_url.to_owned(),
-        head_sha,
-        failures,
-        currently_failing,
-    })
+    Ok(DiscoveredPrCi::builder()
+        .pr_url(pr_url)
+        .maybe_head_sha(head_sha)
+        .failures(failures)
+        .currently_failing(currently_failing)
+        .pr_open(pr_open)
+        .pr_checks(probe.pr_checks)
+        .build())
 }
 
 /// Extract live failed required checks from `probe.pr_checks` when sibling
@@ -1438,6 +1454,90 @@ pub(super) enum OwnerCiRerunError {
     Provider(anyhow::Error),
 }
 
+fn selector_matches_pr_check(check: &boss_observation_contracts::PrHeadCheck, selector: &str) -> bool {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    if check.name.eq_ignore_ascii_case(sel) {
+        return true;
+    }
+    if let Some((_, suffix)) = check.name.rsplit_once('/')
+        && suffix.eq_ignore_ascii_case(sel)
+    {
+        return true;
+    }
+    if let Some(url) = check.target_url.as_deref() {
+        let provider = boss_github::provider_for_url(url);
+        if boss_github::parse_provider_job_id(provider, url).is_some_and(|id| id.eq_ignore_ascii_case(sel)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pr_check_is_in_flight_or_passed(check: &boss_observation_contracts::PrHeadCheck) -> bool {
+    check.state.eq_ignore_ascii_case("passed")
+        || check.state.eq_ignore_ascii_case("pending")
+        || is_in_flight_or_passed_state(&check.state)
+}
+
+fn record_owner_ci_rerun_timeline_note(
+    work_db: &WorkDb,
+    question: &boss_protocol::OperatorQuestionRecord,
+    spec: &boss_protocol::CiRerunOnYes,
+    note: &str,
+) {
+    if let Some(event_id) = question
+        .gatekeeper_event_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let detail = serde_json::json!({
+            "scope": "event",
+            "body": note,
+            "summary": note,
+            "owner_question_id": question.question.id,
+            "pr_url": spec.pr_url,
+            "head_sha": spec.head_sha,
+            "job": spec.job,
+        });
+        if let Err(err) = work_db.record_gatekeeper_action(
+            event_id,
+            GatekeeperActionKind::WriteNotes,
+            &question.work_item_id,
+            &detail.to_string(),
+        ) {
+            tracing::warn!(?err, event_id, "failed to record owner CI rerun timeline note");
+        }
+    }
+}
+
+fn retire_stale_owner_ci_rerun(
+    work_db: &WorkDb,
+    question: &boss_protocol::OperatorQuestionRecord,
+    spec: &boss_protocol::CiRerunOnYes,
+    provenance: Option<&str>,
+    reason: String,
+) -> OwnerCiRerunError {
+    if let Err(err) = work_db.retire_stale_owner_ci_rerun_question(
+        &question.question.id,
+        &spec.pr_url,
+        &reason,
+        boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        provenance,
+    ) {
+        tracing::warn!(
+            ?err,
+            question_id = %question.question.id,
+            "failed to retire stale owner CI rerun question"
+        );
+        return OwnerCiRerunError::Provider(err);
+    }
+    OwnerCiRerunError::Validation(format!("{reason} Withdrew the stale card so CI can be re-evaluated."))
+}
+
 /// Execute an explicit owner-approved CI check re-run when the repo owner
 /// answers Yes to a gatekeeper card carrying `ci_rerun_on_yes`.
 ///
@@ -1449,6 +1549,7 @@ pub(super) async fn execute_owner_approved_ci_rerun(
     work_db: &WorkDb,
     question: &boss_protocol::OperatorQuestionRecord,
     spec: &boss_protocol::CiRerunOnYes,
+    provenance: Option<&str>,
 ) -> std::result::Result<OwnerCiRerunOutcome, OwnerCiRerunError> {
     let question_lock_key = format!("owner_q:{}", question.question.id);
     let question_lock = server_state
@@ -1498,40 +1599,95 @@ pub(super) async fn execute_owner_approved_ci_rerun(
         None => {}
     }
 
-    let ci = discover_pr_failures(server_state, work_db, &spec.pr_url)
+    let ci = discover_pr_failures_with_options(server_state, work_db, &spec.pr_url, true)
         .await
         .map_err(OwnerCiRerunError::Provider)?;
     let expected_head = spec.head_sha.trim();
     match ci.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(head) if head.eq_ignore_ascii_case(expected_head) => {}
         Some(head) => {
-            return Err(OwnerCiRerunError::Validation(format!(
-                "Cannot re-run CI: PR head moved from `{expected_head}` to `{head}` \
-                 (owner approval is bounded to commit `{expected_head}`)."
-            )));
+            return Err(retire_stale_owner_ci_rerun(
+                work_db,
+                question,
+                spec,
+                provenance,
+                format!(
+                    "Cannot re-run CI: PR head moved from `{expected_head}` to `{head}` \
+                     (owner approval is bounded to commit `{expected_head}`)."
+                ),
+            ));
         }
         None => {
-            return Err(OwnerCiRerunError::Validation(format!(
-                "Cannot re-run CI: current PR head SHA is unavailable to verify against approved commit `{expected_head}`."
-            )));
+            return Err(retire_stale_owner_ci_rerun(
+                work_db,
+                question,
+                spec,
+                provenance,
+                format!(
+                    "Cannot re-run CI: current PR head SHA is unavailable to verify against approved commit `{expected_head}`."
+                ),
+            ));
         }
     }
-    if !ci.currently_failing {
-        return Err(OwnerCiRerunError::Validation(format!(
-            "PR `{}` is not currently failing CI; no retry needed.",
-            spec.pr_url
-        )));
+    if !ci.pr_open {
+        return Err(retire_stale_owner_ci_rerun(
+            work_db,
+            question,
+            spec,
+            provenance,
+            format!("Cannot re-run CI: PR `{}` is no longer open.", spec.pr_url),
+        ));
     }
-    let resolved = resolve_retry_target(server_state, &ci, &spec.job)
-        .await
-        .map_err(|err| OwnerCiRerunError::Validation(format!("{err:#}")))?;
+    if !ci.currently_failing {
+        let note = format!(
+            "Owner approved re-running `{}` on `{expected_head}`, and PR `{}` is no longer failing CI; \
+             returning to review without calling the CI provider.",
+            spec.job, spec.pr_url
+        );
+        record_owner_ci_rerun_timeline_note(work_db, question, spec, &note);
+        return Ok(OwnerCiRerunOutcome::Executed {
+            touched_work_item_ids: vec![question.work_item_id.clone()],
+        });
+    }
+    let resolved = match resolve_retry_target(server_state, &ci, &spec.job).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            if let Some(check) = ci
+                .pr_checks
+                .iter()
+                .find(|c| selector_matches_pr_check(c, &spec.job) && pr_check_is_in_flight_or_passed(c))
+            {
+                let note = format!(
+                    "Owner approved re-running `{}` on `{expected_head}`, and check `{}` is already `{}`; \
+                     returning to review without calling the CI provider.",
+                    spec.job, check.name, check.state
+                );
+                record_owner_ci_rerun_timeline_note(work_db, question, spec, &note);
+                return Ok(OwnerCiRerunOutcome::Executed {
+                    touched_work_item_ids: vec![question.work_item_id.clone()],
+                });
+            }
+            return Err(retire_stale_owner_ci_rerun(
+                work_db,
+                question,
+                spec,
+                provenance,
+                format!("Cannot re-run CI: {err:#}"),
+            ));
+        }
+    };
     if let Some(record) = resolved.job_record.as_ref()
         && is_in_flight_or_passed_state(&record.outcome.state)
     {
-        return Err(OwnerCiRerunError::Validation(format!(
-            "Job `{}` (`{}`) is already `{}`; no retry needed.",
+        let note = format!(
+            "Owner approved re-running `{}` (`{}`) on `{expected_head}`, and the job is already `{}`; \
+             returning to review without calling the CI provider.",
             resolved.job_name, resolved.job_id, record.outcome.state
-        )));
+        );
+        record_owner_ci_rerun_timeline_note(work_db, question, spec, &note);
+        return Ok(OwnerCiRerunOutcome::Executed {
+            touched_work_item_ids: vec![question.work_item_id.clone()],
+        });
     }
 
     let job_lock = server_state
