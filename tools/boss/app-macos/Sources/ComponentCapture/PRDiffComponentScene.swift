@@ -12,7 +12,7 @@ enum PRDiffComponentScene {
         summary: "Shared pull request diff surface and navigator tab",
         defaultSize: CGSize(width: 960, height: 760),
         states: ["files", "single", "empty", "error", "loading", "omitted", "oversized", "computed",
-                 "moves", "moves-dest", "moves-reindent", "moves-edit"],
+                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             if context.arguments.contains("--legacy")
@@ -54,6 +54,8 @@ enum PRDiffComponentScene {
             ]
             BossDefaults.store.set(context.arguments.contains("--side-by-side") ? "sideBySide" : "unified",
                                    forKey: PRDiffLayout.preferenceKey)
+            BossDefaults.store.set(!context.arguments.contains("--no-wrap"),
+                                   forKey: PRDiffLayout.wrapMarkdownPreferenceKey)
             let snapshot = snapshot(
                 state: context.state ?? "files",
                 longPath: context.arguments.contains("--long-path")
@@ -106,6 +108,17 @@ enum PRDiffComponentScene {
     #endif
 
     static func snapshot(state: String, longPath: Bool = false) -> PRDiffSnapshot {
+        if state == "markdown" {
+            let old = "Every host runs NativeLink **1.8.5** (hub plus workers), and the hub and the worker share that version so CAS and AC stay compatible across the fleet during a rollout window that can last several hours."
+            let new = "Every host runs NativeLink **1.8.6** (hub plus workers), and the hub and the worker share that version so CAS and AC stay compatible across the fleet during a rollout window that can last several hours."
+            let patch = "@@ -1,5 +1,5 @@\n # NativeLink release\n \n-\(old)\n+\(new)\n \n Run the side-by-side canary before review.\n"
+            return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
+                                  baseSha: "1234567890", headSha: "abcdef1234",
+                                  fetchedAt: "2026-12-17T15:00:00Z",
+                                  files: [PRDiffFile(path: "tools/remote-execution/nativelink/release/README.md",
+                                                     additions: 1, deletions: 1, status: "modified",
+                                                     omissionReason: nil, patch: patch, previousPath: nil)])
+        }
         if let files = moveFiles(state: state) {
             return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
                                   baseSha: "1234567890", headSha: "abcdef1234",

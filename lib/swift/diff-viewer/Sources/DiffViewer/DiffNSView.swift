@@ -1,11 +1,12 @@
 import AppKit
 import DiffModel
 
-/// A scrolling diff, unified or side by side. Lines are not wrapped; clicking a
-/// file header collapses or expands the file. Source text can be selected with
-/// the mouse or keyboard and copied, from one column at a time when side by
-/// side. `]` and `[` go to the next and previous file, `n` and `p` to the next
-/// and previous hunk.
+/// A scrolling diff, unified or side by side. Markdown files wrap inside their
+/// column by default; other files do not wrap, and the gutter stays put while
+/// their code scrolls sideways. Clicking a file header collapses or expands
+/// the file. Source text can be selected with the mouse or keyboard and copied,
+/// from one column at a time when side by side. `]` and `[` go to the next and
+/// previous file, `n` and `p` to the next and previous hunk.
 @MainActor
 public final class DiffNSView: NSView {
     /// Each new document snapshot is laid out again. Collapsed files and the
@@ -46,6 +47,14 @@ public final class DiffNSView: NSView {
     public var showsMoves = true {
         didSet {
             if showsMoves != oldValue { updateMoveDisplay() }
+        }
+    }
+
+    /// Soft-wraps `.md` / `.markdown` files inside the column. Other files never
+    /// wrap. Default on; turning it off restores sideways scrolling for Markdown.
+    public var wrapsLines = true {
+        didSet {
+            if wrapsLines != oldValue { changeWrapsLines() }
         }
     }
 
@@ -295,8 +304,10 @@ public final class DiffNSView: NSView {
             return
         }
         let collapsed = Set(document.files.indices.filter { collapsedIDs.contains(document.files[$0].id) })
+        let viewport = scrollView.contentView.bounds.width
         model = DiffLayout(document: document, metrics: DiffMetrics(fontSize: theme.fontSize), mode: mode,
-                           collapsed: collapsed)
+                           collapsed: collapsed, wrapsLines: wrapsLines,
+                           viewportWidth: viewport > 1 ? viewport : .greatestFiniteMagnitude)
         canvas.syntax = contentStore(for: document)
         let words = ChangedWordStore()
         words.onChange = { [weak self] in self?.canvas.contentArrived(in: $0) }
@@ -331,9 +342,12 @@ public final class DiffNSView: NSView {
     private func measure(_ layout: DiffLayout) {
         let documents = layout.documents
         let snapshot = layout.document.snapshotID
+        let wrappingMarkdown = layout.wrapsLines
         measuring = true
         Task { [weak self] in
-            let columns = await Task.detached { documents.map(DiffLayout.widestLine(in:)).max() ?? 0 }.value
+            let columns = await Task.detached {
+                documents.map { DiffLayout.widestLine(in: $0, wrappingMarkdown: wrappingMarkdown) }.max() ?? 0
+            }.value
             guard let self, let model, model.document.snapshotID == snapshot else { return }
             measuring = false
             widen(to: CGFloat(columns) * model.metrics.advance)
@@ -355,7 +369,7 @@ public final class DiffNSView: NSView {
             model = old.rebuilt(metrics: DiffMetrics(fontSize: theme.fontSize), mode: old.mode)
             modeAnchor = nil
             textWidth = 0
-            measure(old)
+            if let model { measure(model) }
             updateGeometry()
         }
         redraw()
@@ -374,11 +388,40 @@ public final class DiffNSView: NSView {
     }
 
     func updateGeometry() {
+        applyViewport()
         if canvas.frame.size != canvasSize { canvas.setFrameSize(canvasSize) }
         redraw()
         updateStickyHeader()
         reportVisibleFile()
         requestContents()
+    }
+
+    /// Sizes wrapped Markdown to the current clip width.
+    private func applyViewport() {
+        guard var model else { return }
+        let width = scrollView.contentView.bounds.width
+        guard model.setViewportWidth(width) else { return }
+        canvas.cache.removeAll()
+        self.model = model
+    }
+
+    private func changeWrapsLines() {
+        guard var model else { return }
+        let clip = scrollView.contentView.bounds
+        let top = model.position(atOffset: clip.minY + canvas.coveredHeight)
+        let inset = top.map { model.offset(of: $0) - clip.minY }
+        model.setWrapsLines(wrapsLines)
+        canvas.cache.removeAll()
+        textWidth = 0
+        self.model = model
+        canvas.resetAccessibility()
+        measure(model)
+        reposition {
+            updateGeometry()
+            if let top, let inset {
+                scrollClip(toY: clamped(model.offset(of: top) - inset))
+            }
+        }
     }
 
     @objc private func clipDidChange() {

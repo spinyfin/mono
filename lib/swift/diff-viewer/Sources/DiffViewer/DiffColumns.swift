@@ -38,6 +38,16 @@ extension DiffLayout {
         column.minX + column.gutterWidth + metrics.codePadding
     }
 
+    /// Where wrapped text begins: pinned to the viewport like the gutter.
+    package func wrappedCodeX(_ column: DiffColumn, visibleMinX: CGFloat) -> CGFloat {
+        visibleMinX + column.minX + column.gutterWidth + metrics.codePadding
+    }
+
+    /// Room for wrapped text in a column.
+    package func wrapWidth(_ column: DiffColumn) -> CGFloat {
+        max(0, column.width - column.gutterWidth - 2 * metrics.codePadding)
+    }
+
     /// How wide the document view must be for text `textWidth` wide to be
     /// scrolled fully into the narrowest column.
     package func canvasWidth(textWidth: CGFloat, viewport: CGFloat) -> CGFloat {

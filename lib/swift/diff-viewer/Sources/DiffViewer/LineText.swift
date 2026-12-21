@@ -82,6 +82,11 @@ package struct LineText {
     /// an appearance change.
     static func layOut(_ string: String, font: NSFont, tabInterval: CGFloat? = nil,
                        colors: [(range: Range<Int>, color: SyntaxColor)] = []) -> CTLine {
+        CTLineCreateWithAttributedString(attributed(string, font: font, tabInterval: tabInterval, colors: colors))
+    }
+
+    static func attributed(_ string: String, font: NSFont, tabInterval: CGFloat? = nil,
+                           colors: [(range: Range<Int>, color: SyntaxColor)] = []) -> NSAttributedString {
         var attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
@@ -97,18 +102,76 @@ package struct LineText {
             text.addAttribute(NSAttributedString.Key(syntaxColorKey), value: NSNumber(value: color.rawValue),
                               range: NSRange(range))
         }
-        return CTLineCreateWithAttributedString(text)
+        return text
+    }
+
+    /// One visual line of a possibly wrapped source line. `range` is UTF-16 in
+    /// the source string; Core Text string indices on `line` use the same space.
+    package struct Fragment {
+        package let line: CTLine
+        package let range: Range<Int>
+        package let width: CGFloat
+    }
+
+    /// Soft-wraps `string` into visual lines that fit `width`. A word that does
+    /// not fit is broken at a grapheme cluster so the line stays in column.
+    package static func wrap(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat,
+                     colors: [(range: Range<Int>, color: SyntaxColor)] = []) -> [Fragment] {
+        let attributed = attributed(string, font: font, tabInterval: tabInterval, colors: colors)
+        let length = attributed.length
+        guard length > 0, width.isFinite, width > 0 else {
+            let line = CTLineCreateWithAttributedString(attributed)
+            return [Fragment(line: line, range: 0..<length,
+                             width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))]
+        }
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        var start = 0
+        var fragments: [Fragment] = []
+        fragments.reserveCapacity(8)
+        while start < length {
+            var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
+            if count <= 0 { count = 1 }
+            var line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+            var lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            if lineWidth > width + 0.5 {
+                count = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(width)))
+                line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+                lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            }
+            fragments.append(Fragment(line: line, range: start..<(start + count), width: lineWidth))
+            start += count
+        }
+        return fragments
+    }
+
+    package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat) -> Int {
+        max(1, wrap(string, font: font, tabInterval: tabInterval, width: width).count)
+    }
+
+    /// `.md` and `.markdown`, using the new path, or the old one when that is gone.
+    package static func wrapsMarkdown(_ file: DiffFile) -> Bool {
+        wrapsMarkdown(path: file.id.newPath ?? file.id.oldPath)
+    }
+
+    package static func wrapsMarkdown(path: String?) -> Bool {
+        guard let path else { return false }
+        let name = path.split(separator: "/").last.map(String.init) ?? path
+        guard let dot = name.lastIndex(of: ".") else { return false }
+        let ext = name[name.index(after: dot)...].lowercased()
+        return ext == "md" || ext == "markdown"
     }
 }
 
 struct LaidOutLine {
     let text: LineText
-    let line: CTLine
+    let fragments: [LineText.Fragment]
     let width: CGFloat
     /// The row's offset in the document, used to drop lines that scrolled away.
     let top: CGFloat
     /// Whether any run carries a syntax colour.
     let isColored: Bool
+    /// Soft-wrapped inside the column, so it does not scroll sideways.
+    let wraps: Bool
 }
 
 /// Laid-out lines near the viewport.
@@ -127,17 +190,26 @@ final class LineCache {
     private(set) var misses = 0
 
     func line(at position: DiffRowPosition, side: DiffSide?, top: CGFloat, metrics: DiffMetrics,
-              bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
+              wrapWidth: CGFloat?, bytes: () -> ArraySlice<UInt8>, spans: () -> [SyntaxSpan]) -> LaidOutLine {
         let key = Key(row: position, side: side)
         if let cached = lines[key] { return cached }
         misses += 1
         let text = LineText(bytes())
         let colors = SyntaxProfile.measure("attributes.ranges") { text.colored(spans()) }
-        let line = SyntaxProfile.measure("attributes.layout") {
-            LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval, colors: colors)
+        let wraps = wrapWidth != nil
+        let fragments = SyntaxProfile.measure("attributes.layout") {
+            if let wrapWidth {
+                return LineText.wrap(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
+                                     width: wrapWidth, colors: colors)
+            }
+            let line = LineText.layOut(text.string, font: metrics.font, tabInterval: metrics.tabInterval,
+                                       colors: colors)
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            return [LineText.Fragment(line: line, range: 0..<text.string.utf16.count, width: width)]
         }
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let laidOut = LaidOutLine(text: text, line: line, width: width, top: top, isColored: !colors.isEmpty)
+        let width = fragments.map(\.width).max() ?? 0
+        let laidOut = LaidOutLine(text: text, fragments: fragments, width: width, top: top,
+                                  isColored: !colors.isEmpty, wraps: wraps)
         lines[key] = laidOut
         return laidOut
     }

@@ -153,9 +153,13 @@ package final class DiffCanvasView: NSView {
     /// The line as drawn and hit-tested, in whatever colour is known for it.
     func laidOutLine(_ line: DiffLine, at position: DiffRowPosition, side: DiffSide?,
                      in layout: DiffLayout) -> LaidOutLine {
-        cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
-                   bytes: { layout.bytes(of: line, inFile: position.file) },
-                   spans: { syntax?.spans(for: line, inFile: position.file) ?? [] })
+        let wrapWidth = layout.wraps(position.file)
+            ? layout.wrapWidth(layout.column(side, inWidth: visibleArea.width))
+            : nil
+        return cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
+                          wrapWidth: wrapWidth,
+                          bytes: { layout.bytes(of: line, inFile: position.file) },
+                          spans: { syntax?.spans(for: line, inFile: position.file) ?? [] })
     }
 
     /// Toggles the file whose header is at `point`.

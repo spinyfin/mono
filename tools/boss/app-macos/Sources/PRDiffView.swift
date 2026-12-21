@@ -82,6 +82,9 @@ struct PRDiffContent: View {
     var initialSelectedPath: String? = nil
     let refresh: () -> Void
     @AppStorage(PRDiffLayout.preferenceKey, store: BossDefaults.store) private var layout = PRDiffLayout.unified
+    #if canImport(DiffViewer)
+    @AppStorage(PRDiffLayout.wrapMarkdownPreferenceKey, store: BossDefaults.store) private var wrapMarkdown = true
+    #endif
     @State private var selectedPath: String?
     #if canImport(DiffViewer)
     @State private var scrollTarget: DiffFileID?
@@ -207,6 +210,14 @@ struct PRDiffContent: View {
                         .truncationMode(.middle)
                     Spacer(minLength: 8)
                     if nativeViewerEnabled {
+                        #if canImport(DiffViewer)
+                        if DiffLineWrapping.wrapsMarkdown(path: selected.path) {
+                            Toggle("Wrap", isOn: $wrapMarkdown)
+                                .toggleStyle(.checkbox)
+                                .fixedSize()
+                                .accessibilityIdentifier("pr-diff-wrap")
+                        }
+                        #endif
                         Picker("Diff layout", selection: $layout) {
                             Text("Unified").tag(PRDiffLayout.unified)
                             Text("Side by side").tag(PRDiffLayout.sideBySide)
@@ -256,6 +267,7 @@ struct PRDiffContent: View {
         #if canImport(DiffViewer)
         if nativeViewerEnabled {
             PRDiffNativeView(snapshot: snapshot, layout: layout, showsMoves: nativeMovesEnabled,
+                             wrapsLines: wrapMarkdown,
                              scrollTarget: $scrollTarget,
                              contents: contentsOverride
                                 ?? contents?.binding(snapshot, enabled: contentsEnabled, owner: surfaceID),

@@ -76,7 +76,9 @@ extension DiffNSView {
             hunkCursor?.offset += delta
             modeAnchor?.offset += delta
         }
-        widen(to: CGFloat(columns) * model.metrics.advance)
+        if !model.wraps(file) {
+            widen(to: CGFloat(columns) * model.metrics.advance)
+        }
         startMoveDetection()
     }
 }

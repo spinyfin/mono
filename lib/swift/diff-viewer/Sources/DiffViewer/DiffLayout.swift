@@ -25,19 +25,25 @@ package struct DiffLayout {
     private var heights: DiffHeightIndex
     /// Overlay computed off the main thread. Applying it does not change heights.
     package private(set) var moves = DiffMoves.empty
+    /// Soft-wrap Markdown by default. Other files never wrap.
+    package private(set) var wrapsLines: Bool
+    /// Viewport width that sizes wrap columns. Infinite until the view has a size.
+    package private(set) var viewportWidth: CGFloat
 
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
-                 collapsed: Set<Int> = []) {
+                 collapsed: Set<Int> = [], wrapsLines: Bool = true,
+                 viewportWidth: CGFloat = .greatestFiniteMagnitude) {
         self.document = document
         self.metrics = metrics
         self.collapsed = collapsed
+        self.wrapsLines = wrapsLines
+        self.viewportWidth = viewportWidth
         let projection = DiffRowProjection(document: document, mode: mode, collapsedFiles: collapsed)
         self.projection = projection
-        heights = DiffHeightIndex(files: projection.files.indices.map {
-            Self.heights(of: projection.files[$0], at: $0, metrics: metrics)
-        })
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
+        heights = DiffHeightIndex(files: [])
+        heights = DiffHeightIndex(files: projection.files.indices.map { heights(ofFile: $0) })
     }
 
     private static func counts(of file: DiffFile) -> ChangeCounts {
@@ -111,7 +117,8 @@ package struct DiffLayout {
 
     /// The same diff laid out again, keeping what has been learnt about it.
     package func rebuilt(metrics: DiffMetrics, mode: DiffMode) -> DiffLayout {
-        var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed)
+        var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed,
+                                wrapsLines: wrapsLines, viewportWidth: viewportWidth)
         layout.rejected = rejected
         layout.moves = moves
         for (index, computedDocument) in computed {
@@ -119,6 +126,37 @@ package struct DiffLayout {
         }
         layout.applyMovedCounts()
         return layout
+    }
+
+    /// Rebuilds wrapping files when the viewport that sizes them changes.
+    @discardableResult
+    package mutating func setViewportWidth(_ width: CGFloat) -> Bool {
+        let next = width > 1 ? width : .greatestFiniteMagnitude
+        guard abs(next - viewportWidth) >= 1 else { return false }
+        viewportWidth = next
+        rebuildWrappingHeights()
+        return hasWrappingFile
+    }
+
+    package mutating func setWrapsLines(_ enabled: Bool) {
+        guard enabled != wrapsLines else { return }
+        wrapsLines = enabled
+        rebuildWrappingHeights()
+    }
+
+    /// Markdown files wrap when wrapping is on.
+    package func wraps(_ file: Int) -> Bool {
+        wrapsLines && LineText.wrapsMarkdown(diffFile(at: file))
+    }
+
+    private var hasWrappingFile: Bool {
+        (0..<fileCount).contains { wraps($0) }
+    }
+
+    private mutating func rebuildWrappingHeights() {
+        for file in 0..<fileCount where LineText.wrapsMarkdown(diffFile(at: file)) {
+            heights.replaceFile(at: file, heights: heights(ofFile: file))
+        }
     }
 
     /// Restyles lines without changing row heights or scroll position.
@@ -155,16 +193,34 @@ package struct DiffLayout {
 
     private mutating func rebuildRows(ofFile file: Int) {
         projection.replaceFile(at: file, with: diffFile(at: file), isCollapsed: collapsed.contains(file))
-        heights.replaceFile(at: file, heights: Self.heights(of: projection.files[file], at: file, metrics: metrics))
+        heights.replaceFile(at: file, heights: heights(ofFile: file))
     }
 
-    private static func heights(of file: DiffFileRows, at index: Int, metrics: DiffMetrics) -> [Double] {
-        file.rows.map { row in
+    private func heights(ofFile index: Int) -> [Double] {
+        let rows = projection.files[index]
+        let wrapping = wraps(index)
+        let columns = wrapping ? columns(inWidth: viewportWidth) : []
+        let file = diffFile(at: index)
+        return rows.rows.map { row in
             switch row {
-            case .fileHeader: Double(metrics.fileHeaderHeight + (index == 0 ? 0 : metrics.fileSpacing))
-            case .hunkHeader: Double(metrics.hunkHeight)
-            case .lines: Double(metrics.lineHeight)
-            case .notice: Double(metrics.noticeHeight)
+            case .fileHeader:
+                return Double(metrics.fileHeaderHeight + (index == 0 ? 0 : metrics.fileSpacing))
+            case .hunkHeader:
+                return Double(metrics.hunkHeight)
+            case .notice:
+                return Double(metrics.noticeHeight)
+            case let .lines(hunk, old, new):
+                guard wrapping else { return Double(metrics.lineHeight) }
+                let lines = file.hunks[hunk].lines
+                var count = 1
+                for column in columns {
+                    guard let lineIndex = Self.lineIndex(on: column.side, old: old, new: new) else { continue }
+                    let text = LineText(bytes(of: lines[lineIndex], inFile: index))
+                    count = max(count, LineText.wrapCount(text.string, font: metrics.font,
+                                                          tabInterval: metrics.tabInterval,
+                                                          width: wrapWidth(column)))
+                }
+                return Double(metrics.lineHeight) * Double(count)
             }
         }
     }
@@ -220,9 +276,11 @@ package struct DiffLayout {
 
     /// The widest line in character cells. An estimate that avoids laying out
     /// every line; a line that turns out wider grows the view when it is drawn.
-    package static func widestLine(in document: DiffDocument) -> Int {
+    /// Markdown files that wrap do not contribute: they stay inside the column.
+    package static func widestLine(in document: DiffDocument, wrappingMarkdown: Bool = true) -> Int {
         var widest = 0
         for file in document.files {
+            if wrappingMarkdown, LineText.wrapsMarkdown(file) { continue }
             for hunk in file.hunks {
                 for line in hunk.lines {
                     var columns = 0

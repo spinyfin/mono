@@ -1,6 +1,13 @@
 import DiffModel
 import SwiftUI
 
+/// Markdown files wrap by default in `DiffView`.
+public enum DiffLineWrapping {
+    public static func wrapsMarkdown(path: String?) -> Bool {
+        LineText.wrapsMarkdown(path: path)
+    }
+}
+
 /// `DiffNSView` for SwiftUI. Keep the document in state and build it off the
 /// main thread: every new instance is laid out again.
 public struct DiffView: NSViewRepresentable {
@@ -12,6 +19,7 @@ public struct DiffView: NSViewRepresentable {
     @Binding private var scrollTarget: DiffFileID?
     private let onVisibleFileChange: ((DiffFileID) -> Void)?
     private let showsMoves: Bool
+    private let wrapsLines: Bool
     private let onMovesChange: ((DiffMoves) -> Void)?
 
     /// Set `scrollTarget` to bring a file to the top. The view sets it back to
@@ -19,12 +27,14 @@ public struct DiffView: NSViewRepresentable {
     /// `highlighter`, with what `contents` supplies for files near the viewport;
     /// a change to either takes effect with the next document. `showsMoves`
     /// (default true) restyles moved lines; turning it off restores added and
-    /// removed colours without reopening the diff.
+    /// removed colours without reopening the diff. `wrapsLines` (default true)
+    /// soft-wraps Markdown files inside the column; other files never wrap.
     public init(document: DiffDocument, mode: DiffMode = .unified, theme: DiffTheme = .system,
                 highlighter: (any SyntaxHighlighting)? = nil, contents: (any DiffContentProvider)? = nil,
                 scrollTarget: Binding<DiffFileID?> = .constant(nil),
                 onVisibleFileChange: ((DiffFileID) -> Void)? = nil,
                 showsMoves: Bool = true,
+                wrapsLines: Bool = true,
                 onMovesChange: ((DiffMoves) -> Void)? = nil) {
         self.document = document
         self.mode = mode
@@ -34,6 +44,7 @@ public struct DiffView: NSViewRepresentable {
         _scrollTarget = scrollTarget
         self.onVisibleFileChange = onVisibleFileChange
         self.showsMoves = showsMoves
+        self.wrapsLines = wrapsLines
         self.onMovesChange = onMovesChange
     }
 
@@ -78,6 +89,7 @@ public struct DiffView: NSViewRepresentable {
         view.highlighter = highlighter
         view.contents = contents
         view.showsMoves = showsMoves
+        view.wrapsLines = wrapsLines
         view.document = document
         guard let target = scrollTarget else {
             coordinator.handledTarget = nil
