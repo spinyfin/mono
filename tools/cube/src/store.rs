@@ -9,6 +9,9 @@ use crate::app::CubeError;
 use crate::metadata::{ChangeRecord, RepoRecord, WorkspaceCandidate, WorkspaceHealth, WorkspaceRecord, WorkspaceState};
 use crate::paths::database_path;
 
+mod catchup;
+pub use catchup::{IdleCatchupCandidate, WorkspaceCatchupRetry, WorkspaceProbeBackoff};
+
 pub struct Store {
     connection: Connection,
 }
@@ -485,10 +488,14 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL,
                     last_activity_at_epoch_s = ?5,
                     lease_generation = ?10,
-                    probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    probe_failures = 0
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
                 "#,
                 params![
@@ -590,7 +597,9 @@ impl Store {
                     -- A successful health verdict means `jj status` completed.
                     probe_failed_since_epoch_s = NULL,
                     probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?4
                 "#,
                 params![repo, workspace_id, health.as_str(), WorkspaceState::Free.as_str(),],
@@ -633,7 +642,7 @@ impl Store {
                 UPDATE workspaces
                 SET
                     probe_failures = ?3,
-                    probe_backoff_until_epoch_s = ?4
+                    probe_backoff_until_epoch_s = MAX(COALESCE(probe_backoff_until_epoch_s, 0), ?4)
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?5
                 "#,
                 params![
@@ -647,29 +656,6 @@ impl Store {
             .map_err(CubeError::Storage)?;
         transaction.commit().map_err(CubeError::Storage)?;
         Ok(Some((next_failures, backoff_until)))
-    }
-
-    /// Clear recorded probe-failure backoff state on a free workspace (for
-    /// example after a subsequent probe or background reconciliation succeeds).
-    /// Returns `true` if a row was updated.
-    pub fn clear_workspace_probe_backoff(&self, repo: &str, workspace_id: &str) -> Result<bool, CubeError> {
-        let updated = self
-            .connection
-            .execute(
-                r#"
-                UPDATE workspaces
-                SET
-                    probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
-                WHERE repo = ?1
-                  AND workspace_id = ?2
-                  AND state = ?3
-                  AND (probe_failures != 0 OR probe_backoff_until_epoch_s IS NOT NULL)
-                "#,
-                params![repo, workspace_id, WorkspaceState::Free.as_str()],
-            )
-            .map_err(CubeError::Storage)?;
-        Ok(updated > 0)
     }
 
     /// Directly override a workspace's probe-failure backoff fields in tests.
@@ -812,7 +798,11 @@ impl Store {
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
                     probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL
                 WHERE repo = ?1 AND workspace_id = ?2 AND state = ?3
                 "#,
                 params![repo, workspace_id, WorkspaceState::Free.as_str()],
@@ -895,10 +885,14 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL,
                     last_activity_at_epoch_s = ?5,
                     lease_generation = ?10,
-                    probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    probe_failures = 0
                 WHERE repo = ?7 AND workspace_id = ?8 AND state = ?9 AND cleanup_status IS NULL
                 "#,
                 params![
@@ -1094,9 +1088,13 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
-                    last_activity_at_epoch_s = ?4,
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
                     probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL,
+                    last_activity_at_epoch_s = ?4
                 WHERE lease_id = ?1
                 "#,
                 params![lease_id, WorkspaceState::Free.as_str(), reason, now],
@@ -1170,9 +1168,13 @@ impl Store {
                     health_status = ?4,
                     unhealthy_since_epoch_s = COALESCE(unhealthy_since_epoch_s, unixepoch()),
                     probe_failed_since_epoch_s = NULL,
-                    last_activity_at_epoch_s = unixepoch(),
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
                     probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL,
+                    last_activity_at_epoch_s = unixepoch()
                 WHERE lease_id = ?1
                 "#,
                 params![
@@ -1234,9 +1236,11 @@ impl Store {
                     health_status = NULL,
                     unhealthy_since_epoch_s = NULL,
                     probe_failed_since_epoch_s = NULL,
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
                     last_release_reason = 'quarantine-cleared',
-                    probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    probe_failures = 0
                 WHERE repo = ?1
                   AND workspace_id = ?2
                   AND state = ?3
@@ -1307,7 +1311,7 @@ impl Store {
                   AND (
                       cleanup_status IS NULL
                       OR cleanup_status = ?6
-                      OR cleanup_started_at_epoch_s <= ?7
+                      OR (cleanup_status = ?3 AND cleanup_started_at_epoch_s <= ?7)
                   )
                 "#,
                 params![
@@ -1623,9 +1627,13 @@ impl Store {
                     lease_expires_at_epoch_s = NULL,
                     head_commit = NULL,
                     last_release_reason = 'expired',
-                    last_activity_at_epoch_s = ?4,
+                    probe_timed_out_at_epoch_s = NULL,
+                    probe_backoff_until_epoch_s = NULL,
+                    probe_timeout_count = 0,
                     probe_failures = 0,
-                    probe_backoff_until_epoch_s = NULL
+                    last_catchup_at_epoch_s = NULL,
+                    last_catchup_op_head = NULL,
+                    last_activity_at_epoch_s = ?4
                 WHERE repo = ?1
                   AND state = ?3
                   AND lease_expires_at_epoch_s IS NOT NULL
@@ -1737,10 +1745,16 @@ impl Store {
                     cleanup_status TEXT,
                     cleanup_started_at_epoch_s INTEGER,
                     last_cleaned_at_epoch_s INTEGER,
+                    probe_timed_out_at_epoch_s INTEGER,
+                    probe_backoff_until_epoch_s INTEGER,
+                    probe_timeout_count INTEGER NOT NULL DEFAULT 0,
+                    last_catchup_at_epoch_s INTEGER,
+                    last_catchup_op_head TEXT,
+                    catchup_retry_after_epoch_s INTEGER,
+                    catchup_fail_count INTEGER NOT NULL DEFAULT 0,
                     lease_generation INTEGER NOT NULL DEFAULT 0,
                     probe_failed_since_epoch_s INTEGER,
                     probe_failures INTEGER NOT NULL DEFAULT 0,
-                    probe_backoff_until_epoch_s INTEGER,
                     PRIMARY KEY(repo, workspace_id),
                     FOREIGN KEY(repo) REFERENCES repos(repo) ON DELETE CASCADE
                 );
@@ -1824,6 +1838,34 @@ impl Store {
         try_add_column(
             &self.connection,
             "ALTER TABLE workspaces ADD COLUMN last_cleaned_at_epoch_s INTEGER",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_timed_out_at_epoch_s INTEGER",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_backoff_until_epoch_s INTEGER",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN probe_timeout_count INTEGER NOT NULL DEFAULT 0",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN last_catchup_at_epoch_s INTEGER",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN last_catchup_op_head TEXT",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN catchup_retry_after_epoch_s INTEGER",
+        )?;
+        try_add_column(
+            &self.connection,
+            "ALTER TABLE workspaces ADD COLUMN catchup_fail_count INTEGER NOT NULL DEFAULT 0",
         )?;
         // Claim stamp of this workspace; see `WorkspaceRecord::lease_generation`.
         try_add_column(
@@ -1916,13 +1958,20 @@ fn try_add_column(connection: &Connection, sql: &str) -> Result<(), CubeError> {
     }
 }
 
-/// Whether a repo-declared cleanup is in flight on a workspace, or failed and
-/// is awaiting retry. A workspace with either mark is not leasable.
+/// Lease-exclusion mark on a workspace. Repo-declared cleanup owns
+/// [`Self::Running`] / [`Self::Failed`]; background idle catch-up owns
+/// [`Self::Catchup`]. A workspace with any of these is not leasable
+/// (`cleanup_status IS NULL` on every claim query).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupStatus {
     Running,
     Failed,
+    /// Idle catch-up is refreshing this workspace's working copy. Disjoint
+    /// from repo cleanup so a crashed catch-up cannot be mistaken for a dead
+    /// cleanup (and cannot run the repo's cleanup command), and so catch-up
+    /// cannot steal or clear a live/`failed` cleanup mark.
+    Catchup,
 }
 
 impl CleanupStatus {
@@ -1930,7 +1979,14 @@ impl CleanupStatus {
         match self {
             Self::Running => "running",
             Self::Failed => "failed",
+            Self::Catchup => "catchup",
         }
+    }
+
+    /// Repo-cleanup marks that withhold a workspace and should accelerate
+    /// pool-GC retry. Idle catch-up's [`Self::Catchup`] is not one of these.
+    pub fn is_repo_cleanup(self) -> bool {
+        matches!(self, Self::Running | Self::Failed)
     }
 }
 
@@ -1941,6 +1997,7 @@ impl std::str::FromStr for CleanupStatus {
         match raw {
             "running" => Ok(Self::Running),
             "failed" => Ok(Self::Failed),
+            "catchup" => Ok(Self::Catchup),
             _ => Err(()),
         }
     }

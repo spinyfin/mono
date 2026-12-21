@@ -426,6 +426,13 @@ pub(super) fn compact_free_workspaces(
         // without the repo lock, so a lease could have claimed this row
         // since the list above.
         match store.get_workspace_cleanup_status(&record.repo, &record.workspace_id) {
+            Ok(Some(CleanupStatus::Catchup)) => {
+                report.skipped_workspaces.push(SkippedWorkspaceCompaction {
+                    workspace_id: record.workspace_id.clone(),
+                    reason: "catchup_running",
+                });
+                continue;
+            }
             Ok(Some(CleanupStatus::Running)) => {
                 report.skipped_workspaces.push(SkippedWorkspaceCompaction {
                     workspace_id: record.workspace_id.clone(),

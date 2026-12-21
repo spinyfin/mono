@@ -56,6 +56,16 @@ pub fn orphan_bazel_lock_path(hash: &str) -> Result<PathBuf, CubeError> {
     Ok(orphan_bazel_lock_path_in(&data_dir()?, hash))
 }
 
+/// The lock that serializes background idle-workspace op-log catch-up passes.
+/// Separate from the per-repo lease lock so leases never wait on catch-up.
+pub fn idle_catchup_lock_path_in(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("locks").join("idle-catchup.lock")
+}
+
+pub fn idle_catchup_lock_path() -> Result<PathBuf, CubeError> {
+    Ok(idle_catchup_lock_path_in(&data_dir()?))
+}
+
 pub fn audit_dir() -> Result<PathBuf, CubeError> {
     Ok(audit_dir_in(&data_dir()?))
 }

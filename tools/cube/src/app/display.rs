@@ -25,6 +25,7 @@ fn cleanup_mark_note(status: CleanupStatus) -> &'static str {
     match status {
         CleanupStatus::Running => "cleanup running",
         CleanupStatus::Failed => "cleanup failed, retrying",
+        CleanupStatus::Catchup => "idle catch-up running",
     }
 }
 
