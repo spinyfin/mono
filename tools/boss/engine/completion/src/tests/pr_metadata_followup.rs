@@ -645,18 +645,13 @@ async fn description_only_followup_dirty_workspace_asks_to_discard_stray_edits()
     assert_eq!(task_row(&db, &followup_id).status, TaskStatus::Active);
 }
 
-/// Missing pinned baseline is unverifiable, even when execution snapshots exist.
+/// A missing pinned baseline can never verify: the engine consumes the
+/// declaration and parks for the owner instead of asking the worker to edit again.
 #[tokio::test]
-async fn missing_pinned_baseline_is_unverifiable() {
+async fn missing_pinned_baseline_parks_for_the_owner_without_probing_the_worker() {
     let workspace = tempdir().unwrap();
     let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
-    db.connect()
-        .unwrap()
-        .execute(
-            "DELETE FROM pr_metadata_followup_baselines WHERE work_item_id = ?1",
-            rusqlite::params![followup_id],
-        )
-        .unwrap();
+    delete_baseline(&db, &followup_id);
     db.set_execution_pr_title_before(&execution_id, REVIEWED_TITLE).unwrap();
     db.set_execution_pr_body_before(&execution_id, REVIEWED_BODY).unwrap();
     declare_no_changes_needed(&db, &execution_id);
@@ -665,11 +660,122 @@ async fn missing_pinned_baseline_is_unverifiable() {
     let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
     let outcome = handler.on_stop(&execution_id).await;
     assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    assert!(probes.snapshot().is_empty(), "worker must not be asked to edit again");
+    let followup = task_row(&db, &followup_id);
+    assert!(followup.parked_at.is_some(), "follow-up must be parked");
     assert!(
-        probes.snapshot()[0].1.contains("no reviewed baseline")
-            || probes.snapshot()[0].1.contains("could not be read")
-            || probes.snapshot()[0].1.contains("gh pr view"),
-        "missing pin must be unverifiable:\n{}",
-        probes.snapshot()[0].1
+        followup
+            .parked_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("cannot verify"),
+        "{:?}",
+        followup.parked_reason
+    );
+}
+
+fn delete_baseline(db: &WorkDb, followup_id: &str) {
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM pr_metadata_followup_baselines WHERE work_item_id = ?1",
+            rusqlite::params![followup_id],
+        )
+        .unwrap();
+}
+
+/// The production start hook pins the reviewed text once; a later start
+/// after the live text changed does not overwrite it.
+#[tokio::test]
+async fn execution_start_pins_origin_text_once() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    delete_baseline(&db, &followup_id);
+    let verifier = live_origin(REVIEWED_TITLE, REVIEWED_BODY).await;
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(verifier.clone());
+
+    handler.on_execution_started(&execution_id).await;
+    assert_eq!(
+        db.get_pr_metadata_followup_baseline(&followup_id).unwrap(),
+        Some((REVIEWED_TITLE.into(), REVIEWED_BODY.into()))
+    );
+    verifier.set_body(Ok(EDITED_BODY.to_owned())).await;
+    handler.on_execution_started(&execution_id).await;
+    assert_eq!(
+        db.get_pr_metadata_followup_baseline(&followup_id).unwrap(),
+        Some((REVIEWED_TITLE.into(), REVIEWED_BODY.into())),
+        "second start must not overwrite the pin"
+    );
+    let (title, body): (Option<String>, Option<String>) = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT pr_title_before, pr_body_before FROM work_executions WHERE id = ?1",
+            rusqlite::params![execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        title.is_none() && body.is_none(),
+        "the origin PR text must not be stored as this execution's own PR text"
+    );
+}
+
+#[tokio::test]
+async fn execution_start_pins_nothing_with_the_flag_off() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    delete_baseline(&db, &followup_id);
+    let flags = harness_flags(workspace.path());
+    flags
+        .set(
+            boss_feature_flags::POST_MERGE_PR_METADATA_FOLLOWUP_COMPLETION_FLAG,
+            false,
+        )
+        .unwrap();
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler
+        .with_branch_verifier(live_origin(REVIEWED_TITLE, REVIEWED_BODY).await)
+        .with_feature_flags(flags);
+    handler.on_execution_started(&execution_id).await;
+    assert_eq!(db.get_pr_metadata_followup_baseline(&followup_id).unwrap(), None);
+}
+
+/// A failed first fetch leaves no pin, and a later execution after the first
+/// reached a worker must not pin text that may already hold the worker's edit.
+#[tokio::test]
+async fn failed_first_pin_is_not_replaced_by_a_later_executions_live_text() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, first_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    delete_baseline(&db, &followup_id);
+    let verifier = live_origin(REVIEWED_TITLE, REVIEWED_BODY).await;
+    verifier.set_body(Err("gh unavailable".to_owned())).await;
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(verifier.clone());
+    handler.on_execution_started(&first_id).await;
+    assert_eq!(db.get_pr_metadata_followup_baseline(&followup_id).unwrap(), None);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = 'claude' WHERE id = ?1",
+            rusqlite::params![first_id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET status = 'completed' WHERE id = ?1",
+            rusqlite::params![first_id],
+        )
+        .unwrap();
+    let second = create_ready_chore_execution(&db, followup_id.clone());
+    verifier.set_body(Ok(EDITED_BODY.to_owned())).await;
+    handler.on_execution_started(&second.id).await;
+    assert_eq!(
+        db.get_pr_metadata_followup_baseline(&followup_id).unwrap(),
+        None,
+        "post-edit text must never become the baseline"
     );
 }

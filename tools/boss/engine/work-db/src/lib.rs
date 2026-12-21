@@ -1102,6 +1102,7 @@ pub use pr_flow::QueuedMergeQueueMember;
 pub use pr_flow::WorkerFailureBasis;
 pub use pr_flow::WorkerPrCompletionExtras;
 pub use pr_flow::{AnswerFlags, OperatorAnswerOutcome};
+pub use pr_metadata_followup_baseline::pr_metadata_followup_finding_class;
 pub use pr_state::GhPrStateChecker;
 pub use pr_state::PR_QUERY_TIMEOUT;
 pub use pr_state::PrBaseVerdict;

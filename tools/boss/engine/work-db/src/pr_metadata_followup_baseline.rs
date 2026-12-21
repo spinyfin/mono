@@ -20,6 +20,25 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The single predicate deciding whether a task is a post-merge review
+/// follow-up, and if so which class its findings fall in. `None` means the
+/// task is not a review follow-up, or its findings are source-only.
+/// Feature-flag and execution-kind gating stay with the callers.
+pub fn pr_metadata_followup_finding_class(
+    task: &boss_protocol::Task,
+) -> Option<boss_pr_review::PrMetadataFindingClass> {
+    if !task.created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
+        return None;
+    }
+    if task.origin_pr_number.is_none() && !matches!(task.kind, TaskKind::Followup) {
+        return None;
+    }
+    match boss_pr_review::classify_description_findings(&task.description) {
+        boss_pr_review::PrMetadataFindingClass::CodeOnly => None,
+        class => Some(class),
+    }
+}
+
 /// True when this execution is a description-only post-merge follow-up.
 pub(crate) fn is_description_only_pr_metadata_followup(conn: &Connection, execution_id: &str) -> Result<bool> {
     let execution = query_execution(conn, execution_id).require("execution", execution_id)?;
@@ -32,15 +51,9 @@ pub(crate) fn is_description_only_pr_metadata_followup(conn: &Connection, execut
     let Some(task) = query_task(conn, &execution.work_item_id)? else {
         return Ok(false);
     };
-    if !task.created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
-        return Ok(false);
-    }
-    if task.origin_pr_number.is_none() && !matches!(task.kind, TaskKind::Followup) {
-        return Ok(false);
-    }
     Ok(matches!(
-        boss_pr_review::classify_description_findings(&task.description),
-        boss_pr_review::PrMetadataFindingClass::DescriptionOnly
+        pr_metadata_followup_finding_class(&task),
+        Some(boss_pr_review::PrMetadataFindingClass::DescriptionOnly)
     ))
 }
 

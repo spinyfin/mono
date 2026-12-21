@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::run_done_declaration::DECLARED_DELIVERY_NETWORK_BUDGET;
-use boss_protocol::{CREATED_VIA_PR_REVIEW_PREFIX, TaskKind};
 
 const DESCRIPTION_ONLY_UNCHANGED_FINGERPRINT: &str = "pr_metadata_followup_unchanged";
 const MIXED_REQUIRES_PR_FINGERPRINT: &str = "pr_metadata_followup_mixed";
@@ -27,7 +26,7 @@ there is genuinely nothing left to change, do NOT answer in prose alone. Declare
 the code findings are gone. If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
 
 const PROBE_DESCRIPTION_ONLY_UNVERIFIABLE: &str = "The engine could not verify your edit to the merged PR's title or description \
-(no reviewed baseline, or the live title/body could not be read). Re-read the merged PR with \
+(the live title/body could not be read). Re-read the merged PR with \
 `gh pr view <url>`, edit it if needed, and declare again with `\"$BOSS_BIN\" propose done \
 --outcome no-changes-needed --summary \"<what you changed on the merged PR>\"`. Do not open a new PR. \
 If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
@@ -39,7 +38,7 @@ Keep this follow-up's PR. Edit the merged origin PR with `gh pr edit <url>`, the
 If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
 
 const PROBE_MIXED_ORIGIN_UNVERIFIABLE: &str = "The engine could not verify your edit to the merged origin PR's title or description \
-(no reviewed baseline, or the live title/body could not be read). Keep this follow-up's PR. Re-read the \
+(the live title/body could not be read). Keep this follow-up's PR. Re-read the \
 merged origin PR with `gh pr view <url>`, edit it if needed, and declare again with \
 `\"$BOSS_BIN\" propose done --outcome delivered --summary \"<what you changed on the merged PR>\"`. \
 If you are waiting on a long-running job, declare it with `\"$BOSS_BIN\" propose wait`.";
@@ -58,10 +57,22 @@ pub(super) enum PrMetadataFollowupDecision {
 }
 
 enum OriginTextVerdict {
-    Verified { origin_pr_url: String },
-    Unchanged { origin_pr_url: String },
-    Unverifiable { detail: String },
-    Transient { detail: String },
+    Verified {
+        origin_pr_url: String,
+    },
+    Unchanged {
+        origin_pr_url: String,
+    },
+    Unverifiable {
+        detail: String,
+    },
+    /// No reviewed baseline was pinned; no worker edit can ever verify.
+    NoBaseline {
+        detail: String,
+    },
+    Transient {
+        detail: String,
+    },
 }
 
 impl WorkerCompletionHandler {
@@ -89,16 +100,14 @@ impl WorkerCompletionHandler {
         let (WorkItem::Task(task) | WorkItem::Chore(task)) = item else {
             return PrMetadataFollowupDecision::NotApplicable;
         };
-        if !task.created_via.starts_with(CREATED_VIA_PR_REVIEW_PREFIX) {
-            return PrMetadataFollowupDecision::NotApplicable;
-        }
-        if task.origin_pr_number.is_none() && !matches!(task.kind, TaskKind::Followup) {
-            return PrMetadataFollowupDecision::NotApplicable;
-        }
-        match crate::pr_review::classify_description_findings(&task.description) {
-            crate::pr_review::PrMetadataFindingClass::DescriptionOnly => PrMetadataFollowupDecision::DescriptionOnly,
-            crate::pr_review::PrMetadataFindingClass::Mixed => PrMetadataFollowupDecision::Mixed,
-            crate::pr_review::PrMetadataFindingClass::CodeOnly => PrMetadataFollowupDecision::NotApplicable,
+        match crate::work::pr_metadata_followup_finding_class(&task) {
+            Some(crate::pr_review::PrMetadataFindingClass::DescriptionOnly) => {
+                PrMetadataFollowupDecision::DescriptionOnly
+            }
+            Some(crate::pr_review::PrMetadataFindingClass::Mixed) => PrMetadataFollowupDecision::Mixed,
+            Some(crate::pr_review::PrMetadataFindingClass::CodeOnly) | None => {
+                PrMetadataFollowupDecision::NotApplicable
+            }
         }
     }
 
@@ -137,6 +146,9 @@ impl WorkerCompletionHandler {
                             on_heap(|| self.refuse_pr_metadata_followup(execution, outcome, unverifiable_probe()))
                                 .await,
                         )
+                    }
+                    OriginTextVerdict::NoBaseline { detail } => {
+                        Some(on_heap(|| self.park_followup_without_baseline(execution, outcome, &detail)).await)
                     }
                     OriginTextVerdict::Transient { detail } => {
                         tracing::warn!(
@@ -200,6 +212,12 @@ impl WorkerCompletionHandler {
                     .await,
                 )
             }
+            OriginTextVerdict::NoBaseline { detail } => Some(
+                on_heap(|| {
+                    self.park_followup_without_baseline(execution, boss_protocol::RunDoneOutcome::Delivered, &detail)
+                })
+                .await,
+            ),
             OriginTextVerdict::Transient { detail } => {
                 tracing::warn!(
                     execution_id = %execution.id,
@@ -324,6 +342,44 @@ impl WorkerCompletionHandler {
         StopOutcome::NoChangesNeeded { work_item_id }
     }
 
+    /// The origin PR's reviewed text was never pinned, so the engine cannot
+    /// verify any edit. Asking the worker to edit again cannot help: consume
+    /// the declaration and park for the owner with the reason.
+    async fn park_followup_without_baseline(
+        &self,
+        execution: &crate::work::WorkExecution,
+        outcome: boss_protocol::RunDoneOutcome,
+        detail: &str,
+    ) -> StopOutcome {
+        let clear = match outcome {
+            boss_protocol::RunDoneOutcome::NoChangesNeeded => self
+                .work_db
+                .clear_no_changes_needed_declaration(&execution.id)
+                .map(|_| ()),
+            boss_protocol::RunDoneOutcome::Delivered => {
+                self.work_db.clear_delivered_declaration(&execution.id).map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = clear {
+            tracing::error!(execution_id = %execution.id, ?err, "post-merge follow-up: failed to consume the declaration");
+        }
+        let reason = format!(
+            "The engine cannot verify this post-merge follow-up's edit to the merged PR's title or description: \
+             the reviewed text was not captured before the first worker run ({detail}). Check the merged PR by hand, \
+             then un-park and close this follow-up or re-file it."
+        );
+        tracing::warn!(execution_id = %execution.id, %detail, "post-merge follow-up: no baseline; parking for the owner");
+        if let Err(err) = self
+            .work_db
+            .park_work_item_as_actor(&execution.work_item_id, true, Some(&reason), "boss")
+        {
+            tracing::error!(execution_id = %execution.id, ?err, "post-merge follow-up: failed to park for the owner");
+            return StopOutcome::DbError;
+        }
+        StopOutcome::AwaitingInput
+    }
+
     async fn refuse_pr_metadata_followup(
         &self,
         execution: &crate::work::WorkExecution,
@@ -372,7 +428,7 @@ impl WorkerCompletionHandler {
             };
         };
         let Some((reviewed_title, reviewed_body)) = self.origin_pr_reviewed_baseline(&execution.work_item_id) else {
-            return OriginTextVerdict::Unverifiable {
+            return OriginTextVerdict::NoBaseline {
                 detail: format!("no reviewed title/body baseline for {origin_pr_url}"),
             };
         };
@@ -437,6 +493,21 @@ impl WorkerCompletionHandler {
         {
             return Ok(());
         }
+        // Only the first worker run may pin: after an earlier run reached a
+        // worker the live text may already hold its edit, and pinning that
+        // would make a correct edit look unchanged.
+        let earlier_run_reached_worker = self
+            .work_db
+            .list_executions(Some(&execution.work_item_id))?
+            .iter()
+            .any(|other| other.id != execution.id && other.kind == execution.kind && other.driver.is_some());
+        if earlier_run_reached_worker {
+            tracing::warn!(
+                execution_id = %execution.id,
+                "origin PR metadata pin: an earlier run already reached a worker; not pinning a possibly edited text"
+            );
+            return Ok(());
+        }
         let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) else {
             return Ok(());
         };
@@ -478,73 +549,6 @@ impl WorkerCompletionHandler {
                     origin_pr_url,
                     ?err,
                     "origin PR metadata pin: fetch failed; leaving baseline unset"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Snapshot the origin PR title/body into execution columns when this
-    /// execution has no bound PR of its own. Never records `pr_head_before`
-    /// for that origin PR.
-    pub(super) async fn snapshot_origin_pr_metadata_if_unbound(
-        &self,
-        execution: &crate::work::WorkExecution,
-    ) -> Result<()> {
-        if !self.pr_metadata_followup_enabled() {
-            return Ok(());
-        }
-        if !matches!(
-            self.classify_pr_metadata_followup(execution),
-            PrMetadataFollowupDecision::DescriptionOnly | PrMetadataFollowupDecision::Mixed
-        ) {
-            return Ok(());
-        }
-        let Ok(item) = self.work_db.get_work_item(&execution.work_item_id) else {
-            return Ok(());
-        };
-        let (WorkItem::Task(task) | WorkItem::Chore(task)) = item else {
-            return Ok(());
-        };
-        let Ok(repo_slug) = parse_repo_slug(&execution.repo_remote_url) else {
-            return Ok(());
-        };
-        let Some((pr_number, origin_pr_url)) = origin_pr_identity(&task, &repo_slug) else {
-            return Ok(());
-        };
-        match self
-            .branch_verifier
-            .fetch_pr_title_and_body(&repo_slug, pr_number)
-            .await
-        {
-            Ok((title, body)) => {
-                if let Err(err) = self.work_db.set_execution_pr_body_before(&execution.id, &body) {
-                    tracing::warn!(
-                        execution_id = %execution.id,
-                        ?err,
-                        "origin PR metadata snapshot: failed to persist pr_body_before"
-                    );
-                }
-                if let Err(err) = self.work_db.set_execution_pr_title_before(&execution.id, &title) {
-                    tracing::warn!(
-                        execution_id = %execution.id,
-                        ?err,
-                        "origin PR metadata snapshot: failed to persist pr_title_before"
-                    );
-                } else {
-                    tracing::debug!(
-                        execution_id = %execution.id,
-                        origin_pr_url,
-                        "origin PR metadata snapshot: stored title/body on the execution row"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    execution_id = %execution.id,
-                    origin_pr_url,
-                    ?err,
-                    "origin PR metadata snapshot: fetch failed; leaving title/body unset"
                 );
             }
         }
