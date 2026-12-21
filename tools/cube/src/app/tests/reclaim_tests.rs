@@ -17,11 +17,11 @@ use crate::app::errors::CubeError;
 use crate::app::gc::{POOL_GC_LAST_AT_KEY, POOL_GC_STARTED_AT_KEY, POOL_GC_TRIM_PROGRESS_KEY, maybe_trigger_pool_gc};
 use crate::app::provision::discover_workspaces;
 use crate::app::reclaim::{
-    assert_mint_headroom, compact_free_workspaces, has_free_workspace_surplus, is_safe_artifact_dir_name,
-    relieve_disk_pressure, stage_workspace_for_removal, trim_free_workspaces_to_mark,
+    DiskPressureContext, assert_mint_headroom, compact_free_workspaces, has_free_workspace_surplus,
+    is_safe_artifact_dir_name, relieve_disk_pressure, stage_workspace_for_removal, trim_free_workspaces_to_mark,
 };
 use crate::metadata::{RepoRecord, WorkspaceCandidate};
-use crate::store::Store;
+use crate::store::{CleanupResult, Store};
 
 const NOW: i64 = 1_800_000_000;
 /// Comfortably past the 6h default compaction idle window.
@@ -143,6 +143,30 @@ fn compaction_removes_a_build_artifact_tree_from_a_free_workspace() {
     assert_eq!(compacted["workspace_id"], "mono-agent-001");
     assert_eq!(compacted["dirs"][0], "target");
     assert_eq!(compacted["urgent"], false);
+}
+
+#[test]
+fn compaction_still_runs_on_a_workspace_whose_cleanup_failed() {
+    let _config = ConfigGuard::new("[pool]\nbuild-artifact-dirs = [\"target\"]\n");
+    let (tempdir, database_path) = with_database_path();
+    let (store, workspace_root) = seed_pool(&tempdir, &database_path, 1, None);
+    let ws = workspace_root.join("mono-agent-001");
+    let target = write_artifact_tree(&ws, "target");
+    set_last_activity(&database_path, "mono-agent-001", LONG_IDLE);
+    assert!(store.begin_workspace_cleanup("mono", "mono-agent-001", NOW, 0).unwrap());
+    store
+        .finish_workspace_cleanup("mono", "mono-agent-001", CleanupResult::Failed, NOW, NOW)
+        .unwrap();
+
+    let runner = FakeRunner::new(vec![tracked_probe(&ws, "target", "")]);
+    let report = compact_free_workspaces(&runner, &store, Some(&database_path), None, NOW, false, None);
+    runner.assert_exhausted();
+
+    assert_eq!(report.workspaces_compacted, 1);
+    assert!(
+        !target.exists(),
+        "a Failed cleanup mark must not withhold in-tree compaction"
+    );
 }
 
 #[test]
@@ -952,10 +976,12 @@ fn no_disk_pressure_relief_when_the_volume_is_above_its_floor() {
 
     let runner = FakeRunner::new(vec![]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &no_processes(),
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &no_processes(),
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,
@@ -989,10 +1015,12 @@ fn disk_pressure_compacts_before_the_lease_continues() {
 
     let runner = FakeRunner::new(vec![tracked_probe(&ws, "target", "")]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &no_processes(),
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &no_processes(),
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,
@@ -1037,10 +1065,12 @@ fn disk_pressure_that_recovers_lets_the_mint_through() {
 
     let runner = FakeRunner::new(vec![tracked_probe(&ws, "target", "")]);
     let relief = relieve_disk_pressure(
-        &runner,
-        &no_processes(),
-        &store,
-        Some(&database_path),
+        &DiskPressureContext {
+            runner: &runner,
+            process_table: &no_processes(),
+            store: &store,
+            database_path: Some(&database_path),
+        },
         "mono",
         &workspace_root,
         NOW,

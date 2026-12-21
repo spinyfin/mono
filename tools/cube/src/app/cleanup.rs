@@ -70,7 +70,7 @@
 //! so concurrent writers perturb it; it answers "did this help, and roughly how
 //! much".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -87,7 +87,8 @@ use crate::app::disk::{DiskSpace, human_bytes};
 use crate::app::errors::{CubeError, Result};
 use crate::app::jj::workspace_path_exists;
 use crate::app::orphan_bazel_bases::{
-    OrphanBazelReclaimReport, OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases,
+    OrphanBazelReclaimReport, OrphanReclaimOptions, cap_skip_details, is_high_volume_workspace_skip,
+    reclaim_orphaned_bazel_output_bases,
 };
 use crate::app::util::{cleanup_lock_path, current_epoch_s, repo_lock_path};
 use workspace_procs::WorkspaceProcessTable;
@@ -246,6 +247,28 @@ pub(super) struct CleanupReport {
 }
 
 impl CleanupReport {
+    pub(super) fn workspace_skip_counts(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for skipped in &self.skipped_workspaces {
+            *counts.entry(skipped.reason).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub(super) fn skips_for_audit(&self) -> Vec<SkippedWorkspaceCleanup> {
+        cap_skip_details(
+            self.skipped_workspaces
+                .iter()
+                .filter(|s| !is_high_volume_workspace_skip(s.reason))
+                .cloned(),
+            |reason, omitted| SkippedWorkspaceCleanup {
+                repo: String::new(),
+                workspace_id: format!("{omitted} more omitted"),
+                reason,
+            },
+        )
+    }
+
     pub(super) fn bytes_freed(&self) -> u64 {
         let workspace_bytes: u64 = self.cleaned.iter().map(|c| c.bytes_freed).sum();
         self.orphan_bazel_bases
@@ -614,6 +637,8 @@ pub(super) fn run_cleanup_pass(
                     volume_paths: &pressured_volume_paths,
                     dry_run: opts.dry_run,
                     deadline: opts.deadline,
+                    scan_roots: None,
+                    force: false,
                 },
             );
             if report.orphan_bazel_bases.deadline_reached {
@@ -703,15 +728,17 @@ fn audit_pass_under_pressure(database_path: Option<&Path>, opts: &CleanupOptions
         orphan_candidates_examined = report.orphan_bazel_bases.candidates_examined,
         orphan_output_bases_removed = report.orphan_bazel_bases.removed.len(),
         removed_output_bases = &report.orphan_bazel_bases.removed,
-        output_base_skips = &report.orphan_bazel_bases.skipped,
+        output_base_skips = report.orphan_bazel_bases.skips_for_audit(),
         output_base_skip_counts = report.orphan_bazel_bases.skip_counts(),
-        output_base_failures = &report.orphan_bazel_bases.failed,
+        output_base_failures = report.orphan_bazel_bases.failures_for_audit(),
+        unknown_cwd_ignored = report.orphan_bazel_bases.unknown_cwd_for_audit(),
         workspaces_cleaned = report.cleaned.len(),
         cleaned_workspaces = &report.cleaned,
         busy_workspaces = &report.busy,
-        failed_workspaces = &report.failed,
+        failed_workspaces = crate::app::orphan_bazel_bases::BoundedDetails::new(&report.failed),
         contended_workspaces = &report.contended,
-        workspace_skips = &report.skipped_workspaces,
+        workspace_skips = report.skips_for_audit(),
+        workspace_skip_counts = report.workspace_skip_counts(),
         bytes_freed = report.bytes_freed(),
         deadline_reached = report.deadline_reached,
     );

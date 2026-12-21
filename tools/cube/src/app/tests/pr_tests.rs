@@ -931,6 +931,7 @@ fn pr_create_existing_pr_with_new_local_commits_recommends_update() {
 
 #[test]
 fn pr_update_pushes_when_stacked_pr_exists() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // `cube pr update` pushes new commits to the existing PR's branch and
     // never calls `gh pr create`.
     let cwd = std::env::current_dir().expect("cwd");
@@ -1275,6 +1276,7 @@ fn pr_update_allow_detached_push_skips_working_copy_check() {
 
 #[test]
 fn pr_update_tracks_an_untracked_remote_bookmark_before_pushing() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let cwd = std::env::current_dir().expect("cwd");
     let runner = FakeRunner::new(vec![
         ExpectedCommand::ok(

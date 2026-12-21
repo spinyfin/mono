@@ -17,7 +17,6 @@ use crate::{audit, config};
 
 use crate::app::bazel_output_base::{
     BazelUserRootCache, CleanupOutcome, cleanup_output_base_for_workspace, discover_bazel_user_root,
-    sweep_orphaned_output_bases,
 };
 use crate::app::cleanup::{CleanupOptions, CleanupTrigger, run_cleanup_pass};
 use crate::app::display::{
@@ -41,6 +40,7 @@ use crate::app::lease_scan::{
     advance_free_cursor, free_health_cursor_key, is_probe_backed_off, lease_probe_deadline, order_effective_free,
     probe_backoff_secs, probe_error_is_scan_budget_exhaustion,
 };
+use crate::app::orphan_bazel_bases::{OrphanReclaimOptions, reclaim_orphaned_bazel_output_bases};
 use crate::app::process_guard::{
     ProcessSnapshot, SweepPhase, audit_sweep, ensure_no_live_processes_or, inspect_workspace_processes, is_occupied,
     sweep_is_noteworthy, sweep_json, sweep_workspace_processes,
@@ -49,7 +49,7 @@ use crate::app::provision::{
     auto_create_workspace, discover_workspaces, find_workspace_record, format_lease_message, format_setup_message,
     gc_broken_empty_workspace, run_setup_for_lease, run_setup_for_workspace,
 };
-use crate::app::reclaim::relieve_disk_pressure;
+use crate::app::reclaim::{DiskPressureContext, relieve_disk_pressure};
 use crate::app::reconcile::{
     reconcile_free_workspace_health, reconcile_missing_workspaces, reconcile_missing_workspaces_in_repo,
 };
@@ -415,10 +415,12 @@ pub(super) fn run_workspace_with_process_table(
             // lives in `auto_create_workspace` so both mint sites below are
             // covered by construction.
             let disk_relief = relieve_disk_pressure(
-                runner,
-                process_table,
-                &store,
-                database_path,
+                &DiskPressureContext {
+                    runner,
+                    process_table,
+                    store: &store,
+                    database_path,
+                },
                 &repo,
                 &repo_record.workspace_root,
                 leased_at_epoch_s,
@@ -1751,7 +1753,7 @@ pub(super) fn run_workspace_with_process_table(
                 // Present only when this lease found the volume below its
                 // free-space floor and reclaimed. Absent is the normal case
                 // and means "there was nothing to relieve".
-                "disk_pressure": disk_relief,
+                "disk_pressure": disk_relief.as_ref().map(|r| r.lease_summary()),
             });
             drop(maintenance);
             RunResult::new(message, payload)
@@ -2464,47 +2466,80 @@ pub(super) fn run_workspace_with_process_table(
                 ));
             };
 
-            let report = sweep_orphaned_output_bases(&store, &bazel_user_root, dry_run);
+            let report = reclaim_orphaned_bazel_output_bases(
+                process_table,
+                &store,
+                &OrphanReclaimOptions {
+                    database_path,
+                    volume_paths: &[],
+                    dry_run,
+                    deadline: None,
+                    scan_roots: Some(std::slice::from_ref(&bazel_user_root)),
+                    force: true,
+                },
+            );
 
             for failure in &report.failed {
                 eprintln!(
                     "warning: failed to remove bazel output base {}: {}",
                     failure.path.display(),
-                    failure.error.as_deref().unwrap_or("unknown error"),
+                    failure.error,
                 );
             }
+            let skip_counts = report.skip_counts();
+            let skipped_live = skip_counts.get("workspace_exists").copied().unwrap_or(0)
+                + skip_counts.get("workspace_leased").copied().unwrap_or(0);
+            let reclaimed = if dry_run {
+                report.planned.len()
+            } else {
+                report.removed.len()
+            };
             audit!(
                 database_path,
                 "workspace.bazel_output_base_sweep",
                 bazel_user_root = bazel_user_root.display().to_string(),
                 dry_run = dry_run,
                 candidates_examined = report.candidates_examined,
-                removed = report.removed.len(),
+                removed = reclaimed,
                 failed = report.failed.len(),
-                skipped_now_live = report.skipped_now_live,
+                skipped_now_live = skipped_live,
+                output_base_skip_counts = skip_counts,
             );
 
             let message = if dry_run {
                 format!(
-                    "Dry run: {} of {} bazel output base(s) under {} would be reclaimed ({} still live, {} \
+                    "Dry run: {reclaimed} of {} bazel output base(s) under {} would be reclaimed ({} still live, {} \
                      failed to inspect).",
-                    report.removed.len(),
                     report.candidates_examined,
                     bazel_user_root.display(),
-                    report.skipped_now_live,
+                    skipped_live,
                     report.failed.len(),
                 )
             } else {
                 format!(
-                    "Reclaimed {} of {} bazel output base(s) under {} ({} still live, {} failed).",
-                    report.removed.len(),
+                    "Reclaimed {reclaimed} of {} bazel output base(s) under {} ({} still live, {} failed).",
                     report.candidates_examined,
                     bazel_user_root.display(),
-                    report.skipped_now_live,
+                    skipped_live,
                     report.failed.len(),
                 )
             };
-            RunResult::new(message, report)
+            RunResult::new(
+                message,
+                json!({
+                    "bazel_user_root": bazel_user_root,
+                    "enabled": report.enabled,
+                    "roots_scanned": report.roots_scanned,
+                    "candidates_examined": report.candidates_examined,
+                    "planned": report.planned,
+                    "removed": report.removed,
+                    "skipped": report.skips_for_audit(),
+                    "skip_counts": skip_counts,
+                    "failed": report.failures_for_audit(),
+                    "unknown_cwd_ignored": report.unknown_cwd_for_audit(),
+                    "skipped_now_live": skipped_live,
+                }),
+            )
         }
         WorkspaceCommand::Reconcile {
             repo,

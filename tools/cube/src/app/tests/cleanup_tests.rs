@@ -260,6 +260,27 @@ fn a_leased_workspace_is_never_cleaned() {
 
     assert_eq!(runner.ran_in(), ["mono-agent-002"]);
     assert_eq!(report.cleaned.len(), 1);
+    let events = super::support::audit_events(&pool.tempdir);
+    let event = events
+        .iter()
+        .find(|e| e["event"] == "pool.cleanup_pass")
+        .expect("pressure audit");
+    assert!(report.workspace_skip_counts().contains_key("leased"));
+    assert!(
+        report
+            .skips_for_audit()
+            .iter()
+            .all(|s| !matches!(s.reason, "leased" | "above_low_water" | "high_water_reached"))
+    );
+    assert_eq!(event["workspace_skip_counts"]["leased"], 1);
+    assert!(
+        event["workspace_skip_counts"].get("above_low_water").is_some()
+            || event["workspace_skip_counts"].get("high_water_reached").is_some()
+    );
+    assert!(event["workspace_skips"].as_array().unwrap().iter().all(|s| !matches!(
+        s["reason"].as_str(),
+        Some("leased" | "above_low_water" | "high_water_reached")
+    )));
 }
 
 #[test]
