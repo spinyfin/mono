@@ -116,10 +116,13 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 ///
 /// - a standing merge request with pre-merge review history has an observed
 ///   head with no batch or verdict, including a merge-flow push after an older
-///   review completed successfully. This standing-request disjunct is the
-///   `merge_review_standing_request_readmission` kill switch: when its
-///   mirrored metadata value is false, only the two batch-state arms of this
-///   predicate can admit a review; or
+///   review completed successfully. This standing-request disjunct is gated by
+///   the `merge_review_standing_request_readmission` kill switch; or
+/// - an active merge request authorises a current-head review under
+///   `merge_request_current_head_review` for an observed head that previously
+///   recorded `skipped_cycle_cap` (this authorised-and-capped arm admits even
+///   when `merge_review_standing_request_readmission` is off; turning both
+///   flags off leaves only the two batch-state arms below); or
 /// - it `failed` without a consolidated verdict and is under
 ///   [`MAX_AUTOMATIC_PRE_MERGE_BATCH_GENERATIONS`] and its root carries no dispatch-failure stamp (the Rust twin is
 ///   [`failed_batch_is_remintable_in`]), so `enqueue` will
@@ -134,7 +137,8 @@ pub(crate) fn item_and_guide_roots_for_execution_sql(execution_expr: &str) -> St
 /// the condition is self-limiting, so a candidate query may splice it with
 /// no inertia cutoff and no attention marker. A skip recorded for the
 /// current PR head suppresses automatic readmission while skip settlement
-/// is enabled, except when retrying an explicitly requested batch.
+/// is enabled, except when retrying an explicitly requested batch or when an
+/// active merge request authorises the head over a `skipped_cycle_cap` skip.
 pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> String {
     // First review admission remains owned by the normal completion/request
     // paths. Readmission continues an existing cycle, including legacy verdicts.
@@ -193,13 +197,7 @@ pub(crate) fn pre_merge_review_needs_readmission_sql(cycle_root_expr: &str) -> S
             WHERE intent.status = 'active' AND +requested.pr_url = intent.pr_url
               AND NULLIF(TRIM(requested.pr_head_sha), '') IS NOT NULL
               AND (
-                  (
-                      {standing_request_readmission}
-                      AND (NOT {merge_request_review_enabled}
-                           OR {authorizes_requested_head}
-                           OR NOT (COALESCE(intent.reason, '') = 'waiting_for_checks'
-                                   AND COALESCE(intent.approved_head_sha, '') = requested.pr_head_sha))
-                  )
+                  {standing_request_readmission}
                   OR (
                       {authorizes_requested_head}
                       AND EXISTS (

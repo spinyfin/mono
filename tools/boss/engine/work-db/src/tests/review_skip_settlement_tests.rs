@@ -649,3 +649,25 @@ fn owner_override_waiting_for_checks_and_noop_skip_do_not_force_review() {
         crate::ReviewBatchDispatch::AlreadyReviewed
     ));
 }
+
+#[test]
+fn standing_request_readmission_still_admits_waiting_for_checks_head_without_batch_or_verdict() {
+    let pr_url = "https://github.com/test/repo/pull/7";
+    let (db, _, id, _) = fixture();
+    verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+    // A merge-flow rebase accepted with `waiting_for_checks` pins `approved_head_sha = 'new'`
+    // with no batch or verdict on `'new'`. Standing-request readmission must still cover it
+    // even when `merge_request_current_head_review` is enabled.
+    db.record_waiting_merge_intent(&id, pr_url, "new").unwrap();
+    assert_eq!(
+        db.list_tasks_awaiting_pre_merge_review_admission()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.task_id)
+            .collect::<Vec<_>>(),
+        vec![id.clone()]
+    );
+
+    db.set_merge_review_standing_request_readmission(false).unwrap();
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+}

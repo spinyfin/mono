@@ -49,7 +49,7 @@ impl WorkDb {
                AND NOT EXISTS (SELECT 1 FROM family f JOIN tasks pending ON pending.id = f.id
                    WHERE f.root = root.id AND pending.kind = 'revision'
                      AND pending.deleted_at IS NULL AND pending.status = 'todo')
-               AND (?4 OR {authorizes} OR NOT EXISTS (SELECT 1 FROM family f
+               AND (?4 OR NOT EXISTS (SELECT 1 FROM family f
                    JOIN work_executions e ON e.work_item_id = f.id
                    WHERE f.root = root.id AND e.kind = 'revision_implementation' AND e.pr_head_after = ?3))"
         );

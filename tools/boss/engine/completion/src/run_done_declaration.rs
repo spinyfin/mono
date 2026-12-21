@@ -1505,9 +1505,9 @@ fn release_pending_review_hold_with_verdict(work_db: &crate::work::WorkDb, work_
     }
 }
 
-/// `true` when a revision's push will not be reviewed because its row is
-/// parked or its review cycle is at `max_review_cycles`; such a revision goes
-/// straight to `in_review` and takes no hold, so it needs no recorded head.
+/// `true` when `merge_request_current_head_review` is enabled and an active
+/// merge request on `cycle_root_id` authorises a pre-merge AI review of
+/// `head_sha` despite the review cycle cap.
 pub(super) fn merge_request_authorizes_review(
     work_db: &crate::work::WorkDb,
     feature_flags: &boss_feature_flags::FeatureFlagsStore,
@@ -1531,6 +1531,11 @@ pub(super) fn merge_request_authorizes_review(
     }
 }
 
+/// `true` when a revision's push will not be reviewed because its row is
+/// parked or its review cycle is at `max_review_cycles` (unless an authorising
+/// merge request overrides the cycle cap, in which case this returns `false`);
+/// such a revision goes straight to `in_review` and takes no hold, so it needs
+/// no recorded head.
 pub(super) fn review_skipped_before_hold(
     work_db: &crate::work::WorkDb,
     feature_flags: &boss_feature_flags::FeatureFlagsStore,

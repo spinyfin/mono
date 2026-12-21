@@ -1055,11 +1055,11 @@ async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_s
         )
         .unwrap();
 
-    // Merge requested at 15:19 while an older review batch on 977f5471 is still running.
+    // An older-head review batch on 977f5471 is still running when the merge is requested.
     db.record_merge_intent(&root, PR_URL, Some("977f5471")).unwrap();
     let (older_batch, older_execs) = settled_batch(&db, &root, "977f5471");
 
-    // 16:13: current head 1e665f9d is skipped with `skipped_cycle_cap`.
+    // The current head 1e665f9d is skipped with `skipped_cycle_cap`.
     let writer = db
         .create_execution(
             boss_protocol::CreateExecutionInput::builder()
@@ -1082,7 +1082,7 @@ async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_s
     // While the older batch on 977f5471 is still non-terminal (`collecting`), admission waits for it.
     assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
 
-    // 16:14:01: the batch on 977f5471 finishes after the head moved and is recorded as `stale_head`.
+    // The older batch on 977f5471 finishes after the head moved and is recorded as `stale_head`.
     db.connect()
         .unwrap()
         .execute(
