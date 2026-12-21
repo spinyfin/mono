@@ -8,6 +8,16 @@ enum WorkSwitcherChrome: Equatable {
     case sidebar
 }
 
+/// Which surface hosts the Work switcher for the current window state.
+enum WorkSwitcherPlacement: Equatable {
+    /// Compact control in the toolbar next to the sidebar toggle (sidebar hidden).
+    case toolbar
+    /// Full-width header row pinned at the top of the sidebar column (windowed or zoomed).
+    case sidebar
+    /// Full-width header row in the empty toolbar strip above the sidebar (full screen).
+    case sidebarToolbar
+}
+
 struct WorkSwitcherToolbar: View {
     let model: ChatViewModel
     var productsOnly: Bool
@@ -29,10 +39,29 @@ struct WorkSwitcherToolbar: View {
         })
     }
 
+    /// Resolves where the Work switcher belongs. Only native full screen moves
+    /// the picker into the empty toolbar strip above the sidebar; zoomed
+    /// windows still display the traffic-light buttons in that strip, so they
+    /// keep the picker in the sidebar.
+    static func placement(
+        navigationMode: NavigationMode,
+        isWorkSidebarHidden: Bool,
+        isWindowFullScreen: Bool
+    ) -> WorkSwitcherPlacement? {
+        guard navigationMode == .work else { return nil }
+        if isWorkSidebarHidden { return .toolbar }
+        return isWindowFullScreen ? .sidebarToolbar : .sidebar
+    }
+
     static func isVisible(model: ChatViewModel) -> Bool {
-        // The same switcher sits at the top of the Work sidebar when that
-        // column is showing. The toolbar copy is for Work with the sidebar hidden.
-        model.navigationMode == .work && model.isWorkSidebarHidden
+        // The same switcher sits at the top of the Work sidebar (or the empty
+        // toolbar strip above it in full screen) when that column is showing.
+        // The toolbar copy is for Work with the sidebar hidden.
+        placement(
+            navigationMode: model.navigationMode,
+            isWorkSidebarHidden: model.isWorkSidebarHidden,
+            isWindowFullScreen: false
+        ) == .toolbar
     }
 
     static func selectProductInstruction(isWorkSidebarHidden: Bool) -> String {

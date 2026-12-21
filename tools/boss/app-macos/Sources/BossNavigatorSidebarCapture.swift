@@ -4,7 +4,9 @@ import UpdateCore
 
 /// The whole main window, to compare where the work navigator sits:
 /// `--capture-reveal-state=navigator-sidebar-expanded |
-/// navigator-sidebar-collapsed | navigator-sidebar-kanban --capture-to`.
+/// navigator-sidebar-collapsed | navigator-sidebar-kanban |
+/// navigator-sidebar-maximized | navigator-sidebar-kanban-maximized |
+/// navigator-sidebar-maximized-open | navigator-sidebar-kanban-maximized-open --capture-to`.
 @MainActor
 enum BossNavigatorSidebarCapture {
     private static var window: NSWindow?
@@ -12,9 +14,12 @@ enum BossNavigatorSidebarCapture {
     static func start(path: String, state: String, updateModel: UpdateModel) {
         guard BossCaptureArgs.shared.isCaptureMode, BossEnginePaths.isIsolatedInstance else { return }
         let model = makeModel()
+        let isKanban = state.contains("kanban")
+        let isMaximized = state.contains("maximized")
+        let showsOpenMenu = state.hasSuffix("-open")
         // The capture defaults suite is shared between runs, so set both
         // persisted layout choices explicitly.
-        model.setWorkViewMode(state == "navigator-sidebar-kanban" ? .kanban : .navigator)
+        model.setWorkViewMode(isKanban ? .kanban : .navigator)
         model.isWorkSidebarHidden = false
         if model.navigator.mode == .navigator {
             model.selectWorkCard("ready-1")
@@ -31,9 +36,28 @@ enum BossNavigatorSidebarCapture {
         )
         captureWindow.title = "Boss [agent capture]"
         if let appearance = args.nsAppearance { captureWindow.appearance = appearance }
-        captureWindow.contentView = NSHostingView(
-            rootView: ContentView().environmentObject(model).environmentObject(updateModel)
-        )
+        let baseContent = ContentView(isWindowFullScreenOverride: isMaximized)
+            .environmentObject(model)
+            .environmentObject(updateModel)
+        // `cacheDisplay` cannot capture a separate AppKit popover window
+        // without presenting it on screen, so `-open` states overlay the real
+        // menu directly beneath the toolbar-strip picker.
+        let content: AnyView
+        if showsOpenMenu {
+            content = AnyView(
+                baseContent.overlay(alignment: .topLeading) {
+                    WorkSwitcherMenu(model: model, productsOnly: isKanban, dismiss: {})
+                        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.gray.opacity(0.3)))
+                        .shadow(radius: 8, y: 2)
+                        .padding(.leading, 8)
+                        .padding(.top, 52)
+                }
+            )
+        } else {
+            content = AnyView(baseContent)
+        }
+        captureWindow.contentView = NSHostingView(rootView: content)
         window = captureWindow
         captureWindow.contentView?.layoutSubtreeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + max(args.captureAfter, 1.5)) {
@@ -84,6 +108,16 @@ enum BossNavigatorSidebarCapture {
             id: "sidebar-fixture", name: "Mono", slug: "mono", description: "",
             repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now
         )
+        let extraProducts = [
+            WorkProduct(
+                id: "sidebar-fixture-boss", name: "Boss", slug: "boss", description: "",
+                repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now
+            ),
+            WorkProduct(
+                id: "sidebar-fixture-cube", name: "Cube", slug: "cube", description: "",
+                repoRemoteURL: nil, status: "active", createdAt: now, updatedAt: now
+            ),
+        ]
         let projects = [("proj-lint", "Faster lint checks"), ("proj-cache", "Remote cache health")].map {
             WorkProject(
                 id: $0.0, productID: product.id, name: $0.1, slug: $0.0, description: "", goal: "",
@@ -115,7 +149,7 @@ enum BossNavigatorSidebarCapture {
             ])
             return task
         }
-        model.products = [product]
+        model.products = [product] + extraProducts
         model.selectWorkProduct(product.id)
         model.applyEventForTest(.workTree(
             product: product, projects: projects, tasks: tasks, chores: [],

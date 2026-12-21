@@ -2,21 +2,25 @@ import SwiftUI
 
 struct WorkSidebarView: View, @MainActor Equatable {
     let model: ChatViewModel
+    var showsSwitcherInSidebar: Bool = true
     @StateObject private var state: WorkPresentationValue<WorkSidebarSnapshot>
 
-    init(model: ChatViewModel) {
+    init(model: ChatViewModel, showsSwitcherInSidebar: Bool = true) {
         self.model = model
+        self.showsSwitcherInSidebar = showsSwitcherInSidebar
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
             WorkSidebarSnapshot(model: model)
         })
     }
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.showsSwitcherInSidebar == rhs.showsSwitcherInSidebar
+    }
 
     var body: some View {
         let value = state.value
         VStack(spacing: 0) {
-            if !value.products.isEmpty {
+            if !value.products.isEmpty && showsSwitcherInSidebar {
                 WorkSwitcherSidebarHeader(
                     model: model,
                     productsOnly: true,

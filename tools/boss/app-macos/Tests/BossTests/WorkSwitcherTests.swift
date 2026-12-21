@@ -426,6 +426,158 @@ final class WorkSwitcherTests: XCTestCase {
         }
     }
 
+    func testPlacementMatrixMovesSwitcherOnlyInFullScreenWithVisibleSidebar() {
+        // Non-Work tabs never show the Work switcher.
+        for mode in NavigationMode.allCases where mode != .work {
+            for hidden in [false, true] {
+                for fullScreen in [false, true] {
+                    XCTAssertNil(
+                        WorkSwitcherToolbar.placement(
+                            navigationMode: mode,
+                            isWorkSidebarHidden: hidden,
+                            isWindowFullScreen: fullScreen
+                        )
+                    )
+                }
+            }
+        }
+        // Work with sidebar visible: windowed/zoomed -> sidebar, full screen -> sidebarToolbar.
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: false, isWindowFullScreen: false),
+            .sidebar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: false, isWindowFullScreen: true),
+            .sidebarToolbar
+        )
+        // Work with sidebar hidden: always toolbar, whether windowed or full screen.
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: true, isWindowFullScreen: false),
+            .toolbar
+        )
+        XCTAssertEqual(
+            WorkSwitcherToolbar.placement(navigationMode: .work, isWorkSidebarHidden: true, isWindowFullScreen: true),
+            .toolbar
+        )
+    }
+
+    func testFullScreenObserverTracksNotificationsAndIgnoresZoomedWindow() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let observer = WindowFullScreenObserver()
+        observer.attach(to: window)
+        defer { observer.detach() }
+        XCTAssertFalse(observer.isFullScreen)
+
+        NotificationCenter.default.post(name: NSWindow.didEnterFullScreenNotification, object: window)
+        XCTAssertTrue(observer.isFullScreen)
+
+        NotificationCenter.default.post(name: NSWindow.willExitFullScreenNotification, object: window)
+        XCTAssertFalse(observer.isFullScreen, "Must return to the sidebar before traffic lights animate back in")
+
+        NotificationCenter.default.post(name: NSWindow.didEnterFullScreenNotification, object: window)
+        XCTAssertTrue(observer.isFullScreen)
+
+        NotificationCenter.default.post(name: NSWindow.didExitFullScreenNotification, object: window)
+        XCTAssertFalse(observer.isFullScreen)
+    }
+
+    func testSidebarsOmitSwitcherRowWhenMovedToTitlebarStrip() {
+        withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.setWorkViewMode(.navigator)
+            model.presentationUpdates.flush()
+
+            XCTAssertNotNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: true))
+            )
+            XCTAssertNil(
+                findSwitcherAccessibilityFrame(in: NavigatorSidebarTestHost(model: model, showsSwitcherInSidebar: false)),
+                "Navigator sidebar must omit its switcher row when the picker moves into the titlebar strip"
+            )
+
+            model.setWorkViewMode(.kanban)
+            model.presentationUpdates.flush()
+            XCTAssertNotNil(findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: true)))
+            XCTAssertNil(
+                findSwitcherAccessibilityFrame(in: WorkSidebarView(model: model, showsSwitcherInSidebar: false)),
+                "Kanban sidebar must omit its switcher row when the picker moves into the titlebar strip"
+            )
+        }
+    }
+
+    func testTitlebarHostInstallsAlignedToSidebarAndClearsWhenHidden() throws {
+        try withDefaults { defaults in
+            let alpha = product("Alpha")
+            let model = model(defaults)
+            model.products = [alpha]
+            model.selectWorkProduct(alpha.id)
+            model.presentationUpdates.flush()
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+
+            let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+            split.isVertical = true
+            let sidebar = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 600))
+            let detail = NSView(frame: NSRect(x: 281, y: 0, width: 619, height: 600))
+            split.addArrangedSubview(sidebar)
+            split.addArrangedSubview(detail)
+            window.contentView = split
+            split.setPosition(280, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+
+            let host = WorkSwitcherTitlebarHost()
+            defer { host.detach() }
+            host.update(
+                window: window,
+                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                isPresented: true
+            )
+            let container = try XCTUnwrap(host.installedContainerView)
+            XCTAssertFalse(container.isHidden)
+            XCTAssertEqual(container.frame.minX, 0, accuracy: 1.0)
+            XCTAssertEqual(container.frame.width, 280, accuracy: 2.0)
+
+            // Resizing the sidebar updates the titlebar picker's width.
+            split.setPosition(320, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+            NotificationCenter.default.post(name: NSSplitView.didResizeSubviewsNotification, object: split)
+            XCTAssertEqual(container.frame.width, 320, accuracy: 2.0)
+
+            // Hiding the titlebar host hides the container and clears the switcher.
+            host.update(
+                window: window,
+                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
+                isPresented: false
+            )
+            XCTAssertTrue(container.isHidden)
+            AccessibilityTestHelpers.withAccessibilityTree {
+                XCTAssertNil(
+                    AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container),
+                    "Hidden titlebar host must not leave a duplicate switcher in the accessibility tree"
+                )
+            }
+        }
+    }
+
     private func findSwitcherAccessibilityFrame<V: View>(in rootView: V) -> NSRect? {
         AccessibilityTestHelpers.withAccessibilityTree {
             let window = NSWindow(
@@ -484,9 +636,10 @@ final class WorkSwitcherTests: XCTestCase {
 
 private struct NavigatorSidebarTestHost: View {
     let model: ChatViewModel
+    var showsSwitcherInSidebar: Bool = true
     @FocusState private var focus: NavigatorFocus?
 
     var body: some View {
-        WorkNavigatorSidebar(model: model, focus: $focus)
+        WorkNavigatorSidebar(model: model, focus: $focus, showsSwitcherInSidebar: showsSwitcherInSidebar)
     }
 }
