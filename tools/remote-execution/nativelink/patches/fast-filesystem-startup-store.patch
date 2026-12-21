@@ -82,7 +82,7 @@ index 38ed8133..b61bc511 100644
              StoreSpec::Noop(_) => NoopStore::new(),
              StoreSpec::ExperimentalMongo(spec) => ExperimentalMongoStore::new(spec.clone()).await?,
 diff --git a/nativelink-store/src/filesystem_store.rs b/nativelink-store/src/filesystem_store.rs
-index 07253be9..d669c535 100644
+index 07253be9..5768727c 100644
 --- a/nativelink-store/src/filesystem_store.rs
 +++ b/nativelink-store/src/filesystem_store.rs
 @@ -15,26 +15,25 @@
@@ -2277,8 +2277,8 @@ index 07253be9..d669c535 100644
 +            return;
 +        }
 +        // Without a snapshot the only remaining work is waiting for the scan.
-+        if !self.has_persisted_snapshot.load(Ordering::Acquire)
-+            && !(wait_for_cold_scan && self.cold_scan_tracker.active.load(Ordering::Acquire))
++        if !(self.has_persisted_snapshot.load(Ordering::Acquire)
++            || (wait_for_cold_scan && self.cold_scan_tracker.active.load(Ordering::Acquire)))
 +        {
 +            return;
 +        }
