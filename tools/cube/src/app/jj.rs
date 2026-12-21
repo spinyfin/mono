@@ -629,9 +629,6 @@ fn run_jj_within_opts(
                 return Err(deadline_exceeded(&update_stale));
             };
             if let Err(update_err) = runner.run_with_timeout(&update_stale, timeout) {
-                if is_time_budget_error(&update_err) {
-                    return Err(update_err);
-                }
                 return Err(CubeError::StaleRecoveryFailed {
                     workspace_path: invocation.cwd.clone(),
                     cause: Box::new(update_err),
