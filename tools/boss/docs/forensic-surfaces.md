@@ -108,6 +108,14 @@ how each driver's transcript maps onto them is in
 the transcript on every hook, so an interrupted or orphaned run keeps the
 usage observed up to its last hook.
 
+Bedrock OpenCode runs also write a per-run `usage.jsonl` sidecar (mode
+`0600`) with the four token classes plus `finish_reason` (`stop`,
+`tool-calls`, or `length` for `max_tokens`). Token Usage prices those
+classes in USD for `global.amazon.ergo-1.0`. Trial-allocated executions
+record `trial_key` and `trial_arm=treatment` on
+`execution_driver_decisions.split_at_decision`; overflow of the 1-worker
+cap records `bedrock_overflow` and `overflow_from=bedrock`.
+
 Two things still need the transcript:
 
 - **Runs created before capture began.** Their token columns are NULL by

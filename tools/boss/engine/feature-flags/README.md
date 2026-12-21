@@ -276,9 +276,11 @@ lane at a time, by the same first-registered-wins rule as experiments. A
 held trial records nothing. Trials are not gated by `token_experiments`;
 the trial's own flag is the switch.
 
-This crate currently declares no production trial. A `*_fixture.rs` file is
-collected into unit tests only, so both the Bazel genrule and the Cargo
-fallback are covered without shipping a live candidate.
+The production trial currently declared is `bedrock_opencode_trial_5pct`
+(`TrialCandidate::Driver("bedrock")`, 5 treatment buckets, Standard-reasoning
+implementation and revision). A `*_fixture.rs` file is collected into unit
+tests only, so both the Bazel genrule and the Cargo fallback stay covered
+without depending on that live candidate.
 
 ## File format and race semantics
 

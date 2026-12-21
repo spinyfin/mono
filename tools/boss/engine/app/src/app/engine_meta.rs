@@ -664,6 +664,7 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 return;
             }
             if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
+                || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
@@ -1041,6 +1042,7 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
                 return;
             }
             if name == boss_feature_flags::BEDROCK_TRAFFIC_ALLOCATION_FLAG
+                || name == boss_feature_flags::BEDROCK_OPENCODE_TRIAL_5PCT_FLAG
                 || name == boss_feature_flags::UNPIN_AUTOMATION_TRIAGE_FLAG
                 || name == boss_feature_flags::REVIEW_CURRENT_PAIR_FALLBACK_FLAG
                 || name == boss_feature_flags::ZERO_SHARE_CAPABILITY_FALLBACK_FLAG
