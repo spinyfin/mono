@@ -17,6 +17,7 @@
 //! from a `0600` file, and points opencode at `OPENCODE_BOSS_GUARDS`.
 
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
@@ -43,6 +44,7 @@ fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
     ENV_LOCK.blocking_lock()
 }
 
+#[cfg(target_os = "macos")]
 async fn lock_env_async() -> tokio::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().await
 }
