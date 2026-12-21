@@ -729,3 +729,84 @@ fn skip_evidence_is_recorded_without_a_merge_request_or_enabled_settlement() {
         Some("pure_rebase")
     );
 }
+
+#[test]
+fn skip_evidence_lives_and_expires_with_its_verdict() {
+    let (db, _, id, execution) = fixture();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+        Some("trivial_diff"),
+    )
+    .unwrap();
+    assert_eq!(
+        db.review_skip_reason(&id, "new").unwrap().as_deref(),
+        Some("trivial_diff")
+    );
+    let conn = db.connect().unwrap();
+    assert!(
+        !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key GLOB 'review_fix_skip:*')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    conn.execute("DELETE FROM pr_review_verdicts WHERE execution_id = ?1", [&execution])
+        .unwrap();
+    drop(conn);
+    assert_eq!(db.review_skip_reason(&id, "new").unwrap(), None);
+}
+
+#[test]
+fn legacy_skip_metadata_migrates_without_losing_head_evidence() {
+    let (db, _, id, execution) = fixture();
+    db.record_skip_review_verdict(&execution, &id, Some("new"), REVIEW_GATE_OUTCOME_SKIPPED_NOOP)
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute_batch("ALTER TABLE pr_review_verdicts DROP COLUMN skip_reason")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES (?1, 'trivial_diff')",
+        [format!("review_fix_skip:{id}:new")],
+    )
+    .unwrap();
+    crate::review_skip_policy::migrate_verdict_skip_reason(&conn).unwrap();
+    crate::review_skip_policy::migrate_verdict_skip_reason(&conn).unwrap();
+    assert_eq!(
+        crate::review_skip_policy::reason_at_head(&conn, &id, "new")
+            .unwrap()
+            .as_deref(),
+        Some("trivial_diff")
+    );
+    assert!(
+        !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key GLOB 'review_fix_skip:*')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn unknown_skip_reason_rolls_back_instead_of_granting_a_cycle_cap_verdict() {
+    let (db, _, id, execution) = fixture();
+    assert!(
+        db.record_settled_review_skip(
+            &execution,
+            &id,
+            Some("new"),
+            REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+            None,
+            Some("trival_diff")
+        )
+        .is_err()
+    );
+    assert!(db.review_verdicts_for_work_item(&id).unwrap().is_empty());
+}

@@ -1332,6 +1332,11 @@ pub(super) fn all() -> Vec<Migration> {
             apply: review_scope_gate::migrate_scope_chore_bindings,
         },
         Migration {
+            id: "20261221_2321_review_skip_reason".into(),
+            legacy_version: None,
+            apply: crate::review_skip_policy::migrate_verdict_skip_reason,
+        },
+        Migration {
             id: crate::github_dequeue_identity::REVISION_CI_FIX_TARGET_MIGRATION_ID.into(),
             legacy_version: None,
             apply: crate::github_dequeue_identity::migrate_revision_ci_fix_target,

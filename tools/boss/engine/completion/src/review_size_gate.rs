@@ -141,7 +141,7 @@ pub(crate) async fn noop_skip_outcome(
     if current_head == last_sha {
         policy.record(producing, Some(0), "sha_unchanged");
         return NoopSkipOutcome {
-            reason: Some("sha_unchanged"),
+            reason: Some(boss_work_db::ReviewSkipReason::ShaUnchanged.as_str()),
             head_sha: Some(current_head),
         };
     }
@@ -193,14 +193,14 @@ pub(crate) async fn noop_skip_outcome(
     );
     if diff_lines == 0 {
         return NoopSkipOutcome {
-            reason: Some("empty_diff"),
+            reason: Some(boss_work_db::ReviewSkipReason::EmptyDiff.as_str()),
             head_sha: Some(current_head),
         };
     }
 
     if min_review_changed_lines > 0 && diff_lines < min_review_changed_lines {
         return NoopSkipOutcome {
-            reason: Some("trivial_diff"),
+            reason: Some(boss_work_db::ReviewSkipReason::TrivialDiff.as_str()),
             head_sha: Some(current_head),
         };
     }

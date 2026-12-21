@@ -45,6 +45,7 @@ pub use review_scope_gate::{
     ReviewScopeStatsFilter, ReviewScopeStatsReport, ReviewScopeTriggerCounts,
 };
 pub use review_section::*;
+pub use review_skip_policy::ReviewSkipReason;
 pub use review_verdict_apply::ReviewVerdictApplyStats;
 pub use review_verdict_apply::*;
 pub use review_verdicts::{

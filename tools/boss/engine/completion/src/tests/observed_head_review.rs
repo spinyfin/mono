@@ -518,3 +518,46 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
         );
     }
 }
+
+#[tokio::test]
+async fn observed_clean_rebase_approves_waiting_review_fix_and_requests_reconcile() {
+    let (dir, db, root, producer) = setup(Some(ExecutionKind::RevisionImplementation), 1);
+    let revision = db.get_execution(&producer).unwrap().work_item_id;
+    db.record_merge_intent(&root, PR, Some("old")).unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET created_via = 'pr_review:findings' WHERE id = ?1",
+        [&revision],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE merge_intents SET reason = 'waiting_for_review_fix', created_at = '1' WHERE work_item_id = ?1",
+        [&root],
+    )
+    .unwrap();
+    drop(conn);
+    let verifier = StubBranchVerifier::ok("branch");
+    verifier.set_base_ref(Ok("main".into())).await;
+    for head in ["old", "new"] {
+        verifier
+            .set_diff_signature("main", head, Ok("same authored patch".into()))
+            .await;
+    }
+    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
+        .unwrap();
+    let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let publisher = harness.publisher.clone();
+    let handler = harness
+        .handler
+        .with_feature_flags(flags)
+        .with_enable_revision_triggered_reviews(true)
+        .with_branch_verifier(verifier);
+    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    let intent = db.active_merge_intent(&root, PR).unwrap().unwrap();
+    assert_eq!(intent.approved_head_sha.as_deref(), Some("new"));
+    assert_eq!(intent.reason, None);
+    assert_eq!(*publisher.pr_reconcile_requests.lock().await, [PR.to_owned()]);
+}

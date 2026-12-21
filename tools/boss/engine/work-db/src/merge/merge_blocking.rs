@@ -1336,7 +1336,7 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
         return None;
     }
     if !signals.engine_owns_conflicts {
-        return review_fix_owner_hold(task);
+        return review_fix_owner_hold(task, false);
     }
     let trunk_state = trunk.and_then(|i| i.last_trunk_state.as_deref());
     let live_github_submission = task
@@ -1393,11 +1393,11 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
     if !stopped && (owed_by_queue || (checks_failing && under_repair)) {
         return Some(repairing_checks(owed_by_queue || queue_eviction));
     }
-    review_fix_owner_hold(task)
+    review_fix_owner_hold(task, !stopped)
 }
 
 /// Card holds remain visible even when automatic repair ownership is disabled.
-fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
+fn review_fix_owner_hold(task: &Task, engine_can_repair: bool) -> Option<MergeBlockingState> {
     if task.merge_intent.as_ref().is_some_and(|intent| {
         intent.is_active()
             && matches!(
@@ -1408,6 +1408,11 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
                 )
             )
     }) {
+        let repairable =
+            engine_can_repair && matches!(task.blocked_reason.as_deref(), Some("ci_failure" | "merge_conflict"));
+        if repairable && task.operator_question.is_none() {
+            return Some(repairing_checks(false));
+        }
         let (detail, action) = if task.operator_question.is_some() {
             (
                 "An open question on this card needs your answer before Boss can check the review fix and continue the merge request.",
@@ -1422,7 +1427,7 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
             .merge_intent
             .as_ref()
             .and_then(|i| i.detail.as_deref())
-            .filter(|d| d.starts_with("The unchanged review-fix push"))
+            .filter(|d| *d == crate::merge_intent_continuation::REVIEW_FIX_UNCHANGED_DETAIL)
         {
             (
                 detail,
@@ -1433,7 +1438,7 @@ fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
                 .merge_intent
                 .as_ref()
                 .and_then(|i| i.detail.as_deref())
-                .filter(|d| d.starts_with("The review-fix merge request remains held"))?;
+                .filter(|d| crate::merge_intent_continuation::is_review_fix_hold(d))?;
             return Some(MergeBlockingState {
                 kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
                 badge_label: "held for review fix".to_owned(),

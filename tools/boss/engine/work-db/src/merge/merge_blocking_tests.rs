@@ -2783,7 +2783,7 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
             Some(NEXT_ACTOR_HUMAN)
         );
     }
-    for conflict in [false, true] {
+    for (conflict, live_repair) in [(false, false), (false, true), (true, false)] {
         let db = test_db();
         db.set_merge_conflict_engine_owned(true).unwrap();
         let (product, id) = seed_review_chore(&db, "held repair");
@@ -2804,7 +2804,7 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
             if conflict { "success" } else { "fail" },
             if conflict { "conflicting" } else { "mergeable" },
         );
-        if !conflict {
+        if live_repair {
             insert_repair_attempt(&db, &product, &id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", RUNNING);
         }
         db.connect()

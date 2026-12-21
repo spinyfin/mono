@@ -31,7 +31,7 @@ fn delta_review_failure_popover(intent: &MergeIntent) -> Option<(&'static str, &
     }
     let detail = intent.detail.as_deref().map(str::trim).filter(|d| !d.is_empty())?;
     if detail == crate::merge_intent_continuation::DELTA_REVIEW_IN_PROGRESS_DETAIL
-        || detail.starts_with("The review-fix merge request remains held")
+        || crate::merge_intent_continuation::is_review_fix_hold(detail)
     {
         return None;
     }

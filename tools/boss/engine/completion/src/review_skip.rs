@@ -16,11 +16,12 @@ pub(super) async fn clean_skip_baseline(
     let (Some(baseline), Some(head)) = (baseline.filter(|s| !s.is_empty()), head.filter(|s| !s.is_empty())) else {
         return None;
     };
-    match reason {
-        "sha_unchanged" => (baseline == head).then(|| baseline.to_owned()),
+    use boss_work_db::ReviewSkipReason;
+    match reason.parse::<ReviewSkipReason>().ok()? {
+        ReviewSkipReason::ShaUnchanged => (baseline == head).then(|| baseline.to_owned()),
         // Zero changed lines can still hide a binary or rename-only change.
         // The signature reader rejects missing patches and truncated compares.
-        "pure_rebase" | "empty_diff" => {
+        ReviewSkipReason::PureRebase | ReviewSkipReason::EmptyDiff => {
             let repo = crate::parse_repo_slug(repo).ok()?;
             let number = pr_url.rsplit('/').next()?.parse().ok()?;
             let base = verifier.fetch_pr_base_ref(&repo, number).await.ok()?;
@@ -28,7 +29,7 @@ pub(super) async fn clean_skip_baseline(
             let after = verifier.fetch_diff_signature(&repo, &base, head).await.ok()?;
             (before == after).then(|| baseline.to_owned())
         }
-        _ => None,
+        ReviewSkipReason::TrivialDiff | ReviewSkipReason::CycleCap => None,
     }
 }
 
@@ -42,11 +43,7 @@ pub(super) fn record_skip(
     reason: &'static str,
     clean_baseline: Option<&str>,
 ) -> anyhow::Result<()> {
-    let outcome = if matches!(reason, "sha_unchanged" | "empty_diff" | "trivial_diff" | "pure_rebase") {
-        crate::work::REVIEW_GATE_OUTCOME_SKIPPED_NOOP
-    } else {
-        crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP
-    };
+    let outcome = reason.parse::<boss_work_db::ReviewSkipReason>()?.gate_outcome();
     if enabled {
         db.record_settled_review_skip(execution, root, head, outcome, clean_baseline, Some(reason))
     } else {

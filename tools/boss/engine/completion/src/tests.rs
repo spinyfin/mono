@@ -2291,6 +2291,15 @@ mod review_guide_submission {
         let db = Arc::new(db);
         let product = create_product(&db);
         let root = create_active_chore(&db, &product, "guide producer");
+        let pr = "https://github.com/acme/widget/pull/9";
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET pr_url = ?2 WHERE id = ?1",
+                rusqlite::params![root, pr],
+            )
+            .unwrap();
+        db.record_merge_intent(&root, pr, Some("head")).unwrap();
         let (series, comparison) = seed_review_guide_series(&db, &root);
         let attempt = db
             .create_pr_review_guide_attempt(&series, &comparison, boss_review_guide::PROMPT_VERSION)
@@ -2315,6 +2324,7 @@ mod review_guide_submission {
         );
         let harness = TestHarness::new(db.clone(), StubPrDetector::ok(None));
         harness.handler.on_stop(&execution.id).await;
+        assert_eq!(*harness.publisher.pr_reconcile_requests.lock().await, [pr.to_owned()]);
         let attempt = db
             .pr_review_guide_attempt_for_execution(&execution.id)
             .unwrap()
