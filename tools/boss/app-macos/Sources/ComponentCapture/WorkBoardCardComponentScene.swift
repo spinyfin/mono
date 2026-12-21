@@ -16,6 +16,7 @@ enum WorkBoardCardComponentScene {
             "review", "done", "fixing-checks", "queue-rejected-checks",
             "doc-only-no-link", "doc-only-doc-link",
             "followup-blocked-question", "followup-own-pr",
+            "followup-popover-blocked", "followup-popover-own-pr",
         ],
         makeView: { context in AnyView(makeView(state: context.state)) }
     )
@@ -35,15 +36,16 @@ enum WorkBoardCardComponentScene {
     }
 
     private static func makeView(state: String?) -> some View {
+        if state == "followup-popover-blocked" || state == "followup-popover-own-pr" {
+            return AnyView(makeFollowupPopoverView(blocked: state == "followup-popover-blocked"))
+        }
         if state == "followup-blocked-question" || state == "followup-own-pr" {
             return AnyView(makeFollowupView(state: state))
         }
         return AnyView(makeStandardView(state: state))
     }
 
-    private static func makeFollowupView(state: String?) -> some View {
-        let model = ComponentCaptureContext.makeDisconnectedModel()
-        let blocked = state == "followup-blocked-question"
+    private static func makeFollowupTask(blocked: Bool) -> WorkTask {
         var task = WorkTask(
             id: "followup-fixture", productID: "fixture", projectID: nil,
             kind: "followup",
@@ -56,6 +58,7 @@ enum WorkBoardCardComponentScene {
             createdAt: "2026-12-21T12:00:00Z", updatedAt: "2026-12-21T12:00:00Z"
         )
         task.shortID = 88
+        task.originTaskShortId = 42
         task.originPrNumber = 5313
         task.createdVia = "pr_review:scope-followup:fixture"
         if blocked {
@@ -72,6 +75,31 @@ enum WorkBoardCardComponentScene {
             task.reviewSection = .needsAttention
             task.reviewSectionReported = true
         }
+        return task
+    }
+
+    private static func makeFollowupPopoverView(blocked: Bool) -> some View {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        model.products = [
+            WorkProduct(
+                id: "fixture",
+                name: "Boss",
+                slug: "boss",
+                description: "",
+                repoRemoteURL: "git@github.com:spinyfin/mono.git",
+                status: "active",
+                createdAt: "2026-12-21T12:00:00Z",
+                updatedAt: "2026-12-21T12:00:00Z"
+            )
+        ]
+        let task = makeFollowupTask(blocked: blocked)
+        return WorkCardPopoverView(model: model, task: task)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private static func makeFollowupView(state: String?) -> some View {
+        let model = ComponentCaptureContext.makeDisconnectedModel()
+        let task = makeFollowupTask(blocked: state == "followup-blocked-question")
         let column: WorkBoardColumnKey = .review
         let snapshot = WorkCardSnapshot.build(
             task: task,

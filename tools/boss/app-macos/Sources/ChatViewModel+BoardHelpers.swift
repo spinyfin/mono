@@ -596,6 +596,10 @@ extension ChatViewModel {
             : "Open terminal in workspace"
         let deferredScopeItems = deferredScopeAttentions(forWorkItemID: task.id)
 
+        let origin = (task.originPrNumber != nil && task.originTaskShortId != nil)
+            ? originTask(for: task)
+            : nil
+
         return WorkCardSnapshot.build(
             task: task,
             context: WorkCardSnapshotContext(
@@ -604,8 +608,9 @@ extension ChatViewModel {
                 reviewGuideRequestError: reviewGuideRequestErrors[task.id],
                 automationBadge: automationProvenance(for: task),
                 projectName: cardProjectBadge(for: task),
-                productRepoURL: nonEmptyTrim(task.repoRemoteURL)
-                    ?? nonEmptyTrim(product(withID: task.productID)?.repoRemoteURL),
+                productRepoURL: nonEmptyTrim(product(withID: task.productID)?.repoRemoteURL),
+                originRepoRemoteURL: origin?.repoRemoteURL,
+                originPRURL: origin?.prURL,
                 isSelected: isSelected,
                 runtime: runtime,
                 liveState: liveState,

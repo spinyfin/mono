@@ -93,9 +93,13 @@ struct WorkCardSnapshotContext: Equatable {
     var reviewGuideRequestError: String? = nil
     var automationBadge: AutomationProvenancePresentation? = nil
     var projectName: String?
-    /// Product (or per-task override) git remote used to build an origin
-    /// PR URL from `WorkTask.originPrNumber`. `nil` when neither is set.
+    /// Product git remote used to build an origin PR URL from
+    /// `WorkTask.originPrNumber` when the origin task has no repo info.
     var productRepoURL: String? = nil
+    /// Origin task's per-item repo override, when resolved in the same product.
+    var originRepoRemoteURL: String? = nil
+    /// Origin task's own PR URL, when resolved in the same product.
+    var originPRURL: String? = nil
     var isSelected: Bool = false
     var runtime: WorkTaskRuntime? = nil
     var liveState: WorkerLiveState? = nil
@@ -491,18 +495,13 @@ struct WorkCardSnapshot: Equatable {
             return true
         }()
 
-        let originPrUrl = githubPullRequestURL(
-            number: task.originPrNumber,
-            repoRemoteURL: context.productRepoURL,
-            fallbackPRURL: task.prURL ?? task.revisionParentPrUrl
+        let originPrUrl = resolveOriginPRURL(
+            for: task,
+            originRepoRemoteURL: context.originRepoRemoteURL,
+            originPRURL: context.originPRURL,
+            productRepoURL: context.productRepoURL
         )
-        let hasOriginPRRow: Bool = {
-            guard let origin = originPrUrl, !origin.isEmpty else { return false }
-            if let own = task.prURL, !own.isEmpty, sameGitHubPR(own, origin) {
-                return false
-            }
-            return true
-        }()
+        let hasOriginPRRow = originPrUrl != nil
 
         let engineConflictChip = task.mergeBlockingState.map { MergeBlockingKind.conveysConflict($0.kind) } ?? false
         // Engine merge-blocking chips replace the legacy resolving/conflict

@@ -1186,7 +1186,11 @@ final class WorkCardSnapshotTests: XCTestCase {
                     column: .backlog,
                     productRepoURL: "git@github.com:spinyfin/mono.git"
                 ),
-                base: { Self.makeTask(id: "task_1") },
+                base: {
+                    var t = Self.makeTask(id: "task_1")
+                    t.originTaskShortId = 9
+                    return t
+                },
                 mutate: {
                     var t = $0; t.originPrNumber = 5313; return t
                 }
@@ -1993,6 +1997,7 @@ final class WorkCardSnapshotTests: XCTestCase {
 
     func testOriginPRRowOnFollowupWithoutOwnPR() {
         var task = Self.makeTask(kind: "followup", name: "PR #5313 review: 1 finding(s)")
+        task.originTaskShortId = 42
         task.originPrNumber = 5313
         let snap = WorkCardSnapshot.build(
             task: task,
@@ -2017,6 +2022,7 @@ final class WorkCardSnapshotTests: XCTestCase {
             name: "PR #5313 review: 1 finding(s)",
             prURL: "https://github.com/spinyfin/mono/pull/5401"
         )
+        task.originTaskShortId = 42
         task.originPrNumber = 5313
         let snap = WorkCardSnapshot.build(
             task: task,
@@ -2037,6 +2043,7 @@ final class WorkCardSnapshotTests: XCTestCase {
             name: "PR #5313 review: 1 finding(s)",
             prURL: "https://github.com/spinyfin/mono/pull/5313"
         )
+        task.originTaskShortId = 42
         task.originPrNumber = 5313
         let snap = WorkCardSnapshot.build(
             task: task,
@@ -2047,7 +2054,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         )
         XCTAssertTrue(snap.hasPRRow)
         XCTAssertFalse(snap.hasOriginPRRow)
-        XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+        XCTAssertNil(snap.originPrUrl)
     }
 
     func testOriginPRRowUsesOwnPRRepoWhenProductRemoteMissing() {
@@ -2056,6 +2063,7 @@ final class WorkCardSnapshotTests: XCTestCase {
             name: "Scope decision",
             prURL: "https://github.com/spinyfin/mono/pull/5401"
         )
+        task.originTaskShortId = 42
         task.originPrNumber = 5313
         let snap = WorkCardSnapshot.build(
             task: task,
@@ -2063,6 +2071,51 @@ final class WorkCardSnapshotTests: XCTestCase {
         )
         XCTAssertTrue(snap.hasOriginPRRow)
         XCTAssertEqual(snap.originPrUrl, "https://github.com/spinyfin/mono/pull/5313")
+    }
+
+    func testOriginPRRowHiddenWhenOriginTaskShortIDNil() {
+        var task = Self.makeTask(
+            kind: "followup",
+            name: "Cross-product follow-up"
+        )
+        task.originPrNumber = 5313
+        task.originTaskShortId = nil
+        task.repoRemoteURL = "git@github.com:other/target.git"
+        let snap = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "git@github.com:other/target.git"
+            )
+        )
+        XCTAssertFalse(snap.hasOriginPRRow)
+        XCTAssertNil(snap.originPrUrl)
+    }
+
+    func testOriginPRRowUsesOriginTaskRepoOverrideAndPRURL() {
+        var task = Self.makeTask(kind: "followup", name: "Same-product follow-up")
+        task.originTaskShortId = 42
+        task.originPrNumber = 5313
+        let fromOverride = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "git@github.com:spinyfin/mono.git",
+                originRepoRemoteURL: "git@github.com:acme/override.git"
+            )
+        )
+        XCTAssertEqual(fromOverride.originPrUrl, "https://github.com/acme/override/pull/5313")
+
+        let fromPRURL = WorkCardSnapshot.build(
+            task: task,
+            context: WorkCardSnapshotContext(
+                column: .review,
+                productRepoURL: "git@github.com:spinyfin/mono.git",
+                originRepoRemoteURL: "git@github.com:acme/override.git",
+                originPRURL: "https://github.com/org/actual/pull/5313"
+            )
+        )
+        XCTAssertEqual(fromPRURL.originPrUrl, "https://github.com/org/actual/pull/5313")
     }
 
     func testOriginPRRowHiddenWithoutNumberOrRepo() {
@@ -2074,6 +2127,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         XCTAssertNil(none.originPrUrl)
 
         var numberOnly = Self.makeTask(kind: "followup", name: "No repo")
+        numberOnly.originTaskShortId = 42
         numberOnly.originPrNumber = 5313
         let missingRepo = WorkCardSnapshot.build(
             task: numberOnly,
@@ -2432,6 +2486,7 @@ final class WorkCardSnapshotTests: XCTestCase {
         let bare = WorkCardSnapshot.build(task: bareTask, context: context)
 
         var withOrigin = bareTask
+        withOrigin.originTaskShortId = 42
         withOrigin.originPrNumber = 5313
         let origin = WorkCardSnapshot.build(task: withOrigin, context: context)
 

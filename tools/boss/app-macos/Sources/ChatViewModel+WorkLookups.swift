@@ -89,7 +89,11 @@ extension ChatViewModel {
         if let cached = cachedAmbiguousRepoNames {
             return cached
         }
-        let computed = ambiguousPRRepoNames(in: visibleWorkItems)
+        let computed = ambiguousPRRepoNames(
+            in: visibleWorkItems,
+            productRepoURL: { task in product(withID: task.productID)?.repoRemoteURL },
+            originTask: { task in originTask(for: task) }
+        )
         cachedAmbiguousRepoNames = computed
         return computed
     }
@@ -308,6 +312,25 @@ extension ChatViewModel {
     /// the parent task for revision card chrome.
     func workTask(withID id: String) -> WorkTask? {
         task(withID: id)
+    }
+
+    /// Look up the same-product origin item referenced by `task.originTaskShortId`.
+    /// Returns `nil` when `originTaskShortId` is unset (for example a follow-up
+    /// routed across products) or when the origin item is not loaded locally.
+    func originTask(for task: WorkTask) -> WorkTask? {
+        guard let shortID = task.originTaskShortId else { return nil }
+        if taskIndexByID == nil { rebuildTaskIndex() }
+        if let match = taskIndexByID?.values
+            .filter({ $0.productID == task.productID && $0.shortID == shortID })
+            .sorted(by: { $0.id < $1.id })
+            .first {
+            return match
+        }
+        guard usesPagedDoneHistory else { return nil }
+        return doneHistory.tasks
+            .filter { $0.productID == task.productID && $0.shortID == shortID }
+            .sorted(by: { $0.id < $1.id })
+            .first
     }
 
     // MARK: - Live worker state

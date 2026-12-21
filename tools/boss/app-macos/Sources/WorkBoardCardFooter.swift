@@ -108,11 +108,7 @@ struct WorkBoardCardFooter: View, @MainActor Equatable {
                             ambiguousRepoNames: slice.ambiguousRepoNames
                         )
                     )
-                    .fixedSize(horizontal: true, vertical: false)
-                    .background(GeometryReader { proxy in
-                        Color.clear.preference(key: FooterPRFramePreferenceKey.self,
-                                               value: [proxy.frame(in: .global)])
-                    })
+                    .layoutPriority(-1)
                 }
                 if let actions, actions.hasActions {
                     actions

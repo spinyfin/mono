@@ -480,32 +480,19 @@ struct WorkCardPopoverView: View {
                 Text("From")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                PRURLLink(
-                    urlString: origin,
-                    font: .body,
-                    title: originPullRequestLinkTitle(url: origin, ambiguousRepoNames: nil)
-                )
+                PRURLLink(urlString: origin, font: .body)
             }
         }
     }
 
     private var originPRURL: String? {
-        let override = task.repoRemoteURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let remote: String?
-        if let override, !override.isEmpty {
-            remote = override
-        } else {
-            remote = model.product(withID: task.productID)?.repoRemoteURL
-        }
-        guard let url = githubPullRequestURL(
-            number: task.originPrNumber,
-            repoRemoteURL: remote,
-            fallbackPRURL: task.prURL
-        ) else { return nil }
-        if let own = task.prURL, !own.isEmpty, sameGitHubPR(own, url) {
-            return nil
-        }
-        return url
+        let origin = model.originTask(for: task)
+        return resolveOriginPRURL(
+            for: task,
+            originRepoRemoteURL: origin?.repoRemoteURL,
+            originPRURL: origin?.prURL,
+            productRepoURL: model.product(withID: task.productID)?.repoRemoteURL
+        )
     }
 
     /// Doc affordance on the selected-card detail popover. Independent of
