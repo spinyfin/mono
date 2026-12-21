@@ -1784,7 +1784,7 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
         defer: true,
     };
     assert_eq!(
-        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher)
+        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher, true)
             .await
             .unwrap(),
         continuation::Assessment::Unchanged

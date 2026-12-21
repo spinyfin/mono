@@ -126,7 +126,8 @@ pub(super) async fn reconcile(
                 return Ok(ReconcileOutcome::ContinueWithCompletedReview);
             }
             return Ok(ReconcileOutcome::Settled(Settled::ReviewProgress));
-        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher).await?
+        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher, options.review_wakeup)
+            .await?
             != continuation::Assessment::Unchanged
         {
             progress = true;
