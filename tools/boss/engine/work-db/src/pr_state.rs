@@ -49,7 +49,7 @@ pub trait PrStateChecker: Send + Sync {
     }
 
     /// Hermetic compare response used only by the review-service test fixtures.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     fn merged_parent_deletions(
         &self,
         _repo_slug: &str,
@@ -315,64 +315,8 @@ impl PrStateChecker for StaticPrStateChecker {
     }
 }
 
-/// Test double: returns a preset state for known PR URLs.
-#[derive(Clone)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct FakePrStateChecker {
-    pub base: PrBaseVerdict,
-    pub states: std::collections::HashMap<String, PrOpenState>,
-    pub default: PrOpenState,
-    pub head_sha: Option<String>,
-    pub head_ref_name: Option<String>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl FakePrStateChecker {
-    pub fn always(state: PrOpenState) -> Self {
-        Self {
-            base: PrBaseVerdict::NotChecked,
-            states: Default::default(),
-            default: state,
-            head_sha: None,
-            head_ref_name: None,
-        }
-    }
-    pub fn with_base(mut self, verdict: PrBaseVerdict) -> Self {
-        self.base = verdict;
-        self
-    }
-    pub fn with(mut self, url: &str, state: PrOpenState) -> Self {
-        self.states.insert(url.to_owned(), state);
-        self
-    }
-    pub fn with_head_sha(mut self, sha: impl Into<String>) -> Self {
-        self.head_sha = Some(sha.into());
-        self
-    }
-    pub fn with_head_ref_name(mut self, name: impl Into<String>) -> Self {
-        self.head_ref_name = Some(name.into());
-        self
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PrStateChecker for FakePrStateChecker {
-    fn base_verdict(&self, _pr_url: &str) -> Result<PrBaseVerdict> {
-        Ok(self.base.clone())
-    }
-
-    fn check(&self, pr_url: &str) -> Result<PrOpenState> {
-        Ok(self.states.get(pr_url).cloned().unwrap_or(self.default.clone()))
-    }
-
-    fn inspect(&self, pr_url: &str) -> Result<PrInspect> {
-        Ok(PrInspect {
-            open_state: self.check(pr_url)?,
-            head_sha: self.head_sha.clone(),
-            head_ref_name: self.head_ref_name.clone(),
-        })
-    }
-}
+#[doc(hidden)]
+pub use test_support::FakePrStateChecker;
 
 /// Errors produced by the create-time revision gate.
 #[derive(Debug, thiserror::Error)]
@@ -412,6 +356,70 @@ impl RevisionGateError {
         Self::ClosedUnmerged {
             short_id: task.short_id.unwrap_or(0),
             pr_number: stored_pr_number(pr_url).unwrap_or(0),
+        }
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    /// Test double: returns a preset state for known PR URLs.
+    #[derive(Clone)]
+    #[doc(hidden)]
+    pub struct FakePrStateChecker {
+        pub base: PrBaseVerdict,
+        pub states: std::collections::HashMap<String, PrOpenState>,
+        pub default: PrOpenState,
+        pub head_sha: Option<String>,
+        pub head_ref_name: Option<String>,
+    }
+
+    #[doc(hidden)]
+    impl FakePrStateChecker {
+        pub fn always(state: PrOpenState) -> Self {
+            Self {
+                base: PrBaseVerdict::NotChecked,
+                states: Default::default(),
+                default: state,
+                head_sha: None,
+                head_ref_name: None,
+            }
+        }
+        pub fn with_base(mut self, verdict: PrBaseVerdict) -> Self {
+            self.base = verdict;
+            self
+        }
+        pub fn with(mut self, url: &str, state: PrOpenState) -> Self {
+            self.states.insert(url.to_owned(), state);
+            self
+        }
+        pub fn with_head_sha(mut self, sha: impl Into<String>) -> Self {
+            self.head_sha = Some(sha.into());
+            self
+        }
+        pub fn with_head_ref_name(mut self, name: impl Into<String>) -> Self {
+            self.head_ref_name = Some(name.into());
+            self
+        }
+    }
+
+    #[doc(hidden)]
+    impl PrStateChecker for FakePrStateChecker {
+        fn base_verdict(&self, _pr_url: &str) -> Result<PrBaseVerdict> {
+            Ok(self.base.clone())
+        }
+
+        fn check(&self, pr_url: &str) -> Result<PrOpenState> {
+            Ok(self.states.get(pr_url).cloned().unwrap_or(self.default.clone()))
+        }
+
+        fn inspect(&self, pr_url: &str) -> Result<PrInspect> {
+            Ok(PrInspect {
+                open_state: self.check(pr_url)?,
+                head_sha: self.head_sha.clone(),
+                head_ref_name: self.head_ref_name.clone(),
+            })
         }
     }
 }

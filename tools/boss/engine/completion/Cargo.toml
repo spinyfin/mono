@@ -9,7 +9,6 @@ workspace = "../../../.."
 # Always on under `cfg(test)`; never enabled in production builds.
 test-support = [
   "boss-execution-contracts/test-support",
-  "boss-work-db/test-support",
   "boss-engine-live-worker-state/test-support",
   "dep:boss-engine-proposal-validation",
   "dep:boss-engine-recovery-fixtures",
@@ -77,7 +76,7 @@ boss-engine-recovery-fixtures = { path = "../recovery-fixtures" }
 boss-engine-test-git = { path = "../test-git" }
 boss-engine-test-process = { path = "../test-process" }
 boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db = { path = "../work-db" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,21 +1,12 @@
-//! Narrow fixtures for consumers of storage; enabled only in test builds.
+//! Hidden fixtures for consumers of storage, sharing the production `WorkDb` type.
 use super::{CiRemediation, WorkDb};
 use boss_protocol::QueueCiEvidence;
 
-/// Open a test fixture with the cached migrated schema when eligible.
-/// Existing databases, journals, and cache fallbacks retain normal migration.
-#[doc(hidden)]
-pub fn open_with_cached_schema(path: std::path::PathBuf) -> anyhow::Result<WorkDb> {
-    WorkDb::open(path)
-}
-
-#[path = "test_resources.rs"]
 mod resources;
 pub use resources::{install_peak_memory_report, rusage_cpu_seconds, rusage_max_rss};
 
-#[path = "test_db_template.rs"]
 mod db_template;
-pub(crate) use db_template::{open_memory_db, seed_new_file_db};
+pub use db_template::open_with_cached_schema;
 
 /// Counts SQLite VM work independently of host load. Install after seeding;
 /// this replaces the fixture connection's progress callback until it closes.
@@ -212,13 +203,13 @@ pub fn tombstone_orphaned_remediation(db: &WorkDb, task: &str) {
     db.test_tombstone_orphaned_remediation(task).unwrap();
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use db_helpers::*;
 
 /// Storage fixtures shared by this crate's tests and by downstream crates
-/// that compile against the `test-support` variant, so a new field on a
+/// using the production library, so a new field on a
 /// create-input type is absorbed in one place.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 mod db_helpers {
     use tempfile::TempDir;
 

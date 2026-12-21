@@ -174,30 +174,29 @@ fn validate_item_sections(src: &str) -> Result<(), String> {
             .take_while(|line| line.starts_with("#["))
             .copied()
             .collect();
-        let test_gated = attributes.contains(&"#[cfg(test)]")
-            || attributes.contains(&"#[cfg(any(test, feature = \"test-support\"))]");
+        let test_item = attributes.contains(&"#[cfg(test)]") || attributes.contains(&"#[doc(hidden)]");
         if module_name(line).is_some() {
-            let in_module_tree = modules < index && index < exports && !test_gated;
+            let in_module_tree = modules < index && index < exports && !test_item;
             let in_test_tail = index > tests
                 && if line.starts_with("mod ") {
                     lines.get(index - 1) == Some(&"#[cfg(test)]")
                 } else {
-                    test_gated
+                    test_item
                 };
             if !in_module_tree && !in_test_tail {
                 return Err(format!(
-                    "module outside its expected section or missing test gate: {line}"
+                    "module outside its expected section or missing test or hidden-support marker: {line}"
                 ));
             }
         }
         if let Some((module, _)) = line.strip_prefix("pub use ").and_then(|rest| rest.split_once("::"))
             && names.contains(module)
         {
-            let in_exports = exports < index && index < internal && !test_gated;
-            let in_test_tail = index > tests && test_gated;
+            let in_exports = exports < index && index < internal && !test_item;
+            let in_test_tail = index > tests && test_item;
             if !in_exports && !in_test_tail {
                 return Err(format!(
-                    "local re-export outside its expected section or missing test gate: {line}"
+                    "local re-export outside its expected section or missing test or hidden-support marker: {line}"
                 ));
             }
         }

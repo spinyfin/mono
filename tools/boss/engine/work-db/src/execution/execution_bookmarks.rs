@@ -127,19 +127,6 @@ impl WorkDb {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn execution_bookmark_retired_reason(&self, execution_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT retired_reason FROM execution_bookmarks WHERE execution_id = ?1 AND retired_at IS NOT NULL",
-                [execution_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
-    }
-
     pub fn delete_execution_restore_report(&self, execution_id: &str) -> Result<()> {
         self.connect()?.execute(
             "DELETE FROM execution_restore_reports WHERE execution_id = ?1",
@@ -390,6 +377,27 @@ impl WorkDb {
             resolved_at: Some(now_string()),
         })?;
         Ok(())
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        pub fn execution_bookmark_retired_reason(&self, execution_id: &str) -> Result<Option<String>> {
+            Ok(self
+                .connect()?
+                .query_row(
+                    "SELECT retired_reason FROM execution_bookmarks WHERE execution_id = ?1 AND retired_at IS NOT NULL",
+                    [execution_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        }
     }
 }
 

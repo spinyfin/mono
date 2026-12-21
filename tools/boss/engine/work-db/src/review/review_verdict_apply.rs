@@ -159,20 +159,6 @@ impl WorkDb {
         ))
     }
 
-    /// Test convenience returning only the remediation id. Production callers
-    /// must consume the reporting result, including committed attentions.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn apply_observed_review_verdict_proposal(
-        &self,
-        proposal_id: &str,
-        pr_checker: &dyn PrStateChecker,
-        observation: ReviewVerdictObservation,
-    ) -> Result<Option<String>> {
-        Ok(self
-            .apply_observed_review_verdict_proposal_reporting(proposal_id, pr_checker, observation)?
-            .remediation_id)
-    }
-
     /// Apply a staged verdict and return its remediation, below-bar comment,
     /// and committed attentions for the caller to publish.
     pub fn apply_observed_review_verdict_proposal_reporting(
@@ -229,26 +215,6 @@ impl WorkDb {
             max_review_cycles,
             || {},
         )
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_apply_observed_review_verdict_proposal_before_commit(
-        &self,
-        proposal_id: &str,
-        pr_checker: &dyn PrStateChecker,
-        observation: ReviewVerdictObservation,
-        before_commit: impl FnOnce(),
-    ) -> Result<Option<String>> {
-        Ok(self
-            .apply_observed_review_verdict_proposal_inner(
-                proposal_id,
-                pr_checker,
-                observation,
-                false,
-                boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
-                before_commit,
-            )?
-            .remediation_id)
     }
 
     fn apply_observed_review_verdict_proposal_inner(
@@ -1290,15 +1256,6 @@ impl WorkDb {
         );
         Ok(())
     }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
-        tx.commit()?;
-        Ok(())
-    }
 }
 
 fn parent_no_longer_revisable(error: &anyhow::Error) -> bool {
@@ -1532,6 +1489,57 @@ pub fn advance_held_revision_after_verdict_in_tx(
         target_sha,
         crate::held_revision_release::HeldRevisionDecision::VerdictApplied,
     )
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        /// Test convenience returning only the remediation id. Production callers
+        /// must consume the reporting result, including committed attentions.
+        pub fn apply_observed_review_verdict_proposal(
+            &self,
+            proposal_id: &str,
+            pr_checker: &dyn PrStateChecker,
+            observation: ReviewVerdictObservation,
+        ) -> Result<Option<String>> {
+            Ok(self
+                .apply_observed_review_verdict_proposal_reporting(proposal_id, pr_checker, observation)?
+                .remediation_id)
+        }
+
+        #[doc(hidden)]
+        pub fn test_apply_observed_review_verdict_proposal_before_commit(
+            &self,
+            proposal_id: &str,
+            pr_checker: &dyn PrStateChecker,
+            observation: ReviewVerdictObservation,
+            before_commit: impl FnOnce(),
+        ) -> Result<Option<String>> {
+            Ok(self
+                .apply_observed_review_verdict_proposal_inner(
+                    proposal_id,
+                    pr_checker,
+                    observation,
+                    false,
+                    boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+                    before_commit,
+                )?
+                .remediation_id)
+        }
+
+        #[doc(hidden)]
+        pub(crate) fn test_tombstone_orphaned_remediation(&self, task_id: &str) -> Result<()> {
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tombstone_orphaned_remediation_in_tx(&tx, task_id, &now_string())?;
+            tx.commit()?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

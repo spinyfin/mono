@@ -927,42 +927,6 @@ impl WorkDb {
         Ok(updated > 0)
     }
 
-    /// Confirm that tmux created the session identified by `spawn_token`, or
-    /// refresh an existing session during adoption, and persist the pane pid as
-    /// both tmux identity and durable shell-liveness evidence. The token,
-    /// rather than a fresh resolution of `execution_id`, identifies the row
-    /// that received the intent write; an execution can acquire sibling run
-    /// rows between the two writes.
-    ///
-    /// Writing `shell_pid` here is essential: tmux owns the worker shell, so
-    /// app viewer pids are not authoritative worker-liveness evidence.
-    /// The liveness reconcilers read `shell_pid`, while
-    /// `tmux_pane_pid` retains the most recent tmux observation for comparison
-    /// and token-verified teardown diagnostics.
-    ///
-    /// Test-only convenience wrapper over
-    /// [`Self::persist_tmux_identity_after_observation`] that omits
-    /// `session_name` / `server_label` (the `None, None` shape). Every
-    /// production caller now knows both values by the time it confirms
-    /// session creation (`spawn_flow::start_tmux_worker` already recorded
-    /// them in the preceding intent write) and passes them straight through
-    /// `persist_tmux_identity_after_observation` instead — see
-    /// `boss_engine::spawn_flow::TmuxSpawnStore::record_tmux_session_created`.
-    /// Available through `test-support` because a broad set of tests
-    /// across this crate legitimately don't care about the session name/
-    /// label and would otherwise have to invent placeholder values just to
-    /// call the five-argument form.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn record_tmux_session_created_for_execution(
-        &self,
-        execution_id: &str,
-        spawn_token: &str,
-        pane_pid: i64,
-    ) -> Result<bool> {
-        self.persist_tmux_identity_after_observation(execution_id, spawn_token, pane_pid, None, None)
-    }
-
     /// Persist the live tmux session as durable identity for this execution.
     ///
     /// Adoption used to write only `shell_pid` (via the spawn-token row's
@@ -1680,198 +1644,6 @@ impl WorkDb {
         .map_err(Into::into)
     }
 
-    /// Test-only helper: force `transcript_path` back to NULL on an
-    /// existing row. Used by the dispatcher regression test to model
-    /// the production race where a SessionStart's payload-driven
-    /// persist fired against a work_runs row that did not exist
-    /// yet, leaving the column NULL after the row was later
-    /// inserted. The cache fallback (this PR) is what allows a
-    /// subsequent hook to finally win.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_updated_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
-            params![work_item_id, epoch_secs.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Force `completed_at` to an exact epoch-seconds value on an existing
-    /// row, bypassing the normal `COALESCE(completed_at, now)` write-once
-    /// semantics. `completed_at`'s one-second resolution makes tests that
-    /// depend on strict before/after ordering between two rows racy against
-    /// real wall-clock time (two DB writes in the same in-process test can
-    /// easily land in the same second); this lets a test establish a
-    /// deterministic ordering directly instead.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_completed_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE tasks SET completed_at = ?2 WHERE id = ?1",
-            params![work_item_id, epoch_secs.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Inserts a terminal `work_executions` row with the given `kind` and
-    /// `status` — used to build up churn-guard fixtures. Callers testing
-    /// the kind-scoped guard (e.g. `boss_engine::pr_review_recovery`) pass
-    /// `kind = "pr_review"`; callers testing the unscoped guard pass
-    /// whatever kind, typically `"chore_implementation"`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn insert_terminal_execution_for_test(
-        &self,
-        work_item_id: &str,
-        kind: &str,
-        status: &str,
-        created_at_epoch: i64,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        let id = format!("exec-test-{}-{}-{}", kind, work_item_id, created_at_epoch);
-        conn.execute(
-            "INSERT INTO work_executions
-               (id, work_item_id, kind, status, repo_remote_url,
-                priority, created_at)
-             VALUES (?1, ?2, ?3, ?4,
-                     'https://github.com/test/repo', 0, ?5)",
-            params![id, work_item_id, kind, status, created_at_epoch.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Rewrite `created_at` on every terminal execution for a work item to
-    /// the given epoch. Lets a test simulate the churn guard's trailing
-    /// window draining (a real re-check would just wait for wall-clock time
-    /// to pass) by moving previously-recent terminal executions outside the
-    /// window deterministically.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn backdate_terminal_executions_for_test(&self, work_item_id: &str, created_at_epoch: i64) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions
-                SET created_at = ?2
-              WHERE work_item_id = ?1
-                AND status IN ('orphaned', 'abandoned', 'failed')",
-            params![work_item_id, created_at_epoch.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Mark a task `done` without running `cascade_dependents_after_prereq_status_change`.
-    /// Used in tests that need to simulate the engine being offline when a
-    /// prereq transitions, so the sweeper can be exercised as the recovery path.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn mark_task_done_for_test_no_cascade(&self, task_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        let now = now_string();
-        conn.execute(
-            "UPDATE tasks
-             SET status = 'done', last_status_actor = 'engine', updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL",
-            params![task_id, now],
-        )?;
-        Ok(())
-    }
-
-    /// Overwrite `last_status_actor` for a task without touching any other
-    /// column. Used in tests to simulate a concurrent update that reset the
-    /// actor (the scenario that previously caused the cascade to skip an item).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_last_status_actor_for_test(&self, task_id: &str, actor: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
-            params![task_id, actor],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_execution_status_for_test(&self, work_item_id: &str, status: ExecutionStatus) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions SET status = ?2 WHERE work_item_id = ?1",
-            params![work_item_id, status.as_str()],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_task_status_for_test(&self, task_id: &str, status: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE tasks SET status = ?2 WHERE id = ?1 AND deleted_at IS NULL",
-            params![task_id, status],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_started_at_for_test(&self, execution_id: &str, epoch_secs: i64) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions SET started_at = ?2 WHERE id = ?1",
-            params![execution_id, epoch_secs.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Backdate the *latest run's* `created_at`/`started_at`, as distinct
-    /// from [`Self::force_started_at_for_test`] which backdates
-    /// `work_executions.started_at` (frozen at the first run by
-    /// `start_execution_run`'s `COALESCE`). Lets a test model a resumed
-    /// execution whose first-ever `started_at` is ancient while its current
-    /// run is fresh, or vice versa.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_latest_run_started_at_for_test(&self, execution_id: &str, epoch_secs: i64) -> Result<()> {
-        let conn = self.connect()?;
-        let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
-            bail!("no run exists for execution {execution_id}");
-        };
-        conn.execute(
-            "UPDATE work_runs SET created_at = ?2, started_at = ?2 WHERE id = ?1",
-            params![run_id, epoch_secs.to_string()],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_transient_failure_count_for_test(&self, execution_id: &str, count: i64) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions SET transient_failure_count = ?2 WHERE id = ?1",
-            params![execution_id, count],
-        )?;
-        Ok(())
-    }
-
-    /// Overwrite `branch_naming` for an execution row. Used in tests to
-    /// verify that the detector reconstructs the correct branch name from
-    /// the snapshotted strategy without needing to re-create the full
-    /// product/editorial-rules fixture.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn force_branch_naming_for_test(&self, execution_id: &str, naming: &BranchNaming) -> Result<()> {
-        let json = serde_json::to_string(naming)
-            .with_context(|| format!("failed to serialise BranchNaming for {execution_id}"))?;
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_executions SET branch_naming = ?2 WHERE id = ?1",
-            params![execution_id, json],
-        )?;
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_run_transcript_path_for_test(&self, run_id: &str) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE work_runs SET transcript_path = NULL WHERE id = ?1",
-            params![run_id],
-        )?;
-        Ok(())
-    }
-
     /// Stamp the actual pane-slot identity onto an existing run record.
     /// The coordinator inserts the run with the worker-pool placeholder
     /// (`worker-N` from capacity tracking), then calls this once the
@@ -2089,5 +1861,240 @@ impl boss_engine_driver::ProgressIdentityStore for WorkDb {
         .optional()
         .map(|status| status.is_some_and(|status| !status.is_terminal()))
         .map_err(|err| format!("{err:#}"))
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        /// Confirm that tmux created the session identified by `spawn_token`, or
+        /// refresh an existing session during adoption, and persist the pane pid as
+        /// both tmux identity and durable shell-liveness evidence. The token,
+        /// rather than a fresh resolution of `execution_id`, identifies the row
+        /// that received the intent write; an execution can acquire sibling run
+        /// rows between the two writes.
+        ///
+        /// Writing `shell_pid` here is essential: tmux owns the worker shell, so
+        /// app viewer pids are not authoritative worker-liveness evidence.
+        /// The liveness reconcilers read `shell_pid`, while
+        /// `tmux_pane_pid` retains the most recent tmux observation for comparison
+        /// and token-verified teardown diagnostics.
+        ///
+        /// Test-only convenience wrapper over
+        /// [`Self::persist_tmux_identity_after_observation`] that omits
+        /// `session_name` / `server_label` (the `None, None` shape). Every
+        /// production caller now knows both values by the time it confirms
+        /// session creation (`spawn_flow::start_tmux_worker` already recorded
+        /// them in the preceding intent write) and passes them straight through
+        /// `persist_tmux_identity_after_observation` instead — see
+        /// `boss_engine::spawn_flow::TmuxSpawnStore::record_tmux_session_created`.
+        /// Hidden test support because a broad set of tests
+        /// across this crate legitimately don't care about the session name/
+        /// label and would otherwise have to invent placeholder values just to
+        /// call the five-argument form.
+        #[doc(hidden)]
+        pub fn record_tmux_session_created_for_execution(
+            &self,
+            execution_id: &str,
+            spawn_token: &str,
+            pane_pid: i64,
+        ) -> Result<bool> {
+            self.persist_tmux_identity_after_observation(execution_id, spawn_token, pane_pid, None, None)
+        }
+
+        #[doc(hidden)]
+        /// Test-only helper: force `transcript_path` back to NULL on an
+        /// existing row. Used by the dispatcher regression test to model
+        /// the production race where a SessionStart's payload-driven
+        /// persist fired against a work_runs row that did not exist
+        /// yet, leaving the column NULL after the row was later
+        /// inserted. The cache fallback (this PR) is what allows a
+        /// subsequent hook to finally win.
+        pub fn force_updated_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE tasks SET updated_at = ?2 WHERE id = ?1",
+                params![work_item_id, epoch_secs.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Force `completed_at` to an exact epoch-seconds value on an existing
+        /// row, bypassing the normal `COALESCE(completed_at, now)` write-once
+        /// semantics. `completed_at`'s one-second resolution makes tests that
+        /// depend on strict before/after ordering between two rows racy against
+        /// real wall-clock time (two DB writes in the same in-process test can
+        /// easily land in the same second); this lets a test establish a
+        /// deterministic ordering directly instead.
+        pub fn force_completed_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE tasks SET completed_at = ?2 WHERE id = ?1",
+                params![work_item_id, epoch_secs.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Inserts a terminal `work_executions` row with the given `kind` and
+        /// `status` — used to build up churn-guard fixtures. Callers testing
+        /// the kind-scoped guard (e.g. `boss_engine::pr_review_recovery`) pass
+        /// `kind = "pr_review"`; callers testing the unscoped guard pass
+        /// whatever kind, typically `"chore_implementation"`.
+        pub fn insert_terminal_execution_for_test(
+            &self,
+            work_item_id: &str,
+            kind: &str,
+            status: &str,
+            created_at_epoch: i64,
+        ) -> Result<()> {
+            let conn = self.connect()?;
+            let id = format!("exec-test-{}-{}-{}", kind, work_item_id, created_at_epoch);
+            conn.execute(
+                "INSERT INTO work_executions
+                   (id, work_item_id, kind, status, repo_remote_url,
+                    priority, created_at)
+                 VALUES (?1, ?2, ?3, ?4,
+                         'https://github.com/test/repo', 0, ?5)",
+                params![id, work_item_id, kind, status, created_at_epoch.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Rewrite `created_at` on every terminal execution for a work item to
+        /// the given epoch. Lets a test simulate the churn guard's trailing
+        /// window draining (a real re-check would just wait for wall-clock time
+        /// to pass) by moving previously-recent terminal executions outside the
+        /// window deterministically.
+        pub fn backdate_terminal_executions_for_test(&self, work_item_id: &str, created_at_epoch: i64) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_executions
+                    SET created_at = ?2
+                  WHERE work_item_id = ?1
+                    AND status IN ('orphaned', 'abandoned', 'failed')",
+                params![work_item_id, created_at_epoch.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Mark a task `done` without running `cascade_dependents_after_prereq_status_change`.
+        /// Used in tests that need to simulate the engine being offline when a
+        /// prereq transitions, so the sweeper can be exercised as the recovery path.
+        pub fn mark_task_done_for_test_no_cascade(&self, task_id: &str) -> Result<()> {
+            let conn = self.connect()?;
+            let now = now_string();
+            conn.execute(
+                "UPDATE tasks
+                 SET status = 'done', last_status_actor = 'engine', updated_at = ?2
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![task_id, now],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Overwrite `last_status_actor` for a task without touching any other
+        /// column. Used in tests to simulate a concurrent update that reset the
+        /// actor (the scenario that previously caused the cascade to skip an item).
+        pub fn force_last_status_actor_for_test(&self, task_id: &str, actor: &str) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE tasks SET last_status_actor = ?2 WHERE id = ?1",
+                params![task_id, actor],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        pub fn force_execution_status_for_test(&self, work_item_id: &str, status: ExecutionStatus) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_executions SET status = ?2 WHERE work_item_id = ?1",
+                params![work_item_id, status.as_str()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        pub fn force_task_status_for_test(&self, task_id: &str, status: &str) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE tasks SET status = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                params![task_id, status],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        pub fn force_started_at_for_test(&self, execution_id: &str, epoch_secs: i64) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_executions SET started_at = ?2 WHERE id = ?1",
+                params![execution_id, epoch_secs.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Backdate the *latest run's* `created_at`/`started_at`, as distinct
+        /// from [`Self::force_started_at_for_test`] which backdates
+        /// `work_executions.started_at` (frozen at the first run by
+        /// `start_execution_run`'s `COALESCE`). Lets a test model a resumed
+        /// execution whose first-ever `started_at` is ancient while its current
+        /// run is fresh, or vice versa.
+        pub fn force_latest_run_started_at_for_test(&self, execution_id: &str, epoch_secs: i64) -> Result<()> {
+            let conn = self.connect()?;
+            let Some(run_id) = resolve_run_id_for_execution_hooks(&conn, execution_id)? else {
+                bail!("no run exists for execution {execution_id}");
+            };
+            conn.execute(
+                "UPDATE work_runs SET created_at = ?2, started_at = ?2 WHERE id = ?1",
+                params![run_id, epoch_secs.to_string()],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        pub fn force_transient_failure_count_for_test(&self, execution_id: &str, count: i64) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_executions SET transient_failure_count = ?2 WHERE id = ?1",
+                params![execution_id, count],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        /// Overwrite `branch_naming` for an execution row. Used in tests to
+        /// verify that the detector reconstructs the correct branch name from
+        /// the snapshotted strategy without needing to re-create the full
+        /// product/editorial-rules fixture.
+        pub fn force_branch_naming_for_test(&self, execution_id: &str, naming: &BranchNaming) -> Result<()> {
+            let json = serde_json::to_string(naming)
+                .with_context(|| format!("failed to serialise BranchNaming for {execution_id}"))?;
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_executions SET branch_naming = ?2 WHERE id = ?1",
+                params![execution_id, json],
+            )?;
+            Ok(())
+        }
+
+        #[doc(hidden)]
+        pub fn clear_run_transcript_path_for_test(&self, run_id: &str) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE work_runs SET transcript_path = NULL WHERE id = ?1",
+                params![run_id],
+            )?;
+            Ok(())
+        }
     }
 }

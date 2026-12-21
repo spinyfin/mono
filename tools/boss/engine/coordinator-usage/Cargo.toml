@@ -22,7 +22,7 @@ tracing = { workspace = true }
 boss-cost-report = { path = "../cost-report" }
 boss-engine-settings = { path = "../settings" }
 boss-usage-report = { path = "../usage-report" }
-boss-work-db = { path = "../work-db", features = ["test-support"] }
+boss-work-db = { path = "../work-db" }
 chrono = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }

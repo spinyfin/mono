@@ -57,11 +57,6 @@ pub(crate) fn create_project_in_tx(
 impl WorkDb {
     pub fn open(path: PathBuf) -> Result<Self> {
         if path == Path::new(":memory:") {
-            // Reuse the migrated schema for ordinary test fixtures. Direct
-            // open_in_memory() calls still exercise cold in-memory startup.
-            #[cfg(any(test, feature = "test-support"))]
-            return super::test_support::open_memory_db();
-            #[cfg(not(any(test, feature = "test-support")))]
             return Self::open_in_memory();
         }
 
@@ -70,13 +65,6 @@ impl WorkDb {
                 .with_context(|| format!("failed to create work db directory {}", parent.display()))?;
         }
 
-        // A fixture database that does not exist yet starts as a copy of the
-        // migrated schema, like ":memory:" above, instead of replaying every
-        // migration. A file that is already there always gets real startup.
-        #[cfg(any(test, feature = "test-support"))]
-        if super::test_support::seed_new_file_db(&path) {
-            return Self::open_writer(path);
-        }
         Self::open_and_migrate(path)
     }
 
@@ -105,7 +93,7 @@ impl WorkDb {
     }
 
     /// The writer handle startup uses, with no schema work done through it.
-    fn open_writer(path: PathBuf) -> Result<Self> {
+    pub(crate) fn open_writer(path: PathBuf) -> Result<Self> {
         let conn = Self::open_raw_connection(&path, None)?;
         Ok(Self {
             ingress_writer: Default::default(),
