@@ -3,10 +3,10 @@ See fast-filesystem-startup.md for semantics and rollout.
 Apply after fast-filesystem-startup-store.patch.
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..374370f
+index 0000000..5bc347c
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
-@@ -0,0 +1,1111 @@
+@@ -0,0 +1,1112 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -94,6 +94,9 @@ index 0000000..374370f
 +const fn digest_for(id: u8, logical_size: u64) -> DigestInfo {
 +    DigestInfo::new([id; 32], logical_size)
 +}
++
++// magic(8) + block_size(8) + next_generation(8) + fingerprints(5*64) = 344
++const DIGEST_COUNT_OFFSET: usize = 344;
 +
 +#[nativelink_test]
 +async fn persisted_index_serves_on_demand_before_hydration_and_preserves_lru() -> Result<(), Error>
@@ -1105,8 +1108,6 @@ index 0000000..374370f
 +
 +    let index_path = format!("{}/content.index", spec.temp_path);
 +    let mut raw = std::fs::read(&index_path)?;
-+    // magic(8) + block_size(8) + next_generation(8) + fingerprints(5*64) = 344
-+    const DIGEST_COUNT_OFFSET: usize = 344;
 +    raw[DIGEST_COUNT_OFFSET..DIGEST_COUNT_OFFSET + 8].copy_from_slice(&u64::MAX.to_le_bytes());
 +    std::fs::write(&index_path, raw)?;
 +
