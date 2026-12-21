@@ -56,9 +56,9 @@ pub use history_import::{
     MAX_TURN_EXCERPT_CHARS, SOURCE_KIND_CHAT_GENERATION, SOURCE_KIND_CLAUDE_TRANSCRIPT, SOURCE_KIND_CODEX_TRANSCRIPT,
     build_archived_turns_from_items, claude_projects_dir, deterministic_session_id,
     discover_and_import_chat_generations, discover_and_import_claude_transcripts,
-    discover_and_import_codex_transcripts, encode_claude_project_dir_name, extract_turn_references,
-    import_chat_generation, import_claude_transcript, import_codex_transcript, parse_iso8601_to_epoch_ms,
-    redact_item_for_history,
+    discover_and_import_codex_transcripts, encode_claude_project_dir_name, extract_text_references,
+    extract_turn_references, import_chat_generation, import_claude_transcript, import_codex_transcript,
+    parse_iso8601_to_epoch_ms, redact_item_for_history,
 };
 pub use intent::{
     IntentLog, IntentRecord, IntentRecordKind, REPLAY_READ_BUFFER_BYTES, WithdrawReason, read_intent_file,

@@ -113,6 +113,7 @@ enum ComponentCaptureRegistry {
         BedrockConcurrencyComponentScene.scene,
         DriverTrafficLevelsComponentScene.scene,
         CoordinatorAgentModesComponentScene.scene,
+        CoordinatorThreadNoticeComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {

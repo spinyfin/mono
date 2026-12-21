@@ -111,6 +111,7 @@ mod coordinator_guidance;
 mod coordinator_handoff;
 mod coordinator_history;
 mod coordinator_state;
+mod coordinator_thread_reconciliation;
 mod coordinator_threads;
 mod cost;
 mod critical_requests;
@@ -2245,6 +2246,7 @@ impl ServerState {
             .queued_dispatch_changed
             .set(queue_changed.clone());
         publisher_impl.set_queue_changed(move || queue_changed());
+        publisher_impl.set_thread_state(Arc::downgrade(&server_state));
         // Restore the dispatch focus set before the first scheduler kick, so
         // a restart never lets out-of-scope rows through while focus is on.
         // It also precedes the queue-order seed below: the stored order is

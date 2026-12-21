@@ -26,6 +26,16 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
             |id| format!("Needs attention · T{id} question open"),
         ));
     }
+    let running: Option<String> = conn
+        .query_row(
+            "SELECT status_line FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!=''",
+            [&thread.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(line) = running {
+        return Ok(line);
+    }
     let mut projects: Vec<_> = thread
         .links
         .iter()

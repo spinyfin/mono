@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 #[path = "coordinator_thread_status.rs"]
 mod status;
 
+#[path = "../coordinator_thread_reconciliation.rs"]
+pub(crate) mod reconciliation;
+
 const COLUMNS: &str = "id, primary_product_id, product_source, title, title_source, status_line,
     status, creation_trigger, primary_project_id, session_mode, fork_generation_id,
     pending_notice_text, created_at, updated_at, last_activity_at, reported_at, last_seen_at,
@@ -22,116 +25,9 @@ impl WorkDb {
     /// the original creation time survive updates. Task links are canonicalized, and
     /// their projects/products are included even if absent from the input snapshot.
     pub fn save_coordinator_thread(&self, thread: &CoordinatorThreadSummary) -> Result<CoordinatorThreadSummary> {
-        anyhow::ensure!(
-            !thread.id.is_empty() && !thread.title.trim().is_empty(),
-            "thread id and title are required"
-        );
-        anyhow::ensure!(
-            thread.status_line.chars().count() <= 80,
-            "thread status line exceeds 80 characters"
-        );
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut links = thread.links.clone();
-        if let Some(project) = &thread.primary_project_id {
-            links.push(CoordinatorThreadLink {
-                target_kind: CoordinatorThreadLinkKind::Project,
-                target_id: project.clone(),
-                product_id: None,
-            });
-        }
-        let mut normalized = Vec::new();
-        for link in links {
-            let (link, project) = normalize_link(&tx, &link)?;
-            normalized.push(link);
-            if let Some(project) = project {
-                normalized.push(
-                    normalize_link(
-                        &tx,
-                        &CoordinatorThreadLink {
-                            target_kind: CoordinatorThreadLinkKind::Project,
-                            target_id: project,
-                            product_id: None,
-                        },
-                    )?
-                    .0,
-                );
-            }
-        }
-        let mut products: BTreeSet<_> = thread.product_ids.iter().cloned().collect();
-        products.insert(thread.primary_product_id.clone());
-        products.extend(normalized.iter().filter_map(|l| l.product_id.clone()));
-        tx.execute(
-            "INSERT INTO coordinator_threads (
-                id, primary_product_id, product_source, title, title_source, status_line,
-                status, creation_trigger, primary_project_id, session_mode, fork_generation_id,
-                pending_notice_text, created_at, updated_at, last_activity_at, reported_at, last_seen_at,
-                unrelated_turns_since_report, closed_at, close_reason
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
-             ON CONFLICT(id) DO UPDATE SET
-                primary_product_id=excluded.primary_product_id, product_source=excluded.product_source,
-                title=excluded.title, title_source=excluded.title_source, status_line=excluded.status_line,
-                status=excluded.status, creation_trigger=excluded.creation_trigger,
-                primary_project_id=excluded.primary_project_id, session_mode=excluded.session_mode,
-                fork_generation_id=excluded.fork_generation_id, pending_notice_text=excluded.pending_notice_text,
-                updated_at=excluded.updated_at, last_activity_at=excluded.last_activity_at,
-                reported_at=excluded.reported_at, last_seen_at=excluded.last_seen_at,
-                unrelated_turns_since_report=excluded.unrelated_turns_since_report,
-                closed_at=excluded.closed_at, close_reason=excluded.close_reason",
-            params![
-                thread.id,
-                thread.primary_product_id,
-                thread.product_source,
-                thread.title,
-                thread.title_source,
-                thread.status_line,
-                thread.status.as_str(),
-                thread.creation_trigger.as_str(),
-                thread.primary_project_id,
-                thread.session_mode,
-                thread.fork_generation_id,
-                thread.pending_notice_text,
-                thread.created_at,
-                thread.updated_at,
-                thread.last_activity_at,
-                thread.reported_at,
-                thread.last_seen_at,
-                thread.unrelated_turns_since_report,
-                thread.closed_at,
-                thread.close_reason
-            ],
-        )?;
-        tx.execute(
-            "DELETE FROM coordinator_thread_products WHERE thread_id=?1
-             AND product_id NOT IN (SELECT value FROM json_each(?2))",
-            params![thread.id, serde_json::to_string(&products)?],
-        )?;
-        tx.execute(
-            "DELETE FROM coordinator_thread_links WHERE thread_id=?1 AND NOT EXISTS (
-            SELECT 1 FROM json_each(?2) WHERE json_extract(value,'$.target_kind')=coordinator_thread_links.target_kind
-            AND json_extract(value,'$.target_id')=coordinator_thread_links.target_id)",
-            params![thread.id, serde_json::to_string(&normalized)?],
-        )?;
-        for product in products {
-            tx.execute(
-                "INSERT INTO coordinator_thread_products VALUES (?1,?2,?3) ON CONFLICT(thread_id,product_id) DO NOTHING",
-                params![thread.id, product, thread.updated_at],
-            )?;
-        }
-        for link in normalized {
-            tx.execute(
-                "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at)
-                VALUES (?1,?2,?3,?4,?5) ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET product_id=excluded.product_id",
-                params![
-                    thread.id,
-                    link.target_kind.as_str(),
-                    link.target_id,
-                    link.product_id,
-                    thread.updated_at
-                ],
-            )?;
-        }
-        let saved = read_thread(&tx, &thread.id)?.context("saved thread missing")?;
+        let saved = save_thread(&tx, thread)?;
         tx.commit()?;
         Ok(saved)
     }
@@ -469,4 +365,116 @@ pub(super) fn item_thread_tags(conn: &Connection, item_uids: &[String]) -> Resul
         }
     }
     Ok(tags)
+}
+
+fn save_thread(tx: &Connection, thread: &CoordinatorThreadSummary) -> Result<CoordinatorThreadSummary> {
+    anyhow::ensure!(
+        !thread.id.is_empty() && !thread.title.trim().is_empty(),
+        "thread id and title are required"
+    );
+    anyhow::ensure!(
+        thread.status_line.chars().count() <= 80,
+        "thread status line exceeds 80 characters"
+    );
+    let mut links = thread.links.clone();
+    if let Some(project) = &thread.primary_project_id {
+        links.push(CoordinatorThreadLink {
+            target_kind: CoordinatorThreadLinkKind::Project,
+            target_id: project.clone(),
+            product_id: None,
+        });
+    }
+    let mut normalized = Vec::new();
+    for link in links {
+        let (link, project) = normalize_link(tx, &link)?;
+        normalized.push(link);
+        if let Some(project) = project {
+            normalized.push(
+                normalize_link(
+                    tx,
+                    &CoordinatorThreadLink {
+                        target_kind: CoordinatorThreadLinkKind::Project,
+                        target_id: project,
+                        product_id: None,
+                    },
+                )?
+                .0,
+            );
+        }
+    }
+    let mut products: BTreeSet<_> = thread.product_ids.iter().cloned().collect();
+    products.insert(thread.primary_product_id.clone());
+    products.extend(normalized.iter().filter_map(|l| l.product_id.clone()));
+    tx.execute(
+        "INSERT INTO coordinator_threads (
+                id, primary_product_id, product_source, title, title_source, status_line,
+                status, creation_trigger, primary_project_id, session_mode, fork_generation_id,
+                pending_notice_text, created_at, updated_at, last_activity_at, reported_at, last_seen_at,
+                unrelated_turns_since_report, closed_at, close_reason
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+             ON CONFLICT(id) DO UPDATE SET
+                primary_product_id=excluded.primary_product_id, product_source=excluded.product_source,
+                title=excluded.title, title_source=excluded.title_source, status_line=excluded.status_line,
+                status=excluded.status, creation_trigger=excluded.creation_trigger,
+                primary_project_id=excluded.primary_project_id, session_mode=excluded.session_mode,
+                fork_generation_id=excluded.fork_generation_id, pending_notice_text=excluded.pending_notice_text,
+                updated_at=excluded.updated_at, last_activity_at=excluded.last_activity_at,
+                reported_at=excluded.reported_at, last_seen_at=excluded.last_seen_at,
+                unrelated_turns_since_report=excluded.unrelated_turns_since_report,
+                closed_at=excluded.closed_at, close_reason=excluded.close_reason",
+        params![
+            thread.id,
+            thread.primary_product_id,
+            thread.product_source,
+            thread.title,
+            thread.title_source,
+            thread.status_line,
+            thread.status.as_str(),
+            thread.creation_trigger.as_str(),
+            thread.primary_project_id,
+            thread.session_mode,
+            thread.fork_generation_id,
+            thread.pending_notice_text,
+            thread.created_at,
+            thread.updated_at,
+            thread.last_activity_at,
+            thread.reported_at,
+            thread.last_seen_at,
+            thread.unrelated_turns_since_report,
+            thread.closed_at,
+            thread.close_reason
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM coordinator_thread_products WHERE thread_id=?1
+             AND product_id NOT IN (SELECT value FROM json_each(?2))",
+        params![thread.id, serde_json::to_string(&products)?],
+    )?;
+    tx.execute(
+        "DELETE FROM coordinator_thread_links WHERE thread_id=?1 AND NOT EXISTS (
+            SELECT 1 FROM json_each(?2) WHERE json_extract(value,'$.target_kind')=coordinator_thread_links.target_kind
+            AND json_extract(value,'$.target_id')=coordinator_thread_links.target_id)",
+        params![thread.id, serde_json::to_string(&normalized)?],
+    )?;
+    for product in products {
+        tx.execute(
+            "INSERT INTO coordinator_thread_products VALUES (?1,?2,?3) ON CONFLICT(thread_id,product_id) DO NOTHING",
+            params![thread.id, product, thread.updated_at],
+        )?;
+    }
+    for link in normalized {
+        tx.execute(
+            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,product_id,created_at)
+                VALUES (?1,?2,?3,?4,?5) ON CONFLICT(thread_id,target_kind,target_id) DO UPDATE SET product_id=excluded.product_id",
+            params![
+                thread.id,
+                link.target_kind.as_str(),
+                link.target_id,
+                link.product_id,
+                thread.updated_at
+            ],
+        )?;
+    }
+    let saved = read_thread(tx, &thread.id)?.context("saved thread missing")?;
+    Ok(saved)
 }

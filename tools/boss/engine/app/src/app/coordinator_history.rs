@@ -254,6 +254,7 @@ struct ArchiveSnapshot {
     items: Vec<CoordinatorChatItem>,
     /// Prompt item id to thread filter, as recovered by the chat service.
     thread_bindings: BTreeMap<String, String>,
+    attribution: boss_engine_coordinator_chat::AttributionSnapshot,
 }
 
 /// The forwarder only updates memory and a coalescing watch channel. The worker
@@ -272,6 +273,7 @@ impl LiveHistoryArchiver {
                 .map(|root| root.join(generation_id)),
             items: Vec::new(),
             thread_bindings: BTreeMap::new(),
+            attribution: Default::default(),
         };
         let (sender, mut receiver) = tokio::sync::watch::channel::<Option<ArchiveSnapshot>>(None);
         let generation_id = generation_id.to_owned();
@@ -286,27 +288,61 @@ impl LiveHistoryArchiver {
                 let snapshot = receiver.borrow_and_update().clone();
                 if let Some(snapshot) = snapshot {
                     let state = server_state.clone();
-                    let (next_progress, tags) = tokio::task::spawn_blocking(move || {
+                    let (next_progress, tags, threads) = tokio::task::spawn_blocking(move || {
                         let mut tags = Vec::new();
+                        let mut threads = Vec::new();
                         if state
                             .feature_flags
                             .is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
                         {
-                            match snapshot.archive(&state, &mut progress) {
-                                Ok(changed) => tags = changed,
-                                Err(err) => tracing::error!(?err, "coordinator history archival failed"),
+                            let archived = match snapshot.archive(&state, &mut progress) {
+                                Ok(changed) => {
+                                    tags = changed;
+                                    true
+                                }
+                                Err(err) => {
+                                    tracing::error!(?err, "coordinator history archival failed");
+                                    false
+                                }
+                            };
+                            let archived_ids = progress
+                                .turns
+                                .iter()
+                                .flat_map(|turn| turn.items.iter().map(|item| item.item_uid.clone()))
+                                .collect::<Vec<_>>();
+                            if archived
+                                && super::coordinator_threads::enabled(&state)
+                                && (progress.reconciled_attribution.as_ref() != Some(&snapshot.attribution)
+                                    || progress.reconciled_items != archived_ids)
+                            {
+                                match progress.reconciler.reconcile(
+                                    &state.work_db,
+                                    snapshot.session.generation_id.as_deref().unwrap_or_default(),
+                                    &snapshot.attribution,
+                                    &progress.turns,
+                                    super::coordinator_threads::now_ms(),
+                                ) {
+                                    Ok(changes) => {
+                                        tags.extend(changes.tags);
+                                        threads = changes.threads;
+                                        progress.reconciled_attribution = Some(snapshot.attribution.clone());
+                                        progress.reconciled_items = archived_ids;
+                                    }
+                                    Err(err) => tracing::warn!(?err, "coordinator thread reconciliation failed"),
+                                }
                             }
                         } else {
                             progress = ArchiveProgress::default();
                         }
-                        (progress, tags)
+                        (progress, tags, threads)
                     })
                     .await
                     .unwrap_or_default();
                     progress = next_progress;
-                    if !tags.is_empty() {
-                        super::coordinator_threads::publish(&server_state, Vec::new(), tags).await;
+                    if !tags.is_empty() || !threads.is_empty() {
+                        super::coordinator_threads::publish(&server_state, threads, tags).await;
                     }
+                    super::coordinator_thread_reconciliation::deliver_notices(&server_state).await;
                 }
                 if changed.is_err() {
                     break;
@@ -324,6 +360,14 @@ impl LiveHistoryArchiver {
             }
         });
         (Self { snapshot, sender }, worker)
+    }
+
+    pub(super) fn attribution(&mut self, snapshot: boss_engine_coordinator_chat::AttributionSnapshot) {
+        self.thread_bindings(snapshot.bindings.by_prompt_item.clone());
+        if self.snapshot.attribution != snapshot {
+            self.snapshot.attribution = snapshot;
+            self.publish();
+        }
     }
 
     pub(super) fn provider_session_id(&mut self, id: Option<String>) {
@@ -345,10 +389,10 @@ impl LiveHistoryArchiver {
     }
 
     pub(super) fn replace_items(&mut self, items: Vec<CoordinatorChatItem>) {
-        if self.snapshot.items != items {
-            self.snapshot.items = items;
-            self.publish();
-        }
+        self.snapshot.items = items;
+        // Even an empty initial fetch must drain pending notices from an old
+        // generation; there may be no item or provider-state event to wake us.
+        self.publish();
     }
 
     pub(super) fn upsert_item(&mut self, item: CoordinatorChatItem) {
@@ -394,6 +438,9 @@ struct RedactionState {
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
 struct ArchiveProgress {
+    reconciled_attribution: Option<boss_engine_coordinator_chat::AttributionSnapshot>,
+    reconciled_items: Vec<String>,
+    reconciler: boss_coordinator_thread_reconciler::Reconciler,
     turns: Vec<ImportedHistoryTurn>,
     thread_bindings: BTreeMap<String, String>,
     redaction: RedactionState,

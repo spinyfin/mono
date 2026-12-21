@@ -697,8 +697,25 @@ impl ChatService {
         text: impl Into<String>,
     ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
         self.ask(|reply| Command::AppendNotice {
+            key: None,
             notice_kind,
             text: text.into(),
+            reply,
+        })
+        .await?
+    }
+
+    /// Append a notice once per durable outbox key, including after replay.
+    pub async fn append_notice_once(
+        &self,
+        key: String,
+        notice_kind: boss_protocol::CoordinatorChatNoticeKind,
+        text: String,
+    ) -> Result<boss_protocol::CoordinatorChatItem, ChatError> {
+        self.ask(|reply| Command::AppendNotice {
+            key: Some(key),
+            notice_kind,
+            text,
             reply,
         })
         .await?
