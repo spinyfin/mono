@@ -461,10 +461,6 @@ pub(crate) fn prepare_remote_launch(input: RemoteLaunchInput<'_>) -> Result<Remo
     let remote_launch_options = crate::driver::LaunchOptions {
         disable_claude_noninteractive: kill_switches
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG)),
-        disable_ci_polling_guard: opts
-            .feature_flags
-            .as_deref()
-            .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::CI_POLLING_GUARD_FLAG)),
         restore_in_turn_polling: waiting_flags
             .is_some_and(|flags| !flags.is_enabled(boss_feature_flags::END_TURN_WHILE_WAITING_FLAG)),
         disable_native_command_waiting: waiting_flags

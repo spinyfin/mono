@@ -586,7 +586,6 @@ fn run_one_model_probe(model: &str, codex_bin: &Path, auth_source: &Path) {
             checkleft_guard_script: None,
             git_store_guard_script: None,
             codex_sandbox_enforced: false,
-            disable_ci_polling_guard: false,
         };
         let artifacts = driver
             .write_permission_config(&input, &workspace)

@@ -447,7 +447,6 @@ fn review_guide_hook_chain_masks_literal_body_and_still_rejects_wrappers() {
         is_standard_worker: false,
         is_reviewer: false,
         is_review_guide: true,
-        disable_ci_polling_guard: false,
         run_id: None,
         workspace_path: None,
     });
@@ -557,119 +556,6 @@ fn review_guide_hook_chain_masks_literal_body_and_still_rejects_wrappers() {
             "{decision}"
         );
     }
-}
-
-#[test]
-fn worker_setup_propagates_disable_ci_polling_guard_for_local_and_remote_paths() {
-    use async_trait::async_trait;
-    use boss_engine_driver::{
-        AgentDriver, CapabilitySet, DriverDescriptor, DriverRuntimeState, LaunchOptions, PermissionArtifacts,
-        PermissionInput, ProgressFidelity, ProgressIngress, ProgressIngressKind, ProgressObservationConfig, SpawnPlan,
-        SpawnRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring, TurnEnd, WorkerErrorClass,
-    };
-    use boss_engine_structured_output::StructuredOutputKind;
-    use boss_engine_structured_output::fallback::FallbackCandidate;
-    use boss_protocol::{NormalizeError, WorkerEvent};
-    use std::path::Path;
-    use std::sync::Mutex;
-
-    struct RecordingDriver {
-        configs: Mutex<Vec<ToolUseInterceptionConfig>>,
-    }
-
-    #[async_trait]
-    impl AgentDriver for RecordingDriver {
-        fn descriptor(&self) -> &DriverDescriptor {
-            ClaudeDriver.descriptor()
-        }
-        fn capabilities(&self) -> CapabilitySet {
-            ClaudeDriver.capabilities()
-        }
-        fn spawn_invocation(&self, req: SpawnRequest<'_>) -> SpawnPlan {
-            ClaudeDriver.spawn_invocation(req)
-        }
-        async fn provision_workspace(&self, _: &Path, _: &str, _: &str) -> anyhow::Result<Option<DriverRuntimeState>> {
-            unimplemented!()
-        }
-        async fn teardown_workspace(
-            &self,
-            _: Option<&Path>,
-            _: &str,
-            _: Option<&DriverRuntimeState>,
-        ) -> anyhow::Result<()> {
-            unimplemented!()
-        }
-        async fn write_permission_config(&self, _: &PermissionInput, _: &Path) -> anyhow::Result<PermissionArtifacts> {
-            unimplemented!()
-        }
-        fn progress_fidelity(&self) -> ProgressFidelity {
-            ClaudeDriver.progress_fidelity()
-        }
-        fn progress_ingress_kind(&self) -> ProgressIngressKind {
-            ClaudeDriver.progress_ingress_kind()
-        }
-        fn progress_observation_wiring(&self, config: &ProgressObservationConfig) -> ProgressIngress {
-            ClaudeDriver.progress_observation_wiring(config)
-        }
-        fn normalize_progress_event(&self, raw: &serde_json::Value) -> Result<WorkerEvent, NormalizeError> {
-            ClaudeDriver.normalize_progress_event(raw)
-        }
-        fn turn_boundary(&self, event: &WorkerEvent) -> Option<TurnEnd> {
-            ClaudeDriver.turn_boundary(event)
-        }
-        fn tool_use_interception_wiring(&self, config: &ToolUseInterceptionConfig) -> ToolUseInterceptionWiring {
-            self.configs.lock().unwrap().push(config.clone());
-            ClaudeDriver.tool_use_interception_wiring(config)
-        }
-        fn agent_rules_preamble(&self, checkleft_pinned: bool) -> String {
-            ClaudeDriver.agent_rules_preamble(checkleft_pinned)
-        }
-        fn transcript_path_for_session(&self, raw: &serde_json::Value) -> Option<String> {
-            ClaudeDriver.transcript_path_for_session(raw)
-        }
-        fn normalize_transcript_entry(&self, raw: serde_json::Value) -> serde_json::Value {
-            ClaudeDriver.normalize_transcript_entry(raw)
-        }
-        fn extract_error_from_transcript(&self, entries: &[serde_json::Value]) -> Option<String> {
-            ClaudeDriver.extract_error_from_transcript(entries)
-        }
-        fn classify_error(&self, error: &str) -> WorkerErrorClass {
-            ClaudeDriver.classify_error(error)
-        }
-        fn structured_output_fallback(&self, _: StructuredOutputKind, _: &str) -> Vec<FallbackCandidate> {
-            unimplemented!()
-        }
-    }
-
-    let input = sample_input();
-    let default_opts = LaunchOptions::default();
-    let off_opts = LaunchOptions {
-        disable_ci_polling_guard: true,
-        ..LaunchOptions::default()
-    };
-
-    let recorder = RecordingDriver {
-        configs: Mutex::new(Vec::new()),
-    };
-    let local_default_json = render_settings_json_with_options(&input, &recorder, &default_opts);
-    let local_off_json = render_settings_json_with_options(&input, &recorder, &off_opts);
-    let remote_default_json = render_remote_settings_json_with_options(&input, &recorder, &default_opts);
-    let remote_off_json = render_remote_settings_json_with_options(&input, &recorder, &off_opts);
-
-    let recorded = recorder.configs.lock().unwrap();
-    assert_eq!(recorded.len(), 4);
-    assert!(recorded[0].data_dir.is_some());
-    assert!(!recorded[0].disable_ci_polling_guard);
-    assert!(recorded[1].data_dir.is_some());
-    assert!(recorded[1].disable_ci_polling_guard);
-    assert!(recorded[2].data_dir.is_none());
-    assert!(!recorded[2].disable_ci_polling_guard);
-    assert!(recorded[3].data_dir.is_none());
-    assert!(recorded[3].disable_ci_polling_guard);
-
-    // Transport-only prerequisite: current guard arming is unchanged regardless of the switch.
-    assert_eq!(local_default_json, local_off_json);
-    assert_eq!(remote_default_json, remote_off_json);
 }
 
 #[test]

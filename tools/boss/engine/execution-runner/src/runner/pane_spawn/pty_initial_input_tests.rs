@@ -197,7 +197,6 @@ fn grok_initial_input_stays_under_the_limit_with_long_workspace_path_and_full_de
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
-        disable_ci_polling_guard: false,
     };
     let dest_dir = TempDir::new().unwrap();
     let artifacts = tokio::runtime::Builder::new_current_thread()

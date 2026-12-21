@@ -847,7 +847,6 @@ pub(crate) mod tests {
             is_standard_worker: true,
             is_reviewer: false,
             is_review_guide: false,
-            disable_ci_polling_guard: false,
             run_id: None,
             workspace_path: None,
         };

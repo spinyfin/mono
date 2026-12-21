@@ -46,10 +46,6 @@ pub struct LaunchOptions {
     /// Lower the per-read output cap (see [`crate::experiment_guards`]); the engine arms the ranged-read gate.
     #[builder(default)]
     pub ranged_reads: bool,
-    /// Omit the CI polling guard when the `ci_polling_guard` kill-switch
-    /// feature flag is explicitly off. `false` (the default) keeps the guard armed.
-    #[builder(default)]
-    pub disable_ci_polling_guard: bool,
     /// Keep the in-turn waiting instructions when the `end_turn_while_waiting`
     /// kill-switch feature flag is off. Applies only when native waiting is
     /// disabled; then false restores the declare-wait-and-end-turn policy.
