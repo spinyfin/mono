@@ -41,32 +41,43 @@ struct RowPainter {
             draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
         }
 
-        let last = max(0, laidOut.fragments.count - 1)
-        let badgeRow = fragmentBand(last, in: row)
-        var width = laidOut.fragments.last?.width ?? laidOut.width
+        var badgeLine = max(0, laidOut.fragments.count - 1)
+        var cursor = laidOut.fragments.last?.width ?? laidOut.width
+        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : .greatestFiniteMagnitude
         var labelFrame: CGRect?
-        if laidOut.text.isTruncated {
-            width += metrics.advance
-            width += drawBadge("⋯ line truncated", x: codeX + width, in: badgeRow).width
-        }
-        if line.hasNoFinalNewline {
-            width += metrics.advance
-            width += drawBadge("no newline at end of file", x: codeX + width, in: badgeRow).width
-        }
-        if let moveLabel {
-            width += metrics.advance
-            let badge = drawBadge(moveLabel, x: codeX + width, in: badgeRow, color: theme.moveText)
-            let clipped = badge.frame.intersection(clipRect)
-            if clipped.width > 0.5, clipped.height > 0.5 {
-                labelFrame = clipped
+        let badges: [(text: String, color: NSColor?, isMoveLabel: Bool)] = [
+            laidOut.text.isTruncated ? (LineText.truncatedBadge, nil, false) : nil,
+            line.hasNoFinalNewline ? (LineText.noFinalNewlineBadge, nil, false) : nil,
+            moveLabel.map { ($0, theme.moveText, true) },
+        ].compactMap { $0 }
+
+        for entry in badges {
+            let measured = LineText.badgeWidth(entry.text, font: metrics.font)
+            if laidOut.wraps, availableWidth.isFinite, availableWidth > 0 {
+                if cursor > 0, cursor + metrics.advance + measured > availableWidth + 0.5 {
+                    badgeLine += 1
+                    cursor = 0
+                } else if cursor > 0 {
+                    cursor += metrics.advance
+                }
+            } else {
+                cursor += metrics.advance
             }
-            width += badge.width
+            let badgeRow = fragmentBand(badgeLine, in: row)
+            let badge = drawBadge(entry.text, x: codeX + cursor, in: badgeRow, color: entry.color)
+            if entry.isMoveLabel {
+                let clipped = badge.frame.intersection(clipRect)
+                if clipped.width > 0.5, clipped.height > 0.5 {
+                    labelFrame = clipped
+                }
+            }
+            cursor += badge.width
         }
         context.restoreGState()
 
         let gutterBaseline = baseline(ofFragment: 0, in: row)
         drawGutter(line, colors, moved: moved, in: column, of: row, baseline: gutterBaseline)
-        return (laidOut.wraps ? 0 : width, labelFrame)
+        return (laidOut.wraps ? 0 : cursor, labelFrame)
     }
 
     /// The space beside a line that has no partner on the other side.
@@ -89,13 +100,15 @@ struct RowPainter {
     private func drawSelection(_ selected: (range: Range<Int>, continues: Bool), of laidOut: LaidOutLine,
                                x: CGFloat, in row: CGRect) {
         let shown = laidOut.text.string.utf16.count
+        let lastIndex = laidOut.fragments.count - 1
         for (index, fragment) in laidOut.fragments.enumerated() {
+            let isLast = index == lastIndex
+            if !isLast, selected.range.lowerBound >= fragment.range.upperBound { continue }
             let band = fragmentBand(index, in: row)
             let lower = max(selected.range.lowerBound, fragment.range.lowerBound)
             var upper = min(selected.range.upperBound, fragment.range.upperBound)
             let pastFragment = selected.range.upperBound > fragment.range.upperBound
-                || selected.continues && index == laidOut.fragments.count - 1
-                || selected.range.upperBound > shown && index == laidOut.fragments.count - 1
+                || (isLast && (selected.continues || selected.range.upperBound > shown))
             if lower >= upper, !pastFragment { continue }
             if lower >= upper, pastFragment { upper = fragment.range.upperBound }
             let start = CTLineGetOffsetForStringIndex(fragment.line, min(lower, shown), nil)

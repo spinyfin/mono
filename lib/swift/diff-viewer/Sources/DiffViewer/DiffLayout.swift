@@ -23,12 +23,24 @@ package struct DiffLayout {
     private var rejected: Set<Int> = []
     private var projection: DiffRowProjection
     private var heights: DiffHeightIndex
-    /// Overlay computed off the main thread. Applying it does not change heights.
+    private struct WrapCacheKey: Hashable {
+        let byteStart: Int
+        let byteEnd: Int
+        let widthTenths: Int
+    }
+
+    /// Overlay computed off the main thread. Applying it does not change heights
+    /// unless a wrapped Markdown move label wraps onto an extra line.
     package private(set) var moves = DiffMoves.empty
     /// Soft-wrap Markdown by default. Other files never wrap.
     package private(set) var wrapsLines: Bool
     /// Viewport width that sizes wrap columns. Infinite until the view has a size.
     package private(set) var viewportWidth: CGFloat
+    /// Cached wrap counts (text lines only) per file, keyed by byte range and
+    /// quantized wrap width.
+    private var wrapCache: [Int: [WrapCacheKey: Int]] = [:]
+    /// Wrapping Markdown files whose heights were deferred during a resize.
+    package private(set) var staleWrappingFiles: Set<Int> = []
 
     package init(document: DiffDocument, metrics: DiffMetrics, mode: DiffMode = .unified,
                  collapsed: Set<Int> = [], wrapsLines: Bool = true,
@@ -43,7 +55,12 @@ package struct DiffLayout {
         counts = document.files.map(Self.counts(of:))
         numberDigits = Self.digits(for: document.files)
         heights = DiffHeightIndex(files: [])
-        heights = DiffHeightIndex(files: projection.files.indices.map { heights(ofFile: $0) })
+        var fileHeights: [[Double]] = []
+        fileHeights.reserveCapacity(projection.files.count)
+        for index in projection.files.indices {
+            fileHeights.append(heights(ofFile: index))
+        }
+        heights = DiffHeightIndex(files: fileHeights)
     }
 
     private static func counts(of file: DiffFile) -> ChangeCounts {
@@ -95,12 +112,19 @@ package struct DiffLayout {
     }
 
     /// Shows a diff computed from a file's contents in place of its message.
-    /// Only that file's rows and offsets are rebuilt.
+    /// Rebuilds other wrapping files too if the line-number gutter widened.
     package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
         computed[index] = computedDocument
         counts[index] = Self.counts(of: diffFile(at: index))
+        wrapCache.removeValue(forKey: index)
+        staleWrappingFiles.remove(index)
+        let previousDigits = numberDigits
         numberDigits = max(numberDigits, Self.digits(for: computedDocument.files))
         rebuildRows(ofFile: index)
+        if numberDigits != previousDigits, hasWrappingFile {
+            staleWrappingFiles.removeAll()
+            rebuildWrappingHeights(excluding: index)
+        }
     }
 
     package mutating func rejectContents(ofFile index: Int) {
@@ -128,19 +152,56 @@ package struct DiffLayout {
         return layout
     }
 
-    /// Rebuilds wrapping files when the viewport that sizes them changes.
+    /// Updates `viewportWidth` and rebuilds wrapping files when it changes.
+    /// When `immediateFiles` is provided, only those wrapping files are rebuilt
+    /// now and the rest are recorded in `staleWrappingFiles` for deferred flush.
+    /// Returns true if any file's heights were rebuilt.
     @discardableResult
-    package mutating func setViewportWidth(_ width: CGFloat) -> Bool {
+    package mutating func setViewportWidth(_ width: CGFloat, immediateFiles: Set<Int>? = nil) -> Bool {
         let next = width > 1 ? width : .greatestFiniteMagnitude
         guard abs(next - viewportWidth) >= 1 else { return false }
         viewportWidth = next
+        guard hasWrappingFile else {
+            staleWrappingFiles.removeAll()
+            return false
+        }
+        if let immediateFiles {
+            var rebuiltAny = false
+            for file in 0..<fileCount where wraps(file) {
+                if immediateFiles.contains(file) {
+                    staleWrappingFiles.remove(file)
+                    heights.replaceFile(at: file, heights: heights(ofFile: file))
+                    rebuiltAny = true
+                } else {
+                    staleWrappingFiles.insert(file)
+                }
+            }
+            return rebuiltAny
+        }
+        staleWrappingFiles.removeAll()
         rebuildWrappingHeights()
-        return hasWrappingFile
+        return true
+    }
+
+    /// Rebuilds wrapping files that were deferred during a resize.
+    @discardableResult
+    package mutating func flushWrappingFiles(_ files: Set<Int>? = nil) -> Bool {
+        guard !staleWrappingFiles.isEmpty else { return false }
+        let targets = files.map { staleWrappingFiles.intersection($0) } ?? staleWrappingFiles
+        guard !targets.isEmpty else { return false }
+        for file in targets.sorted() {
+            staleWrappingFiles.remove(file)
+            if wraps(file) {
+                heights.replaceFile(at: file, heights: heights(ofFile: file))
+            }
+        }
+        return true
     }
 
     package mutating func setWrapsLines(_ enabled: Bool) {
         guard enabled != wrapsLines else { return }
         wrapsLines = enabled
+        staleWrappingFiles.removeAll()
         rebuildWrappingHeights()
     }
 
@@ -153,16 +214,22 @@ package struct DiffLayout {
         (0..<fileCount).contains { wraps($0) }
     }
 
-    private mutating func rebuildWrappingHeights() {
-        for file in 0..<fileCount where LineText.wrapsMarkdown(diffFile(at: file)) {
+    private mutating func rebuildWrappingHeights(excluding excluded: Int? = nil) {
+        for file in 0..<fileCount where file != excluded && LineText.wrapsMarkdown(diffFile(at: file)) {
             heights.replaceFile(at: file, heights: heights(ofFile: file))
         }
     }
 
-    /// Restyles lines without changing row heights or scroll position.
+    /// Restyles lines and updates wrapped Markdown rows whose move labels need
+    /// an extra visual line.
     package mutating func setMoves(_ moves: DiffMoves) {
+        let changed = self.moves != moves
         self.moves = moves
         applyMovedCounts()
+        if changed, hasWrappingFile {
+            staleWrappingFiles.removeAll()
+            rebuildWrappingHeights()
+        }
     }
 
     private mutating func applyMovedCounts() {
@@ -196,7 +263,7 @@ package struct DiffLayout {
         heights.replaceFile(at: file, heights: heights(ofFile: file))
     }
 
-    private func heights(ofFile index: Int) -> [Double] {
+    private mutating func heights(ofFile index: Int) -> [Double] {
         let rows = projection.files[index]
         let wrapping = wraps(index)
         let columns = wrapping ? columns(inWidth: viewportWidth) : []
@@ -215,14 +282,60 @@ package struct DiffLayout {
                 var count = 1
                 for column in columns {
                     guard let lineIndex = Self.lineIndex(on: column.side, old: old, new: new) else { continue }
-                    let text = LineText(bytes(of: lines[lineIndex], inFile: index))
-                    count = max(count, LineText.wrapCount(text.string, font: metrics.font,
-                                                          tabInterval: metrics.tabInterval,
-                                                          width: wrapWidth(column)))
+                    count = max(count, wrappedLineCount(for: lines[lineIndex], inFile: index,
+                                                        side: column.side, column: column))
                 }
                 return Double(metrics.lineHeight) * Double(count)
             }
         }
+    }
+
+    private mutating func wrappedLineCount(for line: DiffLine, inFile index: Int, side: DiffSide?,
+                                           column: DiffColumn) -> Int {
+        let width = wrapWidth(column)
+        guard width.isFinite, width > 0 else { return 1 }
+        let raw = bytes(of: line, inFile: index)
+        let file = diffFile(at: index)
+        let moveSide = side ?? (line.kind == .deletion ? .old : .new)
+        let moveLabel = line.address(in: file.id, side: moveSide)
+            .flatMap { moves.blockStarting(at: $0)?.label(from: moveSide) }
+        let mayTruncate = raw.count > LineText.maximumLength
+        let hasBadges = mayTruncate || line.hasNoFinalNewline || moveLabel != nil
+
+        if !hasBadges {
+            if raw.isEmpty || LineText.fitsSingleLineASCII(raw, advance: metrics.advance, width: width) {
+                return 1
+            }
+            let key = WrapCacheKey(byteStart: line.byteRange.lowerBound, byteEnd: line.byteRange.upperBound,
+                                   widthTenths: Int((width * 10).rounded()))
+            if let cached = wrapCache[index]?[key] { return cached }
+            let text = LineText(raw)
+            let count = LineText.wrapCount(text.string, font: metrics.font,
+                                           tabInterval: metrics.tabInterval, width: width)
+            if (wrapCache[index]?.count ?? 0) > 8_192 { wrapCache[index] = [:] }
+            wrapCache[index, default: [:]][key] = count
+            return count
+        }
+
+        let text = LineText(raw)
+        var badgeWidths: [CGFloat] = []
+        if text.isTruncated {
+            badgeWidths.append(LineText.badgeWidth(LineText.truncatedBadge, font: metrics.font))
+        }
+        if line.hasNoFinalNewline {
+            badgeWidths.append(LineText.badgeWidth(LineText.noFinalNewlineBadge, font: metrics.font))
+        }
+        if let moveLabel {
+            badgeWidths.append(LineText.badgeWidth(moveLabel, font: metrics.font))
+        }
+        if badgeWidths.isEmpty {
+            return LineText.wrapCount(text.string, font: metrics.font, tabInterval: metrics.tabInterval, width: width)
+        }
+        let fragments = LineText.wrap(text.string, font: metrics.font, tabInterval: metrics.tabInterval, width: width)
+        let lastWidth = fragments.last?.width ?? 0
+        return fragments.count + LineText.extraBadgeLines(
+            lastFragmentWidth: lastWidth, badgeWidths: badgeWidths,
+            advance: metrics.advance, availableWidth: width)
     }
 
     // MARK: Rows

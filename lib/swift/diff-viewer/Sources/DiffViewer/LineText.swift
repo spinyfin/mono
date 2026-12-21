@@ -6,6 +6,8 @@ import DiffModel
 package struct LineText {
     package static let maximumLength = 4_096
     package static let tabColumns = 4
+    package static let truncatedBadge = "⋯ line truncated"
+    package static let noFinalNewlineBadge = "no newline at end of file"
 
     package let string: String
     package let isTruncated: Bool
@@ -133,7 +135,8 @@ package struct LineText {
             if count <= 0 { count = 1 }
             var line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
             var lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            if lineWidth > width + 0.5 {
+            let visibleWidth = lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+            if visibleWidth > width + 0.5 {
                 count = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(width)))
                 line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
                 lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
@@ -145,7 +148,66 @@ package struct LineText {
     }
 
     package static func wrapCount(_ string: String, font: NSFont, tabInterval: CGFloat, width: CGFloat) -> Int {
-        max(1, wrap(string, font: font, tabInterval: tabInterval, width: width).count)
+        guard !string.isEmpty, width.isFinite, width > 0 else { return 1 }
+        let attributed = attributed(string, font: font, tabInterval: tabInterval)
+        let length = attributed.length
+        guard length > 0 else { return 1 }
+        let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+        var start = 0
+        var lines = 0
+        while start < length {
+            var count = CTTypesetterSuggestLineBreak(typesetter, start, Double(width))
+            if count <= 0 { count = 1 }
+            if count > 1 {
+                let cluster = max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(width)))
+                if cluster < count {
+                    let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: count))
+                    let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                    let visibleWidth = lineWidth - CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+                    if visibleWidth > width + 0.5 {
+                        count = cluster
+                    }
+                }
+            }
+            lines += 1
+            start += count
+        }
+        return max(1, lines)
+    }
+
+    static func badgeWidth(_ text: String, font: NSFont) -> CGFloat {
+        CGFloat(CTLineGetTypographicBounds(layOut(text, font: font), nil, nil, nil)) + 8
+    }
+
+    /// Extra visual lines needed after the last wrapped fragment for end-of-line
+    /// badges that do not fit beside it.
+    static func extraBadgeLines(lastFragmentWidth: CGFloat, badgeWidths: [CGFloat],
+                                advance: CGFloat, availableWidth: CGFloat) -> Int {
+        guard !badgeWidths.isEmpty, availableWidth.isFinite, availableWidth > 0 else { return 0 }
+        var extraLines = 0
+        var cursor = lastFragmentWidth
+        for badgeWidth in badgeWidths {
+            if cursor > 0, cursor + advance + badgeWidth > availableWidth + 0.5 {
+                extraLines += 1
+                cursor = badgeWidth
+            } else if cursor > 0 {
+                cursor += advance + badgeWidth
+            } else {
+                cursor = badgeWidth
+            }
+        }
+        return extraLines
+    }
+
+    /// Fast check for printable ASCII lines that certainly fit on one visual
+    /// line without decoding or invoking Core Text.
+    static func fitsSingleLineASCII(_ bytes: ArraySlice<UInt8>, advance: CGFloat, width: CGFloat) -> Bool {
+        guard bytes.count <= maximumLength, width.isFinite, width > 0 else { return false }
+        guard CGFloat(bytes.count) * advance * 1.05 <= width else { return false }
+        for byte in bytes {
+            if byte < 0x20 || byte > 0x7E { return false }
+        }
+        return true
     }
 
     /// `.md` and `.markdown`, using the new path, or the old one when that is gone.
