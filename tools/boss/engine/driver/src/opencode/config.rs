@@ -31,6 +31,9 @@ pub(super) fn loopback_bedrock_endpoint(value: Option<&str>) -> Option<String> {
 }
 
 fn test_endpoint() -> Option<String> {
+    if let Some(inputs) = crate::test_support::bedrock::inputs() {
+        return loopback_bedrock_endpoint(inputs.endpoint.as_deref());
+    }
     loopback_bedrock_endpoint(std::env::var(BOSS_BEDROCK_ENDPOINT_ENV).ok().as_deref())
 }
 
@@ -159,7 +162,7 @@ pub fn permissions(input: &PermissionInput) -> anyhow::Result<PermissionArtifact
     crate::initial_prompt::write_private(
         &path,
         &serde_json::to_vec(&json!([{
-            "argv": ["python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
+            "argv": ["/usr/bin/env", "python3", adapter, policy], "matcher": "*", "timeout_sec": timeout_sec
         }]))?,
     )?;
     Ok(PermissionArtifacts {

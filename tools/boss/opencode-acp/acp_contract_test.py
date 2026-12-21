@@ -170,7 +170,7 @@ else:
         assert truncated.get("result", {}).get("stopReason") == "end_turn", truncated
         assert expired.get("error") == {
             "code": -32603,
-            "message": "Internal error: undefined: mock credential expired",
+            "message": "Internal error: ExpiredTokenException: mock credential expired",
             "data": {"service": "session", "errorName": "APIError"},
         }, expired
         usage = lines(root / "usage.jsonl")

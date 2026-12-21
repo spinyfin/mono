@@ -1,5 +1,6 @@
 """Deterministic ConverseStream peer. No AWS credentials or network are used."""
 import json
+from pathlib import Path
 import struct
 import threading
 import zlib
@@ -43,12 +44,28 @@ def response(tool=None, stop_reason="end_turn", text="contract complete"):
 class MockBedrock(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self):
+    def __init__(self, scenario="contract", state_file=None, protected_path=None):
         super().__init__(("127.0.0.1", 0), Handler)
         self.requests = []
         self.release = threading.Event()
         self.cancel_started = threading.Event()
         self.errors = []
+        self.scenario = scenario
+        self.state_file = Path(state_file) if state_file else None
+        self.protected_path = protected_path
+        self.paths = []
+        self.responded = False
+        self.state_lock = threading.Lock()
+        self.save_state()
+
+    def save_state(self):
+        if self.state_file:
+            state = {"endpoint": f"http://127.0.0.1:{self.server_port}",
+                     "requests": self.requests, "paths": self.paths,
+                     "errors": self.errors, "responded": self.responded}
+            temporary = self.state_file.with_suffix(".tmp")
+            temporary.write_text(json.dumps(state))
+            temporary.replace(self.state_file)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -63,6 +80,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps({"message": message}).encode())
 
     def _ok(self, wire, request_id):
+        with self.server.state_lock:
+            self.server.responded = True
+            self.server.save_state()
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.amazon.eventstream")
         self.send_header("x-amzn-requestid", request_id)
@@ -75,14 +95,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.requests.append(body)
-        number = len(self.server.requests)
-        if not self.path.endswith("/converse-stream") or "global.amazon.ergo-1.0" not in self.path:
-            self.server.errors.append(self.path)
-        if self.headers.get("Authorization") != "Bearer FAKE_CONTRACT_SECRET":
-            self.server.errors.append(
-                f"unexpected Authorization header: {self.headers.get('Authorization')!r}"
-            )
+        with self.server.state_lock:
+            self.server.requests.append(body)
+            self.server.paths.append(self.path)
+            number = len(self.server.requests)
+            if not self.path.endswith("/converse-stream") or "global.amazon.ergo-1.0" not in self.path:
+                self.server.errors.append(self.path)
+            if self.headers.get("Authorization") != "Bearer FAKE_CONTRACT_SECRET":
+                self.server.errors.append("unexpected Authorization header")
+            self.server.save_state()
+        if self.server.scenario != "contract":
+            self.engine_scenario(number)
+            return
         if number == 1:
             self._error(429, "ThrottlingException", "retry this mock request", "mock-throttle-1")
             return
@@ -104,3 +128,44 @@ class Handler(BaseHTTPRequestHandler):
             self.server.release.wait(60)
         wire = response(actions.get(number), stop_reason="max_tokens" if number == 11 else "end_turn")
         self._ok(wire, f"mock-success-{number}")
+
+    def engine_scenario(self, number):
+        scenario = self.server.scenario
+        if scenario == "throttle" and number <= 5:
+            self._error(429, "ThrottlingException", "retry this mock request", f"mock-throttle-{number}")
+            return
+        if scenario == "expired":
+            self._error(403, "ExpiredTokenException", "mock credential expired", "mock-expired-token")
+            return
+        if scenario == "cancel":
+            self.server.cancel_started.set()
+            self.server.release.wait(60)
+        actions = {}
+        if scenario == "guards":
+            import shlex
+            protected = shlex.quote(self.server.protected_path)
+            actions = {
+                1: ("bash", {"description": "root token scrubbing",
+                             "command": 'test -z "$AWS_BEARER_TOKEN_BEDROCK" && touch ROOT_TOKEN_SCRUBBED'}),
+                2: ("bash", {"description": "root protected token denial",
+                             "command": f"cat {protected} > DENIED_ROOT"}),
+                3: ("task", {"description": "provisioned subagent guards", "subagent_type": "general",
+                             "prompt": "Exercise the subagent guards, then finish."}),
+                4: ("bash", {"description": "subagent token scrubbing",
+                             "command": 'test -z "$AWS_BEARER_TOKEN_BEDROCK" && touch SUB_TOKEN_SCRUBBED'}),
+                5: ("bash", {"description": "subagent protected token denial",
+                             "command": f"cat {protected} > DENIED_SUBAGENT"}),
+            }
+        stop = "max_tokens" if scenario == "max-tokens" and number == 1 else "end_turn"
+        self._ok(response(actions.get(number), stop_reason=stop), f"mock-success-{number}")
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", choices=["brief", "cancel", "max-tokens", "throttle", "expired", "guards"], required=True)
+    parser.add_argument("--state-file", required=True)
+    parser.add_argument("--protected-path")
+    options = parser.parse_args()
+    with MockBedrock(options.scenario, options.state_file, options.protected_path) as server:
+        server.serve_forever()

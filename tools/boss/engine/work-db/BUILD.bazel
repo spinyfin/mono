@@ -168,6 +168,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     compile_data = glob(["calibration/*.sql"]) + [
         "fixtures/experiment-comparison-scale.sql",
+        "//tools/boss/docs:bedrock_trial_manual_checks",
         "//tools/boss/app-macos:work_board_banners_swift",
         "//tools/boss/app-macos:work_merge_popover_action_swift",
         "//tools/boss/engine/usage-report:token_usage_seed_sql",
@@ -190,6 +191,7 @@ rust_test(
         "BOSS_WORK_BOARD_BANNERS_SWIFT": "$(execpath //tools/boss/app-macos:work_board_banners_swift)",
         "BOSS_WORK_MERGE_POPOVER_ACTION_SWIFT": "$(execpath //tools/boss/app-macos:work_merge_popover_action_swift)",
         "BOSS_USAGE_SEED_SQL": "$(execpath //tools/boss/engine/usage-report:token_usage_seed_sql)",
+        "BOSS_BEDROCK_TRIAL_MANUAL_CHECKS": "$(execpath //tools/boss/docs:bedrock_trial_manual_checks)",
     },
     shard_count = 8,
     deps = [

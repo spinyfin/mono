@@ -1460,6 +1460,8 @@ rust_test(
     timeout = "long",
     srcs = [
         "tests/bedrock_opencode_acp_e2e.rs",
+        "tests/bedrock_opencode_packaged.rs",
+        "tests/bedrock_opencode_packaged/fixture.rs",
         "tests/common/mod.rs",
     ],
     crate_root = "tests/bedrock_opencode_acp_e2e.rs",
@@ -1467,7 +1469,9 @@ rust_test(
         "//tools/boss/agent-host:boss-agent-host",
     ] + select({
         "@platforms//os:osx": [
+            "//tools/boss/opencode-acp:mock_bedrock_converse",
             "//tools/boss/opencode-acp:runtime",
+            "@worker_zsh//:zsh",
         ],
         "//conditions:default": [],
     }),
@@ -1477,6 +1481,7 @@ rust_test(
     } | select({
         "@platforms//os:osx": {
             "BOSS_OPENCODE_BIN": "$(rootpath //tools/boss/opencode-acp:runtime)",
+            "BOSS_MOCK_BEDROCK_BIN": "$(rootpath //tools/boss/opencode-acp:mock_bedrock_converse)",
         },
         "//conditions:default": {
             "BOSS_OPENCODE_BIN": "",
@@ -1491,7 +1496,9 @@ rust_test(
         "//tools/boss/engine/feature-flags",
         "//tools/boss/engine/usage-report",
         "//tools/boss/protocol",
+        "@mono_crates_rs//bon",
         "@mono_crates_rs//libc",
+        "@mono_crates_rs//shlex",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

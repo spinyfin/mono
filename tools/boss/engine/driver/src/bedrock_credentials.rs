@@ -24,6 +24,9 @@ pub const BEDROCK_AWS_REGION: &str = "us-east-2";
 /// signed builds, the engine will need a shared Keychain access group with the
 /// app to read it directly.
 pub fn bedrock_token_store_path() -> Option<PathBuf> {
+    if let Some(inputs) = crate::test_support::bedrock::inputs() {
+        return Some(inputs.token_file);
+    }
     if let Ok(override_path) = std::env::var(BOSS_BEDROCK_TOKEN_FILE_ENV)
         && !override_path.is_empty()
     {

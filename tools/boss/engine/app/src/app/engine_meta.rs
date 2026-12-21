@@ -372,6 +372,10 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
                 boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
                 if let Err(err) = server_state
                     .work_db
@@ -798,6 +802,10 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
+                if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
+                    send_work_error(&sink, &request_id, &err);
+                    return;
+                }
                 boss_engine_driver::set_bedrock_opencode_acp_enabled(enabled);
                 if let Err(err) = server_state
                     .work_db

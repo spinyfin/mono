@@ -125,7 +125,20 @@ pub(crate) fn refresh_execution_driver_decision_conn(
             i32::from(previous.as_ref().is_some_and(|p| p.reason == REASON_ALLOCATION_WAIT)),
         ],
     )?;
-    if previous.as_ref() == Some(&routing.decision) {
+    let previous_trial = conn
+        .query_row(
+            "SELECT json_extract(split_at_decision, '$.trial_key'),
+                    json_extract(split_at_decision, '$.trial_arm')
+               FROM execution_driver_decisions WHERE execution_id = ?1",
+            [execution_id],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    if previous.as_ref() == Some(&routing.decision)
+        && previous_trial.0.as_deref() == routing.trial_key
+        && previous_trial.1.as_deref() == routing.trial_arm
+    {
         stamp_allocated_driver(conn, execution_id, &routing.decision)?;
         return Ok(Some(routing.decision));
     }

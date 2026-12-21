@@ -5,6 +5,11 @@
 
 use std::path::Path;
 
+pub(crate) mod bedrock;
+pub use bedrock::{BedrockInputsOverride, bedrock_inputs_override};
+pub(crate) mod transcripts;
+pub use transcripts::{ThreadTranscriptStoreOverride, transcript_store_thread_override};
+
 #[cfg(test)]
 pub(crate) mod python_batch;
 

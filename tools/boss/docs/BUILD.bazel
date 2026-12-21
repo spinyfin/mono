@@ -1,5 +1,11 @@
 package(default_visibility = ["//visibility:private"])
 
+filegroup(
+    name = "bedrock_trial_manual_checks",
+    srcs = ["bedrock-opencode-trial-manual-checks.md"],
+    visibility = ["//tools/boss/engine/work-db:__pkg__"],
+)
+
 # Exposes individual design docs that a regression test `include_str!`s
 # directly, so the test reads the source of truth rather than a testdata
 # copy that can silently drift from it. Add docs here one at a time as

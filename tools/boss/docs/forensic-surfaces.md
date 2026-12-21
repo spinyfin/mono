@@ -111,10 +111,13 @@ usage observed up to its last hook.
 Bedrock OpenCode runs also write a per-run `usage.jsonl` sidecar (mode
 `0600`) with the four token classes plus `finish_reason` (`stop`,
 `tool-calls`, or `length` for `max_tokens`). Token Usage prices those
-classes in USD for `global.amazon.ergo-1.0`. Trial-allocated executions
-record `trial_key` and `trial_arm=treatment` on
-`execution_driver_decisions.split_at_decision`; overflow of the 1-worker
-cap records `bedrock_overflow` and `overflow_from=bedrock`.
+classes in USD for `global.amazon.ergo-1.0`. Eligible executions in both trial
+arms record `trial_key` and `trial_arm` (`control` or `treatment`) on
+`execution_driver_decisions.split_at_decision`; treatment remains stamped when
+it overflows or falls back to another driver. Overflow of the current Bedrock
+concurrency limit (initially 1, adaptive by default) records `bedrock_overflow`
+and `overflow_from=bedrock`. These stamps have no automated trial readout or
+auto-pause consumer; use the [manual queries](bedrock-opencode-trial-manual-checks.md).
 
 Two things still need the transcript:
 
