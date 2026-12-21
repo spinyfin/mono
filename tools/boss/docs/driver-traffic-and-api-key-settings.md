@@ -151,8 +151,9 @@ review pairs.
   driver. That rule shipped with the persisted pair in #4003; this settings
   surface does not change it.
 - **Antigravity (`agy`) review model and effort.** `agy` review leaves use
-  `gemini-4-neon` (the standard model family, matching `claude` and `codex`
-  leaf tiers) at `medium` provider effort (`gemini-4-neon-high`).
+  `gemini-helium` (the workhorse model family when `agy_helium_default` is on,
+  or `gemini-4-neon` when disabled) at `medium` provider effort
+  (`gemini-helium-high`, or `gemini-4-neon-high` with the flag off).
 
 ## Quota exhaustion and effective routing
 

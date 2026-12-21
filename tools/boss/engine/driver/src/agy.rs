@@ -133,6 +133,20 @@ static AGY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
     },
 };
 
+/// Legacy Antigravity descriptor used when `agy_helium_default` is turned off,
+/// restoring the Hydrogen (light) + Neon (standard/review) split at runtime.
+static AGY_LEGACY_DESCRIPTOR: DriverDescriptor = DriverDescriptor {
+    model_menu: ModelMenu {
+        work_type_policy: Some(model_menu::LEGACY_WORK_TYPE_POLICY),
+        engine_default: model_menu::LEGACY_STANDARD_FAMILY,
+        default_model_for_level: model_menu::legacy_default_model_for_level,
+        model_for_reasoning: model_menu::legacy_model_for_reasoning,
+        review_model_for_tier: model_menu::legacy_review_model_for_tier,
+        ..AGY_DESCRIPTOR.model_menu
+    },
+    ..AGY_DESCRIPTOR
+};
+
 const AGY_AGENT_RULES_PREAMBLE_TEMPLATE: &str =
     agent_rules_preamble!("via Antigravity hooks under an engine-owned per-run HOME.", "");
 
@@ -944,7 +958,12 @@ mod tests {
                     EffortLevel::Trivial => "low",
                     EffortLevel::Small => "medium",
                     EffortLevel::Medium => "high",
-                    EffortLevel::Large | EffortLevel::Max if expected_family == model_menu::FAMILY_HYDROGEN => "xhigh",
+                    EffortLevel::Large | EffortLevel::Max
+                        if expected_family == model_menu::FAMILY_HELIUM
+                            || expected_family == model_menu::FAMILY_HYDROGEN =>
+                    {
+                        "xhigh"
+                    }
                     EffortLevel::Large | EffortLevel::Max => "high",
                 };
                 let expected = format!("{expected_family}-{rung}");
@@ -989,6 +1008,8 @@ mod tests {
             (menu.default_model_for_level)(EffortLevel::Max),
             model_menu::STANDARD_FAMILY
         );
+        assert!((menu.model_belongs_to_driver)("gemini-helium-xhigh"));
+        assert!((menu.model_belongs_to_driver)("GEMINI-HELIUM-LOW"));
         assert!((menu.model_belongs_to_driver)("gemini-4-hydrogen-xhigh"));
         assert!((menu.model_belongs_to_driver)("GEMINI-4-CARBON-HIGH"));
         assert!((menu.model_belongs_to_driver)("gemini-3.8-flash-low"));
@@ -998,6 +1019,59 @@ mod tests {
         assert!(!(menu.model_belongs_to_driver)("gpt-oss-120b-medium"));
         assert!(!(menu.model_belongs_to_driver)("gemini-pro-orchestrator"));
         assert!(!(menu.model_requires_auto_permissions)(model_menu::STANDARD_FAMILY));
+    }
+
+    #[test]
+    fn helium_flag_off_restores_hydrogen_and_neon_split_at_runtime() {
+        let driver = AgyDriver::default();
+        assert_eq!(driver.descriptor().model_menu.engine_default, model_menu::FAMILY_HELIUM);
+
+        let _legacy = crate::test_support::agy_helium_default_override(false);
+        let menu = &driver.descriptor().model_menu;
+        assert_eq!(menu.engine_default, model_menu::FAMILY_NEON);
+        assert_eq!(
+            (menu.model_for_reasoning)(ReasoningMode::Standard),
+            model_menu::FAMILY_HYDROGEN
+        );
+        assert_eq!(
+            (menu.model_for_reasoning)(ReasoningMode::Investigation),
+            model_menu::FAMILY_CARBON
+        );
+        for tier in [
+            ReviewModelTier::Fast,
+            ReviewModelTier::Balanced,
+            ReviewModelTier::Strong,
+        ] {
+            assert_eq!((menu.review_model_for_tier)(tier), model_menu::FAMILY_NEON);
+        }
+        assert_eq!(
+            (menu.default_model_for_level)(EffortLevel::Trivial),
+            model_menu::FAMILY_HYDROGEN
+        );
+        assert_eq!(
+            (menu.default_model_for_level)(EffortLevel::Small),
+            model_menu::FAMILY_HYDROGEN
+        );
+        assert_eq!(
+            (menu.default_model_for_level)(EffortLevel::Medium),
+            model_menu::FAMILY_NEON
+        );
+        assert_eq!(
+            (menu.default_model_for_level)(EffortLevel::Large),
+            model_menu::FAMILY_NEON
+        );
+        assert_eq!(
+            (menu.default_model_for_level)(EffortLevel::Max),
+            model_menu::FAMILY_NEON
+        );
+        assert!(
+            (menu.model_belongs_to_driver)("gemini-helium-high"),
+            "explicit Helium models remain accepted when the default switch is off"
+        );
+        assert!(
+            (menu.model_belongs_to_driver)("gemini-4-hydrogen-high"),
+            "Hydrogen remains accepted"
+        );
     }
 
     #[test]

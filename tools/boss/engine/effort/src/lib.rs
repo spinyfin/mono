@@ -2485,10 +2485,7 @@ mod tests {
             ] {
                 let family = match reasoning {
                     ReasoningMode::Investigation => "gemini-4-carbon",
-                    ReasoningMode::Standard if matches!(level, EffortLevel::Trivial | EffortLevel::Small) => {
-                        "gemini-4-hydrogen"
-                    }
-                    ReasoningMode::Standard => "gemini-4-neon",
+                    ReasoningMode::Standard => "gemini-helium",
                 };
                 let rung = if rung == "xhigh" && family == "gemini-4-carbon" {
                     "high"

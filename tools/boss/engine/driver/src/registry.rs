@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BEDROCK_OPENCODE_ACP_ENABLED: AtomicBool = AtomicBool::new(true);
+static AGY_HELIUM_DEFAULT_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn bedrock_opencode_acp_enabled() -> bool {
     crate::test_support::BEDROCK_OPENCODE_OVERRIDE
@@ -26,6 +27,30 @@ pub fn set_bedrock_opencode_acp_enabled(enabled: bool) {
     });
     if !scoped {
         BEDROCK_OPENCODE_ACP_ENABLED.store(enabled, Ordering::Release);
+    }
+}
+
+/// Whether Antigravity (`agy`) uses Gemini Helium for light, standard, and
+/// review tiers (mirroring the `agy_helium_default` feature flag). When `false`,
+/// Antigravity reverts to the legacy Hydrogen (light) + Neon (standard/review) split.
+pub fn agy_helium_default_enabled() -> bool {
+    crate::test_support::AGY_HELIUM_DEFAULT_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| AGY_HELIUM_DEFAULT_ENABLED.load(Ordering::Acquire))
+}
+
+/// Mirror the live `agy_helium_default` engine feature flag.
+pub fn set_agy_helium_default_enabled(enabled: bool) {
+    let scoped = crate::test_support::AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| {
+        if value.get().is_some() {
+            value.set(Some(enabled));
+            true
+        } else {
+            false
+        }
+    });
+    if !scoped {
+        AGY_HELIUM_DEFAULT_ENABLED.store(enabled, Ordering::Release);
     }
 }
 
@@ -501,6 +526,8 @@ mod tests {
             assert_eq!(registry.native_owner_for_model(model), Some("claude"));
         }
         assert_eq!(registry.native_owner_for_model("gpt-6-astra"), Some("codex"));
+        assert_eq!(registry.native_owner_for_model("gemini-helium"), Some("agy"));
+        assert_eq!(registry.native_owner_for_model("gemini-helium-high"), Some("agy"));
         assert_eq!(registry.native_owner_for_model("gemini-4-neon"), Some("agy"));
         assert_eq!(registry.native_owner_for_model("unknown-model"), None);
     }
@@ -610,6 +637,8 @@ mod tests {
         assert_eq!(driver.descriptor().agent_rules_filename, "AGENTS.md");
         assert_eq!(driver.descriptor().binary, "agy");
         assert_eq!(driver.descriptor().label, "Antigravity");
+        assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-helium");
+        let _legacy = crate::test_support::agy_helium_default_override(false);
         assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-4-neon");
     }
 

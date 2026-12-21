@@ -283,7 +283,8 @@ pub fn projection_anchor_epoch_s(window: &StoredShortWindow, now: i64) -> i64 {
 }
 
 const FAMILY_TOKENS: &[&str] = &[
-    "sonnet", "opus", "haiku", "fable", "neon", "carbon", "hydrogen", "argon", "flash", "sol", "astra", "grok",
+    "sonnet", "opus", "haiku", "fable", "helium", "neon", "carbon", "hydrogen", "argon", "flash", "sol", "astra",
+    "grok",
 ];
 fn model_tokens(label: &str) -> impl Iterator<Item = &str> {
     label
@@ -324,6 +325,7 @@ pub fn model_matches_group(driver: &str, model: Option<&str>, model_group: Optio
             (DRIVER_SLUG_AGY, Some(m)) if group == "gemini models" => {
                 let m_low = m.to_ascii_lowercase();
                 has_model_token(&m_low, "gemini")
+                    || has_model_token(&m_low, "helium")
                     || has_model_token(&m_low, "neon")
                     || has_model_token(&m_low, "carbon")
                     || has_model_token(&m_low, "hydrogen")
@@ -356,13 +358,15 @@ pub fn model_matches_group(driver: &str, model: Option<&str>, model_group: Optio
             }
             let default_family = match driver {
                 DRIVER_SLUG_CLAUDE => "opus",
-                DRIVER_SLUG_AGY => "neon",
+                DRIVER_SLUG_AGY => "helium",
                 DRIVER_SLUG_CODEX => "sol",
                 DRIVER_SLUG_GROK => "grok",
                 _ => return true,
             };
             group_families.contains(&default_family)
                 || (driver == DRIVER_SLUG_CLAUDE && group_families.contains(&"sonnet"))
+                || (driver == DRIVER_SLUG_AGY
+                    && (group_families.contains(&"neon") || group_families.contains(&"hydrogen")))
         }
     }
 }
@@ -1215,6 +1219,29 @@ mod tests {
             DRIVER_SLUG_AGY,
             Some("gemini-4-neon-medium"),
             Some(CLAUDE_AND_GPT)
+        ));
+        assert!(!model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-helium-high"),
+            Some(CLAUDE_AND_GPT)
+        ));
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-helium-high"),
+            Some("Gemini Models")
+        ));
+        assert!(model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-helium-high"),
+            Some("Helium")
+        ));
+        assert!(model_matches_group(DRIVER_SLUG_AGY, None, Some("Helium")));
+        assert!(model_matches_group(DRIVER_SLUG_AGY, None, Some("Neon")));
+        assert!(model_matches_group(DRIVER_SLUG_AGY, None, Some("Hydrogen")));
+        assert!(!model_matches_group(
+            DRIVER_SLUG_AGY,
+            Some("gemini-helium-high"),
+            Some("Carbon")
         ));
         assert!(!model_matches_group(
             DRIVER_SLUG_AGY_3P,

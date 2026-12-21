@@ -58,6 +58,7 @@ fn established_model_rates_price_known_usage() {
         ("claude-haiku-5-5", 0.1, 0.5, Some(0.125), Some(0.2), 0.01),
         ("gpt-6-astra", 10., 50., Some(12.5), Some(25.), 1.),
         ("gpt-6.1-sol", 2., 10., Some(2.5), Some(5.), 0.1),
+        ("gemini-helium", 1.5, 7.5, None, None, 0.075),
         ("gemini-4-hydrogen", 1.5, 7.5, None, None, 0.075),
         ("gemini-4-neon", 3., 15., None, None, 0.15),
         ("gemini-4-carbon", 4., 20., None, None, 0.2),
@@ -87,6 +88,10 @@ fn matching_is_version_specific_and_independent_of_table_order() {
     assert_eq!(price_for_model("claude-fable-5-2-20261101").unwrap().input, 8.);
     assert!(model_pricing("grok-4.6-build").unwrap().proxy);
     for suffix in ["low", "medium", "high", "xhigh"] {
+        assert_eq!(
+            price_for_model(&format!("gemini-helium-{suffix}")),
+            price_for_model("gemini-helium")
+        );
         assert_eq!(
             price_for_model(&format!("gemini-4-neon-{suffix}")),
             price_for_model("gemini-4-neon")
@@ -146,6 +151,7 @@ fn cache_lifetimes_are_not_conflated_across_providers() {
     let codex = RateTableUsdEstimator.estimate_usd_detailed("gpt-6.1-sol", t).unwrap();
     assert!((codex.usd - 14.6).abs() < 1e-9);
     assert!(codex.unsplit_cache_write);
+    assert!(RateTableUsdEstimator.estimate_usd("gemini-helium", t).is_none());
     assert!(RateTableUsdEstimator.estimate_usd("gemini-4-neon", t).is_none());
     t.cache_creation_5m = None;
     let haiku = RateTableUsdEstimator
@@ -159,6 +165,7 @@ fn cache_lifetimes_are_not_conflated_across_providers() {
 fn subscription_estimates_and_build_proxy_are_labelled() {
     for (driver, model, proxy, undercount) in [
         ("grok", "grok-4.6-build", true, false),
+        ("agy", "gemini-helium-high", false, false),
         ("agy", "gemini-4-neon-high", false, false),
         ("agy-3p", "claude-sonnet-5-5", false, true),
     ] {
