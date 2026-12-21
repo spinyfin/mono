@@ -646,9 +646,10 @@ async fn description_only_followup_dirty_workspace_asks_to_discard_stray_edits()
 }
 
 /// A missing pinned baseline can never verify: the engine consumes the
-/// declaration and parks for the owner instead of asking the worker to edit again.
+/// declaration, files an open attention item carrying the reason, leaves the
+/// follow-up unparked/visible, and suppresses re-nudging while the item is open.
 #[tokio::test]
-async fn missing_pinned_baseline_parks_for_the_owner_without_probing_the_worker() {
+async fn missing_pinned_baseline_files_attention_without_parking_or_probing() {
     let workspace = tempdir().unwrap();
     let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
     delete_baseline(&db, &followup_id);
@@ -659,18 +660,78 @@ async fn missing_pinned_baseline_parks_for_the_owner_without_probing_the_worker(
     let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
     let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
     let outcome = handler.on_stop(&execution_id).await;
-    assert_eq!(outcome, StopOutcome::AwaitingInput, "{outcome:?}");
+    assert!(
+        matches!(outcome, StopOutcome::EscalationPending { .. }),
+        "expected EscalationPending, got {outcome:?}"
+    );
     assert!(probes.snapshot().is_empty(), "worker must not be asked to edit again");
     let followup = task_row(&db, &followup_id);
-    assert!(followup.parked_at.is_some(), "follow-up must be parked");
+    assert!(followup.parked_at.is_none(), "follow-up must stay visible, not parked");
+    let attentions = db.list_attention_items(&execution_id).unwrap();
+    let missing_baseline = attentions
+        .iter()
+        .find(|item| {
+            item.kind == boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND
+                && item.status != "resolved"
+        })
+        .expect("missing-baseline attention item must be open");
     assert!(
-        followup
-            .parked_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("cannot verify"),
-        "{:?}",
-        followup.parked_reason
+        missing_baseline.body_markdown.contains("cannot verify"),
+        "{}",
+        missing_baseline.body_markdown
+    );
+
+    // A later stop without a declaration must not nudge the worker while the
+    // missing-baseline attention item stays open.
+    let second_outcome = handler.on_stop(&execution_id).await;
+    assert!(
+        matches!(second_outcome, StopOutcome::EscalationPending { .. }),
+        "expected EscalationPending on repeat stop, got {second_outcome:?}"
+    );
+    assert!(
+        probes.snapshot().is_empty(),
+        "worker must stay suppressed while the attention item is open"
+    );
+}
+
+/// Mixed follow-up with a code PR and a missing baseline: bind and finalize the
+/// code PR as usual, keep the follow-up visible, and file an open attention item
+/// for the unverified origin description edit.
+#[tokio::test]
+async fn mixed_bound_pr_missing_baseline_binds_pr_and_files_attention() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, execution_id) = metadata_followup_fixture(workspace.path(), mixed_brief());
+    delete_baseline(&db, &followup_id);
+    declare_delivered(&db, &execution_id);
+
+    let TestHarness { handler, probes, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(Some(FOLLOWUP_PR)));
+    let handler = handler.with_branch_verifier(live_origin(REVIEWED_TITLE, EDITED_BODY).await);
+    let outcome = handler
+        .finalize_declared_run_done(&execution_id, boss_protocol::RunDoneOutcome::Delivered)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            StopOutcome::PrDetected { .. } | StopOutcome::ReviewerEnqueued { .. }
+        ),
+        "mixed follow-up with a PR and missing baseline must finalize the PR; got {outcome:?}"
+    );
+    assert!(probes.snapshot().is_empty(), "worker must not be probed");
+    let followup = task_row(&db, &followup_id);
+    assert_eq!(followup.pr_url.as_deref(), Some(FOLLOWUP_PR));
+    assert!(followup.parked_at.is_none(), "follow-up must not be parked");
+    let attentions = db.list_attention_items(&execution_id).unwrap();
+    let missing_baseline = attentions
+        .iter()
+        .find(|item| {
+            item.kind == boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND
+                && item.status != "resolved"
+        })
+        .expect("missing-baseline attention item must be open");
+    assert!(
+        missing_baseline.body_markdown.contains("cannot verify"),
+        "{}",
+        missing_baseline.body_markdown
     );
 }
 
@@ -759,7 +820,7 @@ async fn failed_first_pin_is_not_replaced_by_a_later_executions_live_text() {
     db.connect()
         .unwrap()
         .execute(
-            "UPDATE work_executions SET driver = 'claude' WHERE id = ?1",
+            "UPDATE work_executions SET driver = 'claude', model = 'claude-sonnet-4-6' WHERE id = ?1",
             rusqlite::params![first_id],
         )
         .unwrap();
@@ -777,5 +838,36 @@ async fn failed_first_pin_is_not_replaced_by_a_later_executions_live_text() {
         db.get_pr_metadata_followup_baseline(&followup_id).unwrap(),
         None,
         "post-edit text must never become the baseline"
+    );
+}
+
+/// An earlier execution that only stamped `driver` at allocation (empty/NULL
+/// `model`) never launched a worker, so the next execution start must still pin.
+#[tokio::test]
+async fn failed_first_pin_still_pins_after_pre_start_failure_without_model() {
+    let workspace = tempdir().unwrap();
+    let (_dir, db, followup_id, first_id) = metadata_followup_fixture(workspace.path(), description_only_brief());
+    delete_baseline(&db, &followup_id);
+    let verifier = live_origin(REVIEWED_TITLE, REVIEWED_BODY).await;
+    verifier.set_body(Err("gh unavailable".to_owned())).await;
+    let TestHarness { handler, .. } = TestHarness::new(db.clone(), StubPrDetector::ok(None));
+    let handler = handler.with_branch_verifier(verifier.clone());
+    handler.on_execution_started(&first_id).await;
+    assert_eq!(db.get_pr_metadata_followup_baseline(&followup_id).unwrap(), None);
+
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE work_executions SET driver = 'claude', model = '', status = 'failed' WHERE id = ?1",
+            rusqlite::params![first_id],
+        )
+        .unwrap();
+    let second = create_ready_chore_execution(&db, followup_id.clone());
+    verifier.set_body(Ok(REVIEWED_BODY.to_owned())).await;
+    handler.on_execution_started(&second.id).await;
+    assert_eq!(
+        db.get_pr_metadata_followup_baseline(&followup_id).unwrap(),
+        Some((REVIEWED_TITLE.into(), REVIEWED_BODY.into())),
+        "pre-start failure without a launched model must not block the first pin"
     );
 }

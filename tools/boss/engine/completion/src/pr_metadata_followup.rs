@@ -148,7 +148,7 @@ impl WorkerCompletionHandler {
                         )
                     }
                     OriginTextVerdict::NoBaseline { detail } => {
-                        Some(on_heap(|| self.park_followup_without_baseline(execution, outcome, &detail)).await)
+                        Some(on_heap(|| self.escalate_followup_without_baseline(execution, outcome, &detail)).await)
                     }
                     OriginTextVerdict::Transient { detail } => {
                         tracing::warn!(
@@ -212,12 +212,13 @@ impl WorkerCompletionHandler {
                     .await,
                 )
             }
-            OriginTextVerdict::NoBaseline { detail } => Some(
-                on_heap(|| {
-                    self.park_followup_without_baseline(execution, boss_protocol::RunDoneOutcome::Delivered, &detail)
-                })
-                .await,
-            ),
+            OriginTextVerdict::NoBaseline { detail } => {
+                // Keep the mixed follow-up's code PR moving: bind and finalize
+                // it as usual while surfacing the unverified origin edit via an
+                // open attention item.
+                self.file_missing_baseline_attention(execution, &detail, true).await;
+                None
+            }
             OriginTextVerdict::Transient { detail } => {
                 tracing::warn!(
                     execution_id = %execution.id,
@@ -344,8 +345,10 @@ impl WorkerCompletionHandler {
 
     /// The origin PR's reviewed text was never pinned, so the engine cannot
     /// verify any edit. Asking the worker to edit again cannot help: consume
-    /// the declaration and park for the owner with the reason.
-    async fn park_followup_without_baseline(
+    /// the declaration, file an open attention item carrying the reason, and
+    /// leave the work item visible (never parked). The open attention item also
+    /// suppresses re-nudging via `unresolved_worker_signal_reason`.
+    async fn escalate_followup_without_baseline(
         &self,
         execution: &crate::work::WorkExecution,
         outcome: boss_protocol::RunDoneOutcome,
@@ -364,20 +367,62 @@ impl WorkerCompletionHandler {
         if let Err(err) = clear {
             tracing::error!(execution_id = %execution.id, ?err, "post-merge follow-up: failed to consume the declaration");
         }
-        let reason = format!(
-            "The engine cannot verify this post-merge follow-up's edit to the merged PR's title or description: \
-             the reviewed text was not captured before the first worker run ({detail}). Check the merged PR by hand, \
-             then un-park and close this follow-up or re-file it."
-        );
-        tracing::warn!(execution_id = %execution.id, %detail, "post-merge follow-up: no baseline; parking for the owner");
-        if let Err(err) = self
-            .work_db
-            .park_work_item_as_actor(&execution.work_item_id, true, Some(&reason), "boss")
-        {
-            tracing::error!(execution_id = %execution.id, ?err, "post-merge follow-up: failed to park for the owner");
+        let Some(reason) = self.file_missing_baseline_attention(execution, detail, false).await else {
             return StopOutcome::DbError;
+        };
+        self.publisher
+            .publish(
+                &execution.id,
+                &execution.work_item_id,
+                execution.status.as_str(),
+                "worker_escalation_pending",
+            )
+            .await;
+        StopOutcome::EscalationPending { reason }
+    }
+
+    async fn file_missing_baseline_attention(
+        &self,
+        execution: &crate::work::WorkExecution,
+        detail: &str,
+        mixed_with_pr: bool,
+    ) -> Option<String> {
+        let reason = if mixed_with_pr {
+            format!(
+                "The engine cannot verify this mixed post-merge follow-up's edit to the merged PR's title or \
+                 description: the reviewed text was not captured before the first worker run ({detail}). The \
+                 follow-up's code PR proceeds normally; check the merged PR's title and description by hand."
+            )
+        } else {
+            format!(
+                "The engine cannot verify this post-merge follow-up's edit to the merged PR's title or description: \
+                 the reviewed text was not captured before the first worker run ({detail}). Check the merged PR by \
+                 hand, then resolve this attention item and close this follow-up or re-file it."
+            )
+        };
+        tracing::warn!(
+            execution_id = %execution.id,
+            %detail,
+            mixed_with_pr,
+            "post-merge follow-up: no baseline; filing attention item"
+        );
+        if let Err(err) = self
+            .upsert_execution_attention(
+                execution,
+                boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND,
+                "Origin PR metadata baseline missing",
+                &reason,
+            )
+            .await
+        {
+            tracing::error!(
+                execution_id = %execution.id,
+                ?err,
+                "post-merge follow-up: failed to file missing-baseline attention item"
+            );
+            return None;
         }
-        StopOutcome::AwaitingInput
+        Some(reason)
     }
 
     async fn refuse_pr_metadata_followup(
@@ -427,10 +472,18 @@ impl WorkerCompletionHandler {
                 detail: "follow-up has no origin PR number".to_owned(),
             };
         };
-        let Some((reviewed_title, reviewed_body)) = self.origin_pr_reviewed_baseline(&execution.work_item_id) else {
-            return OriginTextVerdict::NoBaseline {
-                detail: format!("no reviewed title/body baseline for {origin_pr_url}"),
-            };
+        let (reviewed_title, reviewed_body) = match self.origin_pr_reviewed_baseline(&execution.work_item_id) {
+            Ok(Some(baseline)) => baseline,
+            Ok(None) => {
+                return OriginTextVerdict::NoBaseline {
+                    detail: format!("no reviewed title/body baseline for {origin_pr_url}"),
+                };
+            }
+            Err(err) => {
+                return OriginTextVerdict::Transient {
+                    detail: format!("failed to read reviewed title/body baseline for {origin_pr_url}: {err}"),
+                };
+            }
         };
         let current = match tokio::time::timeout(
             DECLARED_DELIVERY_NETWORK_BUDGET,
@@ -466,11 +519,8 @@ impl WorkerCompletionHandler {
         }
     }
 
-    fn origin_pr_reviewed_baseline(&self, work_item_id: &str) -> Option<(String, String)> {
-        self.work_db
-            .get_pr_metadata_followup_baseline(work_item_id)
-            .ok()
-            .flatten()
+    fn origin_pr_reviewed_baseline(&self, work_item_id: &str) -> Result<Option<(String, String)>> {
+        self.work_db.get_pr_metadata_followup_baseline(work_item_id)
     }
 
     /// Pin the origin PR title/body before the first worker run. Never
@@ -495,12 +545,17 @@ impl WorkerCompletionHandler {
         }
         // Only the first worker run may pin: after an earlier run reached a
         // worker the live text may already hold its edit, and pinning that
-        // would make a correct edit look unchanged.
-        let earlier_run_reached_worker = self
-            .work_db
-            .list_executions(Some(&execution.work_item_id))?
-            .iter()
-            .any(|other| other.id != execution.id && other.kind == execution.kind && other.driver.is_some());
+        // would make a correct edit look unchanged. `model` (not `driver`) is
+        // the launch marker because allocation writes `driver` before launch.
+        let earlier_run_reached_worker =
+            self.work_db
+                .list_executions(Some(&execution.work_item_id))?
+                .iter()
+                .any(|other| {
+                    other.id != execution.id
+                        && other.kind == execution.kind
+                        && other.model.as_deref().is_some_and(|model| !model.trim().is_empty())
+                });
         if earlier_run_reached_worker {
             tracing::warn!(
                 execution_id = %execution.id,

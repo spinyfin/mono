@@ -543,7 +543,9 @@ impl WorkerCompletionHandler {
             .iter()
             .filter(|i| {
                 (i.kind == worker_escalation::WORKER_ESCALATION_ATTENTION_KIND
-                    || i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND)
+                    || i.kind == worker_escalation::WORKER_BLOCKED_ATTENTION_KIND
+                    || i.kind
+                        == boss_engine_storage_values::attention_kinds::PR_METADATA_BASELINE_MISSING_ATTENTION_KIND)
                     && i.status != "resolved"
             })
             .map(|i| i.kind.as_str())
