@@ -112,11 +112,11 @@
       "id": 2,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -124,7 +124,9 @@
       "targets": [
         {
           "expr": "sum(rate(nativelink_execution_completed_count_total{platform!=\"\"}[5m])) * 60 or sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) * 60",
+          "instant": true,
           "legendFormat": "Completed / min",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -171,11 +173,11 @@
       "id": 3,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -183,6 +185,8 @@
       "targets": [
         {
           "expr": "100 * sum(increase(nativelink_execution_cpu_time_seconds_count{execution_outcome=\"COMPLETED\"}[5m])) / sum(increase(nativelink_execution_cpu_time_seconds_count[5m]))",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -228,11 +232,11 @@
       "id": 4,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -240,7 +244,9 @@
       "targets": [
         {
           "expr": "sum by (platform) (nativelink_workload_queue_depth) or on() label_replace(sum(nativelink_execution_active_count{execution_stage=\"queued\"}), \"platform\", \"all\", \"\", \"\")",
+          "instant": true,
           "legendFormat": "{{platform}}",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -278,11 +284,11 @@
       "id": 5,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -290,7 +296,9 @@
       "targets": [
         {
           "expr": "sum(nativelink_execution_active_count{execution_stage=\"executing\"})",
+          "instant": true,
           "legendFormat": "Executing",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -331,19 +339,21 @@
       "id": 153,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
       },
       "targets": [
         {
-          "expr": "((sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total{platform!=\"\"}[$__rate_interval])) > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)) or ((label_replace((sum(nativelink_execution_active_count{execution_stage=\"queued\"}) / (sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) > 0)) or (sum(nativelink_execution_active_count{execution_stage=\"queued\"}) == 0), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
+          "expr": "((sum by (platform) (nativelink_workload_queue_depth) / (sum by (platform) (rate(nativelink_execution_completed_count_total{platform!=\"\"}[5m])) > 0)) or (sum by (platform) (nativelink_workload_queue_depth) == 0)) or ((label_replace((sum(nativelink_execution_active_count{execution_stage=\"queued\"}) / (sum(rate(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"}[5m])) > 0)) or (sum(nativelink_execution_active_count{execution_stage=\"queued\"}) == 0), \"platform\", \"all\", \"\", \"\")) unless on() nativelink_workload_queue_depth)",
+          "instant": true,
           "legendFormat": "{{platform}}",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -472,7 +482,7 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "value"
@@ -482,6 +492,7 @@
           "expr": "time() - nativelink_hub_start_time_seconds",
           "instant": true,
           "legendFormat": "__auto",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -529,7 +540,7 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "value"
@@ -539,6 +550,7 @@
           "expr": "changes(nativelink_hub_start_time_seconds[24h])",
           "instant": true,
           "legendFormat": "__auto",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -586,7 +598,7 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "value"
@@ -596,6 +608,7 @@
           "expr": "round(max by (instance)(increase(node_vmstat_oom_kill{instance=\"headcrash\"}[24h])))",
           "instant": true,
           "legendFormat": "__auto",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -657,7 +670,7 @@
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "value"
@@ -667,6 +680,7 @@
           "expr": "nativelink_hub_up",
           "instant": true,
           "legendFormat": "__auto",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -754,7 +768,7 @@
         "justifyMode": "center",
         "orientation": "vertical",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "text": {
@@ -769,24 +783,28 @@
           "expr": "nativelink_hub_running_release_build_number",
           "instant": true,
           "legendFormat": "Running hub build",
+          "range": false,
           "refId": "A"
         },
         {
           "expr": "nativelink_hub_latest_approved_release_build_number",
           "instant": true,
           "legendFormat": "Latest approved build",
+          "range": false,
           "refId": "B"
         },
         {
           "expr": "nativelink_hub_latest_built_release_build_number",
           "instant": true,
           "legendFormat": "Latest main build",
+          "range": false,
           "refId": "C"
         },
         {
           "expr": "(max(nativelink_hub_version_behind_approved) == 1) or (max(nativelink_hub_version_behind_built) == 1) or vector(0)",
           "instant": true,
           "legendFormat": "Release drift",
+          "range": false,
           "refId": "D"
         }
       ],
@@ -929,11 +947,11 @@
       "id": 10,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -941,7 +959,9 @@
       "targets": [
         {
           "expr": "sum(rate(nativelink_execution_stage_transitions_total[1m]))",
+          "instant": true,
           "legendFormat": "Transitions/sec",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1024,11 +1044,11 @@
       "id": 8,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -1036,6 +1056,8 @@
       "targets": [
         {
           "expr": "sum(nativelink_execution_completed_count_total{platform!=\"\"}) or sum(nativelink_execution_stage_transitions_total{execution_stage=\"completed\"})",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1147,11 +1169,11 @@
       "id": 9,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto",
         "orientation": "auto",
         "reduceOptions": {
-          "calcs": ["lastNotNull"],
+          "calcs": ["last"],
           "values": false
         },
         "textMode": "auto"
@@ -1159,6 +1181,8 @@
       "targets": [
         {
           "expr": "sum(increase(nativelink_execution_cpu_time_seconds_count{execution_outcome!=\"COMPLETED\"}[1h])) or vector(0)",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1214,14 +1238,16 @@
       "id": 115,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         }
       },
       "targets": [
         {
           "expr": "nativelink_hub_cache_used_bytes",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1263,14 +1289,16 @@
       "id": 116,
       "options": {
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "showThresholdMarkers": false
       },
       "targets": [
         {
           "expr": "100 * nativelink_hub_cache_used_bytes / nativelink_hub_cache_filesystem_bytes",
+          "instant": true,
           "legendFormat": "volume",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1320,14 +1348,16 @@
       "id": 117,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         }
       },
       "targets": [
         {
           "expr": "100 * sum(rate(nativelink_rpc_server_duration_seconds_count{rpc_method=\"GetActionResult\",rpc_grpc_status_code=\"0\"}[5m])) / sum(rate(nativelink_rpc_server_duration_seconds_count{rpc_method=\"GetActionResult\",rpc_grpc_status_code=~\"0|5\"}[5m]))",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1368,14 +1398,16 @@
       "id": 118,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         }
       },
       "targets": [
         {
           "expr": "deriv(nativelink_hub_cache_used_bytes[30m]) * 3600",
+          "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1416,15 +1448,17 @@
       "id": 119,
       "options": {
         "colorMode": "value",
-        "graphMode": "area",
+        "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         }
       },
       "targets": [
         {
           "expr": "nativelink_cache_entries{cache_type=~\"cas_small|cas_large|ac\"}",
+          "instant": true,
           "legendFormat": "{{cache_type}}",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1912,14 +1946,16 @@
         "colorMode": "value",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value_and_name"
       },
       "targets": [
         {
           "expr": "100 * nativelink_cache_size_bytes{cache_type=~\"cas_small|cas_large|ac\"} / nativelink_hub_store_cap_bytes{cache_type=~\"cas_small|cas_large|ac\"}",
+          "instant": true,
           "legendFormat": "{{cache_type}}",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -1966,14 +2002,16 @@
         "colorMode": "value",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value_and_name"
       },
       "targets": [
         {
           "expr": "histogram_quantile(0.5, sum by (cache_type,since,le) (rate(nativelink_hub_store_lru_age_seconds_bucket[30m])))",
+          "instant": true,
           "legendFormat": "{{cache_type}} since {{since}} p50",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -2003,14 +2041,16 @@
         "colorMode": "value",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value_and_name"
       },
       "targets": [
         {
           "expr": "sum by (cache_type) (increase(nativelink_hub_store_events_total{event=\"removed\",reason=\"lru\"}[1h]))",
+          "instant": true,
           "legendFormat": "{{cache_type}}",
+          "range": false,
           "refId": "A"
         }
       ],
@@ -2246,7 +2286,7 @@
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value"
       },
@@ -2254,6 +2294,7 @@
         {
           "expr": "nativelink_hub_status_up",
           "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -2298,7 +2339,7 @@
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value"
       },
@@ -2306,6 +2347,7 @@
         {
           "expr": "nativelink_hub_connected_workers / nativelink_hub_expected_workers",
           "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
@@ -2350,7 +2392,7 @@
         "colorMode": "background",
         "graphMode": "none",
         "reduceOptions": {
-          "calcs": ["lastNotNull"]
+          "calcs": ["last"]
         },
         "textMode": "value"
       },
@@ -2358,6 +2400,7 @@
         {
           "expr": "round(increase(nativelink_hub_store_health_timeouts_total[24h]))",
           "instant": true,
+          "range": false,
           "refId": "A"
         }
       ],
