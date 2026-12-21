@@ -25,6 +25,10 @@ use boss_engine_completion::{
 };
 use boss_engine_dispatch::coordinator::{ExecutionCoordinator, pause_bypass_decision};
 use boss_engine_driver::AgentDriver;
+use boss_engine_live_status_runtime::live_status_loop::{
+    DispatcherStats, LiveStatusBroadcaster, LiveStatusManager, LiveStatusRun, TranscriptPathCache,
+    TranscriptPathResolver, Trigger,
+};
 use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 use boss_engine_merge_poller::{
     CommandMergeProbe, MergePollerPrPollStateWriter, MergePollerQueueTimeline, MergeProbe,
@@ -43,9 +47,6 @@ use boss_engine_runtime::external_tracker::github_oauth::{
 };
 use boss_engine_runtime::host_adapter::LocalHostAdapter;
 use boss_engine_runtime::ipc_log::IpcLogger;
-use boss_engine_runtime::live_status_loop::{
-    LiveStatusBroadcaster, LiveStatusManager, LiveStatusRun, TranscriptPathResolver, Trigger,
-};
 use boss_engine_runtime::merge_when_ready;
 use boss_engine_runtime::repo_slug;
 use boss_engine_runtime::worker_registry::WorkerRegistry;
@@ -904,13 +905,13 @@ struct ServerState {
     /// call into `work_runs` succeeded. Added as the visibility
     /// surface that PR #366 did not have — without it, a stalled
     /// pipeline looked indistinguishable from a healthy one.
-    dispatcher_stats: Arc<boss_engine_runtime::live_status_loop::DispatcherStats>,
+    dispatcher_stats: Arc<DispatcherStats>,
     /// Per-run in-memory `transcript_path` cache. The dispatcher
     /// populates this whenever a hook payload carries the field and
     /// uses it as a fallback whenever a subsequent hook for the same
     /// run lacks the field. See [`TranscriptPathCache`] for why this
     /// is the structural fix for the 2026-05-12 incident.
-    transcript_path_cache: Arc<boss_engine_runtime::live_status_loop::TranscriptPathCache>,
+    transcript_path_cache: Arc<TranscriptPathCache>,
     #[builder(default = Arc::new(boss_engine_completion::agy_background_task::BackgroundTaskScanCache::new()))]
     agy_background_tasks: Arc<boss_engine_completion::agy_background_task::BackgroundTaskScanCache>,
     /// Shared by periodic and on-demand liveness reconciliation.
@@ -2126,12 +2127,8 @@ impl ServerState {
                         .with_breaker_enabled(cfg.work.enable_spawn_capability_breaker),
                 ))
                 .live_status_manager(Arc::new(LiveStatusManager::new()))
-                .dispatcher_stats(Arc::new(boss_engine_runtime::live_status_loop::DispatcherStats::new(
-                    metrics_for_dispatcher,
-                )))
-                .transcript_path_cache(Arc::new(
-                    boss_engine_runtime::live_status_loop::TranscriptPathCache::new(),
-                ))
+                .dispatcher_stats(Arc::new(DispatcherStats::new(metrics_for_dispatcher)))
+                .transcript_path_cache(Arc::new(TranscriptPathCache::new()))
                 .run_cost_capture(
                     run_cost_capture_override.unwrap_or_else(transcript_persist::run_cost_capture_for_app),
                 )

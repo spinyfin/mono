@@ -20,6 +20,7 @@ rust_library(
         "//tools/boss/engine/driver-quota:__pkg__",
         "//tools/boss/engine/event-bus:__pkg__",
         "//tools/boss/engine/host-load:__pkg__",
+        "//tools/boss/engine/live-status-runtime:__pkg__",
         "//tools/boss/engine/merge-poller:__pkg__",
         "//tools/boss/engine/metrics:__pkg__",
         "//tools/boss/engine/pr-review-sources:__pkg__",

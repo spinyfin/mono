@@ -218,7 +218,7 @@ pub struct LiveWorkerState {
     /// Free-text one-sentence description of what the worker is
     /// doing right now, generated on the engine side from a tail of
     /// the worker's transcript by a cheap summarizer model
-    /// (see `engine/src/live_status.rs`). `None` while a slot is
+    /// (see `engine/live-status-runtime/src/live_status.rs`). `None` while a slot is
     /// `Spawning`, has never been summarized, or has been idle long
     /// enough that the prior text would be misleading. The string is
     /// short (≤120 chars, single line) and intended for direct render

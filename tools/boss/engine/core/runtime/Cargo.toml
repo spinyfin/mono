@@ -11,6 +11,7 @@ test-support = [
   "boss-deterministic-resolvers/test-support",
   "boss-engine-completion/test-support",
   "boss-engine-dispatch/test-support",
+  "boss-engine-live-status-runtime/test-support",
   "boss-engine-live-worker-state/test-support",
   "boss-engine-merge-poller/test-support",
   "boss-execution-contracts/test-support",
@@ -82,6 +83,7 @@ boss-engine-gh-invocation = { path = "../../gh-invocation" }
 boss-engine-host-load = { path = "../../host-load" }
 boss-host-suspension = { path = "../../host-suspension" }
 boss-engine-live-status-redact = { path = "../../live-status-redact" }
+boss-engine-live-status-runtime = { path = "../../live-status-runtime" }
 boss-log-files = { path = "../../../log-files" }
 boss-metrics = { path = "../../metrics" }
 boss-engine-planner-validation = { path = "../../planner-validation" }
@@ -129,6 +131,9 @@ boss-pr-review-sources = { path = "../../pr-review-sources" }
 [dev-dependencies]
 boss-pane-summary = { path = "../../pane-summary" }
 boss-engine-completion = { path = "../../completion", features = ["test-support"] }
+boss-engine-live-status-runtime = { path = "../../live-status-runtime", features = [
+  "test-support",
+] }
 boss-engine-live-worker-state = { path = "../../live-worker-state", features = ["test-support"] }
 boss-engine-merge-poller = { path = "../../merge-poller", features = ["test-support"] }
 boss-execution-runner = { path = "../../execution-runner", features = ["test-support"] }

@@ -3,7 +3,7 @@
 //! Given a tail of the worker's transcript JSONL, ask a cheap
 //! summarizer model for a one-sentence description of what the worker
 //! is doing right now. The result lands on
-//! `LiveWorkerState::live_status` (set by [`crate::live_worker_state`]
+//! `LiveWorkerState::live_status` (set by [`boss_engine_live_worker_state`]
 //! via the registry update added in a follow-up PR) and is broadcast
 //! to the macOS app on the existing `worker.live_states` topic, where
 //! it renders under the Doing-card title and on the Agents-tab worker
@@ -53,10 +53,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use boss_claude_client::{self as claude_client, CallConfig, ClaudeError, Message, MessagesRequest};
 use boss_engine_live_status_redact as live_status_redact;
-
-use crate::claude_client::{self, CallConfig, ClaudeError, Message, MessagesRequest};
-use crate::utility_model::{UtilityCall, UtilityModel, UtilityTask};
+use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityTask};
 
 /// Haiku 4.5 is the right shape for a one-sentence cheap summary —
 /// see Q3 in the design doc.
@@ -99,7 +98,7 @@ pub const INSUFFICIENT_INPUT_REASON_MAX_BYTES: usize = 200;
 /// Activity-subtitle literals and projection. Owned by
 /// `boss_engine_live_worker_state` so snapshot overlay and the live-status
 /// loop cannot drift on a renamed literal.
-pub use crate::live_worker_state::{
+pub use boss_engine_live_worker_state::{
     AWAITING_INPUT_LITERAL, WAIT_OVERDUE_LITERAL, WAITING_ON_WORK_LITERAL,
     overlay_activity_subtitle as activity_subtitle,
 };
@@ -561,7 +560,7 @@ pub enum ClaudeReply {
     Malformed(String),
 }
 
-/// Ask for a one-sentence summary via the shared [`crate::claude_client`]
+/// Ask for a one-sentence summary via the shared [`boss_claude_client`]
 /// pipeline, addressed at whatever the [`UtilityModel`] provider resolved.
 /// Returns `ClaudeReply` (success vs. post-filter-dropped) on a successful
 /// round trip, or the shared [`ClaudeError`] which `summarize_transcript` maps
@@ -860,12 +859,12 @@ mod tests {
 
     /// A provider with no credential resolvable for `LiveStatus`. Built
     /// through the injectable lookup so the test never touches process env.
-    fn keyless_provider() -> crate::utility_model::AnthropicUtilityModel {
-        crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None)
+    fn keyless_provider() -> boss_engine_utility_model::AnthropicUtilityModel {
+        boss_engine_utility_model::AnthropicUtilityModel::from_lookup(None, |_| None)
     }
 
-    fn keyed_provider() -> crate::utility_model::AnthropicUtilityModel {
-        crate::utility_model::AnthropicUtilityModel::from_lookup(Some("key".to_owned()), |_| None)
+    fn keyed_provider() -> boss_engine_utility_model::AnthropicUtilityModel {
+        boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("key".to_owned()), |_| None)
     }
 
     #[test]
@@ -1044,8 +1043,9 @@ mod tests {
         // Drive the real entry point through a provider pointed at the mock,
         // so the endpoint/model/credential all come from the seam rather than
         // from constants this test re-declares.
-        let provider = crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
-            .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
         let call = provider.resolve(UtilityTask::LiveStatus).expect("key was supplied");
         assert_eq!(call.model, SUMMARY_MODEL);
 
@@ -1080,8 +1080,9 @@ mod tests {
             )))
             .mount(&server)
             .await;
-        let provider = crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
-            .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
         let lines = vec![json!({"type": "system", "message": "turn started"})];
         let outcome = summarize_transcript(&provider, &lines).await;
         let SummarizerOutcome::InsufficientInput {
@@ -1111,8 +1112,9 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let provider = crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
-            .with_endpoint(format!("{}/v1/messages", server.uri()));
+        let provider =
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+                .with_endpoint(format!("{}/v1/messages", server.uri()));
         let lines = vec![assistant_text("Investigating the scroll handler bug")];
         let outcome = summarize_transcript(&provider, &lines).await;
         assert!(

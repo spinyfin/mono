@@ -45,13 +45,13 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::driver::{AgentDriver, TranscriptSessionNormalizer};
-use crate::live_status::{self, SummarizerOutcome};
-use crate::live_worker_state::LiveWorkerStateRegistry;
-use crate::metrics::Registry;
-use crate::transcript_tail::TranscriptTail;
-use crate::utility_model::UtilityModel;
+use boss_engine_driver::{AgentDriver, TranscriptSessionNormalizer};
+use boss_engine_live_worker_state::LiveWorkerStateRegistry;
+use boss_engine_utility_model::UtilityModel;
+use boss_metrics::Registry;
+use boss_transcript_tail::TranscriptTail;
 
+use crate::live_status::{self, SummarizerOutcome};
 pub use crate::worker_refresh_liveness::WorkerRefreshPermit;
 
 #[cfg(test)]
@@ -152,52 +152,52 @@ fn epoch_now() -> i64 {
 // Counter handles for DispatcherStats. Registered via
 // `register_metrics` which is called from `boss_engine_app::metrics_init::init_all` at
 // engine startup.
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_HOOK_EVENTS_TOTAL,
     "dispatcher.hook_events.total",
     "Total hook events received by dispatch_live_worker_state."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_HOOK_EVENTS_DROPPED_MISSING_RUN_ID,
     "dispatcher.hook_events.dropped_missing_run_id",
     "Hook events dropped because no run_id could be resolved."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_HOOK_EVENTS_WITH_TRANSCRIPT_PATH,
     "dispatcher.hook_events.with_transcript_path",
     "Hook events whose payload carried a non-empty transcript_path."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_HOOK_EVENTS_WITHOUT_TRANSCRIPT_PATH,
     "dispatcher.hook_events.without_transcript_path",
     "Hook events whose payload lacked transcript_path (cache may cover)."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_TRANSCRIPT_PATH_PERSIST_UPDATED,
     "dispatcher.transcript_path_persist.updated",
     "set_run_transcript_path_if_unset calls that updated a work_runs row."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_TRANSCRIPT_PATH_PERSIST_NOOP,
     "dispatcher.transcript_path_persist.noop",
     "Persist calls where the row already had transcript_path set."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_TRANSCRIPT_PATH_PERSIST_ROW_MISSING,
     "dispatcher.transcript_path_persist.row_missing",
     "Persist calls where no matching work_runs row exists yet."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_TRANSCRIPT_PATH_PERSIST_ERR,
     "dispatcher.transcript_path_persist.err",
     "Persist calls that returned Err (DB write failed)."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_TRANSCRIPT_PATH_PERSIST_FROM_CACHE,
     "dispatcher.transcript_path_persist.from_cache",
     "Persist calls that resolved transcript_path from the in-memory cache."
 );
-crate::register_counter!(
+boss_metrics::register_counter!(
     DISPATCHER_HOOK_EVENTS_FOR_TERMINAL_EXECUTION,
     "dispatcher.hook_events.for_terminal_execution",
     "Hook events that arrived for an execution the engine already considers terminal \
@@ -547,7 +547,7 @@ pub trait TranscriptPathResolver: Send + Sync {
     /// Check process/session liveness before reading a cached transcript.
     ///
     /// Default is [`WorkerRefreshPermit::Refresh`]. Production consults
-    /// [`crate::worker_refresh_liveness::evaluate`] once per call; the
+    /// [`crate::worker_refresh_liveness::evaluate_with_observer`] once per call; the
     /// per-slot loop reuses that permit for the pre-model gates in a cycle
     /// and re-checks only before publishing a model response. Confirmed
     /// death parks the loop until a later Alive inspection or re-adoption.
@@ -883,7 +883,7 @@ impl LiveStatusManager {
 /// (`transcript_session()` when the driver correlates rows, else the
 /// per-row `normalize_transcript_entry`) so a pin change cannot fork
 /// the dialect used to read a running worker's native transcript.
-pub(crate) fn normalize_lines(
+pub fn normalize_lines(
     driver: &dyn AgentDriver,
     session: &mut Option<Box<dyn TranscriptSessionNormalizer>>,
     lines: Vec<Value>,
@@ -1425,13 +1425,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Mutex as TokioMutex;
 
-    use crate::driver::test_support::codex_homes_override;
-    use crate::driver::{
+    use async_trait::async_trait;
+    use boss_engine_driver::test_support::codex_homes_override;
+    use boss_engine_driver::{
         CapabilitySet, DriverDescriptor, PermissionArtifacts, PermissionInput, ProgressFidelity, ProgressIngress,
         ProgressObservationConfig, SpawnPlan, SpawnRequest, ToolUseInterceptionConfig, ToolUseInterceptionWiring,
         TurnEnd, WorkerErrorClass,
     };
-    use async_trait::async_trait;
     use boss_engine_structured_output::StructuredOutputKind;
     use boss_engine_structured_output::fallback::FallbackCandidate;
     use boss_protocol::{NormalizeError, WorkerEvent};
@@ -1443,11 +1443,14 @@ mod tests {
     /// `SummarizerOutcome::NoApiKey` and never issues a network call — the
     /// exact behaviour these tests relied on when the slot took a `None` key.
     fn keyless_utility() -> Arc<dyn UtilityModel> {
-        Arc::new(crate::utility_model::AnthropicUtilityModel::from_lookup(None, |_| None))
+        Arc::new(boss_engine_utility_model::AnthropicUtilityModel::from_lookup(
+            None,
+            |_| None,
+        ))
     }
 
     fn claude_driver() -> Arc<dyn AgentDriver> {
-        Arc::new(crate::driver::ClaudeDriver)
+        Arc::new(boss_engine_driver::ClaudeDriver)
     }
 
     fn live_run(run_id: &str) -> LiveStatusRun {
@@ -1476,14 +1479,14 @@ mod tests {
             _: &Path,
             _: &str,
             _: &str,
-        ) -> anyhow::Result<Option<crate::driver::DriverRuntimeState>> {
+        ) -> anyhow::Result<Option<boss_engine_driver::DriverRuntimeState>> {
             unimplemented!()
         }
         async fn teardown_workspace(
             &self,
             _: Option<&Path>,
             _: &str,
-            _: Option<&crate::driver::DriverRuntimeState>,
+            _: Option<&boss_engine_driver::DriverRuntimeState>,
         ) -> anyhow::Result<()> {
             unimplemented!()
         }
@@ -1580,7 +1583,7 @@ mod tests {
                 "payload":{"type":"turn_aborted","reason":"interrupted"}
             }),
         ];
-        let driver = crate::driver::CodexDriver::default();
+        let driver = boss_engine_driver::CodexDriver::default();
         let mut session = driver.transcript_session();
         let normalized = normalize_lines(&driver, &mut session, lines);
         let rendered = live_status::redact_and_assemble(&normalized);
@@ -1612,7 +1615,7 @@ mod tests {
                 }
             }),
         ];
-        let driver = crate::driver::CodexDriver::default();
+        let driver = boss_engine_driver::CodexDriver::default();
         let mut session = driver.transcript_session();
         let normalized = normalize_lines(&driver, &mut session, lines);
         let rendered = live_status::redact_and_assemble(&normalized);
@@ -1626,7 +1629,7 @@ mod tests {
 
     #[test]
     fn kiro_rendering_keeps_evidence_without_keyed_credentials() {
-        let driver = crate::driver::DriverRegistry::shared()
+        let driver = boss_engine_driver::DriverRegistry::shared()
             .require_for_transcript("kiro")
             .unwrap();
         let path = "tools/boss/engine/driver/src/kiro/transcript.rs";
@@ -1637,8 +1640,8 @@ mod tests {
             serde_json::json!({"payload":{"type":"session_metadata", "value":{"password":"hunter2", "refresh_token":"violet-rose-42"}}}),
         ];
         let normalized = normalize_lines(driver.as_ref(), &mut driver.transcript_session(), lines);
-        let events = crate::transcript_markdown::parse_transcript_values(normalized);
-        let rendered = crate::transcript_markdown::render_text(&events, &Default::default());
+        let events = boss_transcript_markdown::parse_transcript_values(normalized);
+        let rendered = boss_transcript_markdown::render_text(&events, &Default::default());
         assert!(rendered.contains(path), "{rendered}");
         assert!(rendered.contains(sha), "{rendered}");
         for secret in ["hunter2", "violet-rose-42", "AKIAIOSFODNN7EXAMPLE"] {
@@ -1648,7 +1651,7 @@ mod tests {
 
     #[tokio::test]
     async fn kiro_sensitive_results_and_truncation_use_production_ingestion() {
-        let driver = crate::driver::DriverRegistry::shared()
+        let driver = boss_engine_driver::DriverRegistry::shared()
             .require_for_transcript("kiro")
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1672,8 +1675,8 @@ mod tests {
         assert!(boss_engine_live_status_redact::should_drop_entry(&buffer[0]));
         assert!(live_status::redact_and_assemble(&buffer).is_empty());
         assert!(!serde_json::to_string(&buffer).unwrap().contains("violet-rose-42"));
-        let events = crate::transcript_markdown::parse_transcript_values(buffer.clone());
-        let rendered = crate::transcript_markdown::render_text(&events, &Default::default());
+        let events = boss_transcript_markdown::parse_transcript_values(buffer.clone());
+        let rendered = boss_transcript_markdown::render_text(&events, &Default::default());
         assert!(!rendered.contains("violet-rose-42"), "{rendered}");
 
         // Leave a pending call in the old generation, then truncate to an
@@ -1706,11 +1709,12 @@ mod tests {
             "stale call correlation survived truncation"
         );
         assert!(!serde_json::to_string(&buffer).unwrap().contains("violet-rose-42"));
-        let events = crate::transcript_markdown::parse_transcript_values(buffer);
-        let text = crate::transcript_markdown::render_text(&events, &Default::default());
-        let markdown = crate::transcript_markdown::segments_to_markdown(
-            &crate::transcript_markdown::events_to_segments(&events, &Default::default()),
-        );
+        let events = boss_transcript_markdown::parse_transcript_values(buffer);
+        let text = boss_transcript_markdown::render_text(&events, &Default::default());
+        let markdown = boss_transcript_markdown::segments_to_markdown(&boss_transcript_markdown::events_to_segments(
+            &events,
+            &Default::default(),
+        ));
         for rendered in [text, markdown] {
             assert!(!rendered.contains("violet-rose-42"), "{rendered}");
             assert!(rendered.contains("output withheld"), "{rendered}");
@@ -1838,7 +1842,7 @@ mod tests {
             .mount(&server)
             .await;
         let utility: Arc<dyn UtilityModel> = Arc::new(
-            crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
                 .with_endpoint(format!("{}/v1/messages", server.uri())),
         );
         let registry = Arc::new(LiveWorkerStateRegistry::new());
@@ -1848,7 +1852,7 @@ mod tests {
         let resolver: Arc<dyn TranscriptPathResolver> = Arc::new(CannedResolver::new(Some(transcript.to_path_buf())));
         manager.start_slot(
             9,
-            LiveStatusRun::new(run_id, Arc::new(crate::driver::CodexDriver::default())),
+            LiveStatusRun::new(run_id, Arc::new(boss_engine_driver::CodexDriver::default())),
             utility,
             registry.clone(),
             broadcaster,
@@ -1925,7 +1929,7 @@ mod tests {
             .mount(&server)
             .await;
         let utility: Arc<dyn UtilityModel> = Arc::new(
-            crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
                 .with_endpoint(format!("{}/v1/messages", server.uri())),
         );
         let run_id = "run-codex-spoke-custody";
@@ -1939,7 +1943,7 @@ mod tests {
         ));
         manager.start_slot(
             4,
-            LiveStatusRun::new(run_id, Arc::new(crate::driver::CodexDriver::default())),
+            LiveStatusRun::new(run_id, Arc::new(boss_engine_driver::CodexDriver::default())),
             utility,
             registry.clone(),
             broadcaster,
@@ -1985,7 +1989,7 @@ mod tests {
             .mount(&server)
             .await;
         let utility: Arc<dyn UtilityModel> = Arc::new(
-            crate::utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
+            boss_engine_utility_model::AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None)
                 .with_endpoint(format!("{}/v1/messages", server.uri())),
         );
         let registry = Arc::new(LiveWorkerStateRegistry::new());

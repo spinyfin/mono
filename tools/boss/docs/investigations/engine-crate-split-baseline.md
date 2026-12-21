@@ -1394,11 +1394,11 @@ core/src/coordinator_usage_context_tests.rs
 #### live-status-runtime
 
 ```text
-core/src/live_status.rs
-core/src/live_status_codex_input_tests.rs
-core/src/live_status_loop.rs
-core/src/live_status_refresh_tests.rs
-core/src/worker_refresh_liveness.rs
+live-status-runtime/src/live_status.rs
+live-status-runtime/src/live_status_codex_input_tests.rs
+live-status-runtime/src/live_status_loop.rs
+live-status-runtime/src/live_status_refresh_tests.rs
+live-status-runtime/src/worker_refresh_liveness.rs
 ```
 
 #### rpc-read-admission
