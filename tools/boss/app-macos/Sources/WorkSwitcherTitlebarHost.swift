@@ -19,7 +19,14 @@ final class WindowFullScreenObserver: ObservableObject {
         detach()
         guard let window else { return }
         observedWindow = window
-        isFullScreen = window.styleMask.contains(.fullScreen)
+        let next = window.styleMask.contains(.fullScreen)
+        // `updateNSView` calls attach; publishing during a view update is
+        // illegal, so apply on the next main-runloop turn if the window is
+        // still the one we attached.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.observedWindow === window else { return }
+            self.applyIsFullScreen(next)
+        }
 
         let center = NotificationCenter.default
         tokens = [
@@ -29,7 +36,7 @@ final class WindowFullScreenObserver: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.isFullScreen = true
+                    self?.applyIsFullScreen(true)
                 }
             },
             // Move back to the sidebar before the traffic lights animate back in.
@@ -39,7 +46,7 @@ final class WindowFullScreenObserver: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.isFullScreen = false
+                    self?.applyIsFullScreen(false)
                 }
             },
             center.addObserver(
@@ -48,7 +55,7 @@ final class WindowFullScreenObserver: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.isFullScreen = false
+                    self?.applyIsFullScreen(false)
                 }
             },
         ]
@@ -61,6 +68,25 @@ final class WindowFullScreenObserver: ObservableObject {
         }
         tokens.removeAll()
         observedWindow = nil
+    }
+
+    private func applyIsFullScreen(_ next: Bool) {
+        if isFullScreen != next {
+            isFullScreen = next
+        }
+    }
+}
+
+/// Whether the titlebar host currently has a usable picker frame. Starts
+/// false so the sidebar row stays up until install succeeds.
+@MainActor
+final class WorkSwitcherTitlebarInstallState: ObservableObject {
+    @Published private(set) var isMounted = false
+
+    func setMounted(_ mounted: Bool) {
+        if isMounted != mounted {
+            isMounted = mounted
+        }
     }
 }
 
@@ -87,10 +113,12 @@ private struct WorkSwitcherTitlebarSnapshot: Equatable {
 /// full screen and the Work sidebar is visible.
 struct WorkSwitcherSidebarToolbarContent: View {
     let model: ChatViewModel
+    var openAttentions: (() -> Void)? = nil
     @StateObject private var state: WorkPresentationValue<WorkSwitcherTitlebarSnapshot>
 
-    init(model: ChatViewModel) {
+    init(model: ChatViewModel, openAttentions: (() -> Void)? = nil) {
         self.model = model
+        self.openAttentions = openAttentions
         _state = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
             WorkSwitcherTitlebarSnapshot(model: model)
         })
@@ -105,8 +133,10 @@ struct WorkSwitcherSidebarToolbarContent: View {
                 showsProductActions: value.isKanban,
                 editorialControlsEnabled: value.editorialControlsEnabled,
                 isConnected: value.isConnected,
-                hasSelectedProduct: value.hasSelectedProduct
+                hasSelectedProduct: value.hasSelectedProduct,
+                openAttentions: openAttentions
             )
+            .id(value.isKanban)
         }
     }
 }
@@ -119,28 +149,43 @@ struct WorkSwitcherSidebarToolbarContent: View {
 /// accessibility node or `⌘⇧P` responder.
 @MainActor
 final class WorkSwitcherTitlebarHost {
+    /// Narrower than this after toggle-clamping is treated as unusable; the
+    /// host reports failure so the sidebar row stays. Chosen below the ~92pt
+    /// strip left of `boss.sidebarToggle` in the capture window so the
+    /// intended maximized layout still hosts in the titlebar.
+    static let minimumSwitcherWidth: CGFloat = 72
+
     private var container: WorkSwitcherTitlebarContainer?
     private weak var attachedWindow: NSWindow?
     private weak var observedSplitView: NSSplitView?
+    private weak var titlebarWindow: NSWindow?
     private var windowResizeToken: NSObjectProtocol?
+    private var titlebarWindowResizeToken: NSObjectProtocol?
     private var splitResizeToken: NSObjectProtocol?
     private var isPresented = false
+    private var lastReportedMounted = false
+
+    /// Called whenever the host gains or loses a usable titlebar frame.
+    /// The SwiftUI owner must apply the value on the next runloop turn when
+    /// this fires from `updateNSView`.
+    var onMountedChange: ((Bool) -> Void)?
 
     /// Exposed for unit tests.
     var installedContainerView: WorkSwitcherTitlebarContainer? { container }
 
+    @discardableResult
     func update(
         window: NSWindow?,
         content: AnyView,
         isPresented: Bool
-    ) {
+    ) -> Bool {
         self.isPresented = isPresented
         guard let window else {
             detach()
-            return
+            return false
         }
         if attachedWindow !== window {
-            detach()
+            detachFromWindowKeepingContainer()
             attachedWindow = window
             windowResizeToken = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResizeNotification,
@@ -158,18 +203,26 @@ final class WorkSwitcherTitlebarHost {
                 container.isHidden = true
                 container.hosting.rootView = AnyView(EmptyView())
             }
-            return
+            reportMounted(false)
+            return false
         }
 
-        guard let titlebarView = Self.findTitlebarView(in: window) else { return }
+        guard let titlebarView = Self.findTitlebarView(in: window) else {
+            if let container {
+                container.isHidden = true
+            }
+            reportMounted(false)
+            return false
+        }
         let container = container ?? makeContainer()
         if container.superview !== titlebarView {
             titlebarView.addSubview(container)
         }
         container.hosting.rootView = content
-        container.isHidden = false
+        observeTitlebarWindowIfNeeded(titlebarView)
         observeSplitViewIfNeeded(in: window)
         layoutIfNeeded()
+        return lastReportedMounted
     }
 
     func layoutIfNeeded() {
@@ -179,24 +232,38 @@ final class WorkSwitcherTitlebarHost {
               let titlebarView = container.superview else { return }
         guard let frame = Self.computeFrame(in: titlebarView, window: window, hosting: container.hosting) else {
             container.frame = .zero
+            container.isHidden = true
+            reportMounted(false)
             return
         }
         container.frame = frame
+        container.isHidden = false
+        reportMounted(true)
     }
 
     func detach() {
+        detachFromWindowKeepingContainer()
+        container?.removeFromSuperview()
+        container = nil
+        reportMounted(false)
+    }
+
+    private func detachFromWindowKeepingContainer() {
         let center = NotificationCenter.default
         if let windowResizeToken {
             center.removeObserver(windowResizeToken)
+        }
+        if let titlebarWindowResizeToken {
+            center.removeObserver(titlebarWindowResizeToken)
         }
         if let splitResizeToken {
             center.removeObserver(splitResizeToken)
         }
         windowResizeToken = nil
+        titlebarWindowResizeToken = nil
         splitResizeToken = nil
         observedSplitView = nil
-        container?.removeFromSuperview()
-        container = nil
+        titlebarWindow = nil
         attachedWindow = nil
     }
 
@@ -228,6 +295,32 @@ final class WorkSwitcherTitlebarHost {
         }
     }
 
+    private func observeTitlebarWindowIfNeeded(_ titlebarView: NSView) {
+        let next = titlebarView.window
+        guard next !== titlebarWindow else { return }
+        if let titlebarWindowResizeToken {
+            NotificationCenter.default.removeObserver(titlebarWindowResizeToken)
+            self.titlebarWindowResizeToken = nil
+        }
+        titlebarWindow = next
+        guard let next, next !== attachedWindow else { return }
+        titlebarWindowResizeToken = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: next,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.layoutIfNeeded()
+            }
+        }
+    }
+
+    private func reportMounted(_ mounted: Bool) {
+        guard lastReportedMounted != mounted else { return }
+        lastReportedMounted = mounted
+        onMountedChange?(mounted)
+    }
+
     static func computeFrame(
         in titlebarView: NSView,
         window: NSWindow,
@@ -237,27 +330,26 @@ final class WorkSwitcherTitlebarHost {
               let sidebarView = split.arrangedSubviews.first else {
             return nil
         }
-        let sidebarRect = sidebarView.convert(sidebarView.bounds, to: titlebarView)
+        let sidebarRect = convert(sidebarView.bounds, from: sidebarView, to: titlebarView)
         let originX = max(0, sidebarRect.minX)
         var maxX = sidebarRect.maxX
 
         if let toggleItem = window.toolbar?.items.first(where: {
             $0.itemIdentifier.rawValue.contains("boss.sidebarToggle")
         }),
-           let toggleView = toggleItem.view,
-           toggleView.window === window {
-            let toggleRect = toggleView.convert(toggleView.bounds, to: titlebarView)
+           let toggleView = toggleItem.view {
+            let toggleRect = convert(toggleView.bounds, from: toggleView, to: titlebarView)
             if toggleRect.minX > originX && toggleRect.minX < maxX {
                 maxX = toggleRect.minX - 4
             }
         }
 
         let width = max(0, maxX - originX)
-        guard width > 1 else { return nil }
+        guard width >= minimumSwitcherWidth else { return nil }
 
         let barRect: NSRect
         if let toolbarView = findView(matchingClassName: "NSToolbarView", in: titlebarView) {
-            barRect = toolbarView.convert(toolbarView.bounds, to: titlebarView)
+            barRect = convert(toolbarView.bounds, from: toolbarView, to: titlebarView)
         } else {
             barRect = titlebarView.bounds
         }
@@ -268,9 +360,16 @@ final class WorkSwitcherTitlebarHost {
         return NSRect(x: originX, y: y, width: width, height: height)
     }
 
+    /// Native full screen can reparent the toolbar into an
+    /// `NSToolbarFullScreenWindow`. Search this window, its children, and
+    /// any full-screen toolbar window.
     static func findTitlebarView(in window: NSWindow) -> NSView? {
-        guard let frameView = window.contentView?.superview else { return nil }
-        return findView(matchingClassName: "NSTitlebarView", in: frameView)
+        for candidate in titlebarCandidateWindows(for: window) {
+            if let found = titlebarView(in: candidate) {
+                return found
+            }
+        }
+        return nil
     }
 
     static func outermostVerticalSplitView(in view: NSView?) -> NSSplitView? {
@@ -281,6 +380,53 @@ final class WorkSwitcherTitlebarHost {
                 return split
             }
             queue.append(contentsOf: next.subviews)
+        }
+        return nil
+    }
+
+    static func convert(_ rect: NSRect, from source: NSView, to destination: NSView) -> NSRect {
+        if source.window === destination.window {
+            return source.convert(rect, to: destination)
+        }
+        guard let sourceWindow = source.window, let destWindow = destination.window else {
+            return source.convert(rect, to: destination)
+        }
+        let inSourceWindow = source.convert(rect, to: nil)
+        let screenRect = sourceWindow.convertToScreen(inSourceWindow)
+        let inDestWindow = destWindow.convertFromScreen(screenRect)
+        return destination.convert(inDestWindow, from: nil)
+    }
+
+    private static func titlebarCandidateWindows(for window: NSWindow) -> [NSWindow] {
+        var seen = Set<ObjectIdentifier>()
+        var candidates: [NSWindow] = []
+        func append(_ candidate: NSWindow) {
+            let id = ObjectIdentifier(candidate)
+            guard !seen.contains(id) else { return }
+            seen.insert(id)
+            candidates.append(candidate)
+        }
+        append(window)
+        for child in window.childWindows ?? [] {
+            append(child)
+        }
+        for other in NSApp.windows where other !== window {
+            let typeName = String(describing: type(of: other))
+            if other.parent === window || typeName.contains("FullScreen") {
+                append(other)
+            }
+        }
+        return candidates
+    }
+
+    private static func titlebarView(in window: NSWindow) -> NSView? {
+        if let frameView = window.contentView?.superview,
+           let found = findView(matchingClassName: "NSTitlebarView", in: frameView) {
+            return found
+        }
+        if let content = window.contentView,
+           let found = findView(matchingClassName: "NSTitlebarView", in: content) {
+            return found
         }
         return nil
     }
@@ -325,7 +471,9 @@ final class WorkSwitcherTitlebarContainer: NSView {
 struct WorkSwitcherTitlebarAnchor: NSViewRepresentable {
     let model: ChatViewModel
     let observer: WindowFullScreenObserver
+    let install: WorkSwitcherTitlebarInstallState
     let isPresented: Bool
+    let openWindow: OpenWindowAction
 
     func makeNSView(context: Context) -> AnchorView {
         let view = AnchorView(frame: .zero)
@@ -338,8 +486,10 @@ struct WorkSwitcherTitlebarAnchor: NSViewRepresentable {
         context.coordinator.update(
             window: nsView.window,
             observer: observer,
+            install: install,
             model: model,
-            isPresented: isPresented
+            isPresented: isPresented,
+            openWindow: openWindow
         )
     }
 
@@ -366,39 +516,72 @@ struct WorkSwitcherTitlebarAnchor: NSViewRepresentable {
     final class Coordinator {
         let host = WorkSwitcherTitlebarHost()
         private weak var observer: WindowFullScreenObserver?
+        private weak var install: WorkSwitcherTitlebarInstallState?
         private weak var model: ChatViewModel?
         private var isPresented = false
+        private var openWindow: OpenWindowAction?
+        private var pendingMounted: Bool?
+
+        init() {
+            host.onMountedChange = { [weak self] mounted in
+                self?.scheduleMounted(mounted)
+            }
+        }
 
         func attachWindow(_ window: NSWindow?) {
             observer?.attach(to: window)
-            guard let model else { return }
-            host.update(
-                window: window,
-                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
-                isPresented: isPresented
-            )
+            publishHostedContent(window: window)
         }
 
         func update(
             window: NSWindow?,
             observer: WindowFullScreenObserver,
+            install: WorkSwitcherTitlebarInstallState,
             model: ChatViewModel,
-            isPresented: Bool
+            isPresented: Bool,
+            openWindow: OpenWindowAction
         ) {
             self.observer = observer
+            self.install = install
             self.model = model
             self.isPresented = isPresented
+            self.openWindow = openWindow
             observer.attach(to: window)
-            host.update(
-                window: window,
-                content: AnyView(WorkSwitcherSidebarToolbarContent(model: model)),
-                isPresented: isPresented
-            )
+            publishHostedContent(window: window)
         }
 
         func tearDown() {
             observer?.detach()
             host.detach()
+        }
+
+        private func publishHostedContent(window: NSWindow?) {
+            guard let model else { return }
+            let content: AnyView
+            if let openWindow {
+                content = AnyView(
+                    WorkSwitcherSidebarToolbarContent(
+                        model: model,
+                        openAttentions: { openWindow(id: "attentions") }
+                    )
+                )
+            } else {
+                content = AnyView(WorkSwitcherSidebarToolbarContent(model: model))
+            }
+            host.update(
+                window: window,
+                content: content,
+                isPresented: isPresented
+            )
+        }
+
+        private func scheduleMounted(_ mounted: Bool) {
+            pendingMounted = mounted
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let pending = self.pendingMounted else { return }
+                self.pendingMounted = nil
+                self.install?.setMounted(pending)
+            }
         }
     }
 }

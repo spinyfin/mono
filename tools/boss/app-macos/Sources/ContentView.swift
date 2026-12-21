@@ -65,6 +65,7 @@ private struct WindowContentView: View, @MainActor Equatable {
     @EnvironmentObject private var updateModel: UpdateModel
     @StateObject private var windowUpdates: WindowPresentationUpdates
     @StateObject private var fullScreenObserver = WindowFullScreenObserver()
+    @StateObject private var titlebarInstall = WorkSwitcherTitlebarInstallState()
 
     init(model: ChatViewModel, isWindowFullScreenOverride: Bool? = nil) {
         self.model = model
@@ -85,6 +86,13 @@ private struct WindowContentView: View, @MainActor Equatable {
             navigationMode: model.navigationMode,
             isWorkSidebarHidden: model.isWorkSidebarHidden,
             isWindowFullScreen: isWindowFullScreen
+        )
+    }
+
+    private var resolvedSwitcherPlacement: WorkSwitcherPlacement? {
+        WorkSwitcherToolbar.resolvedPlacement(
+            planned: switcherPlacement,
+            titlebarMounted: titlebarInstall.isMounted
         )
     }
     #if canImport(GhosttyKit)
@@ -205,7 +213,9 @@ private struct WindowContentView: View, @MainActor Equatable {
             WorkSwitcherTitlebarAnchor(
                 model: model,
                 observer: fullScreenObserver,
-                isPresented: switcherPlacement == .sidebarToolbar
+                install: titlebarInstall,
+                isPresented: switcherPlacement == .sidebarToolbar,
+                openWindow: openWindow
             )
             .frame(width: 0, height: 0)
         }
@@ -800,7 +810,7 @@ private struct WindowContentView: View, @MainActor Equatable {
     /// picker pinned at the top whenever active products exist).
     @ViewBuilder
     private var workSidebar: some View {
-        let showsInSidebar = switcherPlacement == .sidebar
+        let showsInSidebar = resolvedSwitcherPlacement == .sidebar
         if model.navigator.mode == .navigator {
             WorkNavigatorSidebar(model: model, focus: $navigatorFocus, showsSwitcherInSidebar: showsInSidebar).equatable()
         } else {
@@ -855,7 +865,7 @@ private struct WindowContentView: View, @MainActor Equatable {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Select a product")
                         .font(.title3.weight(.semibold))
-                    Text(WorkSwitcherToolbar.selectProductInstruction(isWorkSidebarHidden: model.isWorkSidebarHidden))
+                    Text(WorkSwitcherToolbar.selectProductInstruction(placement: resolvedSwitcherPlacement))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)

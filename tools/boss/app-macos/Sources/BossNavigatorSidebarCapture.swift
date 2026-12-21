@@ -66,7 +66,7 @@ enum BossNavigatorSidebarCapture {
             model.presentationUpdates.flush()
             // AppKit may restore a narrower saved column width; pin the
             // project navigator's ideal width, without saving it anywhere.
-            if let split = outermostSplitView(captureWindow.contentView) {
+            if let split = WorkSwitcherTitlebarHost.outermostVerticalSplitView(in: captureWindow.contentView) {
                 split.autosaveName = nil
                 split.setPosition(280, ofDividerAt: 0)
             }
@@ -87,18 +87,6 @@ enum BossNavigatorSidebarCapture {
                 }
             }
         }
-    }
-
-    private static func outermostSplitView(_ view: NSView?) -> NSSplitView? {
-        var queue = view.map { [$0] } ?? []
-        while !queue.isEmpty {
-            let next = queue.removeFirst()
-            if let split = next as? NSSplitView, split.isVertical, split.arrangedSubviews.count > 1 {
-                return split
-            }
-            queue.append(contentsOf: next.subviews)
-        }
-        return nil
     }
 
     private static func makeModel() -> ChatViewModel {

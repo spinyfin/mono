@@ -22,6 +22,7 @@ struct WorkSwitcherToolbar: View {
     let model: ChatViewModel
     var productsOnly: Bool
     var chrome: WorkSwitcherChrome
+    var openAttentions: (() -> Void)? = nil
     @StateObject private var label: WorkPresentationValue<String>
     @State private var isPresented = false
     @Environment(\.isEnabled) private var isEnabled
@@ -29,11 +30,13 @@ struct WorkSwitcherToolbar: View {
     init(
         model: ChatViewModel,
         productsOnly: Bool = false,
-        chrome: WorkSwitcherChrome = .toolbar
+        chrome: WorkSwitcherChrome = .toolbar,
+        openAttentions: (() -> Void)? = nil
     ) {
         self.model = model
         self.productsOnly = productsOnly
         self.chrome = chrome
+        self.openAttentions = openAttentions
         _label = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
             productsOnly ? model.workProductSwitcherLabel : model.workSwitcherLabel
         })
@@ -53,6 +56,18 @@ struct WorkSwitcherToolbar: View {
         return isWindowFullScreen ? .sidebarToolbar : .sidebar
     }
 
+    /// Keep the picker in the sidebar until the titlebar host reports a
+    /// usable frame, so a failed full-screen install cannot hide it.
+    static func resolvedPlacement(
+        planned: WorkSwitcherPlacement?,
+        titlebarMounted: Bool
+    ) -> WorkSwitcherPlacement? {
+        if planned == .sidebarToolbar && !titlebarMounted {
+            return .sidebar
+        }
+        return planned
+    }
+
     static func isVisible(model: ChatViewModel) -> Bool {
         // The same switcher sits at the top of the Work sidebar (or the empty
         // toolbar strip above it in full screen) when that column is showing.
@@ -64,10 +79,15 @@ struct WorkSwitcherToolbar: View {
         ) == .toolbar
     }
 
-    static func selectProductInstruction(isWorkSidebarHidden: Bool) -> String {
-        isWorkSidebarHidden
-            ? "Choose a product from the switcher in the toolbar."
-            : "Choose a product from the switcher in the sidebar."
+    static func selectProductInstruction(placement: WorkSwitcherPlacement?) -> String {
+        switch placement {
+        case .toolbar:
+            "Choose a product from the switcher in the toolbar."
+        case .sidebarToolbar:
+            "Choose a product from the switcher above the sidebar."
+        case .sidebar, nil:
+            "Choose a product from the switcher in the sidebar."
+        }
     }
 
     var body: some View {
@@ -84,7 +104,9 @@ struct WorkSwitcherToolbar: View {
         .accessibilityLabel("\(helpPrefix): \(label.value)")
         .accessibilityIdentifier("work.recentSwitcher")
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            WorkSwitcherMenu(model: model, productsOnly: productsOnly) { isPresented = false }
+            WorkSwitcherMenu(model: model, productsOnly: productsOnly, openAttentions: openAttentions) {
+                isPresented = false
+            }
         }
         .onChange(of: isEnabled) { _, enabled in
             if !enabled { isPresented = false }
@@ -133,10 +155,17 @@ struct WorkSwitcherSidebarHeader: View {
     var editorialControlsEnabled: Bool = false
     var isConnected: Bool = false
     var hasSelectedProduct: Bool = false
+    var openAttentions: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .center, spacing: 4) {
-            WorkSwitcherToolbar(model: model, productsOnly: productsOnly, chrome: .sidebar)
+            WorkSwitcherToolbar(
+                model: model,
+                productsOnly: productsOnly,
+                chrome: .sidebar,
+                openAttentions: openAttentions
+            )
+            .id(productsOnly)
             if showsProductActions {
                 if editorialControlsEnabled {
                     Button {
@@ -215,6 +244,7 @@ enum WorkSwitcherSelection: Hashable {
 struct WorkSwitcherMenu: View {
     @ObservedObject var model: ChatViewModel
     var productsOnly: Bool = false
+    var openAttentions: (() -> Void)? = nil
     var dismiss: () -> Void
     @State private var highlighted: WorkSwitcherSelection?
     @Environment(\.openWindow) private var openWindow
@@ -446,7 +476,13 @@ struct WorkSwitcherMenu: View {
     }
 
     private func activate(_ choice: WorkSwitcherSelection) {
-        choice.apply(to: model) { openWindow(id: "attentions") }
+        choice.apply(to: model) {
+            if let openAttentions {
+                openAttentions()
+            } else {
+                openWindow(id: "attentions")
+            }
+        }
         dismiss()
     }
 }
