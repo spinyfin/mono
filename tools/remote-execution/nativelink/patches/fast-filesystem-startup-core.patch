@@ -1,12 +1,11 @@
 Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
 See fast-filesystem-startup.md for semantics and rollout.
-
 diff --git a/nativelink-store/src/filesystem_store_index.rs b/nativelink-store/src/filesystem_store_index.rs
 new file mode 100644
-index 0000000..e1306a2
+index 0000000..a62a5c4
 --- /dev/null
 +++ b/nativelink-store/src/filesystem_store_index.rs
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,844 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -408,12 +407,14 @@ index 0000000..e1306a2
 +struct HashingReader<R> {
 +    inner: R,
 +    hasher: blake3::Hasher,
++    bytes_read: u64,
 +}
 +
 +impl<R: Read> Read for HashingReader<R> {
 +    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
 +        let n = self.inner.read(buf)?;
 +        self.hasher.update(&buf[..n]);
++        self.bytes_read = self.bytes_read.saturating_add(n as u64);
 +        Ok(n)
 +    }
 +}
@@ -641,10 +642,12 @@ index 0000000..e1306a2
 +    let current_fingerprints = capture_content_fingerprints(content_path).map_err(|e| {
 +        Error::from(e).append("Failed reading current content directory fingerprints")
 +    })?;
++    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
 +
 +    let mut reader = HashingReader {
 +        inner: BufReader::with_capacity(IO_BUFFER_BYTES, file),
 +        hasher: blake3::Hasher::new(),
++        bytes_read: 0,
 +    };
 +
 +    let mut magic = [0_u8; 8];
@@ -697,6 +700,25 @@ index 0000000..e1306a2
 +    let string_count = usize::try_from(u64::from_le_bytes(u64_buf))
 +        .map_err(|_| make_err!(Code::InvalidArgument, "String count overflow"))?;
 +
++    let remaining = file_len.saturating_sub(reader.bytes_read);
++    let digest_bytes =
++        (digest_count as u64).saturating_mul(PersistedDigestRecord::SERIALIZED_LEN as u64);
++    // Each string record is at least a 4-byte length, a 37-byte tail, and a
++    // trailing 32-byte checksum after all records.
++    const STRING_RECORD_OVERHEAD: u64 = 4 + 37;
++    const INDEX_CHECKSUM_LEN: u64 = 32;
++    const MAX_STRING_KEY_LEN: usize = 1024 * 1024;
++    let min_string_bytes = (string_count as u64).saturating_mul(STRING_RECORD_OVERHEAD);
++    let min_needed = digest_bytes
++        .saturating_add(min_string_bytes)
++        .saturating_add(INDEX_CHECKSUM_LEN);
++    if min_needed > remaining {
++        return Err(make_err!(
++            Code::InvalidArgument,
++            "Persisted index counts exceed remaining file length"
++        ));
++    }
++
 +    let mut digest_records = Vec::with_capacity(digest_count);
 +    let mut rec_buf = [0_u8; PersistedDigestRecord::SERIALIZED_LEN];
 +    for _ in 0..digest_count {
@@ -709,6 +731,16 @@ index 0000000..e1306a2
 +        let mut len_buf = [0_u8; 4];
 +        reader.read_exact(&mut len_buf)?;
 +        let key_len = u32::from_le_bytes(len_buf) as usize;
++        let remaining_for_key = file_len.saturating_sub(reader.bytes_read);
++        if key_len > MAX_STRING_KEY_LEN
++            || (key_len as u64).saturating_add(STRING_RECORD_OVERHEAD - 4 + INDEX_CHECKSUM_LEN)
++                > remaining_for_key
++        {
++            return Err(make_err!(
++                Code::InvalidArgument,
++                "Persisted index string key length {key_len} exceeds remaining file length"
++            ));
++        }
 +        let mut key_bytes = vec![0_u8; key_len];
 +        reader.read_exact(&mut key_bytes)?;
 +        let key = String::from_utf8(key_bytes).map_err(|_| {
@@ -885,7 +917,7 @@ index 180900b..a830595 100644
          let stores = {
              let lock = self.stores.read();
 diff --git a/nativelink-util/src/evicting_map.rs b/nativelink-util/src/evicting_map.rs
-index bb781e1..e44a320 100644
+index bb781e1..472c6d5 100644
 --- a/nativelink-util/src/evicting_map.rs
 +++ b/nativelink-util/src/evicting_map.rs
 @@ -44,6 +44,14 @@ pub struct SerializedLRU<K> {
@@ -903,7 +935,7 @@ index bb781e1..e44a320 100644
  #[derive(Debug)]
  struct EvictionItem<T: LenEntry + Debug> {
      seconds_since_anchor: i32,
-@@ -913,6 +921,170 @@ where
+@@ -913,6 +921,192 @@ where
          (true, futures.collect::<Vec<_>>().await.into_iter().next())
      }
  
@@ -934,20 +966,42 @@ index bb781e1..e44a320 100644
 +    /// timestamps become MRU so a cold directory scan can restore recency after
 +    /// inserting in readdir order. Live inserts and touches (non-negative
 +    /// timestamps) stay ahead of pre-start files (negative atime offsets).
-+    pub fn reorder_by_seconds_since_anchor(&self) {
-+        let mut state = self.state.lock();
-+        let mut items = Vec::with_capacity(state.lru.len());
-+        while let Some(item) = state.lru.pop_lru() {
-+            items.push(item);
-+        }
-+        while state.evictable_lru.pop_lru().is_some() {}
-+        items.sort_by_key(|(_, item)| item.seconds_since_anchor);
-+        for (key, item) in items {
-+            let leased = state.is_leased(key.borrow());
-+            state.lru.put(key.clone(), item);
-+            if !leased {
-+                state.evictable_lru.put(key, ());
++    ///
++    /// Sorting and the bulk of the work run outside the map lock. Cold entries
++    /// are demoted from newest to oldest in bounded chunks so `get`/`has`/
++    /// `insert` are not blocked for a multi-million-entry sort.
++    pub async fn reorder_by_seconds_since_anchor(&self) {
++        const YIELD_EVERY: usize = 16_384;
++        let snapshot: Vec<(K, i32)> = {
++            let state = self.state.lock();
++            state
++                .lru
++                .iter()
++                .filter(|(_, item)| item.seconds_since_anchor < 0)
++                .map(|(k, item)| (k.clone(), item.seconds_since_anchor))
++                .collect()
++        };
++        tokio::task::yield_now().await;
++        let mut snapshot = snapshot;
++        snapshot.sort_unstable_by_key(|(_, seconds)| *seconds);
++        tokio::task::yield_now().await;
++        for chunk in snapshot.rchunks(YIELD_EVERY) {
++            {
++                let mut state = self.state.lock();
++                for (key, expected) in chunk.iter().rev() {
++                    let Some(item) = state.lru.peek(key.borrow()) else {
++                        continue;
++                    };
++                    if item.seconds_since_anchor != *expected {
++                        continue;
++                    }
++                    state.lru.demote(key.borrow());
++                    if !state.is_leased(key.borrow()) {
++                        state.evictable_lru.demote(key.borrow());
++                    }
++                }
 +            }
++            tokio::task::yield_now().await;
 +        }
 +    }
 +
