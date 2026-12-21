@@ -429,6 +429,7 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
             GatekeeperResolution::Forward {
                 text: "Line one\nLine two".into(),
                 explanation: "Context:\nNo follow-up is filed.".into(),
+                retry_ci_on_yes: None,
             },
         )
         .unwrap_err();
@@ -442,6 +443,7 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
             GatekeeperResolution::Forward {
                 text: "Leave cleanup out of exec_1234567890abcdef?".into(),
                 explanation: "Context:\nNo follow-up is filed.".into(),
+                retry_ci_on_yes: None,
             },
         )
         .unwrap_err();
@@ -455,6 +457,7 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
             GatekeeperResolution::Forward {
                 text: "How should we proceed?".into(),
                 explanation: "Context:\nPlease check the logs and fix it yourself.".into(),
+                retry_ci_on_yes: None,
             },
         )
         .unwrap_err();
@@ -468,6 +471,7 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
             GatekeeperResolution::Forward {
                 text: "Leave cleanup out of this PR?".into(),
                 explanation: "Context:\nThis work is already tracked in a follow-up task.".into(),
+                retry_ci_on_yes: None,
             },
         )
         .unwrap_err();
@@ -483,6 +487,7 @@ fn immutable_forwards_validate_submitted_rewrite_and_per_item_deferral_claims() 
         GatekeeperResolution::Forward {
             text: "Leave cleanup out of this PR?".into(),
             explanation: "Context:\nNo follow-up is filed for the deferred cleanup.\nRecommendation:\nFix it in this PR.\nDetails:\nTracked against exec_1234567890abcdef.".into(),
+            retry_ci_on_yes: None,
         },
     )
     .unwrap();
