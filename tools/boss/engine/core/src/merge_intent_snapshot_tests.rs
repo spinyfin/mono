@@ -24,6 +24,7 @@ async fn settle(f: &DeltaReviewScene, review: &FetcherBackedRepairReview, dispat
             repair_return_to_ready: true,
             delta_ai_review: true,
             keep_minor_review_fix: false,
+            review_wakeup: false,
         },
     )
     .await
@@ -147,6 +148,7 @@ async fn prerequisite_failures_keep_the_main_check_outstanding() {
                 repair_return_to_ready: true,
                 delta_ai_review,
                 keep_minor_review_fix: false,
+                review_wakeup: false,
             };
             let settle = async || {
                 settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -210,6 +212,7 @@ async fn model_failures_after_the_snapshot_loads_get_the_ordinary_allowance() {
         repair_return_to_ready: false,
         delta_ai_review: false,
         keep_minor_review_fix: false,
+        review_wakeup: false,
     };
     let settle = async || {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, None, options)

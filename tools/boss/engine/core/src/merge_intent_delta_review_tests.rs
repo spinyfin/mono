@@ -109,6 +109,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
                 repair_return_to_ready: false,
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
+                review_wakeup: false,
             },
         )
         .await
@@ -126,6 +127,7 @@ async fn repair_return_to_ready_ends_without_questions_and_new_merge_approves_cu
                 repair_return_to_ready: true,
                 delta_ai_review: true,
                 keep_minor_review_fix: false,
+                review_wakeup: false,
             },
         )
         .await
@@ -254,6 +256,7 @@ async fn repair_return_to_ready_does_not_require_delta_ai_review() {
             repair_return_to_ready: true,
             delta_ai_review: false,
             keep_minor_review_fix: false,
+            review_wakeup: false,
         },
     )
     .await
@@ -614,6 +617,7 @@ async fn repair_return_to_ready_failed_main_fetch_ends_request_without_delta_or_
                 repair_return_to_ready: true,
                 delta_ai_review,
                 keep_minor_review_fix: false,
+                review_wakeup: false,
             },
         )
         .await
@@ -1244,6 +1248,7 @@ async fn flagged_automatic_fix_dispatches_normal_pair_delta_review_and_merges_wh
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
 
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1327,6 +1332,7 @@ async fn delta_review_findings_create_revision_keep_merge_request_and_merge_afte
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
 
     // 1. Flagged diff -> dispatches delta AI review.
@@ -1411,6 +1417,7 @@ async fn flag_off_restores_todays_owner_confirmation_question() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: false,
+        review_wakeup: false,
     };
 
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1447,6 +1454,7 @@ async fn owner_judgement_escalation_asks_concrete_question_and_is_not_recovered(
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
 
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1503,6 +1511,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
+            review_wakeup: false,
         },
     )
     .await;
@@ -1526,6 +1535,7 @@ async fn recovers_item_parked_on_legacy_diff_check_question_into_delta_review() 
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
+            review_wakeup: false,
         },
     )
     .await;
@@ -1568,6 +1578,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
+            review_wakeup: false,
         },
     )
     .await;
@@ -1592,6 +1603,7 @@ async fn recovered_parked_item_still_runs_owner_judgement_checks() {
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: true,
+            review_wakeup: false,
         },
     )
     .await;
@@ -1662,6 +1674,7 @@ async fn clean_unrelated_push_cannot_approve_or_submit_held_request() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1700,6 +1713,7 @@ async fn newer_repair_clean_verdict_still_requires_scope_assessment() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1764,6 +1778,7 @@ async fn dispatch_errors_back_off_and_exhaust_without_owner_merge_question() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     for attempt in 1..=3 {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1837,6 +1852,7 @@ async fn failed_batches_exhaust_as_operational_failure() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     for _ in 0..3 {
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
@@ -1871,6 +1887,7 @@ async fn ci_repair_between_findings_revision_and_clean_verdict_stays_on_delta_pa
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1921,6 +1938,7 @@ async fn same_head_findings_wait_for_remediation_without_merge_question() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -1968,6 +1986,7 @@ async fn dropped_delta_findings_reapprove_without_a_new_head() {
         repair_return_to_ready: false,
         keep_minor_review_fix: false,
         delta_ai_review: true,
+        review_wakeup: false,
     };
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
@@ -2029,6 +2048,7 @@ async fn owner_judgement_uses_legacy_hold_when_delta_flag_is_off() {
             repair_return_to_ready: false,
             keep_minor_review_fix: false,
             delta_ai_review: false,
+            review_wakeup: false,
         },
     )
     .await

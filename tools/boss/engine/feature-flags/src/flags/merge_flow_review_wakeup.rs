@@ -14,7 +14,9 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          verdict, a review hold or scope decision settles, or a CI remediation completes, so \
          active merge intents re-evaluate against the reviewed head and continue through \
          main-snapshot verification and enqueue without waiting for another PR poll change. \
-         Turn off to suppress these wakeups.",
+         Also continues bounce settlement in the same pass when an already-completed full-pair \
+         review can be reused. Turn off to suppress these wakeups and restore the previous \
+         two-pass bounce settlement.",
     category: "merge",
     default_enabled: true,
     capability_id: None,

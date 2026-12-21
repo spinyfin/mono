@@ -772,7 +772,18 @@ async fn review_wakeup_flag_off_waits_for_sweep() {
         "flag OFF must not enqueue without a sweep tick"
     );
 
-    // 3. A periodic backstop sweep still settles and enqueues.
+    // 3. A periodic backstop sweep still settles. Same-pass continuation after
+    //    an already-completed full-pair review is gated off, so hold and
+    //    enqueue can take two passes.
+    run_one_pass(
+        f.db.as_ref(),
+        f.probe.as_ref(),
+        f.publisher.as_ref(),
+        None,
+        None,
+        Some(f.host.as_ref()),
+    )
+    .await;
     run_one_pass(
         f.db.as_ref(),
         f.probe.as_ref(),

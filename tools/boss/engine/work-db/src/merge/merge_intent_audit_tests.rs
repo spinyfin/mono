@@ -676,3 +676,102 @@ async fn wait_satisfied_producers_publish_only_when_merge_intent_is_active() {
         })
     );
 }
+
+#[tokio::test]
+async fn no_op_completion_of_pr_review_findings_revision_wakes_active_merge_intent() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&task)
+                .description("Address review findings")
+                .created_via(format!("{}prp_findings", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+    let mut sub = db
+        .event_bus()
+        .subscribe(TopicFilter::kind(EventKind::MergeIntentWaitSatisfied));
+    let execution = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&revision.id)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    db.record_worker_no_op_completion(&execution.id, "no code change needed", None)
+        .unwrap()
+        .expect("live findings revision must complete");
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .expect("no-op findings revision must publish MergeIntentWaitSatisfied"),
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task,
+            pr_url: pr.into(),
+            reason: "review_findings_revision_completed".into(),
+            head_sha: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn terminal_member_of_already_closed_review_batch_does_not_publish_standalone_wakeup() {
+    use boss_event_bus::{EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+    let mut sub = db
+        .event_bus()
+        .subscribe(TopicFilter::kind(EventKind::MergeIntentWaitSatisfied));
+
+    let review_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batches(
+                 id, cycle_root_id, base_sha, classification_json, created_at,
+                 phase, pr_number, pr_url, status, target_sha, updated_at
+             ) VALUES (
+                 'batch-closed', ?1, 'base', '{}', '1',
+                 'pre_merge', 1, ?2, 'completed', 'head-1', '1'
+             )",
+            rusqlite::params![task, pr],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_review_batch_members(
+                 id, batch_id, attempt, created_at, provider_effort, requested_driver,
+                 resolved_model, role, status, updated_at, execution_id
+             ) VALUES (
+                 'member-closed', 'batch-closed', 1, '1', 'medium', 'claude',
+                 'synthetic', 'claude_reviewer', 'reported', '1', ?1
+             )",
+            [&review_exec.id],
+        )
+        .unwrap();
+    }
+    assert!(db.cancel_running_execution(&review_exec.id).unwrap());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .is_err(),
+        "members of an already-terminal review batch must not publish review_ended_without_verdict"
+    );
+}

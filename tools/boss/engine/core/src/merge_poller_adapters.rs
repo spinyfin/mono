@@ -579,6 +579,10 @@ impl ConflictHandling for CoreSweepHost {
                     .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_REPAIR_RETURN_TO_READY_FLAG)),
                 keep_minor_review_fix,
                 delta_ai_review,
+                review_wakeup: self
+                    .feature_flags
+                    .as_deref()
+                    .is_none_or(|flags| flags.is_enabled(boss_feature_flags::MERGE_FLOW_REVIEW_WAKEUP_FLAG)),
             },
         )
         .await;

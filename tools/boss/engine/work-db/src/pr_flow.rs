@@ -793,6 +793,19 @@ impl WorkDb {
 
         let updated_execution = query_execution(&tx, execution_id).require("execution", execution_id)?;
         let updated_task = query_task(&tx, &work_item_id).require("task", &work_item_id)?;
+        if task.kind == TaskKind::Revision
+            && task
+                .created_via
+                .starts_with(boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX)
+        {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &work_item_id,
+                "review_findings_revision_completed",
+                None,
+            )?;
+        }
         stage_execution_terminal(&mut pending, &tx, execution_id, &work_item_id)?;
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(Some(WorkerPrCompletion {

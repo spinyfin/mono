@@ -51,6 +51,10 @@ pub struct SettleOptions {
     pub keep_minor_review_fix: bool,
     /// Whether `merge_intent_delta_ai_review` is enabled.
     pub delta_ai_review: bool,
+    /// Whether `merge_flow_review_wakeup` is enabled. When on, bounce
+    /// settlement continues in the same pass after attaching an already-
+    /// completed full-pair review. When off, that pass only records progress.
+    pub review_wakeup: bool,
 }
 
 /// Dispatches a pre-merge AI review batch with the normal reviewer pair on a
@@ -554,6 +558,7 @@ pub async fn settle_after_clean_probe_with_review_fix(
             repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
+            review_wakeup: false,
         },
     )
     .await;
@@ -681,6 +686,7 @@ async fn settle_with_options(
             repair_return_to_ready: false,
             keep_minor_review_fix,
             delta_ai_review: false,
+            review_wakeup: false,
         },
     )
     .await

@@ -127,14 +127,12 @@ pub(crate) fn stage_execution_terminal(
         crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
         crate::execution_guardrails::settle_active_waits_for_terminal_execution(conn, &execution)?;
         if execution.kind == ExecutionKind::PrReview {
-            let in_open_batch = if crate::schema_init::table_exists(conn, "pr_review_batches")? {
+            let in_review_batch = if crate::schema_init::table_exists(conn, "pr_review_batch_members")? {
                 conn.query_row(
                     "SELECT EXISTS(
                         SELECT 1
-                        FROM pr_review_batch_members m
-                        JOIN pr_review_batches b ON b.id = m.batch_id
-                        WHERE m.execution_id = ?1
-                          AND b.status NOT IN ('completed', 'failed')
+                        FROM pr_review_batch_members
+                        WHERE execution_id = ?1
                     )",
                     params![execution_id],
                     |row| row.get::<_, bool>(0),
@@ -151,7 +149,7 @@ pub(crate) fn stage_execution_terminal(
             } else {
                 false
             };
-            if !in_open_batch && !has_verdict {
+            if !in_review_batch && !has_verdict {
                 let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
                     conn,
                     pending,

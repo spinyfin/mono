@@ -16,7 +16,8 @@ pub(super) enum ReconcileOutcome {
     /// Bounce attached an already-completed full pair review and held the
     /// intent as `awaiting_delta_review`; reload the intent and continue
     /// settling in the same pass so the completed verdict can proceed without
-    /// waiting for another poll or review event.
+    /// waiting for another poll or review event. Returned only when
+    /// `SettleOptions::review_wakeup` is on.
     ContinueWithCompletedReview,
     /// Bounce produced a settled outcome for this pass.
     Settled(Settled),
@@ -121,7 +122,10 @@ pub(super) async fn reconcile(
             if !(awaiting_delta && intent.decided_head_sha.as_deref() == Some(head)) {
                 let _ = db.hold_merge_intent_for_delta_review(&intent.id, head)?;
             }
-            return Ok(ReconcileOutcome::ContinueWithCompletedReview);
+            if options.review_wakeup {
+                return Ok(ReconcileOutcome::ContinueWithCompletedReview);
+            }
+            return Ok(ReconcileOutcome::Settled(Settled::ReviewProgress));
         } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher).await?
             != continuation::Assessment::Unchanged
         {
