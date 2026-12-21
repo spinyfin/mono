@@ -127,10 +127,10 @@ async fn real_objects_preserve_renames_binary_empty_and_embedded_patches() {
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "Main changes"]);
     let head = git(root, &["rev-parse", "HEAD"]);
-    let text = read_workspace_snapshot(root, &base, &head).await.unwrap();
-    let paths = ["old.txt", "binary.dat", "added.dat", "empty.txt", "change.patch"]
+    let paths: BTreeSet<&str> = ["old.txt", "binary.dat", "added.dat", "empty.txt", "change.patch"]
         .into_iter()
         .collect();
+    let text = read_workspace_snapshot(root, &base, &head, &paths).await.unwrap();
     let snapshot = workspace_snapshot::parse_snapshot(&text, &base, &head, &paths).unwrap();
     let renamed = snapshot.files.iter().find(|file| file.path == "new.txt").unwrap();
     assert_eq!(renamed.previous_path.as_deref(), Some("old.txt"));
@@ -160,11 +160,190 @@ async fn real_objects_preserve_renames_binary_empty_and_embedded_patches() {
             .any(|file| file.path == "change.patch" && file.patch.contains("+@@ -1 +1 @@"))
     );
     assert!(matches!(
-        read_workspace_snapshot(root, &head, &base).await,
+        read_workspace_snapshot(root, &head, &base, &paths).await,
         Err(SourceError::Incomplete(_))
     ));
     assert!(matches!(
-        read_workspace_snapshot(root, &"0".repeat(40), &head).await,
+        read_workspace_snapshot(root, &"0".repeat(40), &head, &paths).await,
         Err(SourceError::Incomplete(_))
     ));
+}
+
+#[tokio::test]
+async fn unrelated_spaced_typechange_and_non_utf8_files_do_not_break_relevant_spaced_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    boss_engine_test_git::init_repo_with_branch(root, "main");
+    std::fs::create_dir_all(root.join("dir with spaces")).unwrap();
+    std::fs::write(root.join("dir with spaces/my file.txt"), "old\n").unwrap();
+    std::fs::write(root.join("dir with spaces/old name.txt"), "same content\n").unwrap();
+    std::fs::write(root.join("unrelated spaced file.txt"), "a\n").unwrap();
+    std::fs::write(root.join("unrelated-typechange.txt"), "regular\n").unwrap();
+    std::fs::write(root.join("unrelated-latin1.txt"), b"cafe\xe9\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Baseline"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+
+    // Relevant spaced modification + spaced pure rename.
+    std::fs::write(root.join("dir with spaces/my file.txt"), "new\n").unwrap();
+    std::fs::rename(
+        root.join("dir with spaces/old name.txt"),
+        root.join("dir with spaces/new name.txt"),
+    )
+    .unwrap();
+    // Unrelated spaced file, unrelated typechange (regular -> symlink), unrelated non-UTF-8 text.
+    std::fs::write(root.join("unrelated spaced file.txt"), "b\n").unwrap();
+    std::fs::remove_file(root.join("unrelated-typechange.txt")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("unrelated spaced file.txt", root.join("unrelated-typechange.txt")).unwrap();
+    std::fs::write(root.join("unrelated-latin1.txt"), b"caf\xe9 updated\n").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "Main with tricky unrelated and spaced files"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    let paths: BTreeSet<&str> = ["dir with spaces/my file.txt", "dir with spaces/old name.txt"]
+        .into_iter()
+        .collect();
+    let text = read_workspace_snapshot(root, &base, &head, &paths).await.unwrap();
+    let snapshot = workspace_snapshot::parse_snapshot(&text, &base, &head, &paths).unwrap();
+    let modified = snapshot
+        .files
+        .iter()
+        .find(|file| file.path == "dir with spaces/my file.txt")
+        .unwrap();
+    assert!(modified.patch.contains("+new"));
+    assert_eq!(modified.evidence.blob_sha, None);
+    let renamed = snapshot
+        .files
+        .iter()
+        .find(|file| file.path == "dir with spaces/new name.txt")
+        .unwrap();
+    assert_eq!(renamed.previous_path.as_deref(), Some("dir with spaces/old name.txt"));
+    assert!(renamed.evidence.pure_rename_verified);
+    assert_eq!(snapshot.files.len(), 2);
+}
+
+#[tokio::test]
+async fn real_git_full_index_snapshot_proves_absorbed_change_without_model_call() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    boss_engine_test_git::init_repo_with_branch(root, "main");
+    std::fs::write(root.join("feature.rs"), "old\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Old main"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("feature.rs"), "approved\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Main absorbed PR change"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    struct RealGitSource(std::path::PathBuf);
+    #[async_trait]
+    impl MainSnapshotSource for RealGitSource {
+        async fn snapshot(&self, request: &SnapshotRequest<'_>) -> Result<String, SourceError> {
+            read_workspace_snapshot(&self.0, request.base, request.head, request.paths).await
+        }
+    }
+    struct RealShasFetcher {
+        base: String,
+        head: String,
+    }
+    #[async_trait]
+    impl SourceFetcher for RealShasFetcher {
+        async fn metadata(&self, _: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+            Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+                .number(1)
+                .title("Rebased feature")
+                .base_repository("acme/repo")
+                .head_repository("acme/repo")
+                .head_ref_name("feature")
+                .base_sha(&self.head)
+                .head_sha("repaired")
+                .changed_files(0)
+                .build())
+        }
+        async fn compare(&self, _: &str, _: &str, head: &str) -> Result<Value, SourceError> {
+            match head {
+                "approved" => Ok(json!({"merge_base_commit":{"sha":self.base},"files":[{
+                    "filename":"feature.rs","status":"modified","additions":1,"deletions":1,
+                    "patch":"@@ -1 +1 @@\n-old\n+approved"
+                }]})),
+                "repaired" => Ok(json!({"merge_base_commit":{"sha":self.head},"files":[]})),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    struct PanicReviewer;
+    #[async_trait]
+    impl SemanticReviewer for PanicReviewer {
+        async fn review(&self, _: String) -> StructuredCallOutcome<Reply> {
+            panic!("real git snapshot with --full-index must prove equivalence without calling the model");
+        }
+    }
+
+    let review = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(|| false)
+        .with_main_snapshot_source(Arc::new(RealGitSource(root.to_path_buf())));
+    let decision = review
+        .assess_for_ready_with_reviewer(
+            &RealShasFetcher { base, head },
+            &PanicReviewer,
+            "url",
+            "approved",
+            "repaired",
+            &RepairReviewContext::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(decision, Decision::Equivalent(_)), "{decision:?}");
+}
+
+#[tokio::test]
+async fn same_merge_base_skips_workspace_snapshot_source() {
+    struct PanicSnapshotSource;
+    #[async_trait]
+    impl MainSnapshotSource for PanicSnapshotSource {
+        async fn snapshot(&self, _: &SnapshotRequest<'_>) -> Result<String, SourceError> {
+            panic!("workspace snapshot source must not be called when main did not move");
+        }
+    }
+    struct SameBaseFetcher;
+    #[async_trait]
+    impl SourceFetcher for SameBaseFetcher {
+        async fn metadata(&self, _: &str) -> Result<boss_github::pr_files::PrComparisonMetadata, SourceError> {
+            Ok(boss_github::pr_files::PrComparisonMetadata::builder()
+                .number(1)
+                .title("CI fix without rebase")
+                .base_repository("acme/repo")
+                .head_repository("acme/repo")
+                .head_ref_name("feature")
+                .base_sha("same-main")
+                .head_sha("repaired")
+                .changed_files(1)
+                .build())
+        }
+        async fn compare(&self, _: &str, _: &str, head: &str) -> Result<Value, SourceError> {
+            let patch = match head {
+                "approved" => "@@ -1 +1 @@\n-old\n+v1",
+                "repaired" => "@@ -1 +1 @@\n-old\n+v2",
+                _ => unreachable!(),
+            };
+            Ok(json!({"merge_base_commit":{"sha":"same-main"},"files":[{
+                "filename":"feature.rs","status":"modified","additions":1,"deletions":1,"patch":patch
+            }]}))
+        }
+    }
+
+    let review = LiveRepairReview::new()
+        .with_lockfile_verification_enabled(|| false)
+        .with_main_snapshot_source(Arc::new(PanicSnapshotSource));
+    let comparison = review
+        .repair_comparison_with(&SameBaseFetcher, "url", "approved", "repaired")
+        .await
+        .unwrap();
+    let main = comparison.current_main.expect("empty main diff populated");
+    assert_eq!(main.merge_base, "same-main");
+    assert_eq!(main.head, "same-main");
+    assert!(main.files.is_empty());
 }

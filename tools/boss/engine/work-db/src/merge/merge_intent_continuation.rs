@@ -775,7 +775,7 @@ impl WorkDb {
     pub fn record_merge_intent_review(&self, intent_id: &str, head: &str, detail: &str) -> Result<bool> {
         Ok(self.connect()?.execute(
             "UPDATE merge_intents SET automatic_merges = CASE WHEN decided_head_sha = ?2
-                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, detail = ?3
+                THEN automatic_merges ELSE 0 END, decided_head_sha = ?2, reason = NULL, detail = ?3
              WHERE id = ?1 AND status = 'active'",
             params![intent_id, head, format!("Merge requested: {detail}")],
         )? > 0)

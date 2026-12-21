@@ -2745,42 +2745,44 @@ fn a_standing_request_never_hands_an_engine_fixable_cause_to_the_person() {
         }
     }
     assert!(kill_switch_hand_backs > 0, "the surfaces checked here can hand back");
-    let db = test_db();
-    db.set_merge_conflict_engine_owned(true).unwrap();
-    let (product, id) = seed_review_chore(&db, "snapshot-wait");
-    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let intent = db.record_merge_intent(&id, PR, Some(head)).unwrap();
-    db.claim_merge_repair_review_with_snapshot_recovery(&intent.id, head, true)
+    for engine_owns_conflicts in [true, false] {
+        let db = test_db();
+        db.set_merge_conflict_engine_owned(engine_owns_conflicts).unwrap();
+        let (product, id) = seed_review_chore(&db, "snapshot-wait");
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let intent = db.record_merge_intent(&id, PR, Some(head)).unwrap();
+        db.claim_merge_repair_review_with_snapshot_recovery(&intent.id, head, true)
+            .unwrap();
+        db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", "503 Service Unavailable")
+            .unwrap();
+        db.record_merge_main_snapshot_wait(&intent.id, head).unwrap();
+        let card = get_chore(&db, &product, &id);
+        let blocking = card.merge_blocking_state.unwrap();
+        assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
+        assert_eq!(blocking.badge_label, "Checking rebase");
+        assert!(
+            blocking
+                .next_step
+                .unwrap()
+                .contains("retry collecting the main snapshot")
+        );
+        db.hold_merge_intent_for_owner_judgement(
+            &intent.id,
+            head,
+            "Can't verify rebase equivalence",
+            "Inspect the rebased change and confirm or decline",
+            "missing Git object",
+            None,
+        )
         .unwrap();
-    db.record_merge_repair_review_failure(&intent.id, head, "main_snapshot", "503 Service Unavailable")
-        .unwrap();
-    db.record_merge_main_snapshot_wait(&intent.id, head).unwrap();
-    let card = get_chore(&db, &product, &id);
-    let blocking = card.merge_blocking_state.unwrap();
-    assert_eq!(blocking.next_actor.as_deref(), Some(NEXT_ACTOR_BOSS));
-    assert_eq!(blocking.badge_label, "Checking rebase");
-    assert!(
-        blocking
-            .next_step
-            .unwrap()
-            .contains("retry collecting the main snapshot")
-    );
-    db.hold_merge_intent_for_owner_judgement(
-        &intent.id,
-        head,
-        "Can't verify rebase equivalence",
-        "Inspect the rebased change and confirm or decline",
-        "missing Git object",
-        None,
-    )
-    .unwrap();
-    let held = get_chore(&db, &product, &id);
-    assert!(held.merge_intent.unwrap().is_active());
-    assert_eq!(held.status, TaskStatus::InReview);
-    assert_eq!(
-        held.merge_blocking_state.unwrap().next_actor.as_deref(),
-        Some(NEXT_ACTOR_HUMAN)
-    );
+        let held = get_chore(&db, &product, &id);
+        assert!(held.merge_intent.unwrap().is_active());
+        assert_eq!(held.status, TaskStatus::InReview);
+        assert_eq!(
+            held.merge_blocking_state.unwrap().next_actor.as_deref(),
+            Some(NEXT_ACTOR_HUMAN)
+        );
+    }
 }
 
 #[test]

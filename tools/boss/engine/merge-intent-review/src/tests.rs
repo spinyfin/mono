@@ -819,7 +819,7 @@ fn source_assembly_pins_each_head_and_retains_distinct_merge_bases() {
     assert_eq!(result.after.head, "repaired");
     assert!(matches!(
         source::assemble(&metadata, "approved", "different-head", &before, &after),
-        Err(SourceError::Incomplete(_))
+        Err(SourceError::Fetch(_))
     ));
     let mut metadata = metadata;
     metadata.changed_files = 2;

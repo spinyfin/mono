@@ -124,6 +124,93 @@ async fn workspace_snapshot_recovers_and_continues_the_original_request() {
     );
 }
 
+#[tokio::test]
+async fn pr_comparison_failure_still_dispatches_delta_review_with_workspace_snapshots_enabled() {
+    use boss_engine_merge_intent_review::SourceError;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let mut review = review();
+    review.inner = review.inner.with_workspace_snapshots_enabled(|| true);
+    *review.fetcher.prerequisite_failure.lock().unwrap() = Some((
+        Prerequisite::After,
+        SourceError::Incomplete("PR comparison reached GitHub's 300-file cap".into()),
+    ));
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(
+        dispatcher.dispatched(),
+        [FIXED],
+        "PR comparison failures without an outstanding main check must still dispatch delta AI review"
+    );
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
+    );
+    assert!(f.open_decision_chores().is_empty());
+}
+
+#[tokio::test]
+async fn stale_waiting_for_main_snapshot_reason_clears_after_head_moves() {
+    use boss_engine_merge_intent_review::SourceError;
+    let f = DeltaReviewScene::new(APPROVED, FIXED);
+    let source = Arc::new(WorkspaceSnapshot {
+        result: std::sync::Mutex::new(Err(SourceError::Fetch("503 Service Unavailable".into()))),
+        calls: AtomicUsize::new(0),
+    });
+    let mut review = review();
+    review.inner = review
+        .inner
+        .with_workspace_snapshots_enabled(|| true)
+        .with_main_snapshot_source(source.clone());
+    let dispatcher = StubDeltaReviewDispatcher::new("base-new");
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(
+        f.standing().unwrap().reason.as_deref(),
+        Some("waiting_for_main_snapshot")
+    );
+
+    // Push a second repaired head H2, then let H2 verify cleanly.
+    const SECOND_FIXED: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    let ci =
+        f.db.insert_ci_remediation(
+            boss_work_db::CiRemediationInsertInput::builder()
+                .product_id(&f.candidate.product_id)
+                .work_item_id(&f.candidate.work_item_id)
+                .pr_url(PR)
+                .pr_number(4652)
+                .head_branch("fix")
+                .head_sha_at_trigger(FIXED)
+                .attempt_kind("fix")
+                .consumes_budget(1)
+                .failed_checks("[\"test\"]")
+                .failure_kind("ci_failure")
+                .before_commit_sha(FIXED)
+                .build(),
+        )
+        .unwrap()
+        .unwrap();
+    f.db.mark_ci_remediation_succeeded(&ci.id, Some(SECOND_FIXED)).unwrap();
+    f.probe_with_prior_review(SECOND_FIXED, "success");
+    review.fetcher.repaired_head = SECOND_FIXED.into();
+    *source.result.lock().unwrap() = Ok(
+        "diff --git a/src/feature.rs b/src/feature.rs\n--- a/src/feature.rs\n+++ b/src/feature.rs\n@@ -1 +1 @@\n-a\n+b\n"
+            .into(),
+    );
+
+    settle(&f, &review, &dispatcher).await;
+    assert_eq!(f.github.merges(), [SECOND_FIXED]);
+    let standing = f.standing().unwrap();
+    assert_eq!(standing.decided_head_sha.as_deref(), Some(SECOND_FIXED));
+    assert_eq!(standing.reason, None);
+    let card = ending_card(&f);
+    assert!(
+        card.merge_blocking_state
+            .as_ref()
+            .is_none_or(|state| state.badge_label != "Checking rebase"),
+        "card must not keep Checking rebase after head moves and verifies: {:?}",
+        card.merge_blocking_state
+    );
+}
+
 fn review() -> FetcherBackedRepairReview {
     FetcherBackedRepairReview {
         inner: boss_engine_merge_intent_review::LiveRepairReview::new()

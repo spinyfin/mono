@@ -156,15 +156,15 @@ async fn assess_comparison(
         return Ok(Assessment::Unchanged);
     }
     let workspace_snapshots = review.workspace_snapshots_enabled();
-    if workspace_snapshots && intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
-        observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
-    }
     let Some((mut attempt, snapshot_retry)) = db.claim_merge_repair_review_with_snapshot_recovery(
         &intent.id,
         head,
         kind == ReviewKind::Repair && (review.main_snapshot_recovery_enabled() || workspace_snapshots),
     )?
     else {
+        if workspace_snapshots && intent.reason.as_deref() == Some("waiting_for_main_snapshot") {
+            observe_wait(db, &intent.work_item_id, "waiting_for_main_snapshot");
+        }
         return Ok(Assessment::Unchanged);
     };
     if attempt > 3 && !snapshot_retry {
@@ -214,7 +214,7 @@ async fn assess_comparison(
         Ok(Decision::ComparisonUnavailable {
             detail,
             retryable: false,
-        }) if workspace_snapshots => Ok(Decision::CannotVerifyRebase(detail)),
+        }) if snapshot_retry && workspace_snapshots => Ok(Decision::CannotVerifyRebase(detail)),
         Ok(Decision::ComparisonUnavailable { detail, .. }) if snapshot_retry => {
             Ok(Decision::AwaitingMainSnapshot(detail))
         }
@@ -227,10 +227,15 @@ async fn assess_comparison(
     };
     // The main check stays outstanding, across any number of failed retries,
     // until main has been examined. A later failure, such as the model not
-    // answering, is an ordinary one with its own three attempts.
-    if snapshot_retry && !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_))) {
+    // answering, is an ordinary one with its own three attempts. Also clear
+    // any stale `waiting_for_main_snapshot` reason left by an earlier head.
+    if !matches!(&result, Ok(Decision::AwaitingMainSnapshot(_)))
+        && (snapshot_retry || intent.reason.as_deref() == Some("waiting_for_main_snapshot"))
+    {
         db.clear_main_snapshot_requirement(&intent.id, head)?;
-        attempt = 1;
+        if snapshot_retry {
+            attempt = 1;
+        }
     }
     match result {
         Ok(Decision::CannotVerifyRebase(detail)) => {

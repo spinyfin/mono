@@ -455,11 +455,8 @@ impl LiveRepairReview {
     /// A repair comparison that failed never examined main. Say so, so an
     /// outstanding main check is not mistaken for one that reached a verdict.
     fn repair_source_error(&self, err: SourceError) -> Result<Decision, TransientFailure> {
-        let recover = (self.snapshots.recovery_enabled)();
+        let recover = (self.snapshots.recovery_enabled)() || (self.snapshots.workspace_enabled)();
         match err {
-            SourceError::Incomplete(detail) if (self.snapshots.workspace_enabled)() => {
-                Ok(Decision::CannotVerifyRebase(detail))
-            }
             SourceError::Incomplete(detail) if recover => Ok(Decision::ComparisonUnavailable {
                 detail,
                 retryable: false,
@@ -544,6 +541,15 @@ impl LiveRepairReview {
         pr_url: &str,
         comparison: &mut RangeDiff,
     ) -> Result<(), SourceError> {
+        if comparison.before.merge_base == comparison.after.merge_base {
+            comparison.current_main = Some(source::PrDiff {
+                merge_base: comparison.before.merge_base.clone(),
+                head: comparison.after.merge_base.clone(),
+                files: Vec::new(),
+                positioned_patches: std::collections::BTreeMap::new(),
+            });
+            return Ok(());
+        }
         let metadata = fetcher.metadata(pr_url).await?;
         source::comparison_endpoints(&metadata, &comparison.before.head, &comparison.after.head)?;
         let source = self
@@ -551,20 +557,21 @@ impl LiveRepairReview {
             .source
             .as_ref()
             .ok_or_else(|| SourceError::Incomplete("workspace snapshot source is unavailable".into()))?;
-        let request = SnapshotRequest {
-            pr_url,
-            repository: &metadata.base_repository,
-            base: &comparison.before.merge_base,
-            head: &comparison.after.merge_base,
-        };
-        let text = source.snapshot(&request).await?;
-        let paths = comparison
+        let paths: BTreeSet<&str> = comparison
             .before
             .files
             .iter()
             .chain(&comparison.after.files)
             .flat_map(|file| std::iter::once(file.path.as_str()).chain(file.previous_path.as_deref()))
             .collect();
+        let request = SnapshotRequest {
+            pr_url,
+            repository: &metadata.base_repository,
+            base: &comparison.before.merge_base,
+            head: &comparison.after.merge_base,
+            paths: &paths,
+        };
+        let text = source.snapshot(&request).await?;
         comparison.current_main = Some(workspace_snapshot::parse_snapshot(
             &text,
             request.base,

@@ -345,11 +345,11 @@ impl boss_engine_merge_intent_review::MainSnapshotSource for CubeLockfileVerifie
             let detail = format!("could not prepare main snapshot workspace: {error:#}");
             if error
                 .downcast_ref::<boss_host_execution::cube::CubeCliError>()
-                .is_some_and(|error| error.retryable())
+                .is_some_and(|error| !error.retryable())
             {
-                SourceError::Fetch(detail)
-            } else {
                 SourceError::Incomplete(detail)
+            } else {
+                SourceError::Fetch(detail)
             }
         };
         let repo = self
@@ -369,7 +369,7 @@ impl boss_engine_merge_intent_review::MainSnapshotSource for CubeLockfileVerifie
             self.position_at_repaired_head(&lease.workspace_path, request.pr_url, request.head)
                 .await
                 .map_err(classify)?;
-            read_workspace_snapshot(&lease.workspace_path, request.base, request.head).await
+            read_workspace_snapshot(&lease.workspace_path, request.base, request.head, request.paths).await
         })
         .await
         .unwrap_or_else(|_| Err(SourceError::Fetch("main snapshot workspace timed out".into())));
@@ -954,12 +954,14 @@ mod tests {
             active_during_run: Mutex::new(false),
         });
         let source = CubeLockfileVerifier::new(cube.clone());
+        let paths = std::collections::BTreeSet::from(["feature.rs"]);
         let result = source
             .snapshot(&SnapshotRequest {
                 pr_url: "https://github.com/acme/widget/pull/1",
                 repository: "acme/widget",
                 base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                paths: &paths,
             })
             .await;
         assert!(matches!(result, Err(SourceError::Incomplete(_))), "{result:?}");
@@ -969,6 +971,54 @@ mod tests {
                 .iter()
                 .any(|(id, _)| id == &cube.lease_id())
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_treats_non_cube_cli_ensure_repo_and_lease_failures_as_transient() {
+        use boss_engine_merge_intent_review::{MainSnapshotSource, SnapshotRequest, SourceError};
+
+        struct FailingCube {
+            fail_ensure_repo: bool,
+        }
+        crate::stub_cube_client! { FailingCube {
+            async fn ensure_repo(&self, _origin: &str) -> Result<CubeRepoHandle> {
+                if self.fail_ensure_repo {
+                    return Err(anyhow!("command timed out waiting for cube repo ensure"));
+                }
+                Ok(CubeRepoHandle { repo_id: "mono".to_owned() })
+            }
+            async fn lease_workspace(
+                &self,
+                _repo_id: &str,
+                _task: &str,
+                _prefer_workspace_id: Option<&str>,
+                _allow_dirty: bool,
+                _exclude_workspace_ids: &[&str],
+            ) -> Result<CubeWorkspaceLease> {
+                Err(anyhow!("failed to decode cube lease JSON"))
+            }
+        } }
+
+        let paths = std::collections::BTreeSet::from(["feature.rs"]);
+        let request = SnapshotRequest {
+            pr_url: "https://github.com/acme/widget/pull/1",
+            repository: "acme/widget",
+            base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            paths: &paths,
+        };
+
+        let ensure_err = CubeLockfileVerifier::new(Arc::new(FailingCube { fail_ensure_repo: true }))
+            .snapshot(&request)
+            .await;
+        assert!(matches!(ensure_err, Err(SourceError::Fetch(_))), "{ensure_err:?}");
+
+        let lease_err = CubeLockfileVerifier::new(Arc::new(FailingCube {
+            fail_ensure_repo: false,
+        }))
+        .snapshot(&request)
+        .await;
+        assert!(matches!(lease_err, Err(SourceError::Fetch(_))), "{lease_err:?}");
     }
 
     #[async_trait]
@@ -1138,8 +1188,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(decision, boss_engine_merge_intent_review::Decision::CannotVerifyRebase(ref detail) if detail.contains("no complete text patch for MODULE.bazel.lock")),
-            "incomplete evidence must hold the request without retries, got {decision:?}"
+            matches!(decision, boss_engine_merge_intent_review::Decision::ComparisonUnavailable { ref detail, retryable: false } if detail.contains("no complete text patch for MODULE.bazel.lock")),
+            "PR comparison failures must stay ComparisonUnavailable rather than CannotVerifyRebase, got {decision:?}"
         );
         store
             .set(boss_feature_flags::MERGE_WORKSPACE_SNAPSHOTS_FLAG, false)
