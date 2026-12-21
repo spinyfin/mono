@@ -931,6 +931,29 @@ private final class FullScreenStyleMaskWindow: NSWindow {
     }
 }
 
+/// A real `NSToolbar` reparents its item views under autolayout and aborts layout
+/// when the test moves the toggle into the titlebar, so the fixture reports a stub
+/// toolbar that only exposes the items the host inspects.
+private final class StubToolbar: NSToolbar {
+    private let stubItems: [NSToolbarItem]
+
+    init(items: [NSToolbarItem]) {
+        stubItems = items
+        super.init(identifier: NSToolbar.Identifier("work-switcher-stub-\(UUID().uuidString)"))
+    }
+
+    override var items: [NSToolbarItem] { stubItems }
+}
+
+private final class ToolbarStubWindow: NSWindow {
+    var stubToolbar: NSToolbar?
+
+    override var toolbar: NSToolbar? {
+        get { stubToolbar }
+        set { stubToolbar = newValue }
+    }
+}
+
 @MainActor
 private final class TitlebarHostFixture {
     let window: NSWindow
@@ -939,7 +962,7 @@ private final class TitlebarHostFixture {
     private let toolbarDelegate: SidebarToggleToolbarDelegate
 
     init(sidebarWidth: CGFloat) {
-        let window = NSWindow(
+        let window = ToolbarStubWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -959,9 +982,7 @@ private final class TitlebarHostFixture {
 
         let toggleView = NSView(frame: NSRect(x: 400, y: 8, width: 32, height: 28))
         let toolbarDelegate = SidebarToggleToolbarDelegate(view: toggleView)
-        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("work-switcher-test-\(UUID().uuidString)"))
-        toolbar.delegate = toolbarDelegate
-        window.toolbar = toolbar
+        window.stubToolbar = StubToolbar(items: [toolbarDelegate.item])
 
         self.window = window
         self.split = split
@@ -983,7 +1004,7 @@ private final class TitlebarHostFixture {
             titlebar.addSubview(toggleView)
         }
         toggleView.frame = NSRect(x: x, y: 8, width: width, height: 28)
-        titlebar.layoutSubtreeIfNeeded()
+
     }
 
     func close() {
