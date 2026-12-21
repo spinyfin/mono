@@ -1997,6 +1997,13 @@ async fn sweep_pending_finalizes_parks_a_confirmed_refusal_without_reprobing() {
     let workspace = tempdir().unwrap();
     let (_dir, db, _, chore_id, execution_id) = followup_fixture(workspace.path());
     report_pr_created(&db, &execution_id, OWN_PR);
+    // Recover an applied report whose task binding was lost. This must pass
+    // the new-binding base guard, unlike an already-bound accepted report.
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_url = NULL WHERE id = ?1", [&chore_id])
+        .unwrap();
+
     stamp_delivered(&db, &execution_id);
     let checker = Arc::new(RecordingBaseChecker {
         inner: FakePrStateChecker::always(PrOpenState::Open).with_base(PrBaseVerdict::Refused("feature base".into())),
@@ -2012,7 +2019,12 @@ async fn sweep_pending_finalizes_parks_a_confirmed_refusal_without_reprobing() {
         .staged_pr_urls
         .record_command_observation(&execution_id, OWN_PR, true);
     let first = handler.sweep_pending_finalizes(i64::MAX).await;
-    assert_eq!(first.still_pending, 1, "{first:?}");
+    assert_eq!(
+        first.still_pending,
+        1,
+        "{first:?}: {:?}",
+        db.get_execution(&execution_id).unwrap()
+    );
     assert_eq!(first.finalized, 0);
     assert_eq!(checker.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let raised_at: String = db
