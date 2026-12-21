@@ -19,9 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use boss_claude_client::CallConfig;
 use boss_engine_structured_call::{StructuredCall, StructuredCallOutcome, structured_call_with_diagnostics};
-use boss_engine_utility_model::{UtilityModel, UtilityTask};
+use boss_engine_utility_model::{UtilityAttribution, UtilityModel, UtilityTask};
 use boss_protocol::{MergeRepairReview, MergeRepairReviewItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -285,12 +284,8 @@ impl LiveRepairReview {
             .await
         {
             Ok(comparison) => {
-                assess_comparison_with_options(
-                    &comparison,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
-                    rename_comparison_enabled,
-                )
-                .await
+                assess_comparison_with_options(&comparison, &ModelReviewer::for_pr(pr_url), rename_comparison_enabled)
+                    .await
             }
             Err(err) => self.repair_source_error(err),
         }
@@ -326,7 +321,7 @@ impl LiveRepairReview {
             Ok(comparison) => {
                 assess_comparison_with_context_and_main_aware(
                     &comparison,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
+                    &ModelReviewer::for_pr(pr_url),
                     context,
                     rename_comparison_enabled,
                     main_aware_enabled,
@@ -351,7 +346,7 @@ impl LiveRepairReview {
     ) -> Result<Decision, TransientFailure> {
         self.assess_for_ready_with_reviewer(
             fetcher,
-            &ModelReviewer(boss_engine_utility_model::provider()),
+            &ModelReviewer::for_pr(pr_url),
             pr_url,
             approved,
             repaired,
@@ -495,7 +490,7 @@ impl LiveRepairReview {
                 review_fix::assess_review_fix_comparison_with_options(
                     &comparison,
                     context,
-                    &ModelReviewer(boss_engine_utility_model::provider()),
+                    &ModelReviewer::for_pr(pr_url),
                     rename_comparison_enabled,
                 )
                 .await
@@ -587,17 +582,30 @@ trait SemanticReviewer: Send + Sync {
     async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply>;
 }
 
-struct ModelReviewer(std::sync::Arc<dyn UtilityModel>);
+struct ModelReviewer {
+    utility: std::sync::Arc<dyn UtilityModel>,
+    /// The PR under review, so the call's usage lands on the task that owns it.
+    attribution: UtilityAttribution,
+}
+
+impl ModelReviewer {
+    fn for_pr(pr_url: &str) -> Self {
+        Self {
+            utility: boss_engine_utility_model::provider(),
+            attribution: UtilityAttribution::for_pr(pr_url),
+        }
+    }
+}
 
 #[async_trait]
 impl SemanticReviewer for ModelReviewer {
     async fn review(&self, prompt: String) -> StructuredCallOutcome<Reply> {
-        let call = match self.0.resolve(UtilityTask::MergeIntentReview) {
+        let call = match self.utility.resolve(UtilityTask::MergeIntentReview) {
             Ok(call) => call,
             Err(_) => return StructuredCallOutcome::NoApiKey,
         };
         let spec = review_spec(&call.model, prompt);
-        let config = CallConfig::new(Duration::from_secs(60)).with_endpoint(call.endpoint);
+        let config = call.config(Duration::from_secs(60), self.attribution.clone());
         structured_call_with_diagnostics(Some(&call.api_key), &spec, &config).await
     }
 }

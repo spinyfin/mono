@@ -212,7 +212,12 @@ async fn codex_tool_heavy_segment_is_what_the_model_is_sent() {
     let mut raw = rollout_fixture_tool_heavy();
     raw.extend(big_shorthand_cell("call_big"));
     let normalized = normalize_like_slot_loop(raw);
-    let outcome = summarize_transcript(&provider, &normalized).await;
+    let outcome = summarize_transcript(
+        &provider,
+        &boss_engine_utility_model::UtilityAttribution::unattributed(),
+        &normalized,
+    )
+    .await;
     assert!(
         matches!(&outcome, SummarizerOutcome::Success(text) if text == "Reading execution bookmark code"),
         "got {outcome:?}"

@@ -62,6 +62,7 @@ APP_DEPS = [
     "//tools/boss/engine/transcript-markdown:transcript_markdown",
     "//tools/boss/engine/transient-error",
     "//tools/boss/engine/utility-model",
+    "//tools/boss/engine/utility-usage",
     "//tools/boss/engine/utils",
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/work-item-history",
@@ -114,6 +115,8 @@ rust_test(
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support": "boss_spoke_adapter",
         "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
         "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
+        "//tools/boss/engine/utility-usage": "boss_engine_utility_usage_production",
+        "//tools/boss/engine/utility-usage:utility_usage_test_support": "boss_engine_utility_usage",
     },
     compile_data = [
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
@@ -159,6 +162,7 @@ rust_test(
         "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
+        "//tools/boss/engine/utility-usage:utility_usage_test_support",
         "//tools/boss/protocol-spoke",
         "//tools/boss/worker-processes",
     ] + all_crate_deps(

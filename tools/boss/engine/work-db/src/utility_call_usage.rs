@@ -26,15 +26,13 @@
 //!   convention, so cache reads and writes are separate token classes.
 //!
 //! **Recording boundary.** [`WorkDb::record_utility_call_usage`] is passive
-//! storage. Nothing in production calls it yet; the change that wires the
-//! utility-model callers gates the active recording boundary behind a
-//! default-on runtime kill switch. Until then the table stays empty and every
-//! projection below returns nothing, so reports are unchanged.
+//! storage. `boss_engine_utility_usage` calls it for every utility-model
+//! response while the `utility_call_usage_recording` flag is on.
 
 use anyhow::{Result, bail};
 use boss_engine_storage_values::CostRunRecord;
 use boss_usage_report::{RecordedDriver, UTILITY_CALL_ID_PREFIX, UTILITY_CALL_KIND_PREFIX, UsageRunRecord};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::WorkDb;
 
@@ -153,6 +151,20 @@ fn validate(input: &UtilityCallUsageInput) -> Result<()> {
 }
 
 impl WorkDb {
+    /// The task a utility call about `pr_url` belongs to: the earliest task
+    /// recorded against that PR, which is the chain's root. `None` for a PR no
+    /// task owns.
+    pub fn task_owning_pr(&self, pr_url: &str) -> Result<Option<String>> {
+        self.connect()?
+            .query_row(
+                "SELECT id FROM tasks WHERE pr_url = ?1 ORDER BY created_at ASC, id ASC LIMIT 1",
+                [pr_url],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Record one utility-model response. Repeating a `call_id` is a no-op that
     /// reports the stored row; a different response id is a different row.
     pub fn record_utility_call_usage(&self, input: &UtilityCallUsageInput) -> Result<UtilityCallRecorded> {

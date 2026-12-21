@@ -40,8 +40,8 @@ use std::time::Duration;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 
-use boss_claude_client::{self as claude_client, CallConfig, Message, MessagesRequest, RetryPolicy};
-use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityTask};
+use boss_claude_client::{self as claude_client, Message, MessagesRequest, RetryPolicy};
+use boss_engine_utility_model::{UtilityAttribution, UtilityCall, UtilityModel, UtilityTask};
 use boss_protocol::{ExecutionKind, ReviewStage};
 use boss_work_db::{WorkDb, WorkItem};
 
@@ -505,7 +505,7 @@ pub async fn get_or_generate(db: &WorkDb, utility: &dyn UtilityModel, work_item:
     }
 
     match utility.resolve(UtilityTask::PaneSummary) {
-        Ok(call) => match claude_short_summary(&call, name, description).await {
+        Ok(call) => match claude_short_summary(&call, id, name, description).await {
             Ok(summary) => {
                 if let Err(err) = db.set_pane_summary(id, &summary, &basis) {
                     tracing::warn!(
@@ -598,7 +598,12 @@ fn build_prompt(name: &str, description: &str) -> String {
 /// into `anyhow` because the caller (`get_or_generate`) only logs them; the
 /// final failure after the budget is exhausted still surfaces so the caller
 /// can WARN.
-pub async fn claude_short_summary(call: &UtilityCall, name: &str, description: &str) -> Result<String> {
+pub async fn claude_short_summary(
+    call: &UtilityCall,
+    work_item_id: &str,
+    name: &str,
+    description: &str,
+) -> Result<String> {
     let request = MessagesRequest::builder()
         .model(call.model.clone())
         .max_tokens(SUMMARY_MAX_TOKENS)
@@ -607,9 +612,9 @@ pub async fn claude_short_summary(call: &UtilityCall, name: &str, description: &
     // Explicit spawn-path policy rather than `CallConfig::new`'s default:
     // pin the attempt count and short backoff so a future default change
     // cannot quietly inflate (or strip) retry on the critical spawn path.
-    let config = CallConfig::new(SUMMARY_TIMEOUT)
-        .with_retry(RetryPolicy::new(SUMMARY_ATTEMPTS, SUMMARY_BACKOFF, SUMMARY_BACKOFF))
-        .with_endpoint(call.endpoint.clone());
+    let config = call
+        .config(SUMMARY_TIMEOUT, UtilityAttribution::for_task(work_item_id))
+        .with_retry(RetryPolicy::new(SUMMARY_ATTEMPTS, SUMMARY_BACKOFF, SUMMARY_BACKOFF));
 
     let response = claude_client::send_messages(&call.api_key, &request, &config).await?;
     let cleaned = clean_summary(response.first_text().unwrap_or_default());
@@ -1073,7 +1078,9 @@ mod tests {
         let call = provider.resolve(UtilityTask::PaneSummary).expect("key was supplied");
         assert_eq!(call.model, UtilityTask::PaneSummary.default_model());
 
-        let summary = claude_short_summary(&call, "name", "desc").await.expect("mock success");
+        let summary = claude_short_summary(&call, "task_1", "name", "desc")
+            .await
+            .expect("mock success");
         assert_eq!(summary, "fixing the pane titlebar");
     }
 
@@ -1103,7 +1110,7 @@ mod tests {
                 .with_endpoint(format!("{}/v1/messages", server.uri()));
         let call = provider.resolve(UtilityTask::PaneSummary).expect("key was supplied");
 
-        let summary = claude_short_summary(&call, "Fix fencer scraper", "desc")
+        let summary = claude_short_summary(&call, "task_1", "Fix fencer scraper", "desc")
             .await
             .expect("retry should absorb the transient 503");
         assert_eq!(summary, "fixing the fencer scraper");
@@ -1134,7 +1141,7 @@ mod tests {
                 .with_endpoint(format!("{}/v1/messages", server.uri()));
         let call = provider.resolve(UtilityTask::PaneSummary).expect("key was supplied");
 
-        let err = claude_short_summary(&call, "name", "desc")
+        let err = claude_short_summary(&call, "task_1", "name", "desc")
             .await
             .expect_err("401 must fail without retrying into the 200");
         let msg = format!("{err:#}");
@@ -1157,7 +1164,7 @@ mod tests {
         let call = provider.resolve(UtilityTask::PaneSummary).expect("key was supplied");
 
         let started = std::time::Instant::now();
-        let err = claude_short_summary(&call, "name", "desc")
+        let err = claude_short_summary(&call, "task_1", "name", "desc")
             .await
             .expect_err("unreachable endpoint must fail");
         let elapsed = started.elapsed();

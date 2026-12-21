@@ -47,6 +47,7 @@ rust_library(
         "//tools/boss/engine/structured-output:__pkg__",
         "//tools/boss/engine/transcript-markdown:__pkg__",
         "//tools/boss/engine/usage-report:__pkg__",
+        "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/work-item-history:__pkg__",
         "//tools/boss/github_tracker:__pkg__",
