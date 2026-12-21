@@ -1824,16 +1824,19 @@ async fn failed_batch_pacing_obeys_review_wakeup_switch() {
         .unwrap();
         conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
             .unwrap();
+        drop(conn);
         settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
             .await
             .unwrap();
         assert_eq!(dispatcher.dispatched().len(), if review_wakeup { 1 } else { 2 });
         if review_wakeup {
-            conn.execute(
-                "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
-                [],
-            )
-            .unwrap();
+            f.db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+                    [],
+                )
+                .unwrap();
             settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
                 .await
                 .unwrap();
