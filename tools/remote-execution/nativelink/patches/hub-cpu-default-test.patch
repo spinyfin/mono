@@ -30,7 +30,7 @@ new file mode 100644
 index 0000000..5956f72
 --- /dev/null
 +++ b/nativelink-service/tests/hub_cpu_default_test.rs
-@@ -0,0 +1,726 @@
+@@ -0,0 +1,960 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License.
 +// See LICENSE file for details.
@@ -80,6 +80,8 @@ index 0000000..5956f72
 +    client_action_timeout_s: u64,
 +    worker_timeout_s: u64,
 +    unsatisfiable_action_timeout_s: u64,
++    hold_after_s: u64,
++    max_hold_s: u64,
 +}
 +
 +struct PoolCase {
@@ -114,7 +116,10 @@ index 0000000..5956f72
 +    Ok(spec)
 +}
 +
-+fn make_hub_fixture(client_action_timeout_override: Option<u64>) -> Result<HubFixture, Error> {
++fn make_hub_fixture(
++    client_action_timeout_override: Option<u64>,
++    disable_reservation_hold: bool,
++) -> Result<HubFixture, Error> {
 +    MockClock::set_time(Duration::from_secs(BASE_TIME_S));
 +    let mut modifier_spec = load_hub_modifier_spec()?;
 +    let SchedulerSpec::Simple(ref mut simple_spec) = *modifier_spec.scheduler else {
@@ -123,7 +128,29 @@ index 0000000..5956f72
 +            "Expected property_modifier to wrap a simple scheduler"
 +        ));
 +    };
-+    assert!(simple_spec.reservation_hold.is_none());
++    let hold = simple_spec
++        .reservation_hold
++        .expect("Expected hub.json5 to enable reservation_hold");
++    assert!(
++        hold.hold_after_s > 0 && hold.hold_after_s < simple_spec.unsatisfiable_action_timeout_s,
++        "Expected hold_after_s ({}) to be positive and below unsatisfiable_action_timeout_s ({})",
++        hold.hold_after_s,
++        simple_spec.unsatisfiable_action_timeout_s,
++    );
++    assert!(
++        hold.max_hold_s >= hold.hold_after_s,
++        "Expected max_hold_s ({}) to be at least hold_after_s ({})",
++        hold.max_hold_s,
++        hold.hold_after_s,
++    );
++    assert!(
++        hold.max_held_workers >= 2,
++        "Expected max_held_workers ({}) >= 2 so both pools can hold a worker simultaneously",
++        hold.max_held_workers,
++    );
++    if disable_reservation_hold {
++        simple_spec.reservation_hold = None;
++    }
 +    let worker_timeout_s = simple_spec.worker_timeout_s;
 +    let unsatisfiable_action_timeout_s = simple_spec.unsatisfiable_action_timeout_s;
 +    if let Some(timeout_s) = client_action_timeout_override {
@@ -148,6 +175,8 @@ index 0000000..5956f72
 +        client_action_timeout_s,
 +        worker_timeout_s,
 +        unsatisfiable_action_timeout_s,
++        hold_after_s: hold.hold_after_s,
++        max_hold_s: hold.max_hold_s,
 +    })
 +}
 +
@@ -315,7 +344,7 @@ index 0000000..5956f72
 +        heavy_props,
 +    } in cases
 +    {
-+        let fixture = make_hub_fixture(None)?;
++        let fixture = make_hub_fixture(None, false)?;
 +        let (worker_id, mut rx) = add_test_worker(&fixture, host, pool, 6).await?;
 +        assert_eq!(available_cpus(&fixture, &worker_id).await, 6);
 +
@@ -389,7 +418,7 @@ index 0000000..5956f72
 +
 +#[nativelink_test]
 +async fn capacity_returns_after_success_failure_timeout_and_worker_loss() -> Result<(), Error> {
-+    let fixture = make_hub_fixture(None)?;
++    let fixture = make_hub_fixture(None, false)?;
 +    let (worker_a, mut rx_a) = add_test_worker(&fixture, "worker-a", "linux", 4).await?;
 +    let (worker_b, mut rx_b) = add_test_worker(&fixture, "worker-b", "linux", 4).await?;
 +
@@ -596,7 +625,7 @@ index 0000000..5956f72
 +async fn oversized_cpu_count_fails_as_unsatisfiable() -> Result<(), Error> {
 +    // Keep client_action_timeout_s above unsatisfiable_action_timeout_s
 +    // because this test advances MockClock without a client keepalive loop.
-+    let fixture = make_hub_fixture(Some(100_000))?;
++    let fixture = make_hub_fixture(Some(100_000), false)?;
 +    let (_linux_id, mut rx_linux) = add_test_worker(&fixture, "zoologist", "linux", 3).await?;
 +    let (_mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 12).await?;
 +
@@ -643,7 +672,7 @@ index 0000000..5956f72
 +
 +#[nativelink_test]
 +async fn os_family_default_and_routing_are_unchanged() -> Result<(), Error> {
-+    let fixture = make_hub_fixture(Some(100_000))?;
++    let fixture = make_hub_fixture(Some(100_000), false)?;
 +    let (mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 4).await?;
 +    let (linux_id, mut rx_linux) = add_test_worker(&fixture, "headcrash", "linux", 4).await?;
 +
@@ -708,7 +737,7 @@ index 0000000..5956f72
 +#[nativelink_test]
 +async fn four_cpu_action_starves_without_reservation_hold_under_continuous_one_cpu_stream()
 +-> Result<(), Error> {
-+    let fixture = make_hub_fixture(Some(100_000))?;
++    let fixture = make_hub_fixture(Some(100_000), true)?;
 +    let (worker_id, mut rx) = add_test_worker(&fixture, "ethicsgradient", "linux", 4).await?;
 +
 +    let mut running = Vec::new();
@@ -755,5 +784,210 @@ index 0000000..5956f72
 +    assert_eq!(start_property(&start_four_cpu, "cpu_count"), Some("4"));
 +    assert_eq!(available_cpus(&fixture, &worker_id).await, 0);
 +    drop(keepalive);
++    Ok(())
++}
++#[nativelink_test]
++async fn four_cpu_action_gets_hold_and_dispatches_under_continuous_one_cpu_stream()
++-> Result<(), Error> {
++    let fixture = make_hub_fixture(Some(100_000), false)?;
++    let (linux_id, mut rx_linux) = add_test_worker(&fixture, "ethicsgradient", "linux", 4).await?;
++    let (mac_id, mut rx_mac) = add_test_worker(&fixture, "anaplian", "macos", 4).await?;
++
++    // Pure 1-CPU traffic under load never triggers a hold.
++    let mut linux_running = Vec::new();
++    let mut mac_running = Vec::new();
++    let mut keepalive = Vec::new();
++    for idx in 1u32..=4 {
++        keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
++        linux_running.push(recv_start_action(&mut rx_linux).operation_id);
++        keepalive.push(submit_action(&fixture, 10 + idx, &[]).await?);
++        mac_running.push(recv_start_action(&mut rx_mac).operation_id);
++    }
++    let extra_one_cpu = submit_action(&fixture, 20, &[("OSFamily", "linux")]).await?;
++    assert_no_worker_msg(&mut rx_linux);
++    MockClock::advance(Duration::from_secs(fixture.hold_after_s + 1));
++    fixture.inner.do_try_match_for_test().await?;
++    assert!(fixture.inner.held_workers_for_test().await.is_empty());
++    let finished_linux = linux_running.remove(0);
++    complete_with_exit_code(&fixture, &linux_id, &finished_linux, 0).await?;
++    let dispatched_extra = recv_start_action(&mut rx_linux);
++    assert_eq!(start_property(&dispatched_extra, "cpu_count"), Some("1"));
++    linux_running.push(dispatched_extra.operation_id);
++    drop(extra_one_cpu);
++
++    // Queue a 4-CPU action on both pools while both workers are full.
++    let waiting_linux_four =
++        submit_action(&fixture, 100, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
++    let waiting_mac_four = submit_action(&fixture, 101, &[("cpu_count", "4")]).await?;
++    assert_no_worker_msg(&mut rx_linux);
++    assert_no_worker_msg(&mut rx_mac);
++
++    // Before hold_after_s, no worker is held.
++    MockClock::advance(Duration::from_secs(fixture.hold_after_s - 1));
++    fixture.inner.do_try_match_for_test().await?;
++    assert!(fixture.inner.held_workers_for_test().await.is_empty());
++
++    // Once hold_after_s passes, max_held_workers=2 lets both pools hold a worker.
++    MockClock::advance(Duration::from_secs(1));
++    fixture.inner.do_try_match_for_test().await?;
++    let held = fixture.inner.held_workers_for_test().await;
++    assert_eq!(held.len(), 2);
++    assert!(held.contains(&linux_id));
++    assert!(held.contains(&mac_id));
++
++    // Continuous 1-CPU arrivals do not backfill the held workers as their
++    // running 1-CPU actions finish.
++    for round in 0u32..3 {
++        keepalive.push(submit_action(&fixture, 200 + round, &[("OSFamily", "linux")]).await?);
++        let op = linux_running.remove(0);
++        complete_with_exit_code(&fixture, &linux_id, &op, 0).await?;
++        assert_no_worker_msg(&mut rx_linux);
++        assert_eq!(
++            stage_of(waiting_linux_four.as_ref()).await?,
++            ActionStage::Queued
++        );
++    }
++
++    // Finishing the last 1-CPU action on Linux dispatches the 4-CPU action.
++    let last_linux = linux_running.remove(0);
++    complete_with_exit_code(&fixture, &linux_id, &last_linux, 0).await?;
++    let start_linux_four = recv_start_action(&mut rx_linux);
++    assert_eq!(start_property(&start_linux_four, "cpu_count"), Some("4"));
++    assert_eq!(available_cpus(&fixture, &linux_id).await, 0);
++
++    // Drain the macOS worker as well and verify its 4-CPU action dispatches.
++    for op in mac_running {
++        complete_with_exit_code(&fixture, &mac_id, &op, 0).await?;
++        if let Ok(msg) = rx_mac.try_recv() {
++            let Some(update_for_worker::Update::StartAction(start)) = msg.update else {
++                panic!("Expected StartAction on macOS worker, got {msg:?}");
++            };
++            assert_eq!(start_property(&start, "cpu_count"), Some("4"));
++            assert_eq!(available_cpus(&fixture, &mac_id).await, 0);
++            break;
++        }
++    }
++    assert_eq!(
++        stage_of(waiting_mac_four.as_ref()).await?,
++        ActionStage::Executing
++    );
++    drop(keepalive);
++    Ok(())
++}
++
++#[nativelink_test]
++async fn reservation_hold_releases_worker_on_expiry_cancellation_and_worker_loss()
++-> Result<(), Error> {
++    // 1. Expired hold returns the worker to normal 1-CPU scheduling.
++    {
++        let fixture = make_hub_fixture(Some(100_000), false)?;
++        let (worker_id, mut rx) = add_test_worker(&fixture, "headcrash", "linux", 4).await?;
++        let mut running = Vec::new();
++        let mut keepalive = Vec::new();
++        for idx in 1u32..=4 {
++            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
++            running.push(recv_start_action(&mut rx).operation_id);
++        }
++        let _four_cpu =
++            submit_action(&fixture, 10, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
++        MockClock::advance(Duration::from_secs(fixture.hold_after_s));
++        fixture.inner.do_try_match_for_test().await?;
++        assert_eq!(
++            fixture.inner.held_workers_for_test().await,
++            vec![worker_id.clone()]
++        );
++
++        MockClock::advance(Duration::from_secs(fixture.max_hold_s));
++        fixture.inner.do_try_match_for_test().await?;
++        assert!(fixture.inner.held_workers_for_test().await.is_empty());
++
++        let _one_cpu = submit_action(&fixture, 11, &[("OSFamily", "linux")]).await?;
++        let finished = running.remove(0);
++        complete_with_exit_code(&fixture, &worker_id, &finished, 0).await?;
++        let resumed = recv_start_action(&mut rx);
++        assert_eq!(start_property(&resumed, "cpu_count"), Some("1"));
++        drop(keepalive);
++    }
++
++    // 2. Cancelled (client-timed-out) queued 4-CPU action releases the held worker.
++    {
++        let fixture = make_hub_fixture(None, false)?;
++        let (worker_id, mut rx) = add_test_worker(&fixture, "empiricist", "linux", 4).await?;
++        let mut running = Vec::new();
++        let mut keepalive = Vec::new();
++        for idx in 1u32..=4 {
++            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
++            running.push(recv_start_action(&mut rx).operation_id);
++        }
++        let cancelled =
++            submit_action(&fixture, 20, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
++        MockClock::advance(Duration::from_secs(fixture.hold_after_s));
++        fixture.inner.do_try_match_for_test().await?;
++        assert_eq!(
++            fixture.inner.held_workers_for_test().await,
++            vec![worker_id.clone()]
++        );
++
++        // Advance past client_action_timeout_s (60 s) so the queued 4-CPU action
++        // is dropped while the hold would otherwise still be active.
++        MockClock::advance(Duration::from_secs(
++            fixture.client_action_timeout_s - fixture.hold_after_s + 5,
++        ));
++        drop(
++            fixture
++                .inner
++                .filter_operations(OperationFilter::default())
++                .await?
++                .collect::<Vec<_>>()
++                .await,
++        );
++        fixture.inner.do_try_match_for_test().await?;
++        assert!(fixture.inner.held_workers_for_test().await.is_empty());
++        drop(cancelled);
++
++        fixture.workers.kill_revoked_operations().await?;
++        for op in running {
++            drop(rx.try_recv());
++            fixture
++                .workers
++                .update_action(
++                    &worker_id,
++                    &OperationId::from(op),
++                    UpdateOperationType::UpdateWithError(make_err!(
++                        Code::Aborted,
++                        "Command was killed by scheduler"
++                    )),
++                )
++                .await?;
++        }
++        let _one_cpu = submit_action(&fixture, 21, &[("OSFamily", "linux")]).await?;
++        let resumed = recv_start_action(&mut rx);
++        assert_eq!(start_property(&resumed, "cpu_count"), Some("1"));
++        drop(keepalive);
++    }
++
++    // 3. Lost worker does not leave a stale hold behind.
++    {
++        let fixture = make_hub_fixture(Some(100_000), false)?;
++        let (worker_a, mut rx_a) = add_test_worker(&fixture, "worker-a", "linux", 4).await?;
++        let mut keepalive = Vec::new();
++        for idx in 1u32..=4 {
++            keepalive.push(submit_action(&fixture, idx, &[("OSFamily", "linux")]).await?);
++            drop(recv_start_action(&mut rx_a));
++        }
++        let _four_cpu =
++            submit_action(&fixture, 30, &[("OSFamily", "linux"), ("cpu_count", "4")]).await?;
++        MockClock::advance(Duration::from_secs(fixture.hold_after_s));
++        fixture.inner.do_try_match_for_test().await?;
++        assert_eq!(
++            fixture.inner.held_workers_for_test().await,
++            vec![worker_a.clone()]
++        );
++
++        fixture.workers.worker_disconnected(&worker_a).await?;
++        assert!(fixture.inner.held_workers_for_test().await.is_empty());
++        drop(keepalive);
++    }
++
 +    Ok(())
 +}
