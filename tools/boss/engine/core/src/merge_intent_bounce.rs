@@ -39,10 +39,11 @@ pub(super) async fn reconcile(
     let Some(approved) = intent.approved_head_sha.as_deref().filter(|approved| *approved != head) else {
         return Ok(ReconcileOutcome::NotApplicable);
     };
+    let waiting_for_review_fix = intent.reason.as_deref() == Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX);
     if (intent.reason.is_some()
         && !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
             && intent.decided_head_sha.as_deref() != Some(head))
-        && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX))
+        && !(options.keep_minor_review_fix && waiting_for_review_fix))
         || db.merge_intent_repair_pending(intent)?
     {
         return Ok(ReconcileOutcome::NotApplicable);
@@ -105,15 +106,21 @@ pub(super) async fn reconcile(
     }
     // Keep the existing scope and explicit-owner-decision check. Full review
     // is still required even when that comparison calls the repair equivalent.
-    let assessment = continuation::assess(
-        db,
-        intent,
-        head,
-        review,
-        Some(dispatcher),
-        options.repair_return_to_ready,
-    )
-    .await?;
+    // Review-fix holds keep their stricter significance gate first so
+    // significant fixes still end for owner review while minor fixes re-review.
+    let assessment = if waiting_for_review_fix {
+        continuation::assess_review_fix(db, intent, head, review).await?
+    } else {
+        continuation::assess(
+            db,
+            intent,
+            head,
+            review,
+            Some(dispatcher),
+            options.repair_return_to_ready,
+        )
+        .await?
+    };
     let mut progress = bounce_changed;
     if assessment == continuation::Assessment::Approved {
         if already_completed_full_pair_review(db, intent, head)? {
@@ -142,7 +149,7 @@ pub(super) async fn reconcile(
     }
 }
 
-fn automatic_bounce_ready(task: &Task) -> bool {
+pub(super) fn automatic_bounce_ready(task: &Task) -> bool {
     task.status == TaskStatus::InReview
         && task.blocked_reason.is_none()
         && task.operator_question.is_none()

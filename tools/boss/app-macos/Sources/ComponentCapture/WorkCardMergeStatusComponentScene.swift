@@ -8,7 +8,11 @@ enum WorkCardMergeStatusComponentScene {
         name: "work-card-merge-status",
         summary: "Kanban card with its merge and CI status popovers",
         defaultSize: CGSize(width: 1060, height: 400),
-        states: ["resolving-conflict", "ci-fix", "stopped-fix", "not-requested", "unreported-conflict", "no-status"],
+        states: [
+            "resolving-conflict", "ci-fix", "stopped-fix", "not-requested",
+            "unreported-conflict", "bounce-human-handback", "bounce-automatic-fixes-changed",
+            "no-status",
+        ],
         makeView: { context in AnyView(makeView(state: context.state ?? "resolving-conflict")) }
     )
 
@@ -91,6 +95,34 @@ enum WorkCardMergeStatusComponentScene {
                 kind: MergeBlockingKind.conflict, badgeLabel: "conflicts",
                 statusLine: "Conflicts with the base branch", tooltip: "Boss is fixing the merge conflict.",
                 nextActor: "boss"
+            )
+        case "bounce-human-handback":
+            task.prMergeableState = "mergeable"
+            task.mergeIntent = WorkMergeIntent(
+                status: "needs_review",
+                approvedHeadSha: "aaaaaaaa11111111111111111111111111111111",
+                decidedHeadSha: "bbbbbbbb22222222222222222222222222222222",
+                reason: "changed_outside_remediation",
+                detail: "The pull request changed from approved head aaaaaaaa to bbbbbbbb. Human changes or changes with unknown authorship are not covered by the automatic-fix record.\nDecide whether these changes should be included, then request the merge again."
+            )
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                requestMerge: true,
+                summary: "Merge: review needed",
+                detail: "The pull request changed from approved head aaaaaaaa to bbbbbbbb. Human changes or changes with unknown authorship are not covered by the automatic-fix record.\nDecide whether these changes should be included, then request the merge again.",
+                tone: "attention", nextActor: "human", nextStep: "Waiting on you.", action: "request_merge"
+            )
+        case "bounce-automatic-fixes-changed":
+            task.prMergeableState = "mergeable"
+            task.mergeIntent = WorkMergeIntent(
+                status: "active",
+                approvedHeadSha: "aaaaaaaa11111111111111111111111111111111",
+                decidedHeadSha: "bbbbbbbb22222222222222222222222222222222",
+                reason: "awaiting_delta_review"
+            )
+            task.mergePopoverStatus = WorkMergePopoverStatus(
+                summary: "Merge: reviewing automatic fix",
+                detail: "Automatic fixes changed the reviewed head. Approval covered aaaaaaaa; the current head is bbbbbbbb.\nBoss is running an automatic AI review on the automatic fix before continuing the merge. You do not need to do anything yet.",
+                tone: "progress", nextActor: "boss", nextStep: "Waiting on Boss. Nothing is needed from you."
             )
         default:
             // A finished card: the engine sends no merge status for it.

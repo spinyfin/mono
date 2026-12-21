@@ -795,7 +795,21 @@ async fn settle_with_delta_options(
     });
     let allows_settle = review_section_allows_settle(&task)
         || (parked_trunk.is_some() && crate::work::would_be_ready_without_queue_rejection(&task));
-    let bounce_may_apply = options.auto_review_bounce && !task.has_in_progress_revision && delta_review.is_some();
+    let current_head = db
+        .get_pr_status_snapshot(&candidate.work_item_id)?
+        .and_then(|snapshot| snapshot.head_sha)
+        .filter(|sha| !sha.is_empty());
+    let head_moved = current_head.as_deref().is_some_and(|head| {
+        intent
+            .approved_head_sha
+            .as_deref()
+            .is_some_and(|approved| approved != head)
+    });
+    let bounce_may_apply = options.auto_review_bounce
+        && !task.has_in_progress_revision
+        && delta_review.is_some()
+        && bounce::automatic_bounce_ready(&task)
+        && head_moved;
     if !bounce_may_apply
         && !allows_settle
         && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
@@ -837,10 +851,6 @@ async fn settle_with_delta_options(
         observe_wait(db, &candidate.work_item_id, "waiting_for_ci_or_conflict_resolution");
         return Ok(None);
     }
-    let current_head = db
-        .get_pr_status_snapshot(&candidate.work_item_id)?
-        .and_then(|snapshot| snapshot.head_sha)
-        .filter(|sha| !sha.is_empty());
     let mut intent = intent;
     if db.reconcile_merge_intent_decisions_for_head(&candidate.work_item_id, current_head.as_deref())? {
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
