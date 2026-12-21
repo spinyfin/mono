@@ -115,56 +115,6 @@ impl WorkDb {
         let conn = self.connect()?;
         authorizes_head_review_in_tx(&conn, cycle_root_id, head_sha)
     }
-
-    /// Clear a `waiting_for_review_fix` or `awaiting_delta_review` hold on the
-    /// active merge request when post-cap findings churn is exhausted, so
-    /// inserting the next findings revision ends the request via
-    /// `merge_intents_end_on_revision`.
-    pub(crate) fn release_post_cap_merge_intent_hold_if_exhausted(
-        &self,
-        cycle_root_id: &str,
-        pr_url: &str,
-        max_review_cycles: usize,
-    ) -> Result<bool> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !post_cap_hold_exhausted_in_tx(&tx, cycle_root_id, pr_url, max_review_cycles)? {
-            return Ok(false);
-        }
-        let changed = tx.execute(
-            &format!(
-                "UPDATE merge_intents
-                 SET reason = NULL
-                 WHERE work_item_id = ?1
-                   AND pr_url = ?2
-                   AND status = '{active}'
-                   AND reason IN (?3, ?4)",
-                active = boss_protocol::MERGE_INTENT_ACTIVE,
-            ),
-            params![
-                cycle_root_id,
-                pr_url,
-                boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
-                boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
-            ],
-        )?;
-        if changed > 0 {
-            let disarmed = tx.execute(
-                "UPDATE github_merge_intents SET status = 'disarm_pending'
-                 WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
-                params![cycle_root_id, pr_url],
-            )?;
-            if disarmed > 0 {
-                tx.execute(
-                    "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
-                     WHERE id = ?1 AND pr_url = ?2",
-                    params![cycle_root_id, pr_url],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed > 0)
-    }
 }
 
 pub(crate) fn post_cap_hold_exhausted_in_tx(

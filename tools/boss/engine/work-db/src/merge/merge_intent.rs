@@ -486,6 +486,13 @@ pub(crate) fn is_automatic_pr_review_revision_source(created_via: &str) -> bool 
 ///   prior `waiting_for_review_fix` hold reason so the trigger immediately
 ///   ends the request with today's behaviour.
 ///
+/// - When `post_cap_release_max_cycles` is `Some(max_cycles)` and post-cap
+///   findings churn is already exhausted on an active `waiting_for_review_fix`
+///   or `awaiting_delta_review` hold, clears the hold reason and marks any
+///   active `github_merge_intents` submission `disarm_pending` in this same
+///   transaction so the revision insert immediately ends the request via
+///   `merge_intents_end_on_revision`.
+///
 /// Auto-merge-intent consistency: this hold applies strictly to human-requested
 /// merge intents. Once `merge_intents` carries an explicit `origin` column,
 /// `origin = 'automatic'` rows must be excluded here so automatic merge
@@ -496,6 +503,7 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
     pr_url: &str,
     created_via: &str,
     hold_enabled: bool,
+    post_cap_release_max_cycles: Option<usize>,
 ) -> Result<bool> {
     if !is_automatic_pr_review_revision_source(created_via) {
         return Ok(false);
@@ -507,6 +515,39 @@ pub(crate) fn prepare_merge_intent_for_review_revision_in_tx(
         row.get(0)
     })?;
     if origin == MERGE_INTENT_ORIGIN_AUTOMATIC {
+        return Ok(false);
+    }
+    if let Some(max_cycles) = post_cap_release_max_cycles
+        && crate::merge_request_review_policy::post_cap_hold_exhausted_in_tx(conn, root_id, pr_url, max_cycles)?
+    {
+        let changed = conn.execute(
+            &format!(
+                "UPDATE merge_intents
+                 SET reason = NULL
+                 WHERE id = ?1
+                   AND status = '{MERGE_INTENT_ACTIVE}'
+                   AND reason IN (?2, ?3)"
+            ),
+            params![
+                intent.id,
+                MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX,
+                MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW,
+            ],
+        )?;
+        if changed > 0 {
+            let disarmed = conn.execute(
+                "UPDATE github_merge_intents SET status = 'disarm_pending'
+                 WHERE work_item_id = ?1 AND pr_url = ?2 AND status = 'active'",
+                params![root_id, pr_url],
+            )?;
+            if disarmed > 0 {
+                conn.execute(
+                    "UPDATE tasks SET merge_queue_state = NULL, merge_queue_detail = NULL
+                     WHERE id = ?1 AND pr_url = ?2",
+                    params![root_id, pr_url],
+                )?;
+            }
+        }
         return Ok(false);
     }
     if intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {

@@ -447,3 +447,161 @@ fn post_cap_findings_churn_under_active_merge_request_allows_one_fix_round_then_
         Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
     );
 }
+
+struct FailingCheckPrStateChecker {
+    head_sha: String,
+}
+
+impl crate::work::PrStateChecker for FailingCheckPrStateChecker {
+    fn check(&self, _pr_url: &str) -> anyhow::Result<PrOpenState> {
+        anyhow::bail!("transient GitHub error checking PR open state")
+    }
+
+    fn inspect(&self, _pr_url: &str) -> anyhow::Result<crate::work::PrInspect> {
+        Ok(crate::work::PrInspect {
+            open_state: PrOpenState::Open,
+            head_sha: Some(self.head_sha.clone()),
+            head_ref_name: None,
+        })
+    }
+}
+
+#[test]
+fn post_cap_findings_materialization_retry_after_transient_error_still_ends_intent() {
+    let (_dir, db) = open_db();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        flags_dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
+        .unwrap();
+    let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags)
+        .with_max_review_cycles(1)
+        .with_comment_poster(std::sync::Arc::new(|_, _| Ok(())));
+
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id, "Post-cap atomic retry").id;
+    bind_open_pr(&db, &root);
+    raw(&db)
+        .execute(
+            "UPDATE tasks
+             SET pr_head_sha = ?2, last_reviewed_sha = 'head-0', review_cycle = 1,
+                 ci_required_state = 'success', pr_mergeable_state = 'mergeable'
+             WHERE id = ?1",
+            params![root, HEAD_A],
+        )
+        .unwrap();
+    db.record_merge_intent(&root, PR_URL, Some(HEAD_A)).unwrap();
+
+    // First post-cap findings round holds the merge request across its revision.
+    let (_, first_proposal) = stage_findings_verdict(&db, &root, HEAD_A);
+    let first_revision = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &first_proposal,
+        &checker_at(HEAD_A),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap()
+    .remediation_id
+    .expect("first post-cap findings verdict mints a revision");
+    finish_review_runs(&db, &root);
+
+    // Second post-cap findings round on HEAD_B fails transiently during materialisation.
+    revision_pushes_head_b(&db, &first_revision);
+    let (_, second_proposal) = stage_findings_verdict(&db, &root, HEAD_B);
+    let failing_checker = FailingCheckPrStateChecker {
+        head_sha: HEAD_B.to_owned(),
+    };
+    let err = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &second_proposal,
+        &failing_checker,
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("transient GitHub error"), "{err:#}");
+
+    // The failed materialisation must not have cleared the hold reason prematurely.
+    let still_held = db
+        .active_merge_intent(&root, PR_URL)
+        .unwrap()
+        .expect("merge request remains held until revision insertion commits");
+    assert_eq!(
+        still_held.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+    );
+
+    // Retrying materialisation releases the hold atomically with the revision insert and ends the request.
+    let retried = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &second_proposal,
+        &checker_at(HEAD_B),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    finish_review_runs(&db, &root);
+    assert!(retried.remediation_id.is_some());
+    assert!(
+        db.active_merge_intent(&root, PR_URL).unwrap().is_none(),
+        "retry after transient materialisation failure must still end the exhausted post-cap merge request"
+    );
+    let ended_intent = card(&db, &root)
+        .merge_intent
+        .expect("ended merge request remains visible on the card");
+    assert_eq!(ended_intent.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended_intent.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+}
+
+#[test]
+fn retry_after_materialization_does_not_write_superseding_head_into_pr_head_sha() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id, "Retry with superseding head").id;
+    bind_open_pr(&db, &root);
+    raw(&db)
+        .execute(
+            "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'success', pr_mergeable_state = 'mergeable'
+             WHERE id = ?1",
+            params![root, HEAD_A],
+        )
+        .unwrap();
+    db.set_merge_request_current_head_review(false).unwrap();
+
+    // Stage a findings verdict on HEAD_A and pre-materialise its revision to simulate an earlier
+    // apply pass that created the revision and failed before committing the verdict bookkeeping.
+    let (_, proposal) = stage_findings_verdict(&db, &root, HEAD_A);
+    let created_via = format!("{}{proposal}", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX);
+    let existing = db
+        .create_review_finding_revision(
+            boss_protocol::CreateRevisionInput::builder()
+                .parent_task_id(&root)
+                .name("Existing review findings")
+                .description("Already materialised")
+                .created_via(created_via)
+                .reasoning(boss_protocol::ReasoningMode::Standard)
+                .build(),
+            &checker_at(HEAD_A),
+            false,
+        )
+        .unwrap();
+
+    // On retry, the PR has moved to HEAD_B (so `superseding_head = Some(HEAD_B)` while
+    // `existing.is_some()` keeps `stale_head = false`). The non-stale branch must not write
+    // the superseding head into `pr_head_sha`.
+    let applied_id = apply_review_verdict(&db, &proposal, &checker_at(HEAD_B))
+        .unwrap()
+        .expect("retry returns the already-materialised revision");
+    assert_eq!(applied_id, existing.id);
+    assert_eq!(
+        stored_head_and_ci(&db, &root),
+        (Some(HEAD_A.to_owned()), Some("success".to_owned()))
+    );
+}

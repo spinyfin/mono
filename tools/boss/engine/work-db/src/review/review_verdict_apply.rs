@@ -61,6 +61,7 @@ struct ReviewFindingsMaterialization<'a> {
     title: &'a str,
     instructions: &'a str,
     hold_merge_intent_for_review_fix: bool,
+    post_cap_release_max_cycles: Option<usize>,
 }
 
 /// What one apply pass did beyond the remediation it may have minted.
@@ -84,15 +85,24 @@ pub struct ReviewVerdictBelowBarComment {
     pub body: String,
 }
 
+/// Which PR head observation (if any) to record with a landed pre-merge verdict.
+enum VerdictHeadUpdate<'a> {
+    /// Confirmed current by a non-stale pre-merge verdict apply (`superseding_head` is `None`).
+    Current(&'a str, i64),
+    /// A superseding PR head observed when this verdict is recorded as `stale_head`. May come
+    /// from a newer batch's `target_sha` or a live `pr_checker.inspect` observation; only recorded
+    /// when an active merge request authorises it and no newer batch exists (confirming it came
+    /// from live inspection).
+    StaleSuperseding(&'a str, i64),
+}
+
 /// Side-effects recorded with a landed review verdict.
 struct ReviewVerdictCommitExtras<'a> {
     remediating_task_id: Option<&'a str>,
     extra_orphan_ids: &'a [String],
     held_back_finding_ids: &'a [String],
     held_back_attention_body: Option<&'a str>,
-    /// The PR head this apply observed live, recorded on the cycle root with the verdict. Set only
-    /// for a pre-merge verdict whose target the live head check confirmed is still current.
-    live_head: Option<(&'a str, i64)>,
+    head_update: Option<VerdictHeadUpdate<'a>>,
 }
 
 /// Count from one apply pass.
@@ -362,11 +372,12 @@ impl WorkDb {
         // A pre-merge verdict that passed the live head check above proves its target is the PR's
         // head right now. That is an observation of the PR, and the card's review state is keyed
         // on the stored head, so it is recorded with the verdict (see `record_live_pr_head_in_tx`).
-        // When `superseding_head` is present and no newer batch exists yet, it also came from a
-        // live `pr_checker.inspect` observation and updates `pr_head_sha` when an active merge
-        // request needs a review of that current head.
-        let live_head = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
-            .then(|| superseding_head.clone().unwrap_or_else(|| batch.target_sha.clone()));
+        // When `superseding_head` is present, it may come from either a newer pre-merge batch's
+        // `target_sha` or a live `pr_checker.inspect` observation (`pre_merge_target_freshness`
+        // checks for a newer batch first); it is passed only to the `stale_head` branch, which
+        // gates recording on `!has_newer_batch` and `authorizes_head_review_in_tx`.
+        let live_head = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && superseding_head.is_none())
+            .then_some(batch.target_sha.as_str());
         // A `PostMerge` batch's created_via carries its own durable
         // `post_merge:` sub-prefix (still matching every
         // `starts_with(CREATED_VIA_PR_REVIEW_PREFIX)` check elsewhere) so
@@ -533,15 +544,7 @@ impl WorkDb {
         } else if let Some(existing) = existing {
             Some(existing)
         } else if revision_warranted {
-            let post_cap_hold_exhausted = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
-                && self.release_post_cap_merge_intent_hold_if_exhausted(
-                    &batch.cycle_root_id,
-                    &batch.pr_url,
-                    max_review_cycles,
-                )?;
-            let allow_hold = hold_merge_intent_for_review_fix
-                && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
-                && !post_cap_hold_exhausted;
+            let is_pre_merge = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge;
             Some(self.materialize_review_findings(
                 ReviewFindingsMaterialization {
                     origin_task: &origin_task,
@@ -549,7 +552,8 @@ impl WorkDb {
                     created_via: &created_via,
                     title: &title,
                     instructions: &instructions,
-                    hold_merge_intent_for_review_fix: allow_hold,
+                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix && is_pre_merge,
+                    post_cap_release_max_cycles: is_pre_merge.then_some(max_review_cycles),
                 },
                 pr_checker,
             )?)
@@ -616,9 +620,18 @@ impl WorkDb {
                 extra_orphan_ids: &extra_orphans,
                 held_back_finding_ids: &held_back_ids,
                 held_back_attention_body: held_back_attention_body.as_deref(),
-                live_head: live_head
-                    .as_deref()
-                    .map(|head| (head, observation.head_observation_generation)),
+                head_update: if let Some(head) = live_head {
+                    Some(VerdictHeadUpdate::Current(
+                        head,
+                        observation.head_observation_generation,
+                    ))
+                } else if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && stale_head {
+                    superseding_head
+                        .as_deref()
+                        .map(|head| VerdictHeadUpdate::StaleSuperseding(head, observation.head_observation_generation))
+                } else {
+                    None
+                },
             },
         )?;
 
@@ -802,7 +815,7 @@ impl WorkDb {
         input: ReviewFindingsMaterialization<'_>,
         pr_checker: &dyn PrStateChecker,
     ) -> Result<Task> {
-        match self.create_review_finding_revision(
+        match self.create_review_finding_revision_with_max_cycles(
             CreateRevisionInput::builder()
                 .parent_task_id(input.cycle_root_id)
                 .description(input.instructions)
@@ -812,6 +825,7 @@ impl WorkDb {
                 .build(),
             pr_checker,
             input.hold_merge_intent_for_review_fix,
+            input.post_cap_release_max_cycles,
         ) {
             Ok(task) => Ok(task),
             Err(error) if parent_no_longer_revisable(&error) => self.create_review_findings_followup(
@@ -841,7 +855,7 @@ impl WorkDb {
             extra_orphan_ids,
             held_back_finding_ids,
             held_back_attention_body,
-            live_head,
+            head_update,
         } = extras;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -974,11 +988,11 @@ impl WorkDb {
         // it actually has now (which the deferred-admission sweep's
         // readmission arm creates if the moving push did not).
         if !stale_head {
-            if let Some((live_head, generation)) = live_head {
+            if let Some(VerdictHeadUpdate::Current(live_head, generation)) = head_update {
                 record_live_pr_head_in_tx(&tx, batch, live_head, generation)?;
             }
             advance_cycle_root_to_in_review_in_tx(&mut pending, &tx, &batch.cycle_root_id, &now)?;
-        } else if let Some((live_head, generation)) = live_head
+        } else if let Some(VerdictHeadUpdate::StaleSuperseding(live_head, generation)) = head_update
             && crate::merge_request_review_policy::authorizes_head_review_in_tx(
                 &tx,
                 &batch.cycle_root_id,
