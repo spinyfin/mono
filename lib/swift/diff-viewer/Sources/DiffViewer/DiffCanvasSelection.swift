@@ -30,14 +30,15 @@ extension DiffCanvasView {
 
     var visibleArea: CGRect { enclosingScrollView?.documentVisibleRect ?? bounds }
 
-    private func codeX(side: DiffSide?, in layout: DiffLayout) -> CGFloat {
-        layout.codeX(layout.column(side, inWidth: visibleArea.width))
+    private func codeX(side: DiffSide?, file: Int, in layout: DiffLayout) -> CGFloat {
+        layout.codeX(layout.column(side, inWidth: visibleArea.width, file: file))
     }
 
     /// The column under `point`; nil when there is only one.
     private func side(at point: CGPoint) -> DiffSide? {
         let visible = visibleArea
-        return layoutModel?.columns(inWidth: visible.width).last { point.x - visible.minX >= $0.minX }?.side
+        guard let layoutModel, let file = layoutModel.file(atOffset: point.y) else { return nil }
+        return layoutModel.columns(inWidth: visible.width, file: file).last { point.x - visible.minX >= $0.minX }?.side
     }
 
     /// The caret position in a column nearest to `point`, which may be outside it.
@@ -47,7 +48,7 @@ extension DiffCanvasView {
             return point.y < 0 ? layoutModel.documentStart : layoutModel.documentEnd(side: side)
         }
         let visible = visibleArea
-        let column = layoutModel.column(side, inWidth: visible.width)
+        let column = layoutModel.column(side, inWidth: visible.width, file: row.file)
         // The gutter is pinned over the code that has scrolled beneath it.
         let gutterEdge = visible.minX + column.minX + column.gutterWidth
         guard let line = layoutModel.line(at: row, side: side), point.x >= gutterEdge else {
@@ -147,9 +148,9 @@ extension DiffCanvasView {
             let index = fragmentIndex(for: shown, affinity: position.affinity, of: laidOut)
             let fragment = laidOut.fragments[index]
             let origin = laidOut.wraps
-                ? layoutModel.wrappedCodeX(layoutModel.column(side, inWidth: visibleArea.width),
+                ? layoutModel.wrappedCodeX(layoutModel.column(side, inWidth: visibleArea.width, file: position.row.file),
                                            visibleMinX: visibleArea.minX)
-                : codeX(side: side, in: layoutModel)
+                : codeX(side: side, file: position.row.file, in: layoutModel)
             x = origin + CTLineGetOffsetForStringIndex(fragment.line, shown, nil)
             y += CGFloat(index) * layoutModel.metrics.lineHeight
             height = layoutModel.metrics.lineHeight
@@ -280,7 +281,7 @@ extension DiffCanvasView {
                 }
             }
         case let .lines(count):
-            let column = layoutModel.column(side, inWidth: visibleArea.width)
+            let column = layoutModel.column(side, inWidth: visibleArea.width, file: head.row.file)
             let start = layoutModel.wraps(head.row.file)
                 ? layoutModel.wrappedCodeX(column, visibleMinX: visibleArea.minX)
                 : layoutModel.codeX(column)

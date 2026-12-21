@@ -219,7 +219,7 @@ extension DiffNSView: NSUserInterfaceValidations {
             delta.y = caret.maxY - clip.maxY
         }
         if model.line(at: position.row, side: side) != nil {
-            let column = model.column(side, inWidth: clip.width)
+            let column = model.column(side, inWidth: clip.width, file: position.row.file)
             let left = clip.minX + model.codeX(column)
             let right = clip.minX + column.maxX - model.metrics.advance
             if caret.minX < left {

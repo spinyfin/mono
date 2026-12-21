@@ -36,7 +36,7 @@ package struct DiffLayout {
     package private(set) var wrapsLines: Bool
     /// Viewport width that sizes wrap columns. Infinite until the view has a size.
     package private(set) var viewportWidth: CGFloat
-    /// During live resize, columns and heights keep the same applied width.
+    /// During live resize, wrapping files keep columns and heights at the applied width.
     package var holdsViewportWidth = false
     /// Cached wrap counts (text lines only) per file, keyed by byte range and
     /// quantized wrap width.
@@ -215,7 +215,7 @@ package struct DiffLayout {
         wrapsLines && LineText.wrapsMarkdown(diffFile(at: file))
     }
 
-    private var hasWrappingFile: Bool {
+    package var hasWrappingFile: Bool {
         (0..<fileCount).contains { wraps($0) }
     }
 

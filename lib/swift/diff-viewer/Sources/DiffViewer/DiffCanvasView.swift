@@ -106,7 +106,7 @@ package final class DiffCanvasView: NSView {
             painter.drawHunkHeader(layout.hunkTitle(file: position.file, hunk: hunk), in: row)
         case let .lines(hunk, old, new):
             let lines = layout.diffFile(at: position.file).hunks[hunk].lines
-            let columns = layout.columns(inWidth: painter.visible.width)
+            let columns = layout.columns(inWidth: painter.visible.width, file: position.file)
             var widest: CGFloat = 0
             for column in columns {
                 guard let index = DiffLayout.lineIndex(on: column.side, old: old, new: new) else {
@@ -154,7 +154,7 @@ package final class DiffCanvasView: NSView {
     func laidOutLine(_ line: DiffLine, at position: DiffRowPosition, side: DiffSide?,
                      in layout: DiffLayout) -> LaidOutLine {
         let wrapWidth = layout.wraps(position.file)
-            ? layout.wrapWidth(layout.column(side, inWidth: visibleArea.width))
+            ? layout.wrapWidth(layout.column(side, inWidth: visibleArea.width, file: position.file))
             : nil
         return cache.line(at: position, side: side, top: layout.offset(of: position), metrics: layout.metrics,
                           wrapWidth: wrapWidth,

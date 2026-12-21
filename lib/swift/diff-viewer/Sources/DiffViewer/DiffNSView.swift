@@ -284,7 +284,10 @@ public final class DiffNSView: NSView {
 
     public override func viewWillStartLiveResize() {
         super.viewWillStartLiveResize()
-        model?.holdsViewportWidth = true
+        if let model {
+            self.model?.holdsViewportWidth = model.hasWrappingFile && model.viewportWidth.isFinite
+                && model.viewportWidth < .greatestFiniteMagnitude
+        }
     }
 
     public override func viewDidEndLiveResize() {

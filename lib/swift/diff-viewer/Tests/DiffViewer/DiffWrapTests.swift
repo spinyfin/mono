@@ -608,7 +608,7 @@ final class DiffWrapViewTests: XCTestCase {
                 XCTAssertEqual(during.viewportWidth, before.viewportWidth)
                 XCTAssertEqual(during.height(of: row), before.height(of: row))
                 // Painting and hit-testing both obtain their columns here.
-                XCTAssertEqual(during.columns(inWidth: CGFloat(width)), before.columns(inWidth: before.viewportWidth))
+                XCTAssertEqual(during.columns(inWidth: CGFloat(width), file: 0), before.columns(inWidth: before.viewportWidth, file: 0))
                 XCTAssertNotNil(view.bitmap(scale: 1))
             }
             view.viewDidEndLiveResize()
@@ -618,6 +618,69 @@ final class DiffWrapViewTests: XCTestCase {
             XCTAssertEqual(after.height(of: row), fresh.height(of: row))
             XCTAssertEqual(after.columns(inWidth: 400), fresh.columns(inWidth: 400))
         }
+    }
+
+    func testLiveResizeUnwrappedColumnsFollowViewport() async throws {
+        for (path, wraps) in [("main.swift", true), ("README.md", false)] {
+            for mode in [DiffMode.unified, .sideBySide] {
+                let document = diffDocument(addedFile(path, lines: ["let count = 42"]))
+                let view = try await makeView(document, mode: mode, wraps: wraps,
+                                              frame: NSRect(x: 0, y: 0, width: 1400, height: 240))
+                view.viewWillStartLiveResize()
+                XCTAssertFalse(try XCTUnwrap(view.model).holdsViewportWidth)
+                for width: CGFloat in [800, 1600] {
+                    view.frame.size.width = width
+                    view.layoutSubtreeIfNeeded()
+                    let layout = try XCTUnwrap(view.model)
+                    let columns = layout.columns(inWidth: width, file: 0)
+                    XCTAssertEqual(columns.last?.maxX, width)
+                    if mode == .sideBySide {
+                        XCTAssertEqual(columns.last?.minX, width / 2)
+                    }
+                    XCTAssertNotNil(view.bitmap(scale: 1))
+                }
+                view.viewDidEndLiveResize()
+            }
+        }
+    }
+
+    func testLiveResizeMixedDiffHoldsOnlyWrappingFileColumns() async throws {
+        let document = diffDocument(addedFile("README.md", lines: [long]),
+                                    addedFile("main.swift", lines: ["let count = 42"]))
+        let view = try await makeView(document, mode: .sideBySide)
+        let before = try XCTUnwrap(view.model)
+        view.viewWillStartLiveResize()
+        for width: CGFloat in [400, 900] {
+            view.frame.size.width = width
+            view.layoutSubtreeIfNeeded()
+            let layout = try XCTUnwrap(view.model)
+            XCTAssertEqual(layout.columns(inWidth: width, file: 0),
+                           before.columns(inWidth: before.viewportWidth, file: 0))
+            XCTAssertEqual(layout.columns(inWidth: width, file: 1).last?.minX, width / 2)
+            XCTAssertEqual(layout.columns(inWidth: width, file: 1).last?.maxX, width)
+            let row = DiffRowPosition(file: 1, row: 2)
+            let point = CGPoint(x: width / 2 + layout.gutterWidth + layout.metrics.codePadding,
+                                y: layout.offset(of: row) + metrics.lineHeight / 2)
+            let selection = try XCTUnwrap(view.canvas.selection(from: point, to: point))
+            XCTAssertEqual(selection.side, .new)
+            XCTAssertEqual(selection.head.row, row)
+            XCTAssertEqual(selection.head.offset, 0)
+            XCTAssertNotNil(view.bitmap(scale: 1))
+        }
+        view.viewDidEndLiveResize()
+    }
+
+    func testLiveResizeBeforeViewportIsSizedDoesNotHoldUnboundedWidth() async throws {
+        let view = try await makeView(diffDocument(addedFile("README.md", lines: [long])),
+                                      frame: NSRect(x: 0, y: 0, width: 1, height: 240))
+        view.viewWillStartLiveResize()
+        XCTAssertFalse(try XCTUnwrap(view.model).holdsViewportWidth)
+        view.frame.size.width = 400
+        view.layoutSubtreeIfNeeded()
+        let layout = try XCTUnwrap(view.model)
+        XCTAssertEqual(layout.viewportWidth, 400, accuracy: 1)
+        XCTAssertEqual(layout.columns(inWidth: 400, file: 0).last?.maxX, 400)
+        view.viewDidEndLiveResize()
     }
 
     func testResizingPreservesScrollPositionBelowWrappedMarkdown() async throws {

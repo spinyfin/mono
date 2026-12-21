@@ -18,8 +18,10 @@ package struct DiffColumn: Equatable {
 }
 
 extension DiffLayout {
-    package func columns(inWidth viewport: CGFloat) -> [DiffColumn] {
-        let viewport = holdsViewportWidth ? viewportWidth : viewport
+    package func columns(inWidth viewport: CGFloat, file: Int? = nil) -> [DiffColumn] {
+        let held = holdsViewportWidth && viewportWidth.isFinite && viewportWidth < .greatestFiniteMagnitude
+            && file.map { wraps($0) } == true
+        let viewport = held ? viewportWidth : viewport
         guard mode == .sideBySide else {
             return [DiffColumn(side: nil, minX: 0, width: viewport, gutterWidth: gutterWidth)]
         }
@@ -29,8 +31,8 @@ extension DiffLayout {
     }
 
     /// The column showing `side`, or the only one there is.
-    package func column(_ side: DiffSide?, inWidth viewport: CGFloat) -> DiffColumn {
-        let columns = columns(inWidth: viewport)
+    package func column(_ side: DiffSide?, inWidth viewport: CGFloat, file: Int? = nil) -> DiffColumn {
+        let columns = columns(inWidth: viewport, file: file)
         return columns.first { $0.side == side } ?? columns[0]
     }
 

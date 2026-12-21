@@ -12,7 +12,7 @@ enum PRDiffComponentScene {
         summary: "Shared pull request diff surface and navigator tab",
         defaultSize: CGSize(width: 960, height: 760),
         states: ["files", "single", "empty", "error", "loading", "omitted", "oversized", "computed",
-                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize"],
+                 "moves", "moves-dest", "moves-reindent", "moves-edit", "markdown", "markdown-anchor", "markdown-resize", "code-resize", "mixed-resize"],
         prepareCapture: { host, context in
             #if canImport(DiffViewer)
             if context.arguments.contains("--legacy")
@@ -35,9 +35,9 @@ enum PRDiffComponentScene {
                 native.wrapsLines = false
                 native.layoutSubtreeIfNeeded()
             }
-            if let native = nativeView(host), context.state == "markdown-resize" {
+            if let native = nativeView(host), ["markdown-resize", "code-resize", "mixed-resize"].contains(context.state ?? "") {
                 native.viewWillStartLiveResize()
-                native.frame.size.width -= 160
+                native.frame.size.width += context.arguments.contains("--grow") ? 160 : -160
                 native.layoutSubtreeIfNeeded()
             }
             if context.state == "computed" {
@@ -120,15 +120,19 @@ enum PRDiffComponentScene {
     #endif
 
     static func snapshot(state: String, longPath: Bool = false) -> PRDiffSnapshot {
-        if state == "markdown-anchor" || state == "markdown-resize" {
-            let lines = [String(repeating: "Reader anchor paragraph with wrapped words. ", count: 40)]
-                + (0..<80).map { "Following source line \($0)" }
+        if ["markdown-anchor", "markdown-resize", "code-resize", "mixed-resize"].contains(state) {
+            let lines = [String(repeating: "Reader anchor paragraph with wrapped words. ", count: state == "mixed-resize" ? 2 : 40)]
+                + (0..<(state == "mixed-resize" ? 2 : 80)).map { "Following source line \($0)" }
             let patch = "@@ -0,0 +1,\(lines.count) @@\n" + lines.map { "+\($0)\n" }.joined()
             return PRDiffSnapshot(prUrl: "https://github.com/spinyfin/mono/pull/4929",
                                   baseSha: "1234567890", headSha: "abcdef1234",
                                   fetchedAt: "2026-12-17T15:00:00Z",
-                                  files: [PRDiffFile(path: "README.md", additions: UInt64(lines.count), deletions: 0,
-                                                     status: "added", omissionReason: nil, patch: patch, previousPath: nil)])
+                                  files: [PRDiffFile(path: state == "code-resize" ? "main.swift" : "README.md",
+                                                     additions: UInt64(lines.count), deletions: 0, status: "added",
+                                                     omissionReason: nil, patch: patch, previousPath: nil)]
+                                    + (state == "mixed-resize" ? [PRDiffFile(path: "main.swift", additions: 2, deletions: 0,
+                                        status: "added", omissionReason: nil,
+                                        patch: "@@ -0,0 +1,2 @@\n+let message = \"Welcome\"\n+let count = 42\n", previousPath: nil)] : []))
         }
         if state == "markdown" {
             let old = "Every host runs NativeLink **1.8.5** (hub plus workers), and the hub and the worker share that version so CAS and AC stay compatible across the fleet during a rollout window that can last several hours."
