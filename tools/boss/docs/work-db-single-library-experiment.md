@@ -2,7 +2,7 @@
 
 ## Decision
 
-Keep the alias approach: it removes the duplicate whole-library compilation and gives both fixture APIs the production `WorkDb` type. Retain the small `work-db-test-support` crate as the test-only fixture facade for its existing consumers; its implementation and callers remain intact. Private storage helpers stay inside work-db, without exposing production modules wholesale.
+The alias approach removes duplicate whole-library compilation and gives both fixture APIs the production `WorkDb` type, but the current patch is not ready to merge: ordinary tests still calling `WorkDb::open` lose cached fixture initialization. A repeated test-runtime comparison below measured a substantial regression. First migrate those callers to an explicitly named cached helper in a behavior-preserving prerequisite PR, then integrate the single-library implementation in a second PR and repeat the measurements. Retain the small `work-db-test-support` crate as the test-only fixture facade for its existing consumers; its implementation and callers remain intact. Private storage helpers stay inside work-db, without exposing production modules wholesale.
 
 The timings below show lower compiler execution time and lower wall time in this sample. The magnitude of a repeatable build-time improvement remains unproven: action execution and queue times varied across the shared remote pool, and the measurements were sequential baseline/head batches, not randomized. Removing one Rustc and one RustcMetadata action is confirmed in every pair; eliminating those two actions alone does not explain the much larger observed whole-build difference.
 
@@ -72,6 +72,32 @@ Critical-path chains from the profiles (runfiles tails omitted):
 - Head 1: `work-db:work-db` RustcMetadata (13.692s) → `progression-brief:progression-brief` RustcMetadata (4.228s) → `execution-runner:execution-runner` RustcMetadata (13.014s) → `core:runtime` RustcMetadata (19.933s) → `app:app` Rustc (38.990s) → `core:coordinator_inbox_live_test` Rustc (62.698s).
 - Head 2: `work-db:work-db` RustcMetadata (13.707s) → `live-worker-state:live-worker-state` RustcMetadata (4.578s) → `completion:completion` RustcMetadata (9.402s) → `core:runtime` RustcMetadata (25.208s) → `app:app` Rustc (32.178s) → `core:coordinator_inbox_live_test` Rustc (109.171s).
 - Head 3: `work-db:work-db` RustcMetadata (16.988s) → `observation-contracts:observation-contracts` RustcMetadata (4.287s) → `completion:completion` RustcMetadata (8.698s) → `core:runtime` RustcMetadata (13.791s) → `app:app` Rustc (37.911s) → `core:coordinator_inbox_live_test` Rustc (116.428s).
+
+## Fixture-runtime regression and required split
+
+A supplemental comparison used main at `1ac2bb0c66619162e60f008c74754235854423dc` and its single-library descendant `8d98742d93011a8603cf39bf29f5349f137c720a`. Both ran the identical command on the same host and configured remote pool, with all caches enabled:
+
+```sh
+bazel test //tools/boss/engine/work-db:work_db_test --test_filter=tests::t01:: --runs_per_test=3
+```
+
+Both commands exited 0 and actually executed all 60 matching tests three times across eight shards (24 shard-runs per tree). The table sums the Rust test harness durations across the eight parallel shards of each repeat; these are execution seconds, not elapsed Bazel build time or CPU seconds. Compilation and queue time are excluded.
+
+| Tree                                      | Repeat 1 | Repeat 2 | Repeat 3 | Median |
+| ----------------------------------------- | -------: | -------: | -------: | -----: |
+| Baseline with implicit cached opening     |    7.70s |    7.11s |    7.66s |  7.66s |
+| Single library, direct production opening |   26.59s |   24.75s |   23.82s | 24.75s |
+
+Observed median test execution increased 17.09s (+223.11%). These small filtered runs include per-process template initialization, and shared-worker load still varies; they are not an estimate of the full-suite penalty. The source change explains the lost optimization: the former test/feature branch copied a migrated schema, whereas each direct test call now executes production migrations. The compile measurements alone therefore do not establish an end-to-end improvement.
+
+The current patch changes 34 files. An inventory finds direct `WorkDb::open` calls in 430 Rust files under `tools/boss`, including 215 in work-db. This is a conservative candidate inventory, not a claim that every call needs migration: production callers and tests already using the production library must retain production semantics. Even the work-db-only fixture migration exceeds a roughly 40-file feature PR. Use two PRs:
+
+1. Add the explicitly named cached opener under the existing test-support configuration, initially delegating to the existing cached `WorkDb::open`, and mechanically migrate only test callers already receiving that cached behavior. Keep the existing feature, both libraries, production opening and assertions unchanged. Audit callers by their Bazel dependency/configuration, not filename alone.
+2. After that prerequisite lands on main, integrate the unconditional helpers and alias, replacing the forwarding helper with its explicit cached implementation. Verify cached fixture runtime is retained and rerun compile and binary-size comparisons on a common baseline.
+
+The prerequisite is a coordinated call-site rename with no intended behavior change. It can use the documented mechanical-refactor file-count exception; combining it with the alias behavior change cannot. No production caching shortcut, type shadowing or broad public-module exposure is needed.
+
+Runtime comparison invocations: baseline `42c79e2a-5271-476d-a710-25cb29c4f7e5`; single library `ed4cb121-51ae-40a2-83a8-7044b913ce27`.
 
 ## Release binary size
 
