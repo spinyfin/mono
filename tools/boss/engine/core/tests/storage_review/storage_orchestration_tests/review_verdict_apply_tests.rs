@@ -2230,10 +2230,8 @@ fn flag_off_post_merge_followup_brief_keeps_revision_instructions() {
     );
 }
 
-#[path = "review_guide_findings_tests.rs"]
 mod review_guide_findings_tests;
 
-#[path = "held_revision_review_tests.rs"]
 mod held_revision_review_tests;
 
 // ── stale-head verdicts ─────────────────────────────────────────────────────
@@ -2793,11 +2791,8 @@ fn applying_the_same_below_bar_verdict_twice_posts_one_comment() {
     assert_eq!(comments.lock().unwrap().len(), 1);
 }
 
-#[path = "review_verdict_standing_rejection_tests.rs"]
 mod standing_rejections;
 
-#[path = "post_merge_followup_bar_tests.rs"]
 mod post_merge_followup_bar_tests;
 
-#[path = "review_fix_severity_bar_tests.rs"]
 mod review_fix_severity_bar_tests;
