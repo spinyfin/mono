@@ -18,9 +18,14 @@ struct WorkNavigatorView: View, @MainActor Equatable {
 
     var body: some View {
         HSplitView {
-            WorkNavigatorSidebar(model: model, focus: $focus)
-                .equatable()
-                .frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
+            VStack(spacing: 0) {
+                if !model.activeProducts.isEmpty {
+                    WorkSwitcherSidebarHeader(model: model, productsOnly: false)
+                }
+                WorkNavigatorList(model: model, focus: $focus)
+                    .equatable()
+            }
+            .frame(minWidth: 260, idealWidth: 360, maxWidth: 520)
             WorkNavigatorPane(model: model, workspace: workspace, registry: registry, focus: $focus)
                 .equatable()
         }
