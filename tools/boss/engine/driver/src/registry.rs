@@ -39,19 +39,31 @@ pub fn agy_helium_default_enabled() -> bool {
         .unwrap_or_else(|| AGY_HELIUM_DEFAULT_ENABLED.load(Ordering::Acquire))
 }
 
-/// Family an unstarted agy review leaf should launch with under the live
-/// `agy_helium_default` descriptor. Ordinary two-leaf members use the review
-/// tier (Helium, or Neon when the flag is off). Solo light fallback uses the
-/// Small default (Helium, or Hydrogen when the flag is off). Effort, driver
-/// assignment, and in-flight runs are out of scope.
-pub fn live_agy_review_member_model(single_reviewer: bool) -> &'static str {
+/// Family an unstarted agy review member should launch with under the live
+/// `agy_helium_default` descriptor. Supervisors already re-resolve through
+/// their role path and return `None` here. Ordinary members use the review
+/// tier (Helium, or Neon when the flag is off). The Small default (Helium,
+/// or Hydrogen when the flag is off) is only the light-fallback slot:
+/// `AgyReviewer` in a single-reviewer batch. A member recovery moved onto
+/// agy keeps the review tier even in a solo batch. Effort, driver assignment,
+/// and in-flight runs are out of scope.
+pub fn live_agy_review_member_model(
+    requested_driver: &str,
+    role: boss_protocol::ReviewBatchMemberRole,
+    single_reviewer: bool,
+) -> Option<&'static str> {
+    if requested_driver != boss_protocol::DRIVER_SLUG_AGY || role == boss_protocol::ReviewBatchMemberRole::Supervisor {
+        return None;
+    }
     let registry = DriverRegistry::default();
     let menu = &registry.get("agy").expect("agy registered").descriptor().model_menu;
-    if single_reviewer {
-        (menu.default_model_for_level)(boss_protocol::EffortLevel::Small)
-    } else {
-        (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced)
-    }
+    Some(
+        if role == boss_protocol::ReviewBatchMemberRole::AgyReviewer && single_reviewer {
+            (menu.default_model_for_level)(boss_protocol::EffortLevel::Small)
+        } else {
+            (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced)
+        },
+    )
 }
 
 /// Mirror the live `agy_helium_default` engine feature flag.
@@ -659,11 +671,34 @@ mod tests {
 
     #[test]
     fn live_agy_review_member_model_follows_the_helium_flag() {
-        assert_eq!(super::live_agy_review_member_model(false), "gemini-helium");
-        assert_eq!(super::live_agy_review_member_model(true), "gemini-helium");
+        use boss_protocol::ReviewBatchMemberRole::{AgyReviewer, ClaudeReviewer, Supervisor};
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, false),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, true),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", ClaudeReviewer, true),
+            Some("gemini-helium")
+        );
+        assert_eq!(super::live_agy_review_member_model("agy", Supervisor, false), None);
+        assert_eq!(super::live_agy_review_member_model("claude", AgyReviewer, false), None);
         let _legacy = crate::test_support::agy_helium_default_override(false);
-        assert_eq!(super::live_agy_review_member_model(false), "gemini-4-neon");
-        assert_eq!(super::live_agy_review_member_model(true), "gemini-4-hydrogen");
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, false),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, true),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", ClaudeReviewer, true),
+            Some("gemini-4-neon")
+        );
     }
 
     /// Acceptance: `--driver codex` resolves in the registry and the

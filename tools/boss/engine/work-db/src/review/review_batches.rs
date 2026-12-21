@@ -12,9 +12,9 @@ use std::str::FromStr;
 
 use anyhow::{Result, bail};
 use boss_protocol::{
-    CreateAttentionItemInput, DRIVER_SLUG_AGY, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch,
-    ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
-    ReviewClassification, ReviewDrivers,
+    CreateAttentionItemInput, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMember,
+    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
+    ReviewDrivers,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -2211,12 +2211,19 @@ impl WorkDb {
     }
 
     /// Stamp the live family onto an unstarted review member so history and
-    /// launch records agree on the model that will actually run.
+    /// launch records agree on the model that will actually run. Members stay
+    /// `pending` while their execution runs, so this also requires the bound
+    /// execution to have no `started_at`.
     pub fn record_unstarted_review_member_resolved_model(&self, member_id: &str, resolved_model: &str) -> Result<()> {
         let now = now_string();
         self.connect()?.execute(
             "UPDATE pr_review_batch_members SET resolved_model = ?2, updated_at = ?3
-             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2",
+             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2
+               AND EXISTS (
+                   SELECT 1 FROM work_executions
+                   WHERE work_executions.id = pr_review_batch_members.execution_id
+                     AND work_executions.started_at IS NULL
+               )",
             params![member_id, resolved_model, now],
         )?;
         Ok(())
@@ -2537,14 +2544,14 @@ impl WorkDb {
                 .repo_remote_url(dead.repo_remote_url)
                 .build(),
         )?;
-        let retry_model =
-            if member.role == ReviewBatchMemberRole::AgyReviewer && member.requested_driver == DRIVER_SLUG_AGY {
-                let single_reviewer =
-                    review_batch_by_id_in(&tx, &member.batch_id)?.is_some_and(|batch| batch.single_reviewer);
-                boss_engine_driver::live_agy_review_member_model(single_reviewer).to_owned()
-            } else {
-                member.resolved_model.clone()
-            };
+        let single_reviewer = review_batch_by_id_in(&tx, &member.batch_id)?.is_some_and(|batch| batch.single_reviewer);
+        let retry_model = boss_engine_driver::live_agy_review_member_model(
+            member.requested_driver.as_str(),
+            member.role,
+            single_reviewer,
+        )
+        .map(str::to_owned)
+        .unwrap_or_else(|| member.resolved_model.clone());
         let member_input = ReviewBatchMemberCreateInput::builder()
             .attempt(member.attempt + 1)
             .provider_effort(member.provider_effort)
