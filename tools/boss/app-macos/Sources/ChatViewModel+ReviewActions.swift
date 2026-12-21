@@ -161,10 +161,10 @@ extension ChatViewModel {
     /// the decision no longer matches the pending confirmation. A stale
     /// window callback must not approve a newer decision, even for the same PR.
     func confirmMergeRevision(workItemID: String, confirmationID: UUID) {
-        MergeRequestDiagnostics.record("confirmation_answer", requestID: pendingMergeRevisionConfirmation?.requestID ?? "", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID && pendingMergeRevisionConfirmation?.id == confirmationID])
-        guard let confirmation = pendingMergeRevisionConfirmation,
-              confirmation.workItemID == workItemID,
-              confirmation.id == confirmationID else { return }
+        let pending = pendingMergeRevisionConfirmation
+        let matchesPending = pending?.workItemID == workItemID && pending?.id == confirmationID
+        MergeRequestDiagnostics.record("confirmation_answer", requestID: matchesPending ? (pending?.requestID ?? "") : "", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "confirm", "matches_pending": matchesPending])
+        guard let confirmation = pending, matchesPending else { return }
         pendingMergeRevisionConfirmation = nil
         mergingWhenReadyIDs.insert(workItemID)
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
@@ -190,10 +190,10 @@ extension ChatViewModel {
     /// guard so a fresh attempt can be made later. Ignored when
     /// `workItemID` is not the currently pending confirmation.
     func cancelMergeRevisionConfirmation(workItemID: String, confirmationID: UUID) {
-        MergeRequestDiagnostics.record("confirmation_answer", requestID: pendingMergeRevisionConfirmation?.requestID ?? "", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": pendingMergeRevisionConfirmation?.workItemID == workItemID && pendingMergeRevisionConfirmation?.id == confirmationID])
-        guard let confirmation = pendingMergeRevisionConfirmation,
-              confirmation.workItemID == workItemID,
-              confirmation.id == confirmationID else { return }
+        let pending = pendingMergeRevisionConfirmation
+        let matchesPending = pending?.workItemID == workItemID && pending?.id == confirmationID
+        MergeRequestDiagnostics.record("confirmation_answer", requestID: matchesPending ? (pending?.requestID ?? "") : "", body: ["work_item_id": workItemID, "dialog": "open_revisions", "answer": "cancel", "matches_pending": matchesPending])
+        guard let confirmation = pending, matchesPending else { return }
         pendingMergeRevisionConfirmation = nil
         cancelNavigatorReadyMerge(for: workItemID)
         mergingWhenReadyIDs.remove(confirmation.workItemID)

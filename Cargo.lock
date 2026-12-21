@@ -1383,6 +1383,7 @@ name = "boss-engine-merge-click-history"
 version = "0.1.0"
 dependencies = [
  "bon",
+ "boss-engine-utils",
  "boss-pr-reference",
  "boss-protocol",
  "serde",

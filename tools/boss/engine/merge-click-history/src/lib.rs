@@ -24,7 +24,7 @@ pub use journal::{JOURNAL_FILE_PREFIX, journal_file_name};
 pub use legacy::LEGACY_IPC_FILE_PREFIX;
 pub use receipts::engine_requests_from_audit;
 
-use boss_protocol::{MergeClick, MergeClickCoverage};
+use boss_protocol::{MergeClick, MergeClickCoverage, MergeClickCoverageGap, MergeClickEvent};
 
 static JOURNAL_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -66,6 +66,10 @@ pub struct Scope {
     pub work_item_ids: BTreeSet<String>,
     /// PRs as `owner/repo#n` (see [`pr_label`]).
     pub prs: BTreeSet<String>,
+    /// When true, a click with a parseable PR is kept only when that PR is in
+    /// `prs` (an explicit `--pr` query). When false, an item match always keeps
+    /// the click, so `--item` still sees presses on an earlier PR.
+    pub pr_exclusive: bool,
 }
 
 impl Scope {
@@ -77,13 +81,17 @@ impl Scope {
         if self.is_unscoped() {
             return true;
         }
-        if !self.prs.is_empty()
+        let item_match = work_item_id.is_some_and(|id| self.work_item_ids.contains(id));
+        if item_match && !self.pr_exclusive {
+            return true;
+        }
+        if self.pr_exclusive
+            && !self.prs.is_empty()
             && let Some(label) = pr_url.and_then(pr_label)
         {
             return self.prs.contains(&label);
         }
-        work_item_id.is_some_and(|id| self.work_item_ids.contains(id))
-            || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
+        item_match || pr_url.and_then(pr_label).is_some_and(|label| self.prs.contains(&label))
     }
 }
 
@@ -163,6 +171,9 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
                     click.surface = legacy.surface.clone();
                 }
             }
+            // Journal `sent` events are authoritative. A scheduled-only id
+            // (a press while disconnected) is not a send; `legacy.request_ids`
+            // already excludes those.
             for id in legacy.request_ids {
                 if journal_request_owners
                     .get(&id)
@@ -172,12 +183,14 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
                     click.request_ids.push(id);
                 }
             }
-            // Preserve independent evidence without treating a duplicate IPC
-            // event as another press or overwriting the journal's outcome.
-            click.events.extend(legacy.events.into_iter().map(|mut event| {
+            for event in legacy.events {
+                if journal_has_equivalent(click, &event) {
+                    continue;
+                }
+                let mut event = event;
                 event.event = format!("legacy_{}", event.event);
-                event
-            }));
+                click.events.push(event);
+            }
             click.events.sort_by_key(|event| event.ts_epoch_ms);
         } else {
             clicks.push(legacy);
@@ -188,5 +201,47 @@ pub fn load(sources: Sources<'_>, window: Window, scope: &Scope) -> LoadedClicks
             .cmp(&b.pressed_at_epoch_ms)
             .then_with(|| a.click_id.cmp(&b.click_id))
     });
+    if clicks.iter().any(|click| click.source == "legacy_ipc") {
+        coverage.gaps.push(
+            MergeClickCoverageGap::builder()
+                .kind("legacy_inferred")
+                .detail(
+                    "Clicks marked legacy_ipc were reconstructed from the app's older merge diagnostics. Those \
+                     older records have no click id, so grouping events into one press can be inferred; presses on \
+                     disabled controls, keyboard or accessibility input, and presses that never reached the \
+                     merge handler were not recorded; the IPC log keeps only seven days.",
+                )
+                .build(),
+        );
+    }
     LoadedClicks { clicks, coverage }
+}
+
+fn journal_has_equivalent(click: &MergeClick, legacy: &MergeClickEvent) -> bool {
+    click.events.iter().any(|event| {
+        events_equivalent(&event.event, &legacy.event)
+            && request_ids_compatible(event.request_id.as_deref(), legacy.request_id.as_deref())
+    })
+}
+
+fn events_equivalent(journal: &str, legacy: &str) -> bool {
+    match (journal, legacy) {
+        ("press", "button_clicked") => true,
+        ("scheduled", "request_scheduled") => true,
+        ("sent", "request_sent") => true,
+        ("dropped", "click_dropped") => true,
+        ("requested", "request_started") => true,
+        (
+            "confirmation_confirmed" | "confirmation_cancelled" | "confirmation_stale" | "confirmation_shown",
+            "confirmation_answer",
+        ) => true,
+        (a, b) => a == b,
+    }
+}
+
+fn request_ids_compatible(journal: Option<&str>, legacy: Option<&str>) -> bool {
+    match (journal, legacy) {
+        (Some(journal), Some(legacy)) => journal == legacy,
+        _ => true,
+    }
 }

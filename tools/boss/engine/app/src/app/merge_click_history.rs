@@ -98,7 +98,7 @@ fn build(
     let mut engine_requests: Vec<MergeEngineRequest> = Vec::new();
     for id in &receipt_items {
         let mut rows = work_db.list_task_field_audit(id)?;
-        if !scope.prs.is_empty() {
+        if scope.pr_exclusive && !scope.prs.is_empty() {
             rows.retain(|row| {
                 row.new_value
                     .as_deref()
@@ -123,7 +123,8 @@ fn build(
 }
 
 /// The work items and PRs a filter names. An item widens to its PR (and the
-/// PR's other items); a PR widens to every live item bound to it.
+/// PR's other items) without dropping that item's presses on an earlier PR;
+/// a PR query widens to every live item bound to it and keeps only that PR.
 fn resolve_scope(work_db: &WorkDb, item_id: Option<String>, pr: Option<&str>) -> anyhow::Result<Scope> {
     let mut scope = Scope::default();
     let mut pr_refs: Vec<String> = Vec::new();
@@ -135,6 +136,7 @@ fn resolve_scope(work_db: &WorkDb, item_id: Option<String>, pr: Option<&str>) ->
     }
     if let Some(pr) = pr.map(str::trim).filter(|pr| !pr.is_empty()) {
         pr_refs.push(pr.to_owned());
+        scope.pr_exclusive = true;
     }
     for reference in pr_refs {
         let label = boss_merge_click_history::pr_label(&reference);
@@ -261,6 +263,26 @@ mod tests {
             assert_eq!(report.engine_requests[0].request_id.as_deref(), Some("old-request"));
             assert_eq!(report.engine_requests[0].click_id.as_deref(), Some("old-click"));
             assert!(!report.clicks.iter().any(|click| click.click_id == "other-pr"));
+
+            if !deleted {
+                let item_filter = MergeClickHistoryFilter::builder().work_item_id(task.id.clone()).build();
+                let item_report = build(&db, item_filter, Some(task.id.clone()), &ipc, Some(&journal_dir)).unwrap();
+                assert!(
+                    item_report.clicks.iter().any(|click| click.click_id == "old-click"),
+                    "an item query keeps presses on an earlier PR"
+                );
+                assert!(
+                    item_report.clicks.iter().any(|click| click.click_id == "other-pr"),
+                    "an item query keeps the item's later PR presses"
+                );
+                let receipt_ids: Vec<_> = item_report
+                    .engine_requests
+                    .iter()
+                    .filter_map(|request| request.request_id.as_deref())
+                    .collect();
+                assert!(receipt_ids.contains(&"old-request"));
+                assert!(receipt_ids.contains(&"new-request"));
+            }
         }
     }
 }
