@@ -48,8 +48,6 @@
 //!
 //! [`OpenPrMergeability`]: crate::merge_poller::OpenPrMergeability
 
-#[cfg(test)]
-use boss_protocol::TaskKind;
 use boss_protocol::{
     CREATED_VIA_MERGE_CONFLICT_PREFIX, CreateRevisionInput, EffortLevel, FrontendEvent, ReasoningMode,
 };
@@ -62,8 +60,6 @@ use crate::merge_conflict_handoff::{ConflictReport, ConflictSource, OwedConflict
 use crate::merge_poller::{
     OpenPrMergeability, PrLifecycleProbe, PrLifecycleState, pr_labels_opt_out, stored_pr_number,
 };
-#[cfg(test)]
-use crate::work::TaskStatus;
 use crate::work::{
     ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION, ArchiveProvenance, ClearResolvedSignal,
     ConflictResolutionInsertInput, PendingMergeCheck, PrOpenState, PrStateChecker, StaticPrStateChecker, WorkDb,
@@ -2829,5 +2825,25 @@ mod queue_eviction;
 pub(crate) use queue_eviction::on_queue_conflict_eviction;
 
 #[cfg(test)]
-#[path = "conflict_watch_tests/mod.rs"]
 mod tests;
+
+/// Narrow fixture access for the independent reconciliation behavior suite.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use crate::merge_poller::PrLifecycleProbe;
+    use crate::work::{PendingMergeCheck, WorkDb};
+
+    pub use super::queue_eviction::on_queue_conflict_eviction;
+
+    pub fn retire_moot_conflict_revisions(db: &WorkDb, candidate: &PendingMergeCheck, labels: &[String]) -> usize {
+        super::retire_moot_conflict_revisions(db, candidate, labels)
+    }
+
+    pub fn merge_requested(
+        db: &WorkDb,
+        candidate: &PendingMergeCheck,
+        probe: &PrLifecycleProbe,
+    ) -> Option<&'static str> {
+        crate::conflict_deferral::merge_requested(db, candidate, probe)
+    }
+}

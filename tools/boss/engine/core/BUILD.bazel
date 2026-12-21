@@ -372,6 +372,35 @@ rust_test(
     deps = _STORAGE_REVIEW_DEPS,
 )
 
+# Independent behavior tests link the fixture runtime; no production sources are compiled here.
+_CONFLICT_RECONCILIATION_DEPS = [
+    ":runtime_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+rust_test(
+    name = "conflict_reconciliation_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/conflict_reconciliation/**/*.rs"]),
+    aliases = engine_fixture_aliases(_CONFLICT_RECONCILIATION_DEPS),
+    crate_root = "tests/conflict_reconciliation/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = _CONFLICT_RECONCILIATION_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 # Opt-in live CLI flag-acceptance and lean-environment check against the host
 # Claude Code binary (zero extra compilation; reuses :engine_lib_test). Tagged
 # manual because Linux CI runners do not install host `claude`.

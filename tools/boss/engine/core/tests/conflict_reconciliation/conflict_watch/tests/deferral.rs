@@ -1,6 +1,6 @@
 //! Just-in-time conflict resolution: a conflict on a PR nobody has asked to
 //! merge is recorded and held; it is resolved through the ordinary path once
-//! a merge is requested or a human asks. See [`crate::conflict_deferral`].
+//! a merge is requested or a human asks. See [`boss_engine_runtime::conflict_watch::test_support`].
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -181,7 +181,11 @@ async fn a_deferred_conflict_is_resolved_when_a_merge_is_requested() {
             "merge_intent" => {
                 db.record_merge_intent(&chore, pr, Some("head456")).unwrap();
                 assert_eq!(
-                    crate::conflict_deferral::merge_requested(&db, &candidate(&product, &chore, pr), &ready),
+                    boss_engine_runtime::conflict_watch::test_support::merge_requested(
+                        &db,
+                        &candidate(&product, &chore, pr),
+                        &ready
+                    ),
                     Some("merge_intent")
                 );
             }

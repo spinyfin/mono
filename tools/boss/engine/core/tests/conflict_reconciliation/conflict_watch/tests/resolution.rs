@@ -349,7 +349,7 @@ async fn cycle_conflict_resolve_conflict() {
 fn file_lockfile_attention(db: &WorkDb, work_item_id: &str) {
     db.create_attention_item(crate::work::CreateAttentionItemInput {
         work_item_id: Some(work_item_id.to_owned()),
-        kind: crate::conflict_ladder::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND.to_owned(),
+        kind: crate::work::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND.to_owned(),
         title: "Lockfile conflict could not be regenerated automatically".to_owned(),
         body_markdown: "test".to_owned(),
         execution_id: None,
@@ -363,7 +363,7 @@ fn open_lockfile_attention_count(db: &WorkDb, work_item_id: &str) -> usize {
     db.list_attention_items_for_work_item(work_item_id)
         .unwrap()
         .into_iter()
-        .filter(|i| i.kind == crate::conflict_ladder::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND && i.status == "open")
+        .filter(|i| i.kind == crate::work::LOCKFILE_REGENERATION_FAILED_ATTENTION_KIND && i.status == "open")
         .count()
 }
 
