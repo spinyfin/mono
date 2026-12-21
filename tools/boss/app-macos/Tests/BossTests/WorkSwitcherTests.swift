@@ -524,13 +524,12 @@ final class WorkSwitcherTests: XCTestCase {
         NotificationCenter.default.post(name: NSWindow.didExitFullScreenNotification, object: window)
         XCTAssertFalse(observer.isFullScreen)
 
-        let fullScreenWindow = NSWindow(
+        let fullScreenWindow = FullScreenStyleMaskWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
-        fullScreenWindow.styleMask.insert(.fullScreen)
         fullScreenWindow.isReleasedWhenClosed = false
         defer { fullScreenWindow.close() }
         XCTAssertTrue(fullScreenWindow.styleMask.contains(.fullScreen))
@@ -923,6 +922,15 @@ final class WorkSwitcherTests: XCTestCase {
     }
 }
 
+/// Reports `.fullScreen` in its style mask without a real full-screen transition,
+/// which AppKit forbids setting directly.
+private final class FullScreenStyleMaskWindow: NSWindow {
+    override var styleMask: NSWindow.StyleMask {
+        get { super.styleMask.union(.fullScreen) }
+        set { super.styleMask = newValue }
+    }
+}
+
 @MainActor
 private final class TitlebarHostFixture {
     let window: NSWindow
@@ -954,7 +962,6 @@ private final class TitlebarHostFixture {
         let toolbar = NSToolbar(identifier: NSToolbar.Identifier("work-switcher-test-\(UUID().uuidString)"))
         toolbar.delegate = toolbarDelegate
         window.toolbar = toolbar
-        toolbar.insertItem(withItemIdentifier: NSToolbarItem.Identifier("boss.sidebarToggle"), at: 0)
 
         self.window = window
         self.split = split
