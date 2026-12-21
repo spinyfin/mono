@@ -335,22 +335,66 @@ final class RevealClearsFiltersTests: XCTestCase {
         XCTAssertEqual(model.selectedProjectFilterIDs, ["proj_other"])
     }
 
+    func testEngineRevealOfAProjectClearsFiltersAndSupersedesPendingCardReveal() {
+        let model = makeModel()
+        let task = makeTask(id: "task_in_proj", name: "Project task", projectID: "proj_test")
+        let chore = makeTask(id: "chore_1", name: "Chore", projectID: nil, kind: "chore")
+        model.applyEventForTest(makeWorkTreeEvent(tasks: [task], chores: [chore]))
+        model.filterToChoresOnly = true
+        model.showBlockedOnly = true
+        model.workSearchText = "nomatch"
+        XCTAssertFalse(model.visibleWorkItems.map(\.id).contains("task_in_proj"))
+
+        var pendingResult: EngineRevealResult?
+        model.revealWorkCard("missing_card", productID: "prod_test") { pendingResult = $0 }
+        XCTAssertEqual(model.pendingRevealScrollID, "missing_card")
+
+        model.filterToChoresOnly = true
+        model.showBlockedOnly = true
+        model.workSearchText = "nomatch"
+
+        var projectResult: EngineRevealResult?
+        model.handleEngineRevealWorkItem("proj_test", productID: "prod_test") { projectResult = $0 }
+
+        guard case .success = projectResult else {
+            return XCTFail("expected project reveal to succeed, got \(String(describing: projectResult))")
+        }
+        guard case .failure(.internalFailure(let reason)) = pendingResult else {
+            return XCTFail("expected pending card reveal to be superseded, got \(String(describing: pendingResult))")
+        }
+        XCTAssertTrue(reason.contains("superseded"))
+        XCTAssertNil(model.pendingRevealScrollID)
+        XCTAssertFalse(model.filterToChoresOnly)
+        XCTAssertFalse(model.showBlockedOnly)
+        XCTAssertEqual(model.workSearchText, "")
+        XCTAssertEqual(model.selectedProjectFilterIDs, ["proj_test"])
+        XCTAssertTrue(model.visibleWorkItems.map(\.id).contains("task_in_proj"))
+    }
+
     func testThreadRevealLabelsUpdateWhenTheWorkTreeLoads() {
         let model = makeModel()
-        let link = CoordinatorThreadLink(kind: .project, targetId: "proj_test", productId: "prod_test")
+        let projectLink = CoordinatorThreadLink(kind: .project, targetId: "proj_test", productId: "prod_test")
+        let taskLink = CoordinatorThreadLink(kind: .workItem, targetId: "task_1", productId: "prod_test")
+        let choreLink = CoordinatorThreadLink(kind: .workItem, targetId: "chore_1", productId: "prod_test")
+        let investigationLink = CoordinatorThreadLink(kind: .workItem, targetId: "inv_1", productId: "prod_test")
+        let revisionLink = CoordinatorThreadLink(kind: .workItem, targetId: "rev_1", productId: "prod_test")
         model.coordinatorChat.threads.loadFixture(
             threads: [
                 CoordinatorThreadSummary(
                     id: "thr_1",
                     primaryProductId: "prod_test",
                     title: "Cache rollout",
-                    links: [link]
+                    links: [projectLink, taskLink, choreLink, investigationLink, revisionLink]
                 ),
             ],
             selectedProductId: "prod_test",
             productSlugs: ["prod_test": "test"]
         )
-        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: link), "Project")
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: projectLink), "Project")
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: taskLink), "Work item")
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: choreLink), "Work item")
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: investigationLink), "Work item")
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: revisionLink), "Work item")
 
         var project = WorkProject(
             id: "proj_test",
@@ -365,16 +409,30 @@ final class RevealClearsFiltersTests: XCTestCase {
             updatedAt: "2026-05-26T00:00:00Z"
         )
         project.shortID = 3
+        var task = makeTask(id: "task_1", name: "Task", projectID: "proj_test")
+        task.shortID = 11
+        var chore = makeTask(id: "chore_1", name: "Chore", projectID: nil, kind: "chore")
+        chore.shortID = 12
+        var investigation = makeTask(id: "inv_1", name: "Investigation", projectID: nil, kind: "investigation")
+        investigation.shortID = 13
+        var revision = makeTask(
+            id: "rev_1", name: "Revision", status: "doing", projectID: nil, kind: "revision", parentTaskId: "chore_1"
+        )
+        revision.shortID = 14
         model.applyEventForTest(.workTree(
             product: model.products[0],
             projects: [project],
-            tasks: [],
-            chores: [],
+            tasks: [task, investigation, revision],
+            chores: [chore],
             taskRuntimes: [],
             dependencies: [],
             ideas: []
         ))
-        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: link), ShortIDLabel.project(3))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: projectLink), ShortIDLabel.project(3))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: taskLink), ShortIDLabel.task(11))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: choreLink), ShortIDLabel.task(12))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: investigationLink), ShortIDLabel.task(13))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: revisionLink), ShortIDLabel.task(14))
     }
 
     func testLoadedTreeMissingDeferredTargetFailsWithReason() {

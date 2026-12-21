@@ -390,6 +390,9 @@ extension ChatViewModel {
         // Same bucket + same kind: patch the id index and drop only the
         // caches this row can affect.
         patchTaskIndex(with: updatedTask)
+        if previous?.shortID != updatedTask.shortID {
+            refreshCoordinatorThreadRevealLabels()
+        }
         var keys: WorkCacheInvalidation = [.boardLayout]
         // Status feeds edge satisfaction (`isWorkItemRowSatisfied`); name is
         // baked into `WorkDependencyRow.title` at rebuild time. Either change

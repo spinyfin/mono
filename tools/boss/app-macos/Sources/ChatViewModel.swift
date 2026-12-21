@@ -55,16 +55,10 @@ final class ChatViewModel: ObservableObject {
         }
     }
     @Published var tasksByProjectID: [String: [WorkTask]] = [:] {
-        didSet {
-            notePublishedWorkInputChanged()
-            refreshCoordinatorThreadRevealLabels()
-        }
+        didSet { notePublishedWorkInputChanged() }
     }
     @Published var choresByProductID: [String: [WorkTask]] = [:] {
-        didSet {
-            notePublishedWorkInputChanged()
-            refreshCoordinatorThreadRevealLabels()
-        }
+        didSet { notePublishedWorkInputChanged() }
     }
     /// Revisions whose chain root is a chore. A revision inherits its
     /// `project_id` from the chain root (`insert_revision_in_tx`), so a
@@ -1655,6 +1649,9 @@ final class ChatViewModel: ObservableObject {
             cachedOpenRevisionsByChainRootID = nil
             cachedInReviewRevisionsByParentID = nil
             cachedDoneRevisionsByParentID = nil
+        }
+        if keys.contains(.taskIndex) {
+            refreshCoordinatorThreadRevealLabels()
         }
     }
 
