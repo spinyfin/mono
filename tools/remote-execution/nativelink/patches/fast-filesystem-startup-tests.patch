@@ -3,7 +3,7 @@ See fast-filesystem-startup.md for semantics and rollout.
 Apply after fast-filesystem-startup-store.patch.
 diff --git a/nativelink-store/tests/filesystem_store_startup_test.rs b/nativelink-store/tests/filesystem_store_startup_test.rs
 new file mode 100644
-index 0000000..cce83d4
+index 0000000..374370f
 --- /dev/null
 +++ b/nativelink-store/tests/filesystem_store_startup_test.rs
 @@ -0,0 +1,1111 @@
@@ -1048,7 +1048,7 @@ index 0000000..cce83d4
 +            Bytes::from_static(b"ok!!")
 +        );
 +    }
-+    match store.check_health("".into()).await {
++    match HealthStatusIndicator::check_health(&*store, "".into()).await {
 +        HealthStatus::Ok { .. } => {}
 +        other => panic!("retrying scan should leave health ok, got {other:?}"),
 +    }
@@ -1074,7 +1074,7 @@ index 0000000..cce83d4
 +    hooks.fail_next_cold_scan_readdirs(32);
 +    let store = FilesystemStore::<FileEntryImpl>::new_with_test_hooks(&spec, 1, hooks).await?;
 +    store.wait_for_background_scan().await;
-+    match store.check_health("".into()).await {
++    match HealthStatusIndicator::check_health(&*store, "".into()).await {
 +        HealthStatus::Failed { message, .. } => {
 +            assert!(
 +                message.contains("background directory scan failed"),

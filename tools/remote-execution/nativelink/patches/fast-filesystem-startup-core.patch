@@ -2,10 +2,10 @@ Applies to NativeLink v1.8.6 (37f3b206a8e6d55613abae2b18a0665fff24e096).
 See fast-filesystem-startup.md for semantics and rollout.
 diff --git a/nativelink-store/src/filesystem_store_index.rs b/nativelink-store/src/filesystem_store_index.rs
 new file mode 100644
-index 0000000..a62a5c4
+index 0000000..e191594
 --- /dev/null
 +++ b/nativelink-store/src/filesystem_store_index.rs
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,843 @@
 +// Copyright 2026 Trace Machina, Inc. All rights reserved.
 +//
 +// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
@@ -51,6 +51,10 @@ index 0000000..a62a5c4
 +/// background-scan generations compact while far above legacy `0..` counters.
 +const EPOCH_2020_UNIX_SECS: u64 = 1_577_836_800;
 +const MIN_BACKGROUND_GENERATION_FLOOR: u64 = 1_u64 << 40;
++/// Each string record is at least a 4-byte length plus a 37-byte tail.
++const STRING_RECORD_OVERHEAD: u64 = 4 + 37;
++const INDEX_CHECKSUM_LEN: u64 = 32;
++const MAX_STRING_KEY_LEN: usize = 1024 * 1024;
 +
 +const FINGERPRINT_SUBDIRS: [&str; 5] = [
 +    "",
@@ -642,7 +646,7 @@ index 0000000..a62a5c4
 +    let current_fingerprints = capture_content_fingerprints(content_path).map_err(|e| {
 +        Error::from(e).append("Failed reading current content directory fingerprints")
 +    })?;
-+    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
++    let file_len = file.metadata().map_or(0, |meta| meta.len());
 +
 +    let mut reader = HashingReader {
 +        inner: BufReader::with_capacity(IO_BUFFER_BYTES, file),
@@ -703,11 +707,6 @@ index 0000000..a62a5c4
 +    let remaining = file_len.saturating_sub(reader.bytes_read);
 +    let digest_bytes =
 +        (digest_count as u64).saturating_mul(PersistedDigestRecord::SERIALIZED_LEN as u64);
-+    // Each string record is at least a 4-byte length, a 37-byte tail, and a
-+    // trailing 32-byte checksum after all records.
-+    const STRING_RECORD_OVERHEAD: u64 = 4 + 37;
-+    const INDEX_CHECKSUM_LEN: u64 = 32;
-+    const MAX_STRING_KEY_LEN: usize = 1024 * 1024;
 +    let min_string_bytes = (string_count as u64).saturating_mul(STRING_RECORD_OVERHEAD);
 +    let min_needed = digest_bytes
 +        .saturating_add(min_string_bytes)
