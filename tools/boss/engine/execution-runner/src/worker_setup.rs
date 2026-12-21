@@ -32,6 +32,12 @@ pub struct WorkerSetupInput {
     /// Engine events socket path; injected into the worker settings file via the
     /// `BOSS_EVENTS_SOCKET` env var so the shim knows where to connect.
     pub events_socket_path: PathBuf,
+    /// Resolved path to the engine's `feature-flags.toml` file, sourced from
+    /// `FeatureFlagsStore::path()`. Passed to local worker hooks via
+    /// `BOSS_FEATURE_FLAGS_PATH` instead of re-deriving a path from
+    /// `events_socket_path`. `None` for remote workers or tests that do not
+    /// configure a flags file.
+    pub feature_flags_path: Option<PathBuf>,
     /// Absolute path to the `boss-event` shim binary the engine will
     /// place into the worker's PATH per lease. This template
     /// references the shim by absolute path so a hook fires even if

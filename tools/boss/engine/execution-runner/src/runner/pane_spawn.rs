@@ -1791,6 +1791,7 @@ impl ExecutionRunner for PaneSpawnRunner {
                     .slot_id(slot_id)
                     .workspace_path(workspace_path.to_path_buf())
                     .events_socket_path(self.events_socket_path())
+                    .feature_flags_path(self.feature_flags.path().to_path_buf())
                     .maybe_frontend_socket_path(self.cfg.frontend_socket_path.clone())
                     .maybe_control_token_path(if execution.kind == ExecutionKind::PrReviewGuide {
                         None
