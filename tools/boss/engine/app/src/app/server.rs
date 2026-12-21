@@ -1477,7 +1477,8 @@ async fn serve_scoped(
     {
         let work_db_for_backfill = server_state.work_db.clone();
         boss_task_scope::spawn(async move {
-            let candidates = match work_db_for_backfill.list_in_review_tasks_for_doc_branch_backfill() {
+            let include_doc_only = work_db_for_backfill.doc_link_doc_only_prs_enabled().unwrap_or(true);
+            let candidates = match work_db_for_backfill.list_in_review_tasks_for_doc_branch_backfill(include_doc_only) {
                 Ok(rows) => rows,
                 Err(err) => {
                     tracing::warn!(?err, "doc-branch backfill: failed to query candidates; skipping");

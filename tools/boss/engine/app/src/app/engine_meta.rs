@@ -392,6 +392,12 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
+                && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == "review_skip_settlement"
                 && let Err(err) = server_state.work_db.set_review_skip_settlement(enabled)
             {
@@ -812,6 +818,12 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             );
             if name == boss_feature_flags::REVIEW_GUIDE_DOC_ONLY_FILES_FLAG
                 && let Err(err) = server_state.work_db.set_review_guide_doc_only_files(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::DOC_LINK_DOC_ONLY_PRS_FLAG
+                && let Err(err) = server_state.work_db.set_doc_link_doc_only_prs(enabled)
             {
                 send_work_error(&sink, &request_id, &err);
                 return;

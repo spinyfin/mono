@@ -18,11 +18,7 @@ pub(crate) fn is_doc_only(kind: &TaskKind, files_rule: bool, files_doc_only: Opt
 }
 
 fn packet_is_doc_only(packet: &SourcePacket) -> bool {
-    let markdown = |path: &str| {
-        Path::new(path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    };
+    use crate::is_doc_only_path as markdown;
     !packet.files.is_empty()
         && packet
             .files
