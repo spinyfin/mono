@@ -37,6 +37,7 @@ rust_library(
         "//tools/boss/engine/spoke-hub:__pkg__",
         "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db-fixtures:__pkg__",
+        "//tools/boss/engine/work-db-test-support:__pkg__",
     ],
     deps = [
         "//lib/rust/git_utils",

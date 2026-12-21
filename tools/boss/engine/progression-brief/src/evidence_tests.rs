@@ -77,9 +77,9 @@ impl EvidenceProvider for Probe {
 }
 
 fn packet() -> (tempfile::TempDir, boss_work_db::WorkDb, ProgressionBriefPacket) {
-    let (dir, db) = boss_work_db::test_support::open_db();
-    let product = boss_work_db::test_support::create_test_product_named(&db, "Evidence");
-    let item = boss_work_db::test_support::create_test_chore_manual(&db, &product.id, "Conflicted");
+    let (dir, db) = boss_work_db_test_support::open_db();
+    let product = boss_work_db_test_support::create_test_product_named(&db, "Evidence");
+    let item = boss_work_db_test_support::create_test_chore_manual(&db, &product.id, "Conflicted");
     db.connect().unwrap().execute("UPDATE tasks SET status='blocked', blocked_reason='merge_conflict', pr_url='https://github.com/o/r/pull/1' WHERE id=?1", [&item.id]).unwrap();
     let packet = gather_progression_brief(&db, &item.id).unwrap();
     (dir, db, packet)

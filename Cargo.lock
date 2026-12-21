@@ -2254,6 +2254,7 @@ dependencies = [
  "boss-github",
  "boss-protocol",
  "boss-work-db",
+ "boss-work-db-test-support",
  "regex",
  "serde",
  "serde_json",
@@ -2274,6 +2275,7 @@ dependencies = [
  "boss-github",
  "boss-protocol",
  "boss-work-db",
+ "boss-work-db-test-support",
  "rusqlite",
  "serde_json",
  "sha2",
@@ -2829,6 +2831,18 @@ dependencies = [
  "anyhow",
  "boss-protocol",
  "boss-work-db",
+]
+
+[[package]]
+name = "boss-work-db-test-support"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "boss-protocol",
+ "boss-work-db",
+ "boss-work-db-fixtures",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

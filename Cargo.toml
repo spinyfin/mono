@@ -138,6 +138,7 @@ members = [
   "tools/boss/engine/storage-values",
   "tools/boss/engine/work-db",
   "tools/boss/engine/work-db-fixtures",
+  "tools/boss/engine/work-db-test-support",
   "tools/boss/engine/work-item-history",
   "tools/boss/engine/work-navigator",
   "tools/boss/engine/write-batch",
