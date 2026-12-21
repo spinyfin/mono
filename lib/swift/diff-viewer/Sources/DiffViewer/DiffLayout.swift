@@ -144,11 +144,12 @@ package struct DiffLayout {
         var layout = DiffLayout(document: document, metrics: metrics, mode: mode, collapsed: collapsed,
                                 wrapsLines: wrapsLines, viewportWidth: viewportWidth)
         layout.rejected = rejected
-        layout.moves = moves
+        // `setMoves` rebuilds wrapping heights so a move label that needs its own
+        // visual line is counted. Assigning `moves` would leave those rows short.
+        layout.setMoves(moves)
         for (index, computedDocument) in computed {
             layout.replaceFile(at: index, with: computedDocument)
         }
-        layout.applyMovedCounts()
         return layout
     }
 

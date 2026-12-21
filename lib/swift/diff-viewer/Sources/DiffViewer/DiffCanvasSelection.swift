@@ -58,8 +58,7 @@ extension DiffCanvasView {
         let x = column.maxX < visible.width ? min(point.x, visible.minX + column.maxX) : point.x
         let wraps = layoutModel.wraps(row.file)
         let origin = wraps ? layoutModel.wrappedCodeX(column, visibleMinX: visible.minX) : layoutModel.codeX(column)
-        return DiffTextPosition(row: row, offset: offset(atX: x - origin, atY: point.y, of: line, at: row,
-                                                         side: side, in: layoutModel))
+        return offset(atX: x - origin, atY: point.y, of: line, at: row, side: side, in: layoutModel)
     }
 
     /// The selection a drag between two points makes.
@@ -71,18 +70,24 @@ extension DiffCanvasView {
 
     /// Past the drawn part of a cut line counts as the end of the whole line.
     private func offset(atX x: CGFloat, atY y: CGFloat? = nil, of line: DiffLine, at row: DiffRowPosition,
-                        side: DiffSide?, in layout: DiffLayout) -> Int {
+                        side: DiffSide?, in layout: DiffLayout) -> DiffTextPosition {
         let laidOut = laidOutLine(line, at: row, side: side, in: layout)
         let fragIndex = fragmentIndex(atY: y, of: laidOut, row: row, in: layout)
         let fragment = laidOut.fragments[fragIndex]
         let isLast = fragIndex == laidOut.fragments.count - 1
         if laidOut.text.isTruncated, isLast, x >= fragment.width {
-            return layout.string(of: line, inFile: row.file).utf16.count
+            return DiffTextPosition(row: row, offset: layout.string(of: line, inFile: row.file).utf16.count)
         }
-        let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
-        if laidOut.wraps, x >= fragment.width { return upper }
-        let index = CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))
-        return min(max(fragment.range.lowerBound, index), upper)
+        let raw: Int
+        if laidOut.wraps, x >= fragment.width {
+            raw = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
+        } else {
+            let index = CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))
+            let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
+            raw = min(max(fragment.range.lowerBound, index), upper)
+        }
+        return DiffTextPosition(row: row, offset: raw,
+                                affinity: caretAffinity(offset: raw, fragment: fragment, isLast: isLast))
     }
 
     private func fragmentIndex(atY y: CGFloat?, of laidOut: LaidOutLine, row: DiffRowPosition,
@@ -92,18 +97,41 @@ extension DiffCanvasView {
         return min(max(0, index), laidOut.fragments.count - 1)
     }
 
-    /// The highest offset that still resolves to `fragment`. Non-final
-    /// fragments share `range.upperBound` with the next fragment's `lowerBound`,
-    /// so clamping to the last grapheme boundary before `upperBound` keeps the
-    /// caret on this visual line.
+    /// The highest offset that still resolves to `fragment`. Non-final fragments
+    /// share `range.upperBound` with the next fragment's `lowerBound`. Step back
+    /// over a trailing whitespace break so the caret stays on this visual line;
+    /// keep `upperBound` when the last grapheme is visible text (CJK, a hyphen,
+    /// or a broken identifier). `caretAffinity` then pins that shared offset to
+    /// this fragment.
     private func fragmentEnd(_ fragment: LineText.Fragment, isLast: Bool, in string: String) -> Int {
         guard !isLast, fragment.range.upperBound > fragment.range.lowerBound else {
             return fragment.range.upperBound
         }
         let text = string as NSString
         guard fragment.range.upperBound <= text.length else { return fragment.range.lowerBound }
-        let start = text.rangeOfComposedCharacterSequence(at: fragment.range.upperBound - 1).location
-        return max(fragment.range.lowerBound, start)
+        let last = text.rangeOfComposedCharacterSequence(at: fragment.range.upperBound - 1)
+        let grapheme = text.substring(with: last)
+        if grapheme.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) {
+            return fragment.range.upperBound
+        }
+        return max(fragment.range.lowerBound, last.location)
+    }
+
+    /// Upstream when `offset` sits on a wrap boundary at the end of `fragment`.
+    private func caretAffinity(offset: Int, fragment: LineText.Fragment, isLast: Bool) -> DiffCaretAffinity {
+        !isLast && offset == fragment.range.upperBound ? .upstream : .downstream
+    }
+
+    /// The visual line `offset` belongs to. At a wrap boundary, upstream affinity
+    /// stays on the fragment that ends there.
+    private func fragmentIndex(for offset: Int, affinity: DiffCaretAffinity, of laidOut: LaidOutLine) -> Int {
+        let fragments = laidOut.fragments
+        guard fragments.count > 1 else { return 0 }
+        if affinity == .upstream,
+           let index = fragments.lastIndex(where: { $0.range.upperBound == offset && $0.range.lowerBound < offset }) {
+            return index
+        }
+        return fragments.lastIndex(where: { $0.range.lowerBound <= offset }) ?? 0
     }
 
     /// Where the caret for `position` is drawn, in the canvas.
@@ -116,16 +144,15 @@ extension DiffCanvasView {
         if let line = layoutModel.line(at: position.row, side: side) {
             let laidOut = laidOutLine(line, at: position.row, side: side, in: layoutModel)
             let shown = min(position.offset, laidOut.text.string.utf16.count)
-            let fragment = laidOut.fragments.last(where: { $0.range.lowerBound <= shown }) ?? laidOut.fragments[0]
+            let index = fragmentIndex(for: shown, affinity: position.affinity, of: laidOut)
+            let fragment = laidOut.fragments[index]
             let origin = laidOut.wraps
                 ? layoutModel.wrappedCodeX(layoutModel.column(side, inWidth: visibleArea.width),
                                            visibleMinX: visibleArea.minX)
                 : codeX(side: side, in: layoutModel)
             x = origin + CTLineGetOffsetForStringIndex(fragment.line, shown, nil)
-            if let index = laidOut.fragments.firstIndex(where: { $0.range == fragment.range }) {
-                y += CGFloat(index) * layoutModel.metrics.lineHeight
-                height = layoutModel.metrics.lineHeight
-            }
+            y += CGFloat(index) * layoutModel.metrics.lineHeight
+            height = layoutModel.metrics.lineHeight
         }
         return CGRect(x: x, y: y, width: 1, height: height)
     }
@@ -234,18 +261,22 @@ extension DiffCanvasView {
             if let line = layoutModel.line(at: head.row, side: side) {
                 let laidOut = laidOutLine(line, at: head.row, side: side, in: layoutModel)
                 if laidOut.wraps, laidOut.fragments.count > 1 {
-                    let fragIndex = laidOut.fragments.lastIndex(where: { $0.range.lowerBound <= head.offset }) ?? 0
+                    let fragIndex = fragmentIndex(for: head.offset, affinity: head.affinity, of: laidOut)
                     let fragment = laidOut.fragments[fragIndex]
                     let isLast = fragIndex == laidOut.fragments.count - 1
                     if forward {
-                        selection.head.offset = isLast && laidOut.text.isTruncated
+                        let offset = isLast && laidOut.text.isTruncated
                             ? layoutModel.string(of: line, inFile: head.row.file).utf16.count
                             : fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
+                        selection.head.offset = offset
+                        selection.head.affinity = caretAffinity(offset: offset, fragment: fragment, isLast: isLast)
                     } else {
                         selection.head.offset = fragment.range.lowerBound
+                        selection.head.affinity = .downstream
                     }
                 } else {
                     selection.head.offset = forward ? layoutModel.string(of: line, inFile: head.row.file).utf16.count : 0
+                    selection.head.affinity = .downstream
                 }
             }
         case let .lines(count):
@@ -286,17 +317,20 @@ extension DiffCanvasView {
         var remaining = abs(count)
         var row = head.row
         var columnOffset = head.offset
+        var affinity = head.affinity
         while remaining > 0 {
             guard let line = layout.line(at: row, side: side) else { break }
             let laidOut = laidOutLine(line, at: row, side: side, in: layout)
             if laidOut.wraps, laidOut.fragments.count > 1 {
-                let current = laidOut.fragments.lastIndex(where: { $0.range.lowerBound <= columnOffset }) ?? 0
+                let current = fragmentIndex(for: columnOffset, affinity: affinity, of: laidOut)
                 let nextIndex = current + (forward ? 1 : -1)
                 if laidOut.fragments.indices.contains(nextIndex) {
                     remaining -= 1
                     let isLast = nextIndex == laidOut.fragments.count - 1
-                    columnOffset = index(atX: x, of: laidOut.fragments[nextIndex], isLast: isLast,
-                                         in: laidOut.text.string)
+                    let next = index(atX: x, of: laidOut.fragments[nextIndex], isLast: isLast,
+                                     in: laidOut.text.string)
+                    columnOffset = next.offset
+                    affinity = next.affinity
                     continue
                 }
             }
@@ -310,16 +344,21 @@ extension DiffCanvasView {
             let nextLaidOut = laidOutLine(nextLine, at: row, side: side, in: layout)
             let fragIndex = forward ? 0 : nextLaidOut.fragments.count - 1
             let isLast = fragIndex == nextLaidOut.fragments.count - 1
-            columnOffset = index(atX: x, of: nextLaidOut.fragments[fragIndex], isLast: isLast,
-                                 in: nextLaidOut.text.string)
+            let landed = index(atX: x, of: nextLaidOut.fragments[fragIndex], isLast: isLast,
+                               in: nextLaidOut.text.string)
+            columnOffset = landed.offset
+            affinity = landed.affinity
         }
-        return DiffTextPosition(row: row, offset: columnOffset)
+        return DiffTextPosition(row: row, offset: columnOffset, affinity: affinity)
     }
 
-    private func index(atX x: CGFloat, of fragment: LineText.Fragment, isLast: Bool, in string: String) -> Int {
+    private func index(atX x: CGFloat, of fragment: LineText.Fragment, isLast: Bool,
+                       in string: String) -> (offset: Int, affinity: DiffCaretAffinity) {
         let upper = fragmentEnd(fragment, isLast: isLast, in: string)
-        if x >= fragment.width { return upper }
-        let index = CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))
-        return min(max(fragment.range.lowerBound, index), upper)
+        let raw = x >= fragment.width
+            ? upper
+            : min(max(fragment.range.lowerBound, CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))),
+                  upper)
+        return (raw, caretAffinity(offset: raw, fragment: fragment, isLast: isLast))
     }
 }

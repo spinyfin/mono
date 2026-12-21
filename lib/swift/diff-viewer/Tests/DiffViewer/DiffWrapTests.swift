@@ -149,6 +149,53 @@ final class DiffWrapTests: XCTestCase {
             XCTAssertEqual(rebuilt.height(of: pos), fresh.height(of: pos), accuracy: 0.01)
         }
     }
+
+    func testRebuiltKeepsMoveLabelHeightAfterModeAndFontChange() {
+        let viewport: CGFloat = 420
+        let probe = DiffLayout(document: diffDocument(addedFile("a.md", lines: ["a"])),
+                               metrics: metrics, viewportWidth: viewport)
+        let columnWidth = probe.wrapWidth(probe.column(nil, inWidth: viewport))
+        let charCount = max(10, Int((columnWidth / metrics.advance).rounded(.down)))
+        let nearlyFull = String(repeating: "m", count: charCount - 4) + " " + String(repeating: "n", count: charCount - 2)
+        let block = [
+            nearlyFull,
+            "Second moved markdown line for block detection stability.",
+            "Third moved markdown line for block detection stability.",
+            "Fourth moved markdown line for block detection stability.",
+            "Fifth moved markdown line for block detection stability.",
+        ]
+        let removedPatch = "diff --git a/old.md b/old.md\ndeleted file mode 100644\n--- a/old.md\n+++ /dev/null\n"
+            + "@@ -1,\(block.count) +0,0 @@\n" + block.map { "-\($0)\n" }.joined()
+        let document = diffDocument(removedPatch, addedFile("new.md", lines: block))
+        let moves = DiffMoveDetection.detect(in: document)
+        XCTAssertFalse(moves.isEmpty)
+
+        var withMoves = DiffLayout(document: document, metrics: metrics, mode: .unified, viewportWidth: viewport)
+        withMoves.setMoves(moves)
+        let row = DiffRowPosition(file: 0, row: 2)
+        let fragments = LineText.wrap(nearlyFull, font: metrics.font, tabInterval: metrics.tabInterval,
+                                      width: columnWidth)
+        XCTAssertGreaterThanOrEqual(fragments.count, 2)
+        XCTAssertEqual(withMoves.height(of: row), CGFloat(fragments.count + 1) * metrics.lineHeight, accuracy: 0.01)
+
+        let afterMode = withMoves.rebuilt(metrics: metrics, mode: .sideBySide)
+        var expectedMode = DiffLayout(document: document, metrics: metrics, mode: .sideBySide,
+                                      viewportWidth: viewport)
+        expectedMode.setMoves(moves)
+        let withoutModeMoves = DiffLayout(document: document, metrics: metrics, mode: .sideBySide,
+                                          viewportWidth: viewport)
+        XCTAssertEqual(afterMode.height(of: row), expectedMode.height(of: row), accuracy: 0.01)
+        XCTAssertGreaterThan(afterMode.height(of: row), withoutModeMoves.height(of: row))
+
+        let larger = DiffMetrics(fontSize: 18)
+        let afterFont = withMoves.rebuilt(metrics: larger, mode: .unified)
+        var expectedFont = DiffLayout(document: document, metrics: larger, mode: .unified, viewportWidth: viewport)
+        expectedFont.setMoves(moves)
+        let withoutFontMoves = DiffLayout(document: document, metrics: larger, mode: .unified,
+                                          viewportWidth: viewport)
+        XCTAssertEqual(afterFont.height(of: row), expectedFont.height(of: row), accuracy: 0.01)
+        XCTAssertGreaterThan(afterFont.height(of: row), withoutFontMoves.height(of: row))
+    }
 }
 
 private actor StaticContentProvider: DiffContentProvider {
@@ -192,18 +239,23 @@ final class DiffWrapViewTests: XCTestCase {
         } while !view.isSettled
     }
 
+    private func mouse(_ type: NSEvent.EventType, _ view: DiffNSView, at point: CGPoint, clicks: Int = 1,
+                       modifiers: NSEvent.ModifierFlags = []) throws {
+        let event = try XCTUnwrap(NSEvent.mouseEvent(
+            with: type, location: view.canvas.convert(point, to: nil), modifierFlags: modifiers, timestamp: 0,
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: clicks,
+            pressure: 1))
+        switch type {
+        case .leftMouseDown: view.canvas.mouseDown(with: event)
+        case .leftMouseDragged: view.canvas.mouseDragged(with: event)
+        default: view.canvas.mouseUp(with: event)
+        }
+    }
+
     private func click(_ view: DiffNSView, at point: CGPoint, clicks: Int = 1,
                        modifiers: NSEvent.ModifierFlags = []) throws {
-        let down = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: view.canvas.convert(point, to: nil), modifierFlags: modifiers,
-            timestamp: 0, windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
-            clickCount: clicks, pressure: 1))
-        let up = try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseUp, location: view.canvas.convert(point, to: nil), modifierFlags: modifiers,
-            timestamp: 0, windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
-            clickCount: clicks, pressure: 0))
-        view.canvas.mouseDown(with: down)
-        view.canvas.mouseUp(with: up)
+        try mouse(.leftMouseDown, view, at: point, clicks: clicks, modifiers: modifiers)
+        try mouse(.leftMouseUp, view, at: point, clicks: clicks, modifiers: modifiers)
     }
 
     func testALongMarkdownLineDoesNotWidenTheCanvas() async throws {
@@ -269,6 +321,34 @@ final class DiffWrapViewTests: XCTestCase {
         try assertColor(DiffTheme.light.selectionBackground, in: bitmap,
                         at: CGPoint(x: selMidX, y: rowTop + metrics.lineHeight * 2.5))
         XCTAssertEqual(view.selectedText, (long as NSString).substring(with: NSRange(start..<end)))
+    }
+
+    func testDraggingPastEndOfUnbrokenWrappedLineSelectsTheWholeFragment() async throws {
+        let word = String(repeating: "x", count: 80)
+        let view = try await makeView(diffDocument(addedFile("README.md", lines: [word])),
+                                      frame: NSRect(x: 0, y: 0, width: 240, height: 300))
+        let layout = try XCTUnwrap(view.model)
+        let row = DiffRowPosition(file: 0, row: 2)
+        let wrapWidth = layout.wrapWidth(layout.column(nil, inWidth: view.scrollView.contentView.bounds.width))
+        let fragments = LineText.wrap(word, font: metrics.font, tabInterval: metrics.tabInterval, width: wrapWidth)
+        XCTAssertGreaterThan(fragments.count, 1)
+        let first = fragments[0]
+        XCTAssertFalse((word as NSString).substring(with: NSRange(first.range)).contains { $0.isWhitespace })
+
+        let rowTop = layout.offset(of: row)
+        let codeX = layout.wrappedCodeX(layout.column(nil, inWidth: view.scrollView.contentView.bounds.width),
+                                        visibleMinX: 0)
+        try mouse(.leftMouseDown, view, at: CGPoint(x: codeX + 1, y: rowTop + metrics.lineHeight * 0.5))
+        try mouse(.leftMouseDragged, view, at: CGPoint(x: view.frame.width - 4, y: rowTop + metrics.lineHeight * 0.5))
+        try mouse(.leftMouseUp, view, at: CGPoint(x: view.frame.width - 4, y: rowTop + metrics.lineHeight * 0.5))
+        let expected = (word as NSString).substring(with: NSRange(first.range))
+        XCTAssertEqual(view.selectedText, expected)
+
+        view.canvas.selection = DiffSelection(caret: DiffTextPosition(row: row, offset: 0))
+        view.moveToRightEndOfLineAndModifySelection(nil)
+        XCTAssertEqual(view.selectedText, expected)
+        XCTAssertEqual(view.canvas.selection?.head.offset, first.range.upperBound)
+        XCTAssertEqual(view.canvas.selection?.head.affinity, .upstream)
     }
 
     func testClickPastWrappedFragmentEndStaysOnSameVisualLine() async throws {
