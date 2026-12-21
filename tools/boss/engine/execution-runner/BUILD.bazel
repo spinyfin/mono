@@ -94,22 +94,12 @@ rust_test(
     name = "runner_test",
     size = "small",
     timeout = "moderate",
-    aliases = {
-        "//tools/boss/engine/pane-summary:pane_summary_test_support": "boss_pane_summary",
-        "//tools/boss/engine/work-db": "boss_work_db_production",
-        "//tools/boss/engine/pane-summary": "boss_pane_summary_production",
-        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
-        "//tools/boss/engine/progression-brief": "boss_progression_brief_production",
-        "//tools/boss/engine/progression-brief:progression_brief_test_support": "boss_progression_brief",
-    },
     crate = ":execution-runner",
     edition = "2024",
     env = {"HOME": "/tmp"},
     deps = [
-        "//tools/boss/engine/pane-summary:pane_summary_test_support",
-        "//tools/boss/engine/progression-brief:progression_brief_test_support",
         "//tools/boss/engine/prose-vocabulary",
-        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/engine/work-db-test-support",
     ] + all_crate_deps(
         cargo_only = True,
         normal = True,

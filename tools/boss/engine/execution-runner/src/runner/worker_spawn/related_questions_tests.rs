@@ -70,13 +70,16 @@ async fn worker_prompt_lists_sibling_open_questions_but_not_unrelated_prs() {
             superseded_by: None,
         })
         .unwrap();
-        db.submit_worker_proposal(crate::work::SubmitWorkerProposalInput {
-            execution_id: &execution.id,
-            work_item_id: &execution.work_item_id,
-            kind: boss_protocol::ProposalKind::RunDone,
-            payload_json: &payload,
-            idempotency_key: "ask",
-        })
+        db.submit_worker_proposal_with_liveness(
+            crate::work::SubmitWorkerProposalInput {
+                execution_id: &execution.id,
+                work_item_id: &execution.work_item_id,
+                kind: boss_protocol::ProposalKind::RunDone,
+                payload_json: &payload,
+                idempotency_key: "ask",
+            },
+            &|_| false,
+        )
         .unwrap()
         .unwrap();
         db.record_worker_awaiting_operator_answer(&execution.id, "blocked", &question)
