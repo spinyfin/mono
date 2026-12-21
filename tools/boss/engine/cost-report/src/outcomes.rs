@@ -897,6 +897,7 @@ fn metrics_scoped(
         .stage_tokens(stage_tokens)
         .review_round_tokens(review_rounds::fold(&merged))
         .merged_families_tokens_unmeasured(token_billed_merged - measured_families)
+        .merged_families_tokens_credit_billed(credit_billed_families)
         .maybe_output_tokens_per_merged_family(ratio(measured_output_tokens, measured_output_families))
         .merged_families_output_tokens_unmeasured(token_billed_merged - measured_output_families)
         .maybe_cache_read_tokens_per_merged_family(ratio(measured_cache_read_tokens, measured_cache_read_families))
@@ -2633,6 +2634,7 @@ mod tests {
         let outcomes = &all.arms[0].outcomes;
         assert_eq!(outcomes.tokens_per_merged_family, None);
         assert_eq!(outcomes.merged_families_credit_billed, 1);
+        assert_eq!(outcomes.merged_families_tokens_credit_billed, 1);
         assert_eq!(outcomes.credit_billed_runs, 1);
         assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
         assert_eq!(outcomes.unpriced_runs, 0);
@@ -2643,6 +2645,35 @@ mod tests {
             "left out of the priced share, so it is stated: {:?}",
             all.notes
         );
+    }
+
+    #[test]
+    fn merged_family_with_kiro_and_measured_unpriced_run_stays_accounted_on_both_sides() {
+        let mut mixed = family(&[]);
+        mixed.first_driver = Some("claude".into());
+        mixed.merged = true;
+        let mut kiro_run = staged_run("r_kiro", "filed_work", None);
+        kiro_run.driver = Some(boss_protocol::DRIVER_SLUG_KIRO.into());
+        let mut unpriced_measured = priced_staged_run("pre_merge_review", "unknown-future-model", 100, 50, 20, 30);
+        unpriced_measured.driver = Some("claude".into());
+        mixed.runs = vec![kiro_run, unpriced_measured];
+
+        let report = build_experiment_outcomes(None, &[mixed]);
+        let outcomes = &report.arms[0].outcomes;
+        assert_eq!(outcomes.merged_families, 1);
+        // Token side: measured (0) + unmeasured (0) + tokens_credit_billed (1) == merged_families (1).
+        assert_eq!(outcomes.tokens_per_merged_family, None);
+        assert_eq!(outcomes.merged_families_tokens_unmeasured, 0);
+        assert_eq!(outcomes.merged_families_tokens_credit_billed, 1);
+        assert_eq!(outcomes.merged_families_input_tokens_unmeasured, 0);
+        assert_eq!(outcomes.merged_families_output_tokens_unmeasured, 0);
+        assert_eq!(outcomes.merged_families_cache_read_tokens_unmeasured, 0);
+        assert_eq!(outcomes.merged_families_cache_creation_tokens_unmeasured, 0);
+        assert_eq!(outcomes.merged_families_cache_creation_tokens_not_provided, 0);
+        // Cost side: unpriced takes precedence over credit-billed so the pricing gap stays in the gate.
+        assert_eq!(outcomes.estimated_usd_per_merged_family, None);
+        assert_eq!(outcomes.merged_families_cost_unpriced, 1);
+        assert_eq!(outcomes.merged_families_credit_billed, 0);
     }
 
     fn priced_staged_run(

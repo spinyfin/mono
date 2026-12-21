@@ -1396,3 +1396,33 @@ fn the_readout_prints_description_local_times_warning_and_verdicts() {
     let whole = text.find("whole families").expect("second table");
     assert!(qualifying < whole, "{text}");
 }
+
+#[test]
+fn family_token_line_reports_token_side_credit_billed_families() {
+    let mut metrics = outcome_metrics(1, 1, None);
+    metrics.merged_families_tokens_unmeasured = 0;
+    metrics.merged_families_tokens_credit_billed = 1;
+    metrics.merged_families_cost_unpriced = 1;
+    metrics.merged_families_credit_billed = 0;
+
+    let report = boss_protocol::ExperimentOutcomesReport {
+        master_switch_on: true,
+        experiments: Vec::new(),
+        outcomes: boss_protocol::ExperimentOutcomes::builder()
+            .comparable(false)
+            .min_comparable_families(15)
+            .arms(vec![boss_protocol::ArmOutcomes {
+                arm: "all".to_owned(),
+                outcomes: metrics,
+                by_driver: Vec::new(),
+                quota_share: Vec::new(),
+                kiro_quota_share: None,
+            }])
+            .build(),
+    };
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(
+        text.contains("(1 merged credit-billed, left out)"),
+        "expected token-side credit-billed count in token line: {text}"
+    );
+}

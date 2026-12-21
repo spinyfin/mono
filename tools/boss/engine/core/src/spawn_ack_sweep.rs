@@ -974,6 +974,13 @@ pub(crate) async fn finish_reap(
         return ReapOutcome::Skipped;
     }
 
+    crate::run_cost::capture_final_run_cost_for_execution(
+        ctx.work_db,
+        execution_id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
+
     // Never-started-spawn termination path: tear down any driver-owned
     // state outside the workspace. `mark_execution_orphaned` preserves
     // `workspace_path`, so the pre-call `execution` snapshot is still

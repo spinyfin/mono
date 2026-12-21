@@ -532,12 +532,16 @@ fn format_family_cost(metrics: &boss_protocol::FamilyOutcomeMetrics, pricing_as_
 }
 
 fn family_token_line(metrics: &boss_protocol::FamilyOutcomeMetrics) -> String {
+    let credit_billed = match metrics.merged_families_tokens_credit_billed {
+        0 => String::new(),
+        families => format!(" ({families} merged credit-billed, left out)"),
+    };
     let cache_creation_not_provided = match metrics.merged_families_cache_creation_tokens_not_provided {
         0 => String::new(),
         families => format!(" ({families} merged include a driver that does not provide it)"),
     };
     format!(
-        "tokens/merged family {} (median {}, trimmed mean {}); input {}; output {}; cache-creation {}{cache_creation_not_provided}; cache-read {}",
+        "tokens/merged family {} (median {}, trimmed mean {}){credit_billed}; input {}; output {}; cache-creation {}{cache_creation_not_provided}; cache-read {}",
         format_tokens_per_merged(
             metrics.tokens_per_merged_family,
             metrics.merged_families_tokens_unmeasured,

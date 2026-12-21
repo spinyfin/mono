@@ -238,6 +238,13 @@ async fn drain_execution(
     }
     outcome.reaped += 1;
 
+    crate::run_cost::capture_final_run_cost_for_execution(
+        work_db,
+        &execution.id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
+
     // Host-offline reconciliation termination path: tear down any
     // driver-owned state outside the workspace. `mark_execution_orphaned`
     // preserves `workspace_path`, so the pre-call `execution` snapshot is
