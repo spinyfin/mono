@@ -74,10 +74,27 @@ pub(super) fn entity(db: &WorkDb, selector: &str) -> Result<Option<Entity>> {
     }
     // Soft-deleted, non-archived tasks are hidden from get_work_item. Thread
     // links still point at the tombstone and must emit a terminal notice.
-    Ok(db
+    let Some(mut task) = db
         .get_task_including_deleted(selector)?
         .filter(|task| task.deleted_at.is_some())
-        .map(from_task))
+    else {
+        return Ok(None);
+    };
+    // A deleted revision belongs to its chain root, as a live one does.
+    for _ in 0..32 {
+        let Some(parent) = task
+            .parent_task_id
+            .clone()
+            .filter(|_| task.kind == boss_protocol::TaskKind::Revision)
+        else {
+            break;
+        };
+        match db.get_task_including_deleted(&parent)? {
+            Some(next) => task = next,
+            None => break,
+        }
+    }
+    Ok(Some(from_task(task)))
 }
 
 pub(super) fn owner_mentions(db: &WorkDb, turn: &ImportedHistoryTurn) -> Result<Vec<Entity>> {

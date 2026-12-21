@@ -15,7 +15,7 @@ pub struct Reconciler {
 }
 
 /// Hash of the revision markers reconciliation reads from the chat and the
-/// RPC observations. Payloads are hashed as strings, not Debug-formatted.
+/// RPC observations. No tool payload is read.
 pub(super) fn fingerprint(
     span: &TurnSpan,
     turn: &ImportedHistoryTurn,
@@ -50,8 +50,7 @@ pub(super) fn fingerprint(
             tool.item_id.hash(&mut hasher);
             tool.tool_call_id.hash(&mut hasher);
             tool.tool_name.hash(&mut hasher);
-            tool.input.hash(&mut hasher);
-            tool.output.hash(&mut hasher);
+            tool.updated_seq.hash(&mut hasher);
         }
     }
     for agent in &snapshot.subagents {

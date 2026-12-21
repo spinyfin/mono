@@ -64,8 +64,10 @@ pub(super) fn project(conn: &Connection, thread: &CoordinatorThreadSummary) -> R
             tasks.push(task);
         }
     }
-    tasks.sort_by_key(|t| (t.status.is_terminal(), t.id.clone()));
-    if let Some(task) = tasks.iter().find(|t| !t.status.is_terminal()) {
+    // A tombstone is finished work, whatever status it was deleted in.
+    let finished = |t: &Task| t.deleted_at.is_some() || t.status.is_terminal();
+    tasks.sort_by_key(|t| (finished(t), t.deleted_at.is_some(), t.id.clone()));
+    if let Some(task) = tasks.iter().find(|t| !finished(t)) {
         return Ok(bounded(&task_line(conn, task)?));
     }
     if let Some(line) = completed {
@@ -113,6 +115,9 @@ fn project_line(conn: &Connection, project: &Project) -> Result<String> {
 fn task_line(conn: &Connection, task: &Task) -> Result<String> {
     let pr = task.pr_url.as_deref().and_then(crate::pr_state::stored_pr_number);
     let suffix = pr.map(|n| format!(" · PR #{n}")).unwrap_or_default();
+    if task.deleted_at.is_some() {
+        return Ok("Deleted".into());
+    }
     if task.status.is_terminal() {
         return Ok(if task.status == TaskStatus::Archived {
             "Archived".into()

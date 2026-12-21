@@ -71,6 +71,10 @@ impl Reconciler {
             // Keyed by id: every later step writes once per target thread, so a
             // saved thread must replace its entry rather than add another one.
             let mut attached = by_id(db.coordinator_turn_threads(&turn.turn_uid)?);
+            let own_kickoffs: BTreeSet<String> = db
+                .coordinator_turn_kickoff_thread_ids(&turn.turn_uid)?
+                .into_iter()
+                .collect();
             if span.kind == TurnKind::Operator {
                 for entity in selectors::owner_mentions(db, turn)? {
                     let candidates = db.coordinator_thread_candidates(&entity.link)?;
@@ -137,7 +141,11 @@ impl Reconciler {
                     .filter(|project| correlated.values().all(|(e, _, _)| e.project.as_ref() == Some(project)));
                 let batch = correlated.len() > 1 && shared_project.is_none();
                 let mut latent = Vec::new();
-                let preexisting: BTreeSet<String> = attached.keys().cloned().collect();
+                let preexisting: BTreeSet<String> = attached
+                    .keys()
+                    .filter(|id| !own_kickoffs.contains(*id))
+                    .cloned()
+                    .collect();
                 for (entity, active, force) in correlated.values() {
                     work_ids.insert(entity.link.target_id.clone());
                     if !force && (batch || !active) {
@@ -306,6 +314,7 @@ impl Reconciler {
                 } else if reported {
                     Some("Result reported in chat".into())
                 } else {
+                    // Clears a finished agent's caption but keeps a reported one.
                     Some(String::new())
                 };
                 saved = db.refresh_coordinator_thread_activity(&saved.id, line.as_deref(), reported, activity_at)?;

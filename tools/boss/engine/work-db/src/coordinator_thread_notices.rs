@@ -28,7 +28,11 @@ impl WorkDb {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if old.as_ref().is_some_and(|(previous, _)| previous == state) {
+        // Before the collapse to `terminal`, a finished item stored its status.
+        let legacy_terminal = state == "terminal";
+        if old.as_ref().is_some_and(|(previous, _)| {
+            previous == state || (legacy_terminal && matches!(previous.as_str(), "done" | "archived"))
+        }) {
             return Ok(());
         }
         let finished_before_tracking = match completion {
@@ -166,10 +170,16 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut thread = read_thread(&tx, id)?.context("unknown thread")?;
         if let Some(line) = subagent_line {
-            thread.status_line = line.chars().take(80).collect();
-            if reported || thread.status_line.is_empty() {
-                tx.execute("DELETE FROM coordinator_thread_agent_activity WHERE thread_id=?1", [id])?;
+            let line: String = line.chars().take(80).collect();
+            if reported || line.is_empty() {
+                let removed = tx.execute("DELETE FROM coordinator_thread_agent_activity WHERE thread_id=?1", [id])?;
+                // An empty line only retires a running caption; any other
+                // caption (such as a reported result) is left as it was.
+                if !line.is_empty() || removed > 0 {
+                    thread.status_line = line;
+                }
             } else {
+                thread.status_line = line;
                 tx.execute(
                     "INSERT INTO coordinator_thread_agent_activity VALUES (?1,?2)
                      ON CONFLICT(thread_id) DO UPDATE SET status_line=excluded.status_line",
@@ -211,8 +221,15 @@ impl WorkDb {
         now: i64,
     ) -> Result<Vec<CoordinatorThreadSummary>> {
         self.clear_agent_activity_matching(
-            "SELECT DISTINCT thread_id FROM coordinator_thread_links
-             WHERE target_kind='subagent' AND substr(target_id,1,length(?1)+1)=?1||':'",
+            // Only threads still showing a running caption, and not already
+            // carrying an agent of another generation whose caption this is.
+            "SELECT DISTINCT l.thread_id FROM coordinator_thread_links l
+             JOIN coordinator_thread_agent_activity a ON a.thread_id=l.thread_id
+             WHERE l.target_kind='subagent' AND substr(l.target_id,1,length(?1)+1)=?1||':'
+               AND NOT EXISTS(
+                SELECT 1 FROM coordinator_thread_links o
+                WHERE o.thread_id=l.thread_id AND o.target_kind='subagent'
+                  AND substr(o.target_id,1,length(?1)+1)!=?1||':')",
             generation,
             now,
         )
@@ -251,15 +268,7 @@ impl WorkDb {
             return Ok(Vec::new());
         }
         drop(conn);
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM coordinator_thread_agent_activity
-             WHERE thread_id IN (SELECT value FROM json_each(?1))",
-            [serde_json::to_string(&ids)?],
-        )?;
-        tx.commit()?;
-        drop(conn);
+        // Each refresh retires the running caption and recomputes the line.
         ids.iter()
             .map(|id| self.refresh_coordinator_thread_activity(id, Some(""), false, now))
             .collect()

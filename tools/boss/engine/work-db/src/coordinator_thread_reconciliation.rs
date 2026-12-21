@@ -84,9 +84,14 @@ impl WorkDb {
                 targets.push(project);
             }
         }
+        let targets = serde_json::to_string(&targets)?;
+        // A latent filing has no link yet; an open human question promotes it.
         conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))",
-            [serde_json::to_string(&targets)?],
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))
+                OR (EXISTS(SELECT 1 FROM operator_questions WHERE status='open' AND work_item_id IN (SELECT value FROM json_each(?1)))
+                    AND EXISTS(SELECT 1 FROM coordinator_history_turns t, json_each(t.latent_work_items_json) j
+                               WHERE j.value IN (SELECT value FROM json_each(?1))))",
+            [targets],
             |r| r.get(0),
         )
         .map_err(Into::into)
@@ -280,6 +285,19 @@ impl WorkDb {
         ids.iter()
             .map(|id| read_thread(&conn, id)?.context("tagged thread missing"))
             .collect()
+    }
+
+    /// Threads a turn's own work kickoffs tagged. A replay must not mistake
+    /// them for threads that existed before those kickoffs.
+    pub fn coordinator_turn_kickoff_thread_ids(&self, turn: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        conn.prepare(
+            "SELECT DISTINCT thread_id FROM coordinator_thread_items
+             WHERE turn_uid=?1 AND tag_source='engine_work_item' ORDER BY thread_id",
+        )?
+        .query_map([turn], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
     }
 
     pub fn coordinator_turn_item_ids(&self, turns: &[String]) -> Result<Vec<String>> {

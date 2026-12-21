@@ -881,6 +881,7 @@ fn deleted_work_emits_a_notice_and_reports_the_thread() {
     let reported = reconcile_work(&db, std::slice::from_ref(&task.id), 301).unwrap();
     assert_eq!(reported.threads[0].id, thread.id);
     assert_eq!(reported.threads[0].status, CoordinatorThreadStatus::Reported);
+    assert_eq!(reported.threads[0].status_line, "Deleted");
 }
 
 #[test]
@@ -958,6 +959,17 @@ fn unrelated_starts_in_one_turn_keep_separate_threads() {
     }
     let changes = reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
     assert_eq!(changes.threads.len(), 2);
+    // Replaying the turn must not merge the threads its own kickoffs created.
+    reconcile(&db, "one", &snapshot, &turns, 201).unwrap();
+    for thread in &changes.threads {
+        let saved = db.get_coordinator_thread(&thread.id).unwrap().unwrap();
+        let work = saved
+            .links
+            .iter()
+            .filter(|l| l.target_kind == LinkKind::WorkItem)
+            .count();
+        assert_eq!(work, 1, "replay cross-linked {}", saved.id);
+    }
     let targets = changes
         .threads
         .iter()
@@ -991,4 +1003,140 @@ fn unlinked_work_does_not_need_reconciliation_when_the_outbox_is_empty() {
             .unwrap()
     );
     assert!(db.archive_coordinator_thread_notices().unwrap().is_empty());
+}
+
+fn open_question(db: &WorkDb, task: &Task) {
+    let question = serde_json::to_string(&OperatorQuestion {
+        text: "Use a gradual rollout?".into(),
+        answer_type: OperatorAnswerType::YesNo,
+        explanation: "Choose the rollout.".into(),
+    })
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id,work_item_id,question_json,status,created_at)
+             VALUES ('question',?1,?2,'open','2026-12-16')",
+            [task.id.as_str(), question.as_str()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn an_open_question_on_latent_work_passes_the_reconciliation_gate() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Queued investigation");
+    let (turns, mut snapshot) = history(&db, "filing", &p, "Queue investigation");
+    rpc(&db, "filing", &mut snapshot, &task, false, true);
+    reconcile(&db, "filing", &snapshot, &turns, 200).unwrap();
+    assert!(
+        !db.coordinator_work_reconciliation_needed(std::slice::from_ref(&task.id))
+            .unwrap()
+    );
+    open_question(&db, &task);
+    assert!(
+        db.coordinator_work_reconciliation_needed(std::slice::from_ref(&task.id))
+            .unwrap()
+    );
+}
+
+#[test]
+fn already_recorded_legacy_completions_are_not_announced_again() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Shipped");
+    let (turns, mut snapshot) = history(&db, "work", &p, "Start");
+    rpc(&db, "work", &mut snapshot, &task, true, true);
+    reconcile(&db, "work", &snapshot, &turns, 200).unwrap();
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO coordinator_thread_work_states VALUES (?1,'done',1)
+             ON CONFLICT(target_id) DO UPDATE SET state='done'",
+            [format!("work:{}", task.id)],
+        )
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    assert!(db.pending_coordinator_thread_notices().unwrap().is_empty());
+}
+
+fn running_agent_thread(db: &WorkDb, p: &Product) -> CoordinatorThreadSummary {
+    let (turns, mut snapshot) = history(db, "old", p, "Investigate");
+    snapshot.subagents.push(
+        SubagentSnapshot::builder()
+            .item_id("agent")
+            .session_id("child")
+            .name("Investigate cache")
+            .launch_mode(LaunchMode::Background)
+            .status(AgentStatus::Running)
+            .launch_turn_id("prompt-1")
+            .build(),
+    );
+    snapshot.turns[0].completed = false;
+    reconcile(db, "old", &snapshot, &turns, 200).unwrap().threads.remove(0)
+}
+
+#[test]
+fn ended_generation_leaves_a_thread_that_gained_a_newer_agent() {
+    let (_dir, db, p) = fixture();
+    let thread = running_agent_thread(&db, &p);
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO coordinator_thread_links (thread_id,target_kind,target_id,created_at)
+             VALUES (?1,'subagent','new:child',300)",
+            [thread.id.as_str()],
+        )
+        .unwrap();
+    assert!(
+        db.clear_coordinator_thread_agent_activity_for_generation("old", 400)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db.coordinator_thread_has_live_agents(&thread.id).unwrap());
+}
+
+#[test]
+fn ended_generation_keeps_a_reported_caption() {
+    let (_dir, db, p) = fixture();
+    let (launch, mut snapshot) = history(&db, "agents", &p, "Investigate");
+    snapshot.subagents.push(
+        SubagentSnapshot::builder()
+            .item_id("agent")
+            .session_id("child")
+            .name("Investigation")
+            .launch_mode(LaunchMode::Background)
+            .status(AgentStatus::Completed)
+            .launch_turn_id("prompt-1")
+            .build(),
+    );
+    let thread = reconcile(&db, "agents", &snapshot, &launch, 200)
+        .unwrap()
+        .threads
+        .remove(0);
+    let (mut reports, _) = history(&db, "report", &p, "Report");
+    reports[0].started_at_ms = 250;
+    reports[0].items[0].item_id = "report-item".into();
+    reports[0].items[0].item.id = "report-item".into();
+    persist(&db, "report", &p, &reports);
+    snapshot.turns = vec![
+        TurnSpan::builder()
+            .turn_id("report-item")
+            .item_ids(vec!["report-item".into()])
+            .kind(TurnKind::Autonomous)
+            .completed(true)
+            .origin(Origin::Peer)
+            .peer_sender_session_id("child")
+            .build(),
+    ];
+    reconcile(&db, "agents", &snapshot, &reports, 300).unwrap();
+    let caption = |db: &WorkDb| db.get_coordinator_thread(&thread.id).unwrap().unwrap().status_line;
+    assert_eq!(caption(&db), "Result reported in chat");
+    assert!(
+        db.clear_coordinator_thread_agent_activity_for_generation("agents", 500)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(caption(&db), "Result reported in chat");
 }
