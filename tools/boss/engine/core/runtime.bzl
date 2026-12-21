@@ -93,6 +93,7 @@ def runtime_libraries():
             "src/bg_coordinator/testdata/*.jsonl",
             "src/coordinator_tmux/fixtures/*.json",
         ]) + [
+            "src/bg_coordinator/card_writing.md",
             "src/bg_coordinator/classification_rules.md",
             "src/bg_coordinator/guard.py",
             "src/coordinator_tmux/coordinator_permissions.json",
