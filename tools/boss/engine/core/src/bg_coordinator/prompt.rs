@@ -252,6 +252,7 @@ pub fn compose_turn_prompt(
         .ok()
         .flatten()
         .and_then(|q| scope_deferral_metadata(&q.answer_type));
+    let is_per_item_scope_card = scope_deferral.is_some();
     // Random per delivery, not derived from worker-controlled ids or text.
     let nonce = crate::engine_control::generate_token()[..32].to_owned();
     let mut out = format!("{HEADER}{}\n", event.id);
@@ -495,6 +496,9 @@ pub fn compose_turn_prompt(
              is off); the earlier escalation behaviour applies instead.",
         );
     }
+    if is_per_item_scope_card && !forwarded_question_rewrites {
+        instruction.push_str(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE);
+    }
     if !workspace_retry_enabled && !is_dedicated_triage {
         instruction.push_str(
             "\nOVERRIDE OF SYSTEM_PROMPT WORKSPACE-RETRY GUIDANCE: `bg_coordinator_workspace_retry` is currently OFF. \
@@ -531,6 +535,12 @@ fn fence_escape_serialized_json(json: String) -> String {
 
 /// Tracking status for the event metadata: one status for a single-choice
 /// scope card, or one per finding id for a per-finding card.
+/// Flag-off wording for per-item scope cards: the owner sees the engine's card unchanged.
+const PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE: &str = "\nOVERRIDE OF SYSTEM_PROMPT FORWARDED-REWRITE GUIDANCE: \
+     `forwarded_question_rewrites` is currently OFF. For this per-item scope decision, --outcome forward publishes \
+     the card exactly as the engine built it; your --question and explanation do not replace it. \
+     --outcome rerun and --outcome park do not apply to this card.";
+
 fn scope_deferral_metadata(answer_type: &boss_protocol::OperatorAnswerType) -> Option<serde_json::Value> {
     if let boss_protocol::OperatorAnswerType::PerItemChoice { items, .. } = answer_type {
         let statuses: serde_json::Map<_, _> = items
@@ -1123,6 +1133,18 @@ mod followup_prompt_tests {
             !off_before_fence.contains("send your --question and --explanation-file"),
             "{off_before_fence}"
         );
+    }
+
+    #[test]
+    fn per_item_scope_forward_guidance_is_flag_aware() {
+        let on = crate::bg_coordinator::environment::SYSTEM_PROMPT;
+        assert!(
+            on.contains("published as your rewritten owner card"),
+            "system prompt must describe rewrites"
+        );
+        assert!(!on.contains("published exactly as the engine built it"));
+        assert!(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE.contains("exactly as the engine built it"));
+        assert!(PER_ITEM_SCOPE_FORWARD_OFF_GUIDANCE.contains("`forwarded_question_rewrites` is currently OFF"));
     }
 }
 

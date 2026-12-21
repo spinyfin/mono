@@ -88,7 +88,35 @@ fn upgrade_installs_projection_without_rewriting_stored_questions() {
     let path = db.path().to_path_buf();
     {
         let conn = db.connect().unwrap();
-        crate::schema_gatekeeper::install_open_operator_questions_view(&conn, None).unwrap();
+        // Reinstall the view without the forward projection, as it was before
+        // this migration shipped.
+        let wrapped: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (head, _) = wrapped.rsplit_once("SELECT legacy.work_item_id").unwrap();
+        let inner = head
+            .split_once("WITH legacy AS (")
+            .unwrap()
+            .1
+            .trim_end()
+            .strip_suffix(')')
+            .unwrap();
+        conn.execute_batch(&format!(
+            "DROP VIEW open_operator_questions; CREATE VIEW open_operator_questions AS {inner};"
+        ))
+        .unwrap();
+        let unwrapped: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'open_operator_questions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!unwrapped.contains("_forward_resolution"));
         conn.execute("DELETE FROM schema_migrations WHERE id = ?1", [MIGRATION_ID])
             .unwrap();
     }
@@ -590,6 +618,98 @@ fn answering_a_forwarded_declared_incomplete_card_keeps_stored_question_json() {
     );
     assert!(stored_question.explanation.contains("Raw worker report."));
     assert!(!stored_question.explanation.contains("Which cleanup approach"));
+    // The brief-append block records the stored worker prose, not the display rewrite.
+    let description = crate::query_ensure::query_task(&db.connect().unwrap(), &task.id)
+        .unwrap()
+        .unwrap()
+        .description;
+    assert!(description.contains("Operator chose:** Park"), "{description}");
+    assert!(
+        description.contains("The worker could not finish. What should happen next?"),
+        "{description}"
+    );
+    assert!(description.contains("Raw worker report."), "{description}");
+    assert!(!description.contains("Which cleanup approach"), "{description}");
+    assert!(
+        !description.contains("An earlier operation can still be published."),
+        "{description}"
+    );
+}
+
+#[test]
+fn answering_a_non_forwarded_scope_card_persists_the_refreshed_prose() {
+    use boss_protocol::{OperatorAnswerType, OperatorChoiceItem, OperatorQuestion};
+
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let task = create_test_chore(&db, product.id.clone(), "Per-item scope");
+    let conn = db.connect().unwrap();
+    conn.execute(
+        "UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer' WHERE id = ?1",
+        params![task.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pr_review_finding_dispositions
+         (id, proposal_id, work_item_id, finding_id, severity, disposition, evidence,
+          triggered_confirmation, created_at, updated_at)
+         VALUES ('fd_nf', 'prp_nf', ?1, 'C1', 'high', 'scope_disposition', 'Deferred retry backoff', 1, '1', '1')",
+        params![task.id],
+    )
+    .unwrap();
+    let stale = serde_json::to_string(&OperatorQuestion {
+        text: "Stale headline".into(),
+        explanation: "Stale explanation".into(),
+        answer_type: OperatorAnswerType::PerItemChoice {
+            choices: vec![
+                crate::finding_confirmation::SCOPE_ACCEPT.into(),
+                crate::finding_confirmation::SCOPE_FIX.into(),
+            ],
+            bulk_labels: Vec::new(),
+            subject: None,
+            items: vec![OperatorChoiceItem {
+                severity: Some("high".into()),
+                evidence: Some("Deferred retry backoff".into()),
+                ..OperatorChoiceItem::plain("C1", "Add retry backoff")
+            }],
+        },
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO operator_questions
+         (id, work_item_id, execution_id, proposal_id, question_json, original_question_json, status, created_at)
+         VALUES ('oq_nf', ?1, 'exec_nf', NULL, ?2, ?2, 'open', '1')",
+        params![task.id, stale],
+    )
+    .unwrap();
+    drop(conn);
+    let refreshed = db.list_operator_questions(&task.id).unwrap()[0].question.clone();
+    assert_ne!(
+        refreshed.text, "Stale headline",
+        "the refresh must rebuild this card's headline"
+    );
+    db.answer_operator_question(
+        "oq_nf",
+        boss_protocol::OperatorAnswer::PerItemChoice {
+            choices: std::collections::BTreeMap::from([(
+                "C1".to_owned(),
+                crate::finding_confirmation::SCOPE_FIX.to_owned(),
+            )]),
+        },
+    )
+    .unwrap();
+    let stored: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT question_json FROM operator_questions WHERE id = 'oq_nf'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: OperatorQuestion = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored.text, refreshed.text);
+    assert_eq!(stored.explanation, refreshed.explanation);
 }
 
 #[test]
