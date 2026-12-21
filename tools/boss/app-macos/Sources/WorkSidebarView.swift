@@ -15,59 +15,27 @@ struct WorkSidebarView: View, @MainActor Equatable {
 
     var body: some View {
         let value = state.value
-        List {
+        VStack(spacing: 0) {
             if !value.products.isEmpty {
-                Section {
-                    ZStack(alignment: .trailing) {
-                        SidebarProductPicker(
-                            selection: workProductSelection,
-                            products: value.products
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.trailing, 56)
-
-                        HStack(spacing: 4) {
-                            if value.editorialControlsEnabled {
-                                Button {
-                                    if let productID = model.selectedProduct?.id {
-                                        model.openEditorialControls(productID: productID)
-                                    }
-                                } label: {
-                                    Image(systemName: "doc.text.magnifyingglass")
-                                        .frame(width: 16, height: 16)
-                                }
-                                .buttonStyle(.borderless)
-                                .help("Editorial Rules")
-                                .disabled(value.selectedProduct == nil || !value.isConnected)
-                            }
-
-                            Button {
-                                model.presentEditSelectedProduct()
-                            } label: {
-                                Image(systemName: "square.and.pencil")
-                                    .frame(width: 16, height: 16)
-                            }
-                            .buttonStyle(.borderless)
-                            .padding(.trailing, -2)
-                            .help("Edit Product")
-                            .disabled(value.selectedProduct == nil || !value.isConnected)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .listRowInsets(EdgeInsets(top: 3, leading: -8, bottom: 3, trailing: 0))
-
-                    let attentionItems = value.attentionItems
-                    if !attentionItems.isEmpty {
-                        ExternalTrackerSyncBanner(items: attentionItems)
+                WorkSwitcherSidebarHeader(
+                    model: model,
+                    productsOnly: true,
+                    showsProductActions: true,
+                    editorialControlsEnabled: value.editorialControlsEnabled,
+                    isConnected: value.isConnected,
+                    hasSelectedProduct: value.selectedProduct != nil
+                )
+            }
+            List {
+                if !value.attentionItems.isEmpty {
+                    Section {
+                        ExternalTrackerSyncBanner(items: value.attentionItems)
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                             .listRowBackground(Color.clear)
                     }
-                } header: {
-                    SidebarSectionTitle("Product")
                 }
-            }
 
-            if value.selectedProduct != nil {
+                if value.selectedProduct != nil {
                 Section {
                     WorkSidebarFilterRow(
                         title: "All Projects",
@@ -203,18 +171,7 @@ struct WorkSidebarView: View, @MainActor Equatable {
             .padding(.horizontal, 12)
             .padding(.top, 8)
         }
-    }
-
-    private var workProductSelection: Binding<String?> {
-        Binding(
-            get: {
-                model.selectedProduct?.id ?? model.activeProducts.first?.id
-            },
-            set: { newValue in
-                guard let productID = newValue else { return }
-                model.selectWorkProduct(productID)
-            }
-        )
+        }
     }
 }
 

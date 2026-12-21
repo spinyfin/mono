@@ -1,18 +1,30 @@
 import SwiftUI
 
-/// Isolated component captures for Navigator sidebar rows (at default 280pt width)
-/// and the toolbar switcher menu (more products and product/project actions).
+/// Isolated component captures for Navigator and Kanban sidebar chrome
+/// (default 280pt width) and the shared product/project switcher menu.
 @MainActor
 enum NavigatorSidebarComponentScene {
     static let scene = ComponentCaptureScene(
         name: "navigator-sidebar",
-        summary: "Navigator list at default sidebar width and toolbar switcher menu",
+        summary: "Navigator and Kanban sidebars plus the shared product/project switcher",
         defaultSize: CGSize(width: 280, height: 620),
-        states: ["navigator-list", "switcher-menu"]
+        states: [
+            "navigator-list",
+            "kanban-sidebar",
+            "switcher-button",
+            "switcher-menu",
+            "products-only-menu",
+        ]
     ) { context in
         switch context.state ?? "navigator-list" {
+        case "kanban-sidebar":
+            return AnyView(KanbanSidebarCaptureHost(model: makeKanbanModel()))
+        case "switcher-button":
+            return AnyView(SwitcherButtonCaptureHost(model: makeSwitcherModel()))
         case "switcher-menu":
-            return AnyView(SwitcherMenuCaptureHost(model: makeSwitcherModel()))
+            return AnyView(SwitcherMenuCaptureHost(model: makeSwitcherModel(), productsOnly: false))
+        case "products-only-menu":
+            return AnyView(SwitcherMenuCaptureHost(model: makeSwitcherModel(), productsOnly: true))
         default:
             return AnyView(NavigatorListCaptureHost(model: makeNavigatorModel()))
         }
@@ -101,6 +113,33 @@ enum NavigatorSidebarComponentScene {
         model.presentationUpdates.flush()
         return model
     }
+
+    private static func makeKanbanModel() -> ChatViewModel {
+        let model = makeSwitcherModel()
+        let now = "2026-12-01T00:00:00Z"
+        let projects = [
+            WorkProject(
+                id: "proj-1", productID: "prod-1", name: "Navigator Polish", slug: "navigator-polish",
+                description: "", goal: "", status: "active", priority: "medium",
+                createdAt: now, updatedAt: now
+            ),
+            WorkProject(
+                id: "proj-2", productID: "prod-1", name: "Board Performance", slug: "board-performance",
+                description: "", goal: "", status: "active", priority: "medium",
+                createdAt: now, updatedAt: now
+            ),
+            WorkProject(
+                id: "proj-3", productID: "prod-1", name: "Review Workflow", slug: "review-workflow",
+                description: "", goal: "", status: "active", priority: "medium",
+                createdAt: now, updatedAt: now
+            ),
+        ]
+        model.projectsByProductID["prod-1"] = projects
+        model.selectedProjectFilterIDs = [projects[0].id]
+        model.setWorkViewMode(.kanban)
+        model.presentationUpdates.flush()
+        return model
+    }
 }
 
 private struct NavigatorListCaptureHost: View {
@@ -108,7 +147,7 @@ private struct NavigatorListCaptureHost: View {
     @FocusState private var focus: NavigatorFocus?
 
     var body: some View {
-        WorkNavigatorList(model: model, focus: $focus)
+        WorkNavigatorSidebar(model: model, focus: $focus)
             .equatable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -117,10 +156,36 @@ private struct NavigatorListCaptureHost: View {
 
 private struct SwitcherMenuCaptureHost: View {
     let model: ChatViewModel
+    var productsOnly: Bool = false
 
     var body: some View {
-        WorkSwitcherMenu(model: model) {}
+        WorkSwitcherMenu(model: model, productsOnly: productsOnly) {}
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct SwitcherButtonCaptureHost: View {
+    let model: ChatViewModel
+
+    var body: some View {
+        HStack {
+            WorkSwitcherToolbar(model: model)
+            Spacer()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct KanbanSidebarCaptureHost: View {
+    let model: ChatViewModel
+
+    var body: some View {
+        WorkSidebarView(model: model)
+            .equatable()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
     }
 }

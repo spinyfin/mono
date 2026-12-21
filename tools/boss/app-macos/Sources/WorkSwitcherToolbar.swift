@@ -1,38 +1,140 @@
 import AppKit
 import SwiftUI
 
+/// Where the shared product/project switcher is drawn. Toolbar keeps the
+/// compact bordered control; sidebar fills the column and looks like a menu.
+enum WorkSwitcherChrome: Equatable {
+    case toolbar
+    case sidebar
+}
+
 struct WorkSwitcherToolbar: View {
     let model: ChatViewModel
+    var productsOnly: Bool
+    var chrome: WorkSwitcherChrome
     @StateObject private var label: WorkPresentationValue<String>
-
-    init(model: ChatViewModel) {
-        self.model = model
-        _label = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) { model.workSwitcherLabel })
-    }
     @State private var isPresented = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(
+        model: ChatViewModel,
+        productsOnly: Bool = false,
+        chrome: WorkSwitcherChrome = .toolbar
+    ) {
+        self.model = model
+        self.productsOnly = productsOnly
+        self.chrome = chrome
+        _label = StateObject(wrappedValue: WorkPresentationValue(updates: model.presentationUpdates) {
+            productsOnly ? model.workProductSwitcherLabel : model.workSwitcherLabel
+        })
+    }
 
     static func isVisible(model: ChatViewModel) -> Bool {
-        // Navigator mode replaces the project list, so the switcher is the only
-        // product and project picker there even with the sidebar expanded.
-        model.navigationMode == .work
-            && (model.isWorkSidebarHidden || model.navigator.mode == .navigator)
+        // The same switcher sits at the top of the Work sidebar when that
+        // column is showing. The toolbar copy is for Work with the sidebar hidden.
+        model.navigationMode == .work && model.isWorkSidebarHidden
+    }
+
+    static func selectProductInstruction(isWorkSidebarHidden: Bool) -> String {
+        isWorkSidebarHidden
+            ? "Choose a product from the switcher in the toolbar."
+            : "Choose a product from the switcher in the sidebar."
     }
 
     var body: some View {
-        Button { isPresented.toggle() } label: {
-            HStack(spacing: 5) {
-                Text(label.value).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.caption2)
+        Group {
+            if chrome == .sidebar {
+                Button(action: toggle) { sidebarLabel }
+                    .buttonStyle(.plain)
+            } else {
+                Button(action: toggle) { toolbarLabel }
             }
-            .frame(maxWidth: 240)
         }
         .keyboardShortcut("p", modifiers: [.command, .shift])
-        .help("Switch product or project (⌘⇧P)")
-        .accessibilityLabel("Switch product or project: \(label.value)")
+        .help(helpText)
+        .accessibilityLabel("\(helpPrefix): \(label.value)")
         .accessibilityIdentifier("work.recentSwitcher")
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            WorkSwitcherMenu(model: model) { isPresented = false }
+            WorkSwitcherMenu(model: model, productsOnly: productsOnly) { isPresented = false }
         }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled { isPresented = false }
+        }
+    }
+
+    private var helpPrefix: String {
+        productsOnly ? "Switch product" : "Switch product or project"
+    }
+
+    private var helpText: String { "\(helpPrefix) (⌘⇧P)" }
+
+    private func toggle() {
+        guard isEnabled else { return }
+        isPresented.toggle()
+    }
+
+    private var toolbarLabel: some View {
+        HStack(spacing: 5) {
+            Text(label.value).lineLimit(1).truncationMode(.middle)
+            Image(systemName: "chevron.down").font(.caption2)
+        }
+        .frame(maxWidth: 240)
+    }
+
+    private var sidebarLabel: some View {
+        HStack(spacing: 5) {
+            Text(label.value).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
+/// Pinned header used at the top of the Navigator and Kanban sidebars.
+struct WorkSwitcherSidebarHeader: View {
+    let model: ChatViewModel
+    var productsOnly: Bool
+    var showsProductActions: Bool = false
+    var editorialControlsEnabled: Bool = false
+    var isConnected: Bool = false
+    var hasSelectedProduct: Bool = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 4) {
+            WorkSwitcherToolbar(model: model, productsOnly: productsOnly, chrome: .sidebar)
+            if showsProductActions {
+                if editorialControlsEnabled {
+                    Button {
+                        if let productID = model.selectedProduct?.id {
+                            model.openEditorialControls(productID: productID)
+                        }
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Editorial Rules")
+                    .disabled(!hasSelectedProduct || !isConnected)
+                }
+                Button {
+                    model.presentEditSelectedProduct()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .frame(width: 16, height: 16)
+                }
+                .buttonStyle(.borderless)
+                .help("Edit Product")
+                .disabled(!hasSelectedProduct || !isConnected)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 }
 
@@ -83,6 +185,7 @@ enum WorkSwitcherSelection: Hashable {
 
 struct WorkSwitcherMenu: View {
     @ObservedObject var model: ChatViewModel
+    var productsOnly: Bool = false
     var dismiss: () -> Void
     @State private var highlighted: WorkSwitcherSelection?
     @Environment(\.openWindow) private var openWindow
@@ -127,15 +230,21 @@ struct WorkSwitcherMenu: View {
         return project.status != "archived" && !model.archivingProjectIDs.contains(project.id)
     }
 
-    private var choices: [WorkSwitcherSelection] { Self.choices(for: model) }
+    private var choices: [WorkSwitcherSelection] { Self.choices(for: model, productsOnly: productsOnly) }
 
-    static func choices(for model: ChatViewModel) -> [WorkSwitcherSelection] {
-        model.recentWorkProducts.map { .product($0.id) }
+    static func choices(for model: ChatViewModel, productsOnly: Bool = false) -> [WorkSwitcherSelection] {
+        let products = model.recentWorkProducts.map { WorkSwitcherSelection.product($0.id) }
             + model.moreWorkProducts.map { .product($0.id) }
+        let productActions: [WorkSwitcherSelection] =
+            (showsEditProduct(model) ? [.editProduct] : [])
+            + (showsEditorialRules(model) ? [.editorialRules] : [])
+        if productsOnly {
+            return products + productActions
+        }
+        return products
             + (model.selectedProduct == nil ? [] : [.allProjects, .noProject] + model.recentWorkProjects.map { .project($0.id) }
                 + model.moreWorkProjects.map { .project($0.id) }
-                + (showsEditProduct(model) ? [.editProduct] : [])
-                + (showsEditorialRules(model) ? [.editorialRules] : [])
+                + productActions
                 + (showsProjectInfo(model) ? [.projectInfo] : [])
                 + (showsProjectDesignDoc(model) ? [.projectDesignDoc] : [])
                 + (showsUnparkProject(model) ? [.unparkProject] : [])
@@ -190,7 +299,17 @@ struct WorkSwitcherMenu: View {
             if model.recentWorkProducts.isEmpty {
                 Text("No active products").foregroundStyle(.secondary).padding(8)
             }
-            if model.selectedProduct != nil {
+            if productsOnly {
+                if hasEditProduct || hasEditorialRules {
+                    Divider().padding(.vertical, 5)
+                    if hasEditProduct {
+                        row("Edit product", choice: .editProduct, selected: false)
+                    }
+                    if hasEditorialRules {
+                        row("Editorial rules", choice: .editorialRules, selected: false)
+                    }
+                }
+            } else if model.selectedProduct != nil {
                 Divider().padding(.vertical, 5)
                 heading("Recent projects")
                 row("All projects", choice: .allProjects, selected: !model.hasProjectFilters)

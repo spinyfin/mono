@@ -41,14 +41,22 @@ struct ComponentCaptureContext {
     /// Construct a disconnected `ChatViewModel` backed by non-production
     /// placeholder paths so component fixtures never touch live sockets,
     /// production state, or XCTest production-path guards.
+    ///
+    /// Each model also gets its own `UserDefaults` suite. Scene builders
+    /// call `selectWorkProduct` / `setWorkViewMode`, which persist board
+    /// keys; writing those into the process `BossDefaults.store` would
+    /// leave later XCTest cases in Navigator mode, where kanban
+    /// `WorkCardRenderState` treats the row as hidden and stops
+    /// refreshing.
     static func makeDisconnectedModel() -> ChatViewModel {
-        let root = "/tmp/boss-component-capture-unused"
+        let root = "/tmp/boss-component-capture-\(UUID().uuidString)"
         let paths = BossEnginePaths.forTest(
             socketPath: "\(root).sock",
             pidPath: "\(root).pid",
             controlTokenPath: "\(root).token"
         )
-        let model = ChatViewModel(paths: paths, startupEnabled: false)
+        let defaults = UserDefaults(suiteName: "dev.spinyfin.bossmacapp.component-capture.\(UUID().uuidString)")!
+        let model = ChatViewModel(paths: paths, defaults: defaults, startupEnabled: false)
         model.engine.onEvent = nil
         return model
     }
