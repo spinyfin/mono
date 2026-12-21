@@ -116,7 +116,7 @@ impl MockPeer {
     }
 
     pub(super) fn responded(&self) -> Result<bool> {
-        Ok(self.snapshot()?["responded"].as_bool().context("mock response state")?)
+        self.snapshot()?["responded"].as_bool().context("mock response state")
     }
 
     pub(super) fn assert_valid(&self) -> Result<()> {
