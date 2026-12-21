@@ -1027,6 +1027,22 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
             )
             .unwrap();
 
+        scene
+            .db
+            .retire_settled_remediation_attempts_for_clean_head(&root_id, PR, TRIVIAL_5280)
+            .unwrap();
+        if !approve_at_completion {
+            // Completion records the size-gate evidence even if a hold remains.
+            scene
+                .db
+                .connect()
+                .unwrap()
+                .execute(
+                    "INSERT INTO metadata(key, value) VALUES (?1, 'trivial_diff')",
+                    [format!("review_fix_skip:{root_id}:{TRIVIAL_5280}")],
+                )
+                .unwrap();
+        }
         if approve_at_completion {
             assert!(
                 scene
@@ -1036,6 +1052,8 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
                         PR,
                         TRIVIAL_5280,
                         Some("trivial_diff"),
+                        true,
+                        true,
                     )
                     .unwrap()
             );
@@ -1080,7 +1098,7 @@ async fn trivial_diff_noop_skip_after_conflict_repair_and_recovered_review_batch
         );
         assert_eq!(
             scene.db.get_ci_remediation(&stale_ci.id).unwrap().unwrap().status,
-            "abandoned",
+            "succeeded",
             "orphaned older-head CI remediation row must be retired on clean head"
         );
     }
@@ -1301,6 +1319,8 @@ async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
                 PR,
                 FIXED_1,
                 Some("trivial_diff"),
+                true,
+                true,
             )
             .unwrap(),
         "flag off must disable trivial-skip auto-approval"
@@ -1316,3 +1336,6 @@ async fn review_fix_settlement_flag_off_disables_trivial_skip_auto_approval() {
         "flag off falls back to running assess_review_fix"
     );
 }
+
+#[path = "merge_intent_review_fix_guard_tests.rs"]
+mod guard_tests;

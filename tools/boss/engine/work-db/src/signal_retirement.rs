@@ -764,6 +764,107 @@ mod tests {
     }
 
     #[test]
+    fn clean_head_settlement_keeps_parked_and_queue_evicted_conflicts() {
+        for parked in [false, true] {
+            let db = db();
+            let product = create_test_product(&db).id;
+            let (item, pr, attempt, revision) = evicted_for_queue_conflict(&db, &product, "todo");
+            db.connect().unwrap().execute("UPDATE tasks SET pr_head_sha = 'head', ci_required_state = 'success', parked_at = ?2 WHERE id = ?1",
+                rusqlite::params![item, parked.then_some("1")]).unwrap();
+            assert!(
+                db.retire_settled_remediation_attempts_for_clean_head(&item, &pr, "head")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(db.get_conflict_resolution(&attempt).unwrap().unwrap().status, "pending");
+            assert_eq!(
+                query_task(&db.connect().unwrap(), &revision).unwrap().unwrap().status,
+                TaskStatus::Todo
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clean_head_settlement_returns_every_retired_row_and_notifies_board() {
+        use boss_event_bus::{EventKind, TopicFilter};
+        let db = db();
+        let product = create_test_product(&db).id;
+        let (item, pr) = pr_item(&db, &product, "Clean head");
+        let old = ci_attempt(&db, &product, &item, &pr, "old", "pr_branch_ci");
+        let latest = ci_attempt(&db, &product, &item, &pr, "head", "pr_branch_ci");
+        let moot = revision(&db, &item, "Old fix", "todo", "ci-fix:old");
+        attach_revision(&db, &old.id, &moot);
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE ci_remediations SET created_at = CASE WHEN id = ?1 THEN '1' ELSE '2' END",
+                [&old.id],
+            )
+            .unwrap();
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET status = 'in_review', blocked_reason = NULL,
+            pr_head_sha = 'head', pr_mergeable_state = 'mergeable' WHERE id = ?1",
+                [&item],
+            )
+            .unwrap();
+        let mut sub = db.event_bus().subscribe(TopicFilter::kind(EventKind::WorkItemChanged));
+        let results = db
+            .retire_settled_remediation_attempts_for_clean_head(&item, &pr, "head")
+            .unwrap();
+        assert!(results.iter().any(|r| {
+            r.ci_attempt
+                .as_ref()
+                .is_some_and(|a| a.id == old.id && a.status == "abandoned")
+        }));
+        assert!(results.iter().any(|r| {
+            r.ci_attempt
+                .as_ref()
+                .is_some_and(|a| a.id == latest.id && a.status == "succeeded")
+        }));
+        assert!(
+            query_task(&db.connect().unwrap(), &moot)
+                .unwrap()
+                .unwrap()
+                .deleted_at
+                .is_some()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn stale_head_bulk_abandonment_switch_off_keeps_older_attempt() {
+        for enabled in [false, true] {
+            let db = db();
+            let product = create_test_product(&db).id;
+            let (item, pr) = pr_item(&db, &product, "stale CI");
+            let first = ci_attempt(&db, &product, &item, &pr, "old-one", "pr_head");
+            let second = ci_attempt(&db, &product, &item, &pr, "old-two", "pr_head");
+            db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE ci_remediations SET created_at = CASE WHEN id = ?1 THEN '1' ELSE '2' END",
+                    [&first.id],
+                )
+                .unwrap();
+            db.set_merge_intent_review_fix_settlement(enabled).unwrap();
+            let rows = db
+                .abandon_stale_head_ci_remediations_for_work_item(&item, "new_head_sha_inflight", Some("current"))
+                .unwrap();
+            assert!(rows.iter().any(|a| a.id == second.id));
+            assert_eq!(
+                db.get_ci_remediation(&first.id).unwrap().unwrap().status,
+                if enabled { "abandoned" } else { "pending" }
+            );
+        }
+    }
+
+    #[test]
     fn a_mergeable_head_does_not_retire_a_queue_conflict_before_its_revision_rests() {
         let db = db();
         let product = create_test_product(&db).id;

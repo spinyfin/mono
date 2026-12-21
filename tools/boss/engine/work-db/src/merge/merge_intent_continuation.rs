@@ -17,6 +17,71 @@ pub(crate) fn review_fix_settlement_enabled_in(conn: &Connection) -> Result<bool
     )?)
 }
 
+/// Transactional form shared by settlement and completion-time approval.
+fn merge_intent_repair_pending_in(conn: &Connection, intent: &MergeIntent) -> Result<bool> {
+    // A conflict nothing has resolved yet holds the request: merging the
+    // same head again, or ending the request because that head is
+    // unchanged, are both wrong until the fix lands.
+    if crate::merge_conflict_handoff::owed_fix_on(conn, &intent.work_item_id)?.is_some() {
+        return Ok(true);
+    }
+    let conflict_owed: bool = conn.query_row(
+        "SELECT last_dequeue_reason = 'merge_conflict'
+            AND last_dequeue_at > unixepoch() - 600
+            AND NOT EXISTS(SELECT 1 FROM conflict_resolutions a
+                WHERE a.work_item_id = merge_intents.work_item_id AND a.pr_url = merge_intents.pr_url
+                AND CAST(a.finished_at AS INTEGER) >= last_dequeue_at)
+         FROM merge_intents WHERE id = ?1",
+        [&intent.id],
+        |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+    )?;
+    if conflict_owed {
+        return Ok(true);
+    }
+    let settlement_enabled = review_fix_settlement_enabled_in(conn)?;
+    let unfinished_revision_sql = if settlement_enabled {
+        "(t.status IN ('todo', 'active')
+          OR (t.status = 'in_review'
+              AND EXISTS(SELECT 1 FROM work_executions live_e
+                  WHERE live_e.work_item_id = t.id
+                    AND live_e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human'))))"
+    } else {
+        "t.status IN ('todo', 'active', 'in_review')"
+    };
+    for table in ["conflict_resolutions", "ci_remediations"] {
+        let pending: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} a
+             WHERE a.work_item_id = ?1 AND a.pr_url = ?2
+               AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
+               AND (a.status IN ('pending', 'running') OR EXISTS (
+                 SELECT 1 FROM tasks t WHERE t.id = a.revision_task_id
+                   AND {unfinished_revision_sql}
+                   AND NOT EXISTS(SELECT 1 FROM work_executions e
+                       WHERE e.work_item_id = t.id AND e.status = 'completed'))))"
+            ),
+            params![intent.work_item_id, intent.pr_url, intent.requested_at],
+            |row| row.get(0),
+        )?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    let review_fix_pending: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM tasks t
+             WHERE {findings}
+               AND {unfinished_revision_sql}
+               AND NOT EXISTS(SELECT 1 FROM work_executions e
+                   WHERE e.work_item_id = t.id AND e.status = 'completed'))",
+            findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
+        ),
+        params![intent.work_item_id, intent.requested_at],
+        |row| row.get(0),
+    )?;
+    Ok(review_fix_pending)
+}
+
 /// Observed state of the AI delta review batch for `(intent_id, head)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeIntentDeltaReviewStatus {
@@ -575,68 +640,7 @@ impl WorkDb {
 
     /// Pending attempts and unfinished linked revisions can still publish a receipt.
     pub fn merge_intent_repair_pending(&self, intent: &MergeIntent) -> Result<bool> {
-        let conn = self.connect()?;
-        // A conflict nothing has resolved yet holds the request: merging the
-        // same head again, or ending the request because that head is
-        // unchanged, are both wrong until the fix lands.
-        if crate::merge_conflict_handoff::owed_fix_on(&conn, &intent.work_item_id)?.is_some() {
-            return Ok(true);
-        }
-        let conflict_owed: bool = conn.query_row(
-            "SELECT last_dequeue_reason = 'merge_conflict'
-                AND last_dequeue_at > unixepoch() - 600
-                AND NOT EXISTS(SELECT 1 FROM conflict_resolutions a
-                    WHERE a.work_item_id = merge_intents.work_item_id AND a.pr_url = merge_intents.pr_url
-                    AND CAST(a.finished_at AS INTEGER) >= last_dequeue_at)
-             FROM merge_intents WHERE id = ?1",
-            [&intent.id],
-            |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
-        )?;
-        if conflict_owed {
-            return Ok(true);
-        }
-        let settlement_enabled = review_fix_settlement_enabled_in(&conn)?;
-        let unfinished_revision_sql = if settlement_enabled {
-            "(t.status IN ('todo', 'active')
-              OR (t.status = 'in_review'
-                  AND EXISTS(SELECT 1 FROM work_executions live_e
-                      WHERE live_e.work_item_id = t.id
-                        AND live_e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human'))))"
-        } else {
-            "t.status IN ('todo', 'active', 'in_review')"
-        };
-        for table in ["conflict_resolutions", "ci_remediations"] {
-            let pending: bool = conn.query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM {table} a
-                 WHERE a.work_item_id = ?1 AND a.pr_url = ?2
-                   AND CAST(a.created_at AS INTEGER) >= CAST(?3 AS INTEGER)
-                   AND (a.status IN ('pending', 'running') OR EXISTS (
-                     SELECT 1 FROM tasks t WHERE t.id = a.revision_task_id
-                       AND {unfinished_revision_sql}
-                       AND NOT EXISTS(SELECT 1 FROM work_executions e
-                           WHERE e.work_item_id = t.id AND e.status = 'completed'))))"
-                ),
-                params![intent.work_item_id, intent.pr_url, intent.requested_at],
-                |row| row.get(0),
-            )?;
-            if pending {
-                return Ok(true);
-            }
-        }
-        let review_fix_pending: bool = conn.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM tasks t
-                 WHERE {findings}
-                   AND {unfinished_revision_sql}
-                   AND NOT EXISTS(SELECT 1 FROM work_executions e
-                       WHERE e.work_item_id = t.id AND e.status = 'completed'))",
-                findings = crate::merge_intent_repair_evidence::findings_revision_in_request(),
-            ),
-            params![intent.work_item_id, intent.requested_at],
-            |row| row.get(0),
-        )?;
-        Ok(review_fix_pending)
+        merge_intent_repair_pending_in(&*self.connect()?, intent)
     }
 
     /// Mirror the `merge_intent_review_fix_settlement` runtime flag into `metadata`.
@@ -688,6 +692,29 @@ impl WorkDb {
         };
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !review_fix_settlement_enabled_in(&tx)? {
+            // Restore the original single-attempt writer, including its head
+            // receipt semantics, when settlement is disabled.
+            let active = crate::blocking::active_ci_remediations_in_tx(&tx, work_item_id)?
+                .into_iter()
+                .next();
+            tx.rollback()?;
+            drop(conn);
+            let Some(active) = active else {
+                return Ok(Vec::new());
+            };
+            if matches!(
+                active.failure_kind.as_deref(),
+                Some("trunk_queue_eviction" | "merge_queue_rebounce")
+            ) || active.head_sha_at_trigger.trim() == current
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(self
+                .mark_ci_remediation_abandoned_with_head(&active.id, reason, Some(current))?
+                .into_iter()
+                .collect());
+        }
         let active = crate::blocking::active_ci_remediations_in_tx(&tx, work_item_id)?;
         let now = now_string();
         let mut abandoned = Vec::new();
@@ -721,161 +748,127 @@ impl WorkDb {
         Ok(abandoned)
     }
 
-    /// Retire orphaned `pending`/`running` non-queue `ci_remediations` and
-    /// finished-revision `conflict_resolutions` rows once the PR is observed
-    /// mergeable with green required checks at `current_head` and no live
-    /// remediation worker or revision writer remains.
+    /// Retire clean-head attempts through the shared signal owner. The caller
+    /// publishes every returned retirement after commit.
     pub fn retire_settled_remediation_attempts_for_clean_head(
         &self,
         work_item_id: &str,
         pr_url: &str,
         current_head: &str,
-    ) -> Result<usize> {
-        let current_head = current_head.trim();
-        if current_head.is_empty() {
-            return Ok(0);
-        }
-        let rebase_active = self.has_active_rebase_attempt_for_pr(pr_url).unwrap_or(true);
-        {
-            let conn = self.connect()?;
-            if !review_fix_settlement_enabled_in(&conn)? {
-                return Ok(0);
-            }
-            let has_open_attempt: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM ci_remediations WHERE work_item_id = ?1 AND status IN ('pending', 'running'))
-                     OR EXISTS(SELECT 1 FROM conflict_resolutions WHERE work_item_id = ?1 AND status IN ('pending', 'running'))",
-                [work_item_id],
-                |row| row.get(0),
-            )?;
-            if !has_open_attempt {
-                return Ok(0);
-            }
-        }
-
+    ) -> Result<Vec<crate::signal_retirement::SignalRetirement>> {
+        let rebase_active = self.has_active_rebase_attempt_for_pr(pr_url)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !review_fix_settlement_enabled_in(&tx)? {
-            return Ok(0);
+        if !review_fix_settlement_enabled_in(&tx)? || current_head.trim().is_empty() {
+            return Ok(Vec::new());
         }
-        let task_clean: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks
-                 WHERE id = ?1
-                   AND deleted_at IS NULL
-                   AND pr_url = ?2
-                   AND NULLIF(TRIM(pr_head_sha), '') = ?3
-                   AND pr_mergeable_state = 'mergeable'
-                   AND ci_required_state = 'success'
-                   AND blocked_reason IS NULL)",
+        let clean: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND pr_url = ?2
+               AND deleted_at IS NULL AND pr_head_sha = ?3
+               AND pr_mergeable_state = 'mergeable' AND ci_required_state = 'success'
+               AND blocked_reason IS NULL)",
             params![work_item_id, pr_url, current_head],
-            |row| row.get(0),
+            |r| r.get(0),
         )?;
-        if !task_clean {
-            return Ok(0);
+        if !clean {
+            return Ok(Vec::new());
         }
-
-        let now = now_string();
-        let mut retired = 0usize;
-
-        let live_ci_exec: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_executions
-                 WHERE work_item_id = ?1
-                   AND kind = 'ci_remediation'
-                   AND status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human'))",
-            [work_item_id],
-            |row| row.get(0),
-        )?;
-        if !live_ci_exec {
-            for row in crate::blocking::active_ci_remediations_in_tx(&tx, work_item_id)? {
-                let is_queue = matches!(
-                    row.failure_kind.as_deref(),
-                    Some("trunk_queue_eviction" | "merge_queue_rebounce")
-                );
-                if is_queue
-                    && (row.head_sha_at_trigger.starts_with("trunk:")
-                        || crate::merge_queue_rebounce_pr_head(row.head_sha_at_trigger.trim()) == current_head)
-                {
-                    continue;
-                }
-                if let Some(rev_id) = row.revision_task_id.as_deref()
-                    && crate::is_live_chain_writer(&tx, rev_id)?
-                {
-                    continue;
-                }
-                let pushed = crate::blocking::revision_pushed_head_for_attempt(&tx, "ci_remediations", &row.id)?;
-                let has_produced_head =
-                    pushed.is_some() || row.head_sha_after.as_deref().is_some_and(|s| !s.trim().is_empty());
-                if has_produced_head {
-                    retired += tx.execute(
-                        "UPDATE ci_remediations
-                            SET status         = 'succeeded',
-                                failure_reason = NULL,
-                                head_sha_after = COALESCE(NULLIF(head_sha_after, ''), ?2),
-                                finished_at    = COALESCE(finished_at, ?3)
-                          WHERE id = ?1 AND status IN ('pending', 'running')",
-                        params![row.id, pushed, now],
-                    )?;
-                } else if row.head_sha_at_trigger.trim() != current_head || row.revision_task_id.is_some() {
-                    let count = tx.execute(
-                        "UPDATE ci_remediations
-                            SET status         = 'abandoned',
-                                failure_reason = 'superseded_by_resolved_ci',
-                                finished_at    = COALESCE(finished_at, ?2)
-                          WHERE id = ?1 AND status IN ('pending', 'running')",
-                        params![row.id, now],
-                    )?;
-                    if count > 0 {
-                        crate::ci_superseded_budget::refund_in_tx(&tx, &row.id)?;
-                        retired += count;
-                    }
-                }
+        let mut pending = PendingEvents::new();
+        let mut retired = Vec::new();
+        for (ci, table) in [(true, "ci_remediations"), (false, "conflict_resolutions")] {
+            if !ci && rebase_active {
+                continue;
             }
-        }
-
-        if !rebase_active {
-            let conflict_rows: Vec<(String, Option<String>, Option<String>)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, revision_task_id, head_sha_after
-                     FROM conflict_resolutions
-                     WHERE work_item_id = ?1 AND status IN ('pending', 'running')",
-                )?;
-                let mapped = stmt.query_map([work_item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            // A live writer, including a mechanical rung, owns its completion.
+            let live: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} a
+                  WHERE a.work_item_id = ?1 AND a.status IN ('pending', 'running')
+                    AND EXISTS(SELECT 1 FROM work_executions e
+                        WHERE e.work_item_id IN (?1, a.revision_task_id)
+                        AND e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human')))"),
+                [work_item_id], |r| r.get(0),
+            )?;
+            if live {
+                continue;
+            }
+            let previous_ci = if ci {
+                crate::blocking::active_ci_remediations_in_tx(&tx, work_item_id)?
+            } else {
+                Vec::new()
             };
-            for (attempt_id, revision_task_id, head_sha_after) in conflict_rows {
-                let Some(rev_id) = revision_task_id.as_deref() else {
-                    continue;
-                };
-                if crate::is_live_chain_writer(&tx, rev_id)? {
+            let previous_conflicts: Vec<String> = if ci {
+                Vec::new()
+            } else {
+                tx.prepare(
+                    "SELECT id FROM conflict_resolutions WHERE work_item_id = ?1 AND status IN ('pending', 'running')",
+                )?
+                .query_map([work_item_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            let primary = match crate::signal_retirement::clear_resolved_signal_in_tx(
+                &tx,
+                &mut pending,
+                work_item_id,
+                pr_url,
+                ci,
+                "engine",
+            )? {
+                crate::signal_retirement::ClearResolvedSignal::Applied(result) => Some(*result),
+                _ => None,
+            };
+            // Include older rows retired by the shared owner's sweep, as well
+            // as deletion-signoff completion (which deliberately returns Nothing).
+            for old in previous_ci {
+                if primary
+                    .as_ref()
+                    .and_then(|r| r.ci_attempt.as_ref())
+                    .is_some_and(|a| a.id == old.id)
+                {
                     continue;
                 }
-                let pushed =
-                    crate::blocking::revision_pushed_head_for_attempt(&tx, "conflict_resolutions", &attempt_id)?;
-                let has_produced_head =
-                    pushed.is_some() || head_sha_after.as_deref().is_some_and(|s| !s.trim().is_empty());
-                if has_produced_head {
-                    retired += tx.execute(
-                        "UPDATE conflict_resolutions
-                            SET status         = 'succeeded',
-                                failure_reason = NULL,
-                                head_sha_after = COALESCE(NULLIF(head_sha_after, ''), ?2),
-                                finished_at    = COALESCE(finished_at, ?3)
-                          WHERE id = ?1 AND status IN ('pending', 'running')",
-                        params![attempt_id, pushed, now],
-                    )?;
-                } else {
-                    retired += tx.execute(
-                        "UPDATE conflict_resolutions
-                            SET status         = 'abandoned',
-                                failure_reason = ?2,
-                                finished_at    = COALESCE(finished_at, ?3)
-                          WHERE id = ?1 AND status IN ('pending', 'running')",
-                        params![attempt_id, crate::merge_conflict_merging::SUPERSEDED_STALE_HEAD, now],
-                    )?;
+                if let Some(row) = query_ci_remediation(&tx, &old.id)?
+                    && !matches!(row.status.as_str(), "pending" | "running")
+                {
+                    retired.push(
+                        crate::signal_retirement::SignalRetirement::builder()
+                            .ci(true)
+                            .work_item_id(work_item_id)
+                            .product_id(&row.product_id)
+                            .pr_url(pr_url)
+                            .task_transitioned(false)
+                            .ci_attempt(row)
+                            .build(),
+                    );
                 }
             }
+            for id in previous_conflicts {
+                if primary
+                    .as_ref()
+                    .and_then(|r| r.conflict_attempt.as_ref())
+                    .is_some_and(|a| a.id == id)
+                {
+                    continue;
+                }
+                if let Some(row) = query_conflict_resolution(&tx, &id)?
+                    && !matches!(row.status.as_str(), "pending" | "running")
+                {
+                    retired.push(
+                        crate::signal_retirement::SignalRetirement::builder()
+                            .ci(false)
+                            .work_item_id(work_item_id)
+                            .product_id(&row.product_id)
+                            .pr_url(pr_url)
+                            .task_transitioned(false)
+                            .conflict_attempt(row)
+                            .build(),
+                    );
+                }
+            }
+            if let Some(result) = primary {
+                retired.push(result);
+            }
         }
-
-        tx.commit()?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(retired)
     }
 
@@ -912,6 +905,20 @@ impl WorkDb {
         )?)
     }
 
+    /// One reason-specific authorization rule for completion and clean probes.
+    pub fn merge_intent_review_fix_skip_allowed(
+        &self,
+        intent: &MergeIntent,
+        keep_minor_review_fix: bool,
+        delta_ai_review: bool,
+    ) -> bool {
+        match intent.reason.as_deref() {
+            Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX) => keep_minor_review_fix,
+            Some(boss_protocol::MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) => delta_ai_review,
+            _ => false,
+        }
+    }
+
     /// Approve `head` on an active `waiting_for_review_fix` (or findings-fixing
     /// `awaiting_delta_review`) human merge request when `head` was delivered
     /// by an automatic pre-merge review-finding revision and settled by a
@@ -922,11 +929,14 @@ impl WorkDb {
         pr_url: &str,
         head: &str,
         skip_reason: Option<&str>,
+        keep_minor_review_fix: bool,
+        delta_ai_review: bool,
     ) -> Result<bool> {
         let head = head.trim();
         if head.is_empty() {
             return Ok(false);
         }
+        let rebase_active = self.has_active_rebase_attempt_for_pr(pr_url)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !review_fix_settlement_enabled_in(&tx)? {
@@ -954,29 +964,68 @@ impl WorkDb {
         };
         let intent = crate::merge_intent::query_intent(&tx, "id = ?1", [&intent_id])?
             .expect("active intent selected in this transaction");
+        if !self.merge_intent_review_fix_skip_allowed(&intent, keep_minor_review_fix, delta_ai_review) {
+            return Ok(false);
+        }
         if !merge_intent_review_fix_head_accounted_in(&tx, &intent, head)? {
             return Ok(false);
         }
+        let outcome = crate::review_badge::gate_outcome_at_head(&tx, work_item_id, head)?;
         if !matches!(
-            crate::review_badge::gate_outcome_at_head(&tx, work_item_id, head)?.as_deref(),
+            outcome.as_deref(),
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP | crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN)
         ) {
             return Ok(false);
         }
-        if crate::review_batches::has_live_pre_merge_review_batch_in(&tx, work_item_id)? {
-            return Ok(false);
+        // Persist the size gate's evidence so a later clean probe can recover
+        // approval after a hold clears. A changed SHA alone proves no authored diff.
+        let evidence_key = format!("review_fix_skip:{work_item_id}:{head}");
+        if let Some(reason) = skip_reason {
+            tx.execute(
+                "INSERT INTO metadata(key, value) VALUES (?1, ?2)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![evidence_key, reason],
+            )?;
         }
-        let has_open_revision: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks
-             WHERE parent_task_id = ?1
-               AND kind = 'revision'
-               AND deleted_at IS NULL
-               AND archived_at IS NULL
-               AND status IN ('todo', 'active'))",
-            [work_item_id],
-            |row| row.get(0),
+        let trivial: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1 AND value = 'trivial_diff')",
+            [&evidence_key],
+            |r| r.get(0),
         )?;
-        if has_open_revision {
+        let hold = if outcome.as_deref() != Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN) && !trivial {
+            Some("The unchanged review-fix push does not resolve the findings; an authored fix or a clean review is required.")
+        } else if rebase_active || crate::parking::is_parked(&tx, work_item_id)? || tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'in_review'
+                AND deleted_at IS NULL AND archived_at IS NULL AND blocked_reason IS NULL)
+             OR EXISTS(SELECT 1 FROM operator_questions WHERE work_item_id IN
+                (SELECT id FROM tasks WHERE id = ?1 OR parent_task_id = ?1) AND status = 'open')
+             OR EXISTS(SELECT 1 FROM pr_review_scope_decisions WHERE work_item_id = ?1 AND answer = 'unanswered')
+             OR EXISTS(SELECT 1 FROM tasks WHERE parent_task_id = ?1 AND deleted_at IS NULL
+                AND archived_at IS NULL AND created_via LIKE 'pr_review:scope%'
+                AND status NOT IN ('done', 'archived'))
+             OR EXISTS(SELECT 1 FROM tasks WHERE parent_task_id = ?1 AND deleted_at IS NULL
+                AND archived_at IS NULL AND kind = 'revision' AND status IN ('todo', 'active', 'blocked'))
+             OR EXISTS(SELECT 1 FROM work_executions e JOIN tasks t ON t.id = e.work_item_id
+                WHERE t.parent_task_id = ?1 AND t.kind = 'revision'
+                AND e.status IN ('queued', 'ready', 'waiting_dependency', 'claimed', 'running', 'waiting_human'))
+             OR EXISTS(SELECT 1 FROM ci_remediations WHERE work_item_id = ?1 AND status IN ('pending', 'running'))
+             OR EXISTS(SELECT 1 FROM conflict_resolutions WHERE work_item_id = ?1 AND status IN ('pending', 'running'))",
+            [work_item_id], |r| r.get::<_, bool>(0),
+        )? || crate::review_batches::has_live_pre_merge_review_batch_in(&tx, work_item_id)?
+            || merge_intent_repair_pending_in(&tx, &intent)?
+        {
+            Some("The review-fix merge request remains held while a card hold, unanswered decision, review, or repair is outstanding.")
+        } else { None };
+        if let Some(detail) = hold {
+            let changed = tx.execute(
+                "UPDATE merge_intents SET detail = ?2 WHERE id = ?1 AND detail IS NOT ?2",
+                params![intent.id, detail],
+            )?;
+            let mut pending = PendingEvents::new();
+            if changed > 0 {
+                crate::board_notifications::stage_task_board_change(&mut pending, &tx, work_item_id)?;
+            }
+            commit_and_publish(tx, pending, self.event_bus())?;
             return Ok(false);
         }
         let summary = match skip_reason.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1151,7 +1200,7 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(remaining.map(|secs| secs.max(1) as u64))
+        Ok(remaining.filter(|secs| *secs > 0).map(|secs| secs as u64))
     }
 
     /// Whether a completed automatic pre-merge review-finding revision created

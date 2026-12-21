@@ -586,6 +586,21 @@ pub async fn settle_after_clean_probe_with_options(
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     options: SettleOptions,
 ) {
+    if matches!(
+        db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url),
+        Ok(Some(_))
+    ) && let Ok(Some(snapshot)) = db.get_pr_status_snapshot(&candidate.work_item_id)
+        && let Some(head) = snapshot.head_sha.as_deref()
+    {
+        match db.retire_settled_remediation_attempts_for_clean_head(&candidate.work_item_id, &candidate.pr_url, head) {
+            Ok(results) => {
+                for result in results {
+                    crate::ci_watch::apply_retired_signal(db, publisher, None, candidate, result).await;
+                }
+            }
+            Err(err) => tracing::warn!(?err, "merge intent: could not retire clean-head signals"),
+        }
+    }
     match settle_with_delta_options(db, candidate, executor, review, delta_review, options).await {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
@@ -897,10 +912,6 @@ async fn settle_with_delta_options(
         .get_pr_status_snapshot(&candidate.work_item_id)?
         .and_then(|snapshot| snapshot.head_sha)
         .filter(|sha| !sha.is_empty());
-    if review_fix_settlement && let Some(head) = current_head.as_deref() {
-        let _ =
-            db.retire_settled_remediation_attempts_for_clean_head(&candidate.work_item_id, &candidate.pr_url, head)?;
-    }
     if db
         .active_ci_remediation_for_work_item(&candidate.work_item_id)?
         .is_some()
@@ -1018,21 +1029,24 @@ async fn settle_with_delta_options(
     }
     if review_fix_settlement
         && let Some(head) = current_head.as_deref()
-        && (options.keep_minor_review_fix
-            || intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW))
+        && db.merge_intent_review_fix_skip_allowed(&intent, options.keep_minor_review_fix, options.delta_ai_review)
         && matches!(
             intent.reason.as_deref(),
             Some(MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX | MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
         )
         && db.merge_intent_review_fix_head_accounted(&intent, head)?
         && db.current_head_has_noop_review_skip(&candidate.work_item_id, head)?
-        && db.approve_merge_intent_after_trivial_review_fix_skip(
+    {
+        if !db.approve_merge_intent_after_trivial_review_fix_skip(
             &candidate.work_item_id,
             &candidate.pr_url,
             head,
             None,
-        )?
-    {
+            options.keep_minor_review_fix,
+            options.delta_ai_review,
+        )? {
+            return Ok(None);
+        }
         let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
             return Ok(Some(Settled::ReviewProgress));
         };

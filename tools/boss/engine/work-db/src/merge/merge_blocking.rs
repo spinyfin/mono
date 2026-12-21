@@ -1332,8 +1332,11 @@ pub(crate) fn ended_intent_applies_to_current_state(
 fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option<MergeBlockingState> {
     let trunk = signals.trunk_intent.as_ref().filter(|i| i.status == "active");
     let request = task.merge_intent.as_ref().filter(|intent| intent.is_active());
-    if !signals.engine_owns_conflicts || (trunk.is_none() && request.is_none()) {
+    if trunk.is_none() && request.is_none() {
         return None;
+    }
+    if !signals.engine_owns_conflicts {
+        return review_fix_owner_hold(task);
     }
     let trunk_state = trunk.and_then(|i| i.last_trunk_state.as_deref());
     let live_github_submission = task
@@ -1389,6 +1392,40 @@ fn engine_owned_next_step(task: &Task, signals: &MergeBlockingSignals) -> Option
     let owed_by_queue = owed_by_github_queue || owed_by_trunk_queue;
     if !stopped && (owed_by_queue || (checks_failing && under_repair)) {
         return Some(repairing_checks(owed_by_queue || queue_eviction));
+    }
+    review_fix_owner_hold(task)
+}
+
+/// Card holds remain visible even when automatic repair ownership is disabled.
+fn review_fix_owner_hold(task: &Task) -> Option<MergeBlockingState> {
+    if task.merge_intent.as_ref().is_some_and(|intent| {
+        intent.is_active()
+            && intent.reason.as_deref() == Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+    }) {
+        let (detail, action) = if task.operator_question.is_some() {
+            (
+                "An open question on this card needs your answer before Boss can check the review fix and continue the merge request.",
+                "Answer the question on the card, or open the pull request to inspect it.",
+            )
+        } else if task.status == boss_protocol::TaskStatus::Blocked || task.blocked_reason.is_some() {
+            (
+                "This card is blocked, so Boss cannot check the review fix or continue the merge request yet.",
+                "Resolve the issue on the card, or open the pull request to inspect it.",
+            )
+        } else {
+            return None;
+        };
+        return Some(MergeBlockingState {
+            kind: MERGE_BLOCKING_KIND_MERGE_BLOCKED.to_owned(),
+            badge_label: "needs attention".to_owned(),
+            tooltip: format!("{detail}\n{action}"),
+            status_line: detail.to_owned(),
+            next_actor: Some(NEXT_ACTOR_HUMAN.to_owned()),
+            next_step: Some(action.to_owned()),
+            popover_title: Some("Merge: needs attention".to_owned()),
+            conflict_fix_failed: false,
+            active_revision_id: None,
+        });
     }
     None
 }

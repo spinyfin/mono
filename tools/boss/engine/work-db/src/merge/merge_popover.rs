@@ -1164,7 +1164,11 @@ fn resolve_with_admission_and_note(
             "Merge: needs attention",
             &with_action(&blocking.status_line, action),
             "attention",
-            ASK_AGAIN,
+            if held_for_review_fix {
+                ON_PULL_REQUEST
+            } else {
+                ASK_AGAIN
+            },
         );
     }
     if let Some(intent) = ended_intent {
@@ -1243,28 +1247,6 @@ fn resolve_with_admission_and_note(
                 "progress",
                 MergeStep::External("required checks"),
             ),
-            _ if held_for_review_fix
-                && task.pr_url.as_deref().is_some_and(|url| !url.is_empty())
-                && task.operator_question.is_some() =>
-            {
-                status(
-                    "Merge: needs attention",
-                    "An open question on this card needs your answer before Boss can check the review fix and continue the merge request.\nAnswer the question on the card, or open the pull request to inspect it.",
-                    "attention",
-                    ON_PULL_REQUEST,
-                )
-            }
-            _ if held_for_review_fix
-                && task.pr_url.as_deref().is_some_and(|url| !url.is_empty())
-                && (task.status == boss_protocol::TaskStatus::Blocked || task.blocked_reason.is_some()) =>
-            {
-                status(
-                    "Merge: needs attention",
-                    "This card is blocked, so Boss cannot check the review fix or continue the merge request yet.\nResolve the issue on the card, or open the pull request to inspect it.",
-                    "attention",
-                    ON_PULL_REQUEST,
-                )
-            }
             _ if held_for_review_fix => status(
                 "Merge: held for review fix",
                 "Boss is checking whether the review fix is minor before continuing your merge request. Your merge request remains active.",

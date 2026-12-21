@@ -2527,18 +2527,22 @@ pub async fn apply_retired_signal(
     if result.ci {
         let had_ci_attempt = result.ci_attempt.is_some();
         if let Some(succeeded) = result.ci_attempt {
-            publisher
-                .publish_frontend_event_on_product(
-                    &candidate.product_id,
-                    FrontendEvent::CiRemediationSucceeded {
-                        attempt: work_db.remediation_entry(succeeded.list_entry()),
-                        product_id: candidate.product_id.clone(),
-                        work_item_id: candidate.work_item_id.clone(),
-                        attempt_id: succeeded.id.clone(),
-                        pr_url: candidate.pr_url.clone(),
-                    },
-                )
-                .await;
+            if succeeded.status != "succeeded" {
+                crate::remediation_push::publish_ci_attempt(work_db, publisher, &succeeded).await;
+            } else {
+                publisher
+                    .publish_frontend_event_on_product(
+                        &candidate.product_id,
+                        FrontendEvent::CiRemediationSucceeded {
+                            attempt: work_db.remediation_entry(succeeded.list_entry()),
+                            product_id: candidate.product_id.clone(),
+                            work_item_id: candidate.work_item_id.clone(),
+                            attempt_id: succeeded.id.clone(),
+                            pr_url: candidate.pr_url.clone(),
+                        },
+                    )
+                    .await;
+            }
         } else {
             crate::remediation_push::publish_ci_failure_cleared(work_db, publisher, candidate).await;
         }
