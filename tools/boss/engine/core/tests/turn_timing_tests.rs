@@ -6,9 +6,14 @@ use boss_usage_report::{UsageRowsQuery, build_usage_rows_report, duration};
 use rusqlite::params;
 use serde_json::json;
 
-use super::*;
-use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
-use crate::work::{
+use boss_engine_runtime::run_cost::{RunCostCapture, SubagentSource};
+use boss_run_cost_capture::active_time;
+use boss_run_cost_capture_testdata::{
+    CLAUDE_2_1_336_ABORTED, CLAUDE_2_1_336_TIMING, CLAUDE_2_1_336_TUI, CLAUDE_SYNTHETIC_FAILED, CODEX_0_169_ABORTED,
+    CODEX_0_169_COMPLETE, CODEX_SYNTHETIC_FAILED,
+};
+use boss_work_db::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
+use boss_work_db::{
     FinishExecutionRunInput, HostClockSampleTrigger, OpenEngineHostSession, PersistHostTimingStep, TurnDurationSource,
     TurnTimingProvider, TurnTimingStatus, WorkDb,
 };
@@ -61,7 +66,7 @@ fn set_host_timing_since(db: &WorkDb, epoch_s: i64) {
     conn.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![crate::work::HOST_TIMING_SINCE_METADATA_KEY, epoch_s.to_string()],
+        params![boss_work_db::HOST_TIMING_SINCE_METADATA_KEY, epoch_s.to_string()],
     )
     .unwrap();
 }
@@ -144,7 +149,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "claude_tui",
             "claude",
             "claude-sonnet-4-5",
-            include_str!("testdata/claude_2_1_336_tui.jsonl"),
+            CLAUDE_2_1_336_TUI,
             TurnTimingProvider::Claude,
             TurnDurationSource::Native,
             77_i64,
@@ -155,7 +160,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "claude_print",
             "claude",
             "claude-sonnet-4-5",
-            include_str!("testdata/claude_2_1_336_timing.jsonl"),
+            CLAUDE_2_1_336_TIMING,
             TurnTimingProvider::Claude,
             TurnDurationSource::BoundaryFallback,
             33_i64,
@@ -166,7 +171,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "claude_aborted",
             "claude",
             "claude-sonnet-4-5",
-            include_str!("testdata/claude_2_1_336_aborted.jsonl"),
+            CLAUDE_2_1_336_ABORTED,
             TurnTimingProvider::Claude,
             TurnDurationSource::BoundaryFallback,
             1757_i64,
@@ -177,7 +182,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "claude_failed",
             "claude",
             "claude-sonnet-4-5",
-            include_str!("testdata/claude_synthetic_failed.jsonl"),
+            CLAUDE_SYNTHETIC_FAILED,
             TurnTimingProvider::Claude,
             TurnDurationSource::BoundaryFallback,
             4020_i64,
@@ -188,7 +193,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "codex_complete",
             "codex",
             "gpt-6.2-sol",
-            include_str!("testdata/codex_0_169_complete.jsonl"),
+            CODEX_0_169_COMPLETE,
             TurnTimingProvider::Codex,
             TurnDurationSource::Native,
             3047_i64,
@@ -199,7 +204,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "codex_aborted",
             "codex",
             "gpt-6.2-sol",
-            include_str!("testdata/codex_0_169_aborted.jsonl"),
+            CODEX_0_169_ABORTED,
             TurnTimingProvider::Codex,
             TurnDurationSource::Native,
             3073_i64,
@@ -210,7 +215,7 @@ async fn real_claude_and_codex_fixtures_capture_genuine_bounds_and_replay_idempo
             "codex_failed",
             "codex",
             "gpt-5.6-terra",
-            include_str!("testdata/codex_synthetic_failed.jsonl"),
+            CODEX_SYNTHETIC_FAILED,
             TurnTimingProvider::Codex,
             TurnDurationSource::Native,
             5790_i64,

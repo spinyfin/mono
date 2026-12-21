@@ -438,6 +438,40 @@ rust_test(
 )
 
 rust_test(
+    name = "run_cost_persistence_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = [
+        "tests/run_cost_persistence.rs",
+        "tests/turn_timing_tests.rs",
+    ],
+    aliases = {
+        ":runtime_test_support": "boss_engine_runtime",
+        "//tools/boss/engine/work-db:work_db_test_support": "boss_work_db",
+    },
+    crate_root = "tests/run_cost_persistence.rs",
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":runtime_test_support",
+        "//tools/boss/engine/cost-pricing",
+        "//tools/boss/engine/cost-report",
+        "//tools/boss/engine/host-suspension",
+        "//tools/boss/engine/run-cost-capture",
+        "//tools/boss/engine/run-cost-capture:run_cost_capture_testdata",
+        "//tools/boss/engine/storage-values",
+        "//tools/boss/engine/usage-report",
+        "//tools/boss/engine/work-db:work_db_test_support",
+        "//tools/boss/protocol",
+        "@mono_crates_rs//chrono",
+        "@mono_crates_rs//rusqlite",
+        "@mono_crates_rs//serde_json",
+        "@mono_crates_rs//tempfile",
+        "@mono_crates_rs//tokio",
+    ],
+)
+
+rust_test(
     name = "work_crud_test",
     size = "small",
     timeout = "moderate",
@@ -1411,12 +1445,6 @@ sh_test(
         ":credential_compile_boundary_graph",
         "//tools/boss/engine/compile-query-graph:compile_query_graph.py",
     ],
-)
-
-filegroup(
-    name = "kiro_credit_fixture",
-    srcs = ["src/run_cost/testdata/kiro.jsonl"],
-    visibility = ["//tools/boss/engine/core:__pkg__"],
 )
 
 # Scan the actual engine dependency graph so new producer crates join automatically.

@@ -178,7 +178,7 @@ impl Host {
             if let Some(token) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
                 self.tmux.kill_session_verified(SESSION, &token).await?;
             }
-            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths, &previous).await?;
+            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths.generations, &previous).await?;
         }
         let generation = chat_backend::create_generation(self.paths.generations.clone())?;
         let mut record = BgCoordinatorRecord::builder()
@@ -299,7 +299,7 @@ impl Host {
             }
             // The host is stopped: persist its final journal before a replacement
             // generation can trigger retention. Failure leaves the journal for retry.
-            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths, &record).await?;
+            crate::coordinator_usage::acp::persist_retired(&self.db, &self.paths.generations, &record).await?;
         } else if let Some(actual) = self.tmux.show_environment(SESSION, "BOSS_SPAWN_TOKEN").await? {
             self.tmux.kill_session_verified(SESSION, &actual).await?;
         }
