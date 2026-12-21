@@ -15,6 +15,7 @@ fn families_in_window(since: Option<i64>) -> usize {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn fallback_comparison_preserves_both_execution_paths_and_missing_detail() {
     let (_dir, db) = crate::test_support::open_db();
     let conn = db.connect().unwrap();
@@ -70,6 +71,7 @@ fn fallback_comparison_preserves_both_execution_paths_and_missing_detail() {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn comparison_at_scale() {
     let (_dir, db) = crate::test_support::open_db();
     let conn = db.connect().unwrap();

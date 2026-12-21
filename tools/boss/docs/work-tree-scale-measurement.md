@@ -10,7 +10,7 @@ Run the deterministic fixture through the real database assembly and serializati
 bazel test //tools/boss/engine/work-db:work_db_scale_test --test_filter=work_tree_production_scale_measurement --test_output=all --test_timeout=1800 --test_env=BOSS_BENCH_SAMPLES=20
 ```
 
-The measurement lives in `work_db_scale_test`, the target for the seeded-board scale tests; `work_db_test` does not build them. Without `--test_filter` and `BOSS_BENCH_SAMPLES` the target runs every scale test once, side by side, which is what `bazel test //...` and CI do: those figures include one another's load. It never captures test output, so they are in the test log of every run.
+The measurement is an `#[ignore]` test compiled into `work_db_test` and run by `work_db_scale_test`, which reuses that binary (no second compile) with `--ignored`. Without `--test_filter` and `BOSS_BENCH_SAMPLES` the target runs every scale test once, side by side, which is what `bazel test //...` and CI do: those figures include one another's load. It never captures test output, so they are in the test log of every run.
 
 For an explicitly authorized consistent SQLite snapshot on macOS, change the filter to `work_tree_authorized_snapshot_measurement` and add `--strategy=TestRunner=local --test_env=BOSS_BENCH_SNAPSHOT=/absolute/path/to/snapshot.db`. The local test strategy keeps the private snapshot on its host while the build uses its normal cache and executor. The measurement clones the source into the test's private temporary directory with `cp -c`, preserving its page layout and planner statistics, and initializes only the copy. It measures three full/incremental pairs with fresh application caches per pair, then compares every live card in the largest product between full assembly and runtime patches, and compares runtimes against the single-item evaluator. The temporary copy is removed on exit. Tests never contact the production engine; output contains only counts and timings. CI does not require the snapshot.
 
@@ -182,7 +182,7 @@ A board assembly names the wait of every card that has nothing pending: a queued
 `engine/work-db/src/tests/wait_scale_fixture.rs` seeds, from plain SQL, one product of 6,535 cards (4,200 in the tasks lane, 2,335 chores) and a 270-card control product: 7,305 task rows with 3 KiB descriptions, 14,986 executions, 14,898 runs, 2,871 attention items, 694 review batches and 1,633 verdicts. On the large board 277 cards have nothing pending (87 queued, 60 idle `active`, 130 in review) and 60 wait on a dependency, which the runtime cache never holds.
 
 ```sh
-bazel test //tools/boss/engine/work-db:work_db_test --test_filter=wait_scale --test_output=all --test_arg=--nocapture --test_arg=--test-threads=1 --test_env=BOSS_BENCH_SAMPLES=5
+bazel test //tools/boss/engine/work-db:work_db_scale_test --test_filter=wait_scale --test_output=all --test_arg=--nocapture --test_arg=--test-threads=1 --test_env=BOSS_BENCH_SAMPLES=5
 ```
 
 ### What was slow

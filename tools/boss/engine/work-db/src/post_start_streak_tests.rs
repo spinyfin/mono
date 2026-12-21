@@ -426,6 +426,5 @@ mod intentional;
 #[path = "post_start_streak_upgrade_tests.rs"]
 mod upgrade;
 
-#[cfg(boss_scale_tests)]
 #[path = "post_start_streak_reset_scale_tests.rs"]
 mod reset_boundary_scale;

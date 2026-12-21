@@ -123,6 +123,7 @@ fn forget_upgrade(fx: &Fx) {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn reset_boundary_upgrade_scale_measurement() {
     let (_dir, db) = crate::test_support::open_db();
     let path = db.path().to_path_buf();

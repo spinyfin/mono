@@ -32,6 +32,7 @@ fn revision_rows(db: &WorkDb, sql: &str, ids: &str) -> (Vec<Vec<Option<String>>>
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn work_tree_read_budget_revision_plan() {
     let (_dir, db) = open_seeded("tree-revision-reads");
     let ids: Vec<_> = (3563..3760).step_by(4).map(|n| format!("task_ws{n:05}")).collect();
@@ -93,6 +94,7 @@ fn work_tree_read_budget_revision_plan() {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn work_tree_read_budget_refresh() {
     let (_dir, db) = open_seeded("tree-refresh-reads");
     review_waits(&db, 80);
@@ -191,6 +193,7 @@ fn review_waits(db: &WorkDb, waiting: usize) {
 }
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn work_tree_read_budget_wait_statements_do_not_grow() {
     let mut baseline = None;
     for waiting in [10, 80] {

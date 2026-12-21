@@ -4,6 +4,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 #[test]
+#[ignore = "production-cardinality scale measurement; run by //tools/boss/engine/work-db:work_db_scale_test"]
 fn durable_ingress_scale_measurement() {
     let samples: usize = std::env::var("BOSS_BENCH_SAMPLES")
         .ok()
