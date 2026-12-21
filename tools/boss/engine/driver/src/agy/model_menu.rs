@@ -207,59 +207,49 @@ fn legacy_standard_model_for_effort(level: Option<EffortLevel>) -> &'static str 
         .unwrap_or(LEGACY_STANDARD_FAMILY)
 }
 
+/// One work-type table, parameterized by the light family, standard family,
+/// and effort function so the live Helium policy and the flag-off legacy
+/// policy cannot drift row by row.
+macro_rules! agy_work_type_policy {
+    ($light:expr, $standard:expr, $effort_fn:expr) => {
+        WorkTypeModelPolicy {
+            pool_fallback_model: $light,
+            revision_models: &[
+                (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, $light),
+                (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, $light),
+                (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, $standard),
+            ],
+            kind_models: &[
+                (TaskKind::Design, STRONG_FAMILY),
+                (TaskKind::Investigation, STRONG_FAMILY),
+            ],
+            execution_models: &[
+                (ExecutionKind::Progression, $light),
+                (ExecutionKind::AutomationTriage, $light),
+                (ExecutionKind::AnswerAgent, $light),
+                (ExecutionKind::ConflictResolution, $light),
+                (ExecutionKind::CiRemediation, $light),
+                (ExecutionKind::PrReview, $standard),
+                (ExecutionKind::PrReviewGuide, $standard),
+                (ExecutionKind::ProductDesign, STRONG_FAMILY),
+                (ExecutionKind::ProjectDesign, STRONG_FAMILY),
+                (ExecutionKind::InvestigationImplementation, STRONG_FAMILY),
+            ],
+            standard_model_for_effort: $effort_fn,
+        }
+    };
+}
+
 /// Work roles are data alongside the existing per-driver effort menu.
-pub(super) const WORK_TYPE_POLICY: WorkTypeModelPolicy = WorkTypeModelPolicy {
-    pool_fallback_model: LIGHT_FAMILY,
-    revision_models: &[
-        (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, LIGHT_FAMILY),
-        (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, LIGHT_FAMILY),
-        (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, STANDARD_FAMILY),
-    ],
-    kind_models: &[
-        (TaskKind::Design, STRONG_FAMILY),
-        (TaskKind::Investigation, STRONG_FAMILY),
-    ],
-    execution_models: &[
-        (ExecutionKind::Progression, LIGHT_FAMILY),
-        (ExecutionKind::AutomationTriage, LIGHT_FAMILY),
-        (ExecutionKind::AnswerAgent, LIGHT_FAMILY),
-        (ExecutionKind::ConflictResolution, LIGHT_FAMILY),
-        (ExecutionKind::CiRemediation, LIGHT_FAMILY),
-        (ExecutionKind::PrReview, STANDARD_FAMILY),
-        (ExecutionKind::PrReviewGuide, STANDARD_FAMILY),
-        (ExecutionKind::ProductDesign, STRONG_FAMILY),
-        (ExecutionKind::ProjectDesign, STRONG_FAMILY),
-        (ExecutionKind::InvestigationImplementation, STRONG_FAMILY),
-    ],
-    standard_model_for_effort,
-};
+pub(super) const WORK_TYPE_POLICY: WorkTypeModelPolicy =
+    agy_work_type_policy!(LIGHT_FAMILY, STANDARD_FAMILY, standard_model_for_effort);
 
 /// Legacy work-type policy restored when `agy_helium_default` is disabled.
-pub(super) const LEGACY_WORK_TYPE_POLICY: WorkTypeModelPolicy = WorkTypeModelPolicy {
-    pool_fallback_model: LEGACY_LIGHT_FAMILY,
-    revision_models: &[
-        (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, LEGACY_LIGHT_FAMILY),
-        (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, LEGACY_LIGHT_FAMILY),
-        (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, LEGACY_STANDARD_FAMILY),
-    ],
-    kind_models: &[
-        (TaskKind::Design, STRONG_FAMILY),
-        (TaskKind::Investigation, STRONG_FAMILY),
-    ],
-    execution_models: &[
-        (ExecutionKind::Progression, LEGACY_LIGHT_FAMILY),
-        (ExecutionKind::AutomationTriage, LEGACY_LIGHT_FAMILY),
-        (ExecutionKind::AnswerAgent, LEGACY_LIGHT_FAMILY),
-        (ExecutionKind::ConflictResolution, LEGACY_LIGHT_FAMILY),
-        (ExecutionKind::CiRemediation, LEGACY_LIGHT_FAMILY),
-        (ExecutionKind::PrReview, LEGACY_STANDARD_FAMILY),
-        (ExecutionKind::PrReviewGuide, LEGACY_STANDARD_FAMILY),
-        (ExecutionKind::ProductDesign, STRONG_FAMILY),
-        (ExecutionKind::ProjectDesign, STRONG_FAMILY),
-        (ExecutionKind::InvestigationImplementation, STRONG_FAMILY),
-    ],
-    standard_model_for_effort: legacy_standard_model_for_effort,
-};
+pub(super) const LEGACY_WORK_TYPE_POLICY: WorkTypeModelPolicy = agy_work_type_policy!(
+    LEGACY_LIGHT_FAMILY,
+    LEGACY_STANDARD_FAMILY,
+    legacy_standard_model_for_effort
+);
 
 pub(super) fn design_investigation_model() -> &'static str {
     STRONG_FAMILY

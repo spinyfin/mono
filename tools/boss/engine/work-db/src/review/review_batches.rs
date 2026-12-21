@@ -12,9 +12,9 @@ use std::str::FromStr;
 
 use anyhow::{Result, bail};
 use boss_protocol::{
-    CreateAttentionItemInput, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch, ReviewBatchMember,
-    ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus, ReviewClassification,
-    ReviewDrivers,
+    CreateAttentionItemInput, DRIVER_SLUG_AGY, DeltaRereviewBatchArm, ExecutionKind, ExecutionStatus, ReviewBatch,
+    ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
+    ReviewClassification, ReviewDrivers,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -2210,6 +2210,18 @@ impl WorkDb {
         review_batch_members_in(&conn, batch_id)
     }
 
+    /// Stamp the live family onto an unstarted review member so history and
+    /// launch records agree on the model that will actually run.
+    pub fn record_unstarted_review_member_resolved_model(&self, member_id: &str, resolved_model: &str) -> Result<()> {
+        let now = now_string();
+        self.connect()?.execute(
+            "UPDATE pr_review_batch_members SET resolved_model = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'pending' AND resolved_model != ?2",
+            params![member_id, resolved_model, now],
+        )?;
+        Ok(())
+    }
+
     /// Advance a batch past `collecting`/`supervising` if its members have
     /// settled enough to decide the next step. See
     /// [`try_advance_review_batch_quorum_in_tx`] for the state machine. Opens
@@ -2525,11 +2537,19 @@ impl WorkDb {
                 .repo_remote_url(dead.repo_remote_url)
                 .build(),
         )?;
+        let retry_model =
+            if member.role == ReviewBatchMemberRole::AgyReviewer && member.requested_driver == DRIVER_SLUG_AGY {
+                let single_reviewer =
+                    review_batch_by_id_in(&tx, &member.batch_id)?.is_some_and(|batch| batch.single_reviewer);
+                boss_engine_driver::live_agy_review_member_model(single_reviewer).to_owned()
+            } else {
+                member.resolved_model.clone()
+            };
         let member_input = ReviewBatchMemberCreateInput::builder()
             .attempt(member.attempt + 1)
             .provider_effort(member.provider_effort)
             .requested_driver(member.requested_driver)
-            .resolved_model(member.resolved_model)
+            .resolved_model(retry_model)
             .role(member.role)
             .status(ReviewBatchMemberStatus::Pending)
             .execution_id(retry.id.clone())

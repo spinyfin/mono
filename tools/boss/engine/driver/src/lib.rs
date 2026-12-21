@@ -2776,7 +2776,7 @@ pub use provider_limit::{
 };
 pub use registry::{
     DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, bedrock_opencode_acp_enabled,
-    set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
+    live_agy_review_member_model, set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
 };
 
 pub mod test_support;

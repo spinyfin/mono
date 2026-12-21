@@ -2,7 +2,7 @@
 use anyhow::{Result, anyhow};
 use boss_engine_effort::{ReviewSpawnRole, review_role_defaults};
 use boss_protocol::{
-    EffortLevel, ExecutionStatus, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
+    ExecutionStatus, ReviewBatchMember, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase,
     ReviewBatchStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -87,7 +87,7 @@ pub(crate) fn resolve(conn: &Connection, member: &ReviewBatchMember, execution_i
         .fixed_effort
         .ok_or_else(|| anyhow!("solo role defines a fixed effort"))?;
     let model = if fallback {
-        (menu.default_model_for_level)(EffortLevel::Small)
+        boss_engine_driver::live_agy_review_member_model(true)
     } else {
         (menu.review_model_for_tier)(
             defaults

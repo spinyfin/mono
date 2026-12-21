@@ -39,6 +39,21 @@ pub fn agy_helium_default_enabled() -> bool {
         .unwrap_or_else(|| AGY_HELIUM_DEFAULT_ENABLED.load(Ordering::Acquire))
 }
 
+/// Family an unstarted agy review leaf should launch with under the live
+/// `agy_helium_default` descriptor. Ordinary two-leaf members use the review
+/// tier (Helium, or Neon when the flag is off). Solo light fallback uses the
+/// Small default (Helium, or Hydrogen when the flag is off). Effort, driver
+/// assignment, and in-flight runs are out of scope.
+pub fn live_agy_review_member_model(single_reviewer: bool) -> &'static str {
+    let registry = DriverRegistry::default();
+    let menu = &registry.get("agy").expect("agy registered").descriptor().model_menu;
+    if single_reviewer {
+        (menu.default_model_for_level)(boss_protocol::EffortLevel::Small)
+    } else {
+        (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced)
+    }
+}
+
 /// Mirror the live `agy_helium_default` engine feature flag.
 pub fn set_agy_helium_default_enabled(enabled: bool) {
     let scoped = crate::test_support::AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| {
@@ -640,6 +655,15 @@ mod tests {
         assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-helium");
         let _legacy = crate::test_support::agy_helium_default_override(false);
         assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-4-neon");
+    }
+
+    #[test]
+    fn live_agy_review_member_model_follows_the_helium_flag() {
+        assert_eq!(super::live_agy_review_member_model(false), "gemini-helium");
+        assert_eq!(super::live_agy_review_member_model(true), "gemini-helium");
+        let _legacy = crate::test_support::agy_helium_default_override(false);
+        assert_eq!(super::live_agy_review_member_model(false), "gemini-4-neon");
+        assert_eq!(super::live_agy_review_member_model(true), "gemini-4-hydrogen");
     }
 
     /// Acceptance: `--driver codex` resolves in the registry and the
