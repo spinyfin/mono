@@ -61,9 +61,9 @@ pub(super) use boss_coordinator_fixtures::{
 /// `(worker_id, execution_id, workspace_path, cube_change_id)`.
 pub(super) type RunnerCall = (String, String, String, Option<String>);
 
-// See the note on `FakeCubeClient` above: the redundant `#[cfg(test)]` is what
-// lets checkleft's per-file `rust/giant-structs` parser recognize this fixture
-// as test-only and skip the builder-pattern requirement.
+// The redundant `#[cfg(test)]` lets checkleft's per-file `rust/giant-structs`
+// parser recognize this fixture as test-only and skip the builder-pattern
+// requirement.
 #[cfg(test)]
 pub(super) struct FakeExecutionRunner {
     pub(super) calls: Mutex<Vec<RunnerCall>>,
