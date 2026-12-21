@@ -55,7 +55,7 @@ package struct DiffSelection: Equatable {
 
     package var start: DiffTextPosition { min(anchor, head) }
     package var end: DiffTextPosition { max(anchor, head) }
-    package var isEmpty: Bool { anchor == head }
+    package var isEmpty: Bool { anchor.row == head.row && anchor.offset == head.offset }
 
     /// The selected part of a line of `length` units at `row`, and whether the
     /// selection carries on past the end of it. Nil when the row is outside.

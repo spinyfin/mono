@@ -116,6 +116,7 @@ package struct DiffLayout {
     package mutating func replaceFile(at index: Int, with computedDocument: DiffDocument) {
         computed[index] = computedDocument
         counts[index] = Self.counts(of: diffFile(at: index))
+        counts[index].moved = moves.movedLineCount(in: document.files[index].id)
         wrapCache.removeValue(forKey: index)
         staleWrappingFiles.remove(index)
         let previousDigits = numberDigits
