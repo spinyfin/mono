@@ -58,6 +58,55 @@ resolution summary and notes, which are the audit record and never shown on the
 card, so keep them out of the question, explanation, Context, and Details. If a
 coordinator can do the work, do it rather than asking the human to perform board
 chores.
+
+When forwarding a worker card (`--outcome forward`), rewrite the headline and
+explanation to the real decision you have already worked out. Keep the existing
+buttons, including park, archive, and bound answers; those stay owner-only.
+State the decision in plain words, say what each existing button will do, and
+give a recommendation. Never pass a generic "worker could not finish: Re-run as
+is / Edit brief and re-run / Park" card through unchanged. Do not hide these
+cards, auto-dismiss them, or add a fixed boilerplate sentence.
+
+If the item already has a more specific open question, do not also forward the
+generic stop card. Point the owner to that question (`--outcome answer` without
+`--answer`), or replace both with one card using `--outcome raise-card`.
+Never stack a second, generic card beside it.
+
+Worked example. A follow-up stopped because storing where each doc link came
+from needs the owner's decision. You already know: yes means edit the brief and
+re-run with that column, migration, and withdrawal (about 10 to 15 files); no
+means park. Do not forward the generic stop card:
+
+Question: The doc-link follow-up stopped until you decide about storing where
+links came from. What next?
+Context:
+The worker stopped because it could not complete the work. Re-run as is queues a
+new run with the current brief. Edit brief and re-run opens the brief editor;
+saving a changed brief queues the run. Park keeps the row without starting more
+work.
+Recommendation:
+Review the worker's explanation before choosing whether the brief needs to
+change.
+
+Write this instead:
+
+Question: Store where each doc link came from (new column and migration, about
+10-15 files) so that a link added for a doc-only PR is withdrawn when code is
+added?
+Context:
+The follow-up stopped because adding that column needs your decision.
+Re-run as is:
+Start another run with the current brief, which does not add the column.
+Edit brief and re-run:
+Add the column, the migration, and withdrawal when a later revision has code,
+then run again.
+Park:
+Leave the follow-up parked without adding the column.
+Recommendation:
+I recommend Edit brief and re-run because the column is how a doc-only link is
+withdrawn when code is added. Yes maps to that re-run with the new scope; No
+maps to Park.
+
 Explanation files use Context:, then one labelled section per button (Yes: and
 No:, or each multiple-choice label), then Recommendation:, and optional
 Details: labels on their own lines. Each button section must say what that

@@ -1,9 +1,9 @@
 use super::*;
-use crate::gatekeeper_guard::GatekeeperBinding;
+use crate::gatekeeper_guard::{GatekeeperBinding, GatekeeperError};
 use crate::test_support::{create_ready_chore_execution, create_test_chore, create_test_product, open_db};
 use boss_protocol::{
-    GatekeeperResolution, OperatorAnswer, ProposalKind, ProposalState, RunDoneOutcome, RunDoneProposalPayload,
-    WorkerFailureBasis,
+    GatekeeperRefusal, GatekeeperResolution, OperatorAnswer, ProposalKind, ProposalState, RunDoneOutcome,
+    RunDoneProposalPayload, WorkerFailureBasis,
 };
 
 fn declare(db: &WorkDb, task: &Task, execution: &str, summary: &str) {
@@ -82,6 +82,13 @@ fn reconcile_dependency(db: &WorkDb, id: &str) {
         boss_protocol::ExecutionStatus::Ready,
     )
     .unwrap();
+}
+
+fn decision_rewrite() -> (String, String) {
+    (
+        "Store where each doc link came from (new column and migration, about 10-15 files) so that a link added for a doc-only PR is withdrawn when code is added?".into(),
+        "Context:\nThe follow-up stopped because adding that column needs your decision.\nRe-run as is:\nStart another run with the current brief, which does not add the column.\nEdit brief and re-run:\nAdd the column, the migration, and withdrawal when a later revision has code, then run again.\nPark:\nLeave the follow-up parked without adding the column.\nRecommendation:\nI recommend Edit brief and re-run because the column is how a doc-only link is withdrawn when code is added.".into(),
+    )
 }
 
 fn resolve(db: &WorkDb, id: &str, resolution: GatekeeperResolution) -> boss_protocol::GatekeeperEventDetail {
@@ -178,18 +185,19 @@ fn forwarding_preserves_explanation_owner_can_rerun_or_edit_then_save() {
         let exec = create_ready_chore_execution(&db, original.id.clone());
         let summary = "Need a scope decision\n  Keep this indentation and punctuation: `value`.\n";
         fail(&db, &original, &exec.id, summary);
+        let (text, explanation) = decision_rewrite();
         resolve(
             &db,
             &original.id,
             GatekeeperResolution::Forward {
                 retry_ci_on_yes: None,
-                text: "Rewritten".into(),
-                explanation: "Must not replace evidence".into(),
+                text: text.clone(),
+                explanation: explanation.clone(),
             },
         );
         let question = task(&db, &original.id).operator_question.unwrap();
-        assert_eq!(question.text, "Rewritten");
-        assert_eq!(question.explanation, "Must not replace evidence");
+        assert_eq!(question.text, text);
+        assert_eq!(question.explanation, explanation);
         assert!(question.run_summary.is_none());
         let provenance = question.provenance.as_ref().unwrap();
         assert!(provenance.forwarded_rewrite);
@@ -386,13 +394,14 @@ fn saving_the_brief_unchanged_reopens_the_decision() {
     let original = work(&db, product.id, "Cancel the brief edit");
     let exec = create_ready_chore_execution(&db, original.id.clone());
     fail(&db, &original, &exec.id, "The requirement is unclear");
+    let (text, explanation) = decision_rewrite();
     resolve(
         &db,
         &original.id,
         GatekeeperResolution::Forward {
             retry_ci_on_yes: None,
-            text: "Needs the owner".into(),
-            explanation: "Scope decision".into(),
+            text,
+            explanation,
         },
     );
     let question = task(&db, &original.id).operator_question.unwrap();
@@ -539,13 +548,14 @@ fn forward_and_unavailability_keep_the_explanation_on_the_row() {
         let (original, binding) = blocked_under_review(&db, "Repair import");
         let detail = original.blocked_detail.clone().unwrap();
         if forward {
+            let (text, explanation) = decision_rewrite();
             repair(
                 &db,
                 &binding,
                 GatekeeperResolution::Forward {
                     retry_ci_on_yes: None,
-                    text: "Needs the owner".into(),
-                    explanation: "Scope decision".into(),
+                    text,
+                    explanation,
                 },
             );
         } else {
@@ -561,22 +571,191 @@ fn forward_and_unavailability_keep_the_explanation_on_the_row() {
 fn forwarded_card_keeps_worker_explanation_once_in_raw_details() {
     let (_dir, db) = open_db();
     let (original, binding) = blocked_under_review(&db, "Repair import");
+    let (text, explanation) = decision_rewrite();
     repair(
         &db,
         &binding,
         GatekeeperResolution::Forward {
             retry_ci_on_yes: None,
-            text: "Needs the owner".into(),
-            explanation: "Scope decision".into(),
+            text: text.clone(),
+            explanation: explanation.clone(),
         },
     );
     let question = task(&db, &original.id).operator_question.unwrap();
-    assert_eq!(question.text, "Needs the owner");
-    assert_eq!(question.explanation, "Scope decision");
+    assert_eq!(question.text, text);
+    assert_eq!(question.explanation, explanation);
     let explanation = question.provenance.unwrap().original_question.unwrap().explanation;
     let detail = task(&db, &original.id).blocked_detail.unwrap();
     for text in [explanation, detail] {
         assert_eq!(text.matches("CI runner lost its disk").count(), 1, "{text}");
         assert!(text.contains("worker declared it could not complete"), "{text}");
     }
+}
+
+fn outcome() -> boss_protocol::GatekeeperOutcome {
+    boss_protocol::GatekeeperOutcome {
+        situation: "Worker could not finish".into(),
+        decision: "Review next step".into(),
+        reason: "Verified the current brief and environment".into(),
+        actions: vec!["Applied the selected action".into()],
+    }
+}
+
+fn labelled_stop_explanation() -> String {
+    "Context:\nThe follow-up stopped because it could not complete the work.\nRe-run as is:\nStart another run with the current brief.\nEdit brief and re-run:\nOpen the brief editor, then run again.\nPark:\nLeave the follow-up parked.\nRecommendation:\nI recommend Edit brief and re-run because the current brief is missing the needed column.".into()
+}
+
+fn generic_recommendation_explanation() -> String {
+    "Context:\nThe follow-up stopped because it could not complete the work.\nRe-run as is:\nStart another run with the current brief.\nEdit brief and re-run:\nOpen the brief editor, then run again.\nPark:\nLeave the follow-up parked.\nRecommendation:\nReview the worker's explanation before choosing whether the brief needs to change.".into()
+}
+
+fn forward_resolution(text: impl Into<String>, explanation: impl Into<String>) -> GatekeeperResolution {
+    GatekeeperResolution::Forward {
+        retry_ci_on_yes: None,
+        text: text.into(),
+        explanation: explanation.into(),
+    }
+}
+
+fn forward_err(db: &WorkDb, binding: &GatekeeperBinding, text: &str, explanation: &str) -> anyhow::Error {
+    db.resolve_structured_gatekeeper_event(binding, &outcome(), forward_resolution(text, explanation))
+        .unwrap_err()
+}
+
+fn assert_invalid_resolution(err: anyhow::Error, needle: &str) {
+    let gatekeeper = err.downcast_ref::<GatekeeperError>().expect("gatekeeper refusal");
+    assert_eq!(gatekeeper.reason, GatekeeperRefusal::InvalidResolution);
+    assert!(
+        gatekeeper.message.contains(needle),
+        "expected {needle:?} in {}",
+        gatekeeper.message
+    );
+}
+
+fn insert_open_question(db: &WorkDb, item: &str, id: &str, text: &str) {
+    let question = OperatorQuestion {
+        text: text.into(),
+        answer_type: OperatorAnswerType::YesNo,
+        explanation: "Context:\nThe follow-up already asked this.\nYes:\nAdd the column, the migration, and withdrawal.\nNo:\nPark the follow-up.\nRecommendation:\nI recommend Yes because a doc-only link must be withdrawn when code is added.".into(),
+    };
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO operator_questions (id, work_item_id, execution_id, proposal_id, question_json, status, created_at)
+             VALUES (?1, ?2, NULL, NULL, ?3, 'open', '1')",
+            params![id, item, serde_json::to_string(&question).unwrap()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn generic_stop_headlines_are_detected() {
+    assert!(is_generic_stop_headline(GENERIC_STOP_HEADLINE));
+    assert!(is_generic_stop_headline(
+        "The doc-link follow-up stopped until you decide about storing where links came from. What next?"
+    ));
+    assert!(is_generic_stop_headline(
+        "The worker could not finish. What should happen next?"
+    ));
+    assert!(!is_generic_stop_headline(
+        "Store where each doc link came from (new column and migration, about 10-15 files) so that a link added for a doc-only PR is withdrawn when code is added?"
+    ));
+}
+
+#[test]
+fn forwarding_the_generic_stop_card_is_refused() {
+    for (text, explanation) in [
+        (
+            "The doc-link follow-up stopped until you decide about storing where links came from. What next?",
+            labelled_stop_explanation(),
+        ),
+        (
+            "Store where each doc link came from so a doc-only link is withdrawn when code is added?",
+            generic_recommendation_explanation(),
+        ),
+    ] {
+        let (_dir, db) = open_db();
+        let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
+        assert_invalid_resolution(
+            forward_err(&db, &binding, text, &explanation),
+            "Do not forward the generic worker-stop card",
+        );
+        assert_eq!(
+            task(&db, &original.id).blocked_reason.as_deref(),
+            Some("awaiting_gatekeeper")
+        );
+        assert!(task(&db, &original.id).operator_question.is_none());
+    }
+}
+
+#[test]
+fn forwarding_the_generic_stop_card_is_restored_when_the_flag_is_off() {
+    let (_dir, db) = open_db();
+    db.set_forwarded_card_decision(false).unwrap();
+    let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
+    db.resolve_structured_gatekeeper_event(
+        &binding,
+        &outcome(),
+        forward_resolution(GENERIC_STOP_HEADLINE, generic_recommendation_explanation()),
+    )
+    .unwrap();
+    let question = task(&db, &original.id).operator_question.unwrap();
+    assert_eq!(question.text, GENERIC_STOP_HEADLINE);
+    assert_eq!(
+        question.answer_type.choice_disposition("Park"),
+        Some(boss_protocol::ChoiceDisposition::Park)
+    );
+    assert_eq!(
+        question.answer_type.choice_disposition("Re-run as is"),
+        Some(boss_protocol::ChoiceDisposition::Restart)
+    );
+    assert_eq!(
+        question.answer_type.choice_disposition("Edit brief and re-run"),
+        Some(boss_protocol::ChoiceDisposition::Resume)
+    );
+    let stored_text: String = db
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(question_json, '$.text') FROM operator_questions
+             WHERE work_item_id = ?1 AND status = 'open'",
+            [&original.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_text, GENERIC_STOP_HEADLINE);
+}
+
+#[test]
+fn forwarding_beside_an_open_question_is_refused() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
+    let specific = "Store where each doc link came from so a doc-only link is withdrawn when code is added?";
+    insert_open_question(&db, &original.id, "oq_specific_doc_link", specific);
+    let (text, explanation) = decision_rewrite();
+    assert_invalid_resolution(
+        forward_err(&db, &binding, &text, &explanation),
+        "already has a more specific open question",
+    );
+    assert_eq!(
+        task(&db, &original.id).blocked_reason.as_deref(),
+        Some("awaiting_gatekeeper")
+    );
+    assert_eq!(task(&db, &original.id).operator_question.unwrap().text, specific);
+}
+
+#[test]
+fn answering_without_a_choice_leaves_the_existing_open_question() {
+    let (_dir, db) = open_db();
+    let (original, binding) = blocked_under_review(&db, "Doc-link follow-up");
+    let specific = "Store where each doc link came from so a doc-only link is withdrawn when code is added?";
+    insert_open_question(&db, &original.id, "oq_specific_doc_link", specific);
+    db.resolve_structured_gatekeeper_event(&binding, &outcome(), GatekeeperResolution::Answer { answer: None })
+        .unwrap();
+    let after = task(&db, &original.id);
+    assert_eq!(after.blocked_reason.as_deref(), Some("awaiting_operator_answer"));
+    let remaining = after.operator_question.as_ref().unwrap();
+    assert_eq!(remaining.id, "oq_specific_doc_link");
+    assert_eq!(remaining.text, specific);
+    assert!(db.get_active_gatekeeper_event_for_item(&original.id).unwrap().is_none());
 }

@@ -285,6 +285,29 @@ async fn agy_helium_default_flag_toggles_model_selection_at_runtime_and_loads_on
 }
 
 #[tokio::test]
+async fn forwarded_card_decision_set_and_unset_reach_work_db() {
+    let flag = boss_feature_flags::FORWARDED_CARD_DECISION_FLAG;
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+    set(&state, &sink, "forwarded-card-off", flag, false, None).await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "forwarded-card-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.into(),
+            source: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_event(&sink, "forwarded-card-default").await,
+        FrontendEvent::FeatureFlagSet { enabled: true, .. }
+    ));
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+}
+
+#[tokio::test]
 async fn owner_question_placement_set_and_unset_reach_board_policy() {
     let flag = boss_feature_flags::OWNER_QUESTION_PLACEMENT_FLAG;
     let (state, _dir) = test_server_state();
