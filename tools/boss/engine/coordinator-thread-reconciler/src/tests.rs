@@ -764,3 +764,231 @@ fn many_filings_in_one_project_share_one_thread_in_one_turn() {
         }
     }
 }
+
+fn archive_pending(db: &WorkDb, p: &Product, generation: &str) {
+    let pending = db.pending_coordinator_thread_notices().unwrap().remove(0);
+    let item = CoordinatorChatItem {
+        id: format!("intent-notice-key-{}", pending.id),
+        seq: 2,
+        updated_seq: 2,
+        ts_ms: 400,
+        kind: CoordinatorChatItemKind::Notice(CoordinatorChatNoticeItem {
+            notice_kind: CoordinatorChatNoticeKind::Info,
+            text: pending.text.clone(),
+            pre_tokens: None,
+            post_tokens: None,
+            trigger: None,
+        }),
+    };
+    let turns =
+        build_archived_turns_with_redaction(&format!("gen:{generation}"), &[item], |item| Ok(Some(item.clone())))
+            .unwrap();
+    persist(db, generation, p, &turns);
+    db.archive_coordinator_thread_notices().unwrap();
+}
+
+#[test]
+fn completed_agent_does_not_block_later_work_from_reporting() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Ship with research");
+    let (turns, mut snapshot) = history(&db, "one", &p, "Research and start");
+    snapshot.subagents.push(
+        SubagentSnapshot::builder()
+            .item_id("agent")
+            .session_id("child")
+            .name("Research")
+            .launch_mode(LaunchMode::Background)
+            .status(AgentStatus::Running)
+            .launch_turn_id("prompt-1")
+            .build(),
+    );
+    snapshot.turns[0].completed = false;
+    let spawned = reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+    assert_eq!(spawned.threads[0].status_line, "Agent running · Research");
+    rpc(&db, "one", &mut snapshot, &task, true, true);
+    snapshot.turns[0].completed = true;
+    snapshot.subagents[0].status = AgentStatus::Completed;
+    let after_agent = reconcile(&db, "one", &snapshot, &turns, 210).unwrap();
+    assert_eq!(after_agent.threads[0].status, CoordinatorThreadStatus::Active);
+    assert!(
+        !db.coordinator_thread_has_live_agents(&after_agent.threads[0].id)
+            .unwrap()
+    );
+    db.update_work_item(&task.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+    let finished = reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
+    archive_pending(&db, &p, "done-notice");
+    let reported = reconcile_work(&db, std::slice::from_ref(&task.id), 301).unwrap();
+    let thread = reported
+        .threads
+        .into_iter()
+        .chain(finished.threads)
+        .find(|t| t.id == after_agent.threads[0].id)
+        .unwrap();
+    assert_eq!(thread.status, CoordinatorThreadStatus::Reported);
+}
+
+#[test]
+fn ended_generation_clears_running_agent_caption() {
+    let (_dir, db, p) = fixture();
+    let (turns, mut snapshot) = history(&db, "old", &p, "Investigate");
+    snapshot.subagents.push(
+        SubagentSnapshot::builder()
+            .item_id("agent")
+            .session_id("child")
+            .name("Investigate cache")
+            .launch_mode(LaunchMode::Background)
+            .status(AgentStatus::Running)
+            .launch_turn_id("prompt-1")
+            .build(),
+    );
+    snapshot.turns[0].completed = false;
+    let spawned = reconcile(&db, "old", &snapshot, &turns, 200).unwrap();
+    assert_eq!(spawned.threads[0].status_line, "Agent running · Investigate cache");
+    db.mark_coordinator_history_session_ended("old", 300).unwrap();
+    let cleared = db
+        .clear_coordinator_thread_agent_activity_for_generation("old", 300)
+        .unwrap();
+    assert!(!db.coordinator_thread_has_live_agents(&spawned.threads[0].id).unwrap());
+    assert!(!cleared[0].status_line.contains("Agent running"));
+    let (next, snapshot) = history(&db, "new", &p, "Continue");
+    let later = reconcile(&db, "new", &snapshot, &next, 400).unwrap();
+    assert!(
+        later
+            .threads
+            .iter()
+            .all(|thread| !thread.status_line.contains("Agent running"))
+    );
+}
+
+#[test]
+fn deleted_work_emits_a_notice_and_reports_the_thread() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Ship fix");
+    let (turns, mut snapshot) = history(&db, "work", &p, "Start");
+    rpc(&db, "work", &mut snapshot, &task, true, true);
+    let thread = reconcile(&db, "work", &snapshot, &turns, 200)
+        .unwrap()
+        .threads
+        .remove(0);
+    db.delete_work_item(&task.id).unwrap();
+    reconcile_work(&db, std::slice::from_ref(&task.id), 300).unwrap();
+    let pending = db.pending_coordinator_thread_notices().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].text.contains("was deleted"));
+    archive_pending(&db, &p, "deleted-notice");
+    let reported = reconcile_work(&db, std::slice::from_ref(&task.id), 301).unwrap();
+    assert_eq!(reported.threads[0].id, thread.id);
+    assert_eq!(reported.threads[0].status, CoordinatorThreadStatus::Reported);
+}
+
+#[test]
+fn done_then_archived_notifies_once_and_direct_archive_is_worded_apart() {
+    let (_dir, db, p) = fixture();
+    let finished = chore(&db, &p, "Shipped");
+    let cancelled = chore(&db, &p, "Cancelled");
+    let (turns, mut snapshot) = history(&db, "work", &p, "Start");
+    for task in [&finished, &cancelled] {
+        db.record_coordinator_thread_rpcs(
+            "work",
+            &[CoordinatorThreadRpc {
+                turn_id: "prompt-1".into(),
+                target_id: task.id.clone(),
+                operation: "start".into(),
+                started: true,
+            }],
+        )
+        .unwrap();
+        snapshot.root_executions.push(
+            RootExecution::builder()
+                .item_id(format!("tool-{}", task.id))
+                .tool_call_id(format!("tool-{}", task.id))
+                .turn_id("prompt-1")
+                .input(r#"{"command":"bossctl work start"}"#)
+                .output(&task.id)
+                .build(),
+        );
+    }
+    reconcile(&db, "work", &snapshot, &turns, 200).unwrap();
+    db.update_work_item(&finished.id, WorkItemPatch::builder().status("done").build())
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&finished.id), 300).unwrap();
+    let first = db.pending_coordinator_thread_notices().unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].text.contains("finished"));
+    db.update_work_item(&finished.id, WorkItemPatch::builder().status("archived").build())
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&finished.id), 301).unwrap();
+    assert_eq!(db.pending_coordinator_thread_notices().unwrap().len(), 1);
+    db.update_work_item(&cancelled.id, WorkItemPatch::builder().status("archived").build())
+        .unwrap();
+    reconcile_work(&db, std::slice::from_ref(&cancelled.id), 302).unwrap();
+    let pending = db.pending_coordinator_thread_notices().unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|n| n.text.contains("was archived")));
+}
+
+#[test]
+fn unrelated_starts_in_one_turn_keep_separate_threads() {
+    let (_dir, db, p) = fixture();
+    let first = chore(&db, &p, "Alpha work");
+    let second = chore(&db, &p, "Beta work");
+    let (turns, mut snapshot) = history(&db, "one", &p, "Start both");
+    for task in [&first, &second] {
+        db.record_coordinator_thread_rpcs(
+            "one",
+            &[CoordinatorThreadRpc {
+                turn_id: "prompt-1".into(),
+                target_id: task.id.clone(),
+                operation: "start".into(),
+                started: true,
+            }],
+        )
+        .unwrap();
+        snapshot.root_executions.push(
+            RootExecution::builder()
+                .item_id(format!("tool-{}", task.id))
+                .tool_call_id(format!("tool-{}", task.id))
+                .turn_id("prompt-1")
+                .input(r#"{"command":"bossctl work start"}"#)
+                .output(&task.id)
+                .build(),
+        );
+    }
+    let changes = reconcile(&db, "one", &snapshot, &turns, 200).unwrap();
+    assert_eq!(changes.threads.len(), 2);
+    let targets = changes
+        .threads
+        .iter()
+        .map(|thread| {
+            thread
+                .links
+                .iter()
+                .filter(|l| l.target_kind == LinkKind::WorkItem)
+                .map(|l| l.target_id.clone())
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        targets
+            .iter()
+            .any(|ids| ids.contains(&first.id) && !ids.contains(&second.id))
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|ids| ids.contains(&second.id) && !ids.contains(&first.id))
+    );
+}
+
+#[test]
+fn unlinked_work_does_not_need_reconciliation_when_the_outbox_is_empty() {
+    let (_dir, db, p) = fixture();
+    let task = chore(&db, &p, "Untracked");
+    assert!(
+        !db.coordinator_work_reconciliation_needed(std::slice::from_ref(&task.id))
+            .unwrap()
+    );
+    assert!(db.archive_coordinator_thread_notices().unwrap().is_empty());
+}

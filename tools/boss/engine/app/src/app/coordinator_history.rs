@@ -595,13 +595,29 @@ pub(super) fn mark_generation_ended_now(server_state: &ServerState, generation_i
     }
     let work_db = server_state.work_db.clone();
     let ended_at_ms = now_epoch_ms();
+    let threads_enabled = super::coordinator_threads::enabled(server_state);
+    let weak = server_state._self_weak.clone();
     boss_task_scope::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
+        let refreshed = tokio::task::spawn_blocking(move || {
             if let Err(err) = work_db.mark_coordinator_history_session_ended(&generation_id, ended_at_ms) {
                 tracing::warn!(%generation_id, ?err, "failed to mark replaced coordinator history session ended");
             }
+            if threads_enabled {
+                work_db.clear_coordinator_thread_agent_activity_for_generation(&generation_id, ended_at_ms)
+            } else {
+                Ok(Vec::new())
+            }
         })
         .await;
+        match (weak.upgrade(), refreshed) {
+            (Some(state), Ok(Ok(threads))) if !threads.is_empty() => {
+                super::coordinator_threads::publish(&state, threads, Vec::new()).await;
+            }
+            (_, Ok(Err(err))) => {
+                tracing::warn!(?err, "failed to clear ended-generation coordinator agent activity")
+            }
+            _ => {}
+        }
     });
 }
 

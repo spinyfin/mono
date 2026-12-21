@@ -1,14 +1,14 @@
 //! Deterministic thread attribution over pure chat snapshots and durable history.
 //! No model calls, timers, SQLite handles, or application dependencies.
 use anyhow::Result;
-use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, TurnKind};
+use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, SubagentSnapshot, TurnKind};
 use boss_protocol::{
     CoordinatorChatAgentLaunchMode as LaunchMode, CoordinatorChatAgentStatus as AgentStatus,
     CoordinatorChatItemThreadTags, CoordinatorChatTurnOrigin as Origin, CoordinatorThreadCreationTrigger as Trigger,
     CoordinatorThreadLink as Link, CoordinatorThreadLinkKind as LinkKind, CoordinatorThreadSummary as Thread,
 };
 use boss_work_db::WorkDb;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod memo;
 mod proof;
@@ -41,12 +41,24 @@ impl Reconciler {
         let mut updated = BTreeMap::new();
         let mut item_ids = BTreeSet::new();
         let mut work_ids = BTreeSet::new();
+        for thread in db.clear_stale_coordinator_thread_agent_activity(generation, now)? {
+            updated.insert(thread.id.clone(), thread);
+        }
         // Committed only once the whole pass succeeds, so a failure is retried.
         let mut reconciled = Vec::new();
+        let mut history_by_item = HashMap::new();
+        for (index, turn) in history.iter().enumerate() {
+            for item in &turn.items {
+                history_by_item.entry(item.item_id.as_str()).or_insert(index);
+            }
+        }
         for span in &snapshot.turns {
-            let Some(turn) = history
+            let Some(turn) = span
+                .item_ids
                 .iter()
-                .find(|turn| turn.items.iter().any(|i| span.item_ids.contains(&i.item_id)))
+                .filter_map(|id| history_by_item.get(id.as_str()).copied())
+                .min()
+                .map(|index| &history[index])
             else {
                 continue;
             };
@@ -125,17 +137,23 @@ impl Reconciler {
                     .filter(|project| correlated.values().all(|(e, _, _)| e.project.as_ref() == Some(project)));
                 let batch = correlated.len() > 1 && shared_project.is_none();
                 let mut latent = Vec::new();
+                let preexisting: BTreeSet<String> = attached.keys().cloned().collect();
                 for (entity, active, force) in correlated.values() {
                     work_ids.insert(entity.link.target_id.clone());
                     if !force && (batch || !active) {
                         latent.push(entity.link.target_id.clone());
                         continue;
                     }
-                    let candidates = db.coordinator_threads_for_link(&entity.link)?;
-                    let seeds = if !attached.is_empty() {
-                        attached.values().cloned().collect()
-                    } else if !candidates.is_empty() {
-                        candidates
+                    let own = db.coordinator_threads_for_link(&entity.link)?;
+                    let reusable = attached
+                        .values()
+                        .filter(|thread| preexisting.contains(&thread.id) || shares_project(thread, entity))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let seeds = if !reusable.is_empty() {
+                        reusable
+                    } else if !own.is_empty() {
+                        own
                     } else {
                         vec![entity.seed(
                             &format!("thr_work_{}", entity.link.target_id),
@@ -284,13 +302,11 @@ impl Reconciler {
                     && matches!(span.origin, Some(Origin::TaskNotification | Origin::Peer))
                     && running == 0;
                 let line = if running > 0 {
-                    Some(format!("{running} agents running"))
+                    Some(running_agents_line(running, &linked_agents))
                 } else if reported {
                     Some("Result reported in chat".into())
-                } else if !linked_agents.is_empty() {
-                    Some(String::new())
                 } else {
-                    None
+                    Some(String::new())
                 };
                 saved = db.refresh_coordinator_thread_activity(&saved.id, line.as_deref(), reported, activity_at)?;
                 updated.insert(saved.id.clone(), saved);
@@ -332,6 +348,32 @@ impl Reconciler {
 
 fn by_id(threads: Vec<Thread>) -> BTreeMap<String, Thread> {
     threads.into_iter().map(|thread| (thread.id.clone(), thread)).collect()
+}
+
+fn shares_project(thread: &Thread, entity: &selectors::Entity) -> bool {
+    let Some(project) = entity.project.as_ref() else {
+        return false;
+    };
+    thread.primary_project_id.as_ref() == Some(project)
+        || thread
+            .links
+            .iter()
+            .any(|link| link.target_kind == LinkKind::Project && link.target_id == *project)
+}
+
+fn running_agents_line(running: usize, agents: &[&SubagentSnapshot]) -> String {
+    if running == 1 {
+        let name = agents
+            .iter()
+            .find(|agent| matches!(agent.status, AgentStatus::Running | AgentStatus::Unknown))
+            .map(|agent| agent.name.trim())
+            .filter(|name| !name.is_empty());
+        return match name {
+            Some(name) => format!("Agent running · {name}"),
+            None => "Agent running".into(),
+        };
+    }
+    format!("{running} agents running")
 }
 
 fn subagent_link(generation: &str, session: &str) -> Link {

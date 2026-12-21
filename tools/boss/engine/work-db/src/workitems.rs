@@ -1642,6 +1642,13 @@ impl WorkDb {
         }
     }
 
+    /// Load a task/chore row even when `deleted_at` is set. Coordinator thread
+    /// reconciliation uses this so a tombstone can still emit a terminal notice.
+    pub fn get_task_including_deleted(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.connect()?;
+        query_task(&conn, id)
+    }
+
     /// Live (and inspectable-archive) rows sharing `short_id` across every
     /// product. Used by chat reveal so it can apply product/live-row
     /// preference instead of the CLI's all-or-nothing ambiguity error.

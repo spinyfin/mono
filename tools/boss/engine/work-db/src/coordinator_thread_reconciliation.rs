@@ -60,6 +60,38 @@ impl WorkDb {
         Ok(())
     }
 
+    /// True when a work invalidation can change a thread or the notice outbox
+    /// still has undelivered rows. Runtime-only updates of unlinked items skip
+    /// the Immediate archive transaction.
+    pub fn coordinator_work_reconciliation_needed(&self, ids: &[String]) -> Result<bool> {
+        let conn = self.connect()?;
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_notices WHERE item_uid IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if pending || ids.is_empty() {
+            return Ok(pending);
+        }
+        let mut targets = ids.to_vec();
+        for id in ids {
+            if let Ok(root) = crate::chain_helpers::chain_root(&conn, id) {
+                targets.push(root);
+            }
+            if let Ok(Some(task)) = query_task(&conn, id)
+                && let Some(project) = task.project_id
+            {
+                targets.push(project);
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))",
+            [serde_json::to_string(&targets)?],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     pub fn coordinator_thread_rpcs(&self, generation: &str) -> Result<Vec<CoordinatorThreadRpc>> {
         let conn = self.connect()?;
         conn.prepare(

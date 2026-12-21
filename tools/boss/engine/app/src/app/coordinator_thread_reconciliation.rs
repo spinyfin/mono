@@ -1,6 +1,7 @@
 //! Thin runtime bridge to deterministic thread reconciliation.
 use super::*;
 use boss_work_db::CoordinatorThreadRpc;
+use std::sync::atomic::Ordering;
 
 pub(super) async fn observe_rpc(
     state: &ServerState,
@@ -54,10 +55,38 @@ pub(super) fn work_changed(state: &ServerState, ids: &[String]) {
     if !coordinator_threads::enabled(state) {
         return;
     }
+    {
+        let mut pending = state.coordinator.work_change_ids.lock().expect("work_change_ids");
+        pending.extend(ids.iter().cloned());
+        if pending.is_empty() {
+            return;
+        }
+        if state.coordinator.work_change_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+    }
     let weak = state._self_weak.clone();
-    let ids = ids.to_vec();
     boss_task_scope::spawn(async move {
-        if let Some(state) = weak.upgrade() {
+        loop {
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            let ids: Vec<String> = {
+                let mut pending = state.coordinator.work_change_ids.lock().expect("work_change_ids");
+                std::mem::take(&mut *pending).into_iter().collect()
+            };
+            if ids.is_empty() {
+                state.coordinator.work_change_scheduled.store(false, Ordering::Release);
+                let pending = state.coordinator.work_change_ids.lock().expect("work_change_ids");
+                if pending.is_empty() {
+                    break;
+                }
+                drop(pending);
+                if state.coordinator.work_change_scheduled.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+                continue;
+            }
             reconcile_work_change(&state, &ids).await;
         }
     });
@@ -76,13 +105,17 @@ async fn reconcile_work_change(state: &ServerState, ids: &[String]) {
     let ids = ids.to_vec();
     match tokio::task::spawn_blocking(move || {
         if !flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG) {
-            return Ok(Default::default());
+            return Ok(None);
         }
-        boss_coordinator_thread_reconciler::reconcile_work(&db, &ids, coordinator_threads::now_ms())
+        if !db.coordinator_work_reconciliation_needed(&ids)? {
+            return Ok(None);
+        }
+        boss_coordinator_thread_reconciler::reconcile_work(&db, &ids, coordinator_threads::now_ms()).map(Some)
     })
     .await
     {
-        Ok(Ok(changes)) => {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(changes))) => {
             if !changes.threads.is_empty() || !changes.tags.is_empty() {
                 coordinator_threads::publish(state, changes.threads, changes.tags).await;
             }
