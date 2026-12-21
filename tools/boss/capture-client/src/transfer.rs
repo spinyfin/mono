@@ -198,6 +198,7 @@ impl Router {
                                 tracing::info!(request_id = id, host = host.name, state = ?job.state(), cleanup_verified = job.cleanup_verified, "capture phase observed");
                             }
                             if let Some(job) = next.job.filter(terminal) {
+                                self.note_terminal(&id, &job)?;
                                 return Ok(job);
                             }
                         }

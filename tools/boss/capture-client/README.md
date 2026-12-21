@@ -54,8 +54,12 @@ request ID. Neither a transport error nor a missing lookup allows another host
 to run that request: an earlier RPC can still be committing. Replays after client
 restart query the original host even if inventory has removed it. Keep the same
 journal and request ID when recovering; do not start another request to work
-around an unknown outcome. The journal retains up to 10,000 mappings and then
-refuses admissions, rather than evicting unresolved work.
+around an unknown outcome. A host that reports it is quarantined after a health
+probe did not accept the request: the journal forgets that UUID and another
+compatible host is tried. The journal retains up to 10,000 mappings. Terminal
+and refused rows older than eight days are dropped on the next admission.
+`capture-client archive` drops completed rows immediately (`--older-than-seconds
+0`) or after a chosen age. Unresolved mappings are never evicted.
 
 `Upload` takes a validated manifest and explicit paths to frozen file content.
 Uploads stream with two buffered chunks of at most 256 KiB and verify file
@@ -83,9 +87,13 @@ bytes. Queue, watch and transfer operations all have caller-owned deadlines.
 The `capture-client` operator binary accepts `--inventory`, `--certificate`,
 `--private-key`, `--ca`, `--journal`, and `--timeout-seconds`. Its commands are
 `submit --repository mono --commit <sha> --plan <plan.json>`, `status <request>`,
-`watch <request> --cursor <cursor>`, `cancel <request>`, and
-`download <request> <artifact> <partial-file>`. Use a dedicated partial output
-file for diagnostics. Submission prints the request ID before contacting hosts.
+`watch <request> --cursor <cursor>`, `cancel <request>`,
+`download <request> <artifact> <partial-file>`, and `archive`. Use a dedicated
+partial output file for diagnostics. Submission prints `request_id=` and
+`deadline_unix_ms=` before contacting hosts. Replaying the same request passes
+`--request-id` and `--deadline-unix-ms` from that output so the content hash
+matches. `archive --older-than-seconds 0` drops every completed mapping;
+unresolved rows stay.
 
 Run `bazel test //tools/boss/capture-client:router_test`. Tests use the real mTLS
 service and its durable spool, with controlled runner effects. They provide no

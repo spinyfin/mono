@@ -17,12 +17,8 @@ use capture_runner::job::Tools;
 use capture_service::jobs::{Jobs, Limits, ProcessExecutor, RETRY_AFTER_MS};
 use tonic::Code;
 
-#[path = "support/fake.rs"]
-mod fake;
-#[path = "support/server.rs"]
-mod server;
-use fake::{CLIENT, Root, by_id, by_uuid, plan, png, request, seal, wait_for};
-use server::{ALLOWED, HOST, Host, Pki};
+use capture_test_support::fake::{CLIENT, Root, by_id, by_uuid, plan, png, request, seal, wait_for};
+use capture_test_support::server::{ALLOWED, HOST, Host, Pki};
 
 fn all_events(jobs: &Jobs, reference: &JobReference) -> Vec<JobEvent> {
     let mut events: Vec<JobEvent> = Vec::new();
@@ -181,6 +177,12 @@ fn unverified_cleanup_quarantines_the_host_across_restarts() {
     assert_eq!(jobs.health().0, SlotState::Quarantined);
     let refused = jobs.submit(CLIENT, request(2)).unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(
+        refused.metadata().get("capture-slot").unwrap().to_str().unwrap(),
+        "quarantined"
+    );
+    let delay = refused.metadata().get("grpc-retry-pushback-ms").unwrap();
+    assert_eq!(delay.to_str().unwrap(), RETRY_AFTER_MS.to_string());
 }
 
 #[test]

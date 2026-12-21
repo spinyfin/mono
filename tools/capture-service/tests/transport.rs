@@ -6,9 +6,7 @@ use capture_service::tls::Trust;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
-#[path = "support/server.rs"]
-mod server;
-use server::{ALLOWED, HOST, Host, Pki};
+use capture_test_support::server::{ALLOWED, HOST, Host, Pki};
 
 async fn job_codes(client: &mut CaptureServiceClient<Channel>) -> Vec<Status> {
     vec![

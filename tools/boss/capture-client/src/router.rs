@@ -12,7 +12,11 @@ use capture_protocol::v1::*;
 use tokio::time::Instant;
 use tonic::Code;
 
-use crate::{ConfigFiles, Host, Upload, backoff, bounded, journal::Journal, request_uuid};
+use crate::{
+    ConfigFiles, Host, Upload, backoff, bounded,
+    journal::{self, Journal},
+    request_uuid,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -90,6 +94,20 @@ impl Router {
     pub fn telemetry(&self) -> Telemetry {
         self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// Drop completed mappings whose terminal timestamp is at least `older_than` ago.
+    /// Unresolved mappings stay so a replay can still find its host.
+    pub fn archive_completed(&self, older_than: std::time::Duration) -> Result<u64> {
+        let cutoff = journal::unix_ms()?.saturating_sub(older_than.as_millis() as u64);
+        self.journal.archive(cutoff)
+    }
+
+    pub(crate) fn note_terminal(&self, id: &str, job: &Job) -> Result<()> {
+        if terminal(job) {
+            self.journal.completed(id, journal::unix_ms()?)?;
+        }
+        Ok(())
+    }
     pub(crate) fn count(&self, update: impl FnOnce(&mut Telemetry)) {
         update(&mut self.telemetry.lock().unwrap_or_else(|e| e.into_inner()));
     }
@@ -120,14 +138,13 @@ impl Router {
             .await
         }
         .await;
-        result.map_err(|cause| {
-            OutcomeUnknown {
-                request_id: id,
-                host: host.name,
-                cause,
-            }
-            .into()
-        })
+        let job = result.map_err(|cause| OutcomeUnknown {
+            request_id: id.clone(),
+            host: host.name,
+            cause,
+        })?;
+        self.note_terminal(&id, &job)?;
+        Ok(job)
     }
 
     pub async fn cancel(&self, id: &str, deadline: Instant) -> Result<Job> {
@@ -143,7 +160,10 @@ impl Router {
             }
             .await;
             match result {
-                Ok(job) => return Ok(job),
+                Ok(job) => {
+                    self.note_terminal(&id, &job)?;
+                    return Ok(job);
+                }
                 Err(error) if !retryable(&error) => return Err(error),
                 Err(_) => {
                     backoff(attempt, deadline).await?;
@@ -294,7 +314,7 @@ impl Router {
                             self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
                             cooling.insert(
                                 host.endpoint,
-                                Instant::now() + busy_delay(&error).unwrap_or(std::time::Duration::from_secs(1)),
+                                Instant::now() + try_another_host(&error).unwrap_or(std::time::Duration::from_secs(1)),
                             );
                             continue;
                         }
@@ -329,14 +349,15 @@ impl Router {
                                 .queue_ms_total
                                 .saturating_add(queued_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
                         });
+                        self.note_terminal(&request.request_uuid, &job)?;
                         return Ok(job);
                     }
-                    Err(error) if busy_delay(&error).is_some() => {
+                    Err(error) if try_another_host(&error).is_some() => {
                         self.journal.rejected(&request.request_uuid)?;
                         self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
                         cooling.insert(
                             host.endpoint,
-                            Instant::now() + busy_delay(&error).expect("matched busy rejection"),
+                            Instant::now() + try_another_host(&error).expect("matched host-level rejection"),
                         );
                     }
                     Err(error)
@@ -375,11 +396,7 @@ impl Router {
     }
 }
 
-fn busy_delay(error: &anyhow::Error) -> Option<std::time::Duration> {
-    let status = error.downcast_ref::<tonic::Status>()?;
-    if status.code() != Code::ResourceExhausted {
-        return None;
-    }
+fn pushback_ms(status: &tonic::Status) -> Option<std::time::Duration> {
     let delay = status
         .metadata()
         .get("grpc-retry-pushback-ms")?
@@ -388,6 +405,23 @@ fn busy_delay(error: &anyhow::Error) -> Option<std::time::Duration> {
         .parse::<u64>()
         .ok()?;
     Some(std::time::Duration::from_millis(delay.clamp(100, 60_000)))
+}
+
+/// Busy or host-quarantined: nothing was accepted for this UUID, try elsewhere.
+fn try_another_host(error: &anyhow::Error) -> Option<std::time::Duration> {
+    let status = error.downcast_ref::<tonic::Status>()?;
+    match status.code() {
+        Code::ResourceExhausted => pushback_ms(status),
+        Code::FailedPrecondition
+            if status
+                .metadata()
+                .get("capture-slot")
+                .is_some_and(|v| v.to_str().is_ok_and(|s| s == "quarantined")) =>
+        {
+            Some(pushback_ms(status).unwrap_or(std::time::Duration::from_secs(15)))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn retryable(error: &anyhow::Error) -> bool {
@@ -399,4 +433,48 @@ pub(crate) fn retryable(error: &anyhow::Error) -> bool {
                 Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::metadata::MetadataValue;
+
+    fn status_error(code: Code, message: &str, slot: Option<&'static str>, pushback_ms: Option<u64>) -> anyhow::Error {
+        let mut status = tonic::Status::new(code, message);
+        if let Some(slot) = slot {
+            status
+                .metadata_mut()
+                .insert("capture-slot", MetadataValue::from_static(slot));
+        }
+        if let Some(ms) = pushback_ms {
+            status
+                .metadata_mut()
+                .insert("grpc-retry-pushback-ms", MetadataValue::from(ms));
+        }
+        status.into()
+    }
+
+    #[test]
+    fn a_quarantined_host_is_retried_elsewhere_unlike_a_bad_request() {
+        let quarantined = status_error(
+            Code::FailedPrecondition,
+            "host is quarantined",
+            Some("quarantined"),
+            Some(15_000),
+        );
+        assert_eq!(
+            try_another_host(&quarantined),
+            Some(std::time::Duration::from_millis(15_000))
+        );
+        let unsupported = status_error(Code::FailedPrecondition, "unsupported capture mode", None, None);
+        assert_eq!(try_another_host(&unsupported), None);
+        let busy = status_error(
+            Code::ResourceExhausted,
+            "one job holds the host slot",
+            None,
+            Some(15_000),
+        );
+        assert_eq!(try_another_host(&busy), Some(std::time::Duration::from_millis(15_000)));
+    }
 }

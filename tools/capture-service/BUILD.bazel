@@ -92,14 +92,12 @@ rust_test(
 rust_test(
     name = "transport_test",
     size = "small",
-    srcs = [
-        "tests/support/server.rs",
-        "tests/transport.rs",
-    ],
+    srcs = ["tests/transport.rs"],
     crate_root = "tests/transport.rs",
     edition = "2024",
     deps = [
         ":capture_service",
+        ":client_test_support",
         "//tools/capture-service/protocol",
     ] + all_crate_deps(
         cargo_only = True,
@@ -111,21 +109,21 @@ rust_test(
 rust_test(
     name = "jobs_test",
     size = "medium",
-    srcs = [
-        "tests/jobs.rs",
-        "tests/support/fake.rs",
-        "tests/support/server.rs",
-    ],
+    srcs = ["tests/jobs.rs"],
     crate_root = "tests/jobs.rs",
     data = ["//tools/capture-service/runner:capture-runner"],
     edition = "2024",
-    # One thread: each case takes exclusive flock on its service.lock, and the
-    # crash-before-publish case unwinds that lock via catch_unwind. Overlapping
-    # those in one process makes a later open() fail with WouldBlock.
+    # One thread: `real_runner_processes_fail_a_job_and_verify_its_cleanup`
+    # forks a runner child that inherits every other test's `service.lock` fd
+    # between fork and exec. A concurrent case that `drop(jobs)` then
+    # `root.open` then sees WouldBlock, even though each case has its own
+    # tempdir. `catch_unwind` in the crash-before-publish case is not the
+    # contention; do not restore parallelism after removing that unwind.
     env = {"RUST_TEST_THREADS": "1"},
     rustc_env = {"RUNNER_BIN": "$(rootpath //tools/capture-service/runner:capture-runner)"},
     deps = [
         ":capture_service",
+        ":client_test_support",
         "//tools/capture-service/protocol",
         "//tools/capture-service/runner",
     ] + all_crate_deps(

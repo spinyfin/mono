@@ -234,6 +234,18 @@ pub(crate) fn exhausted(reason: &str) -> Refusal {
     status.into()
 }
 
+/// Host-level: nothing was accepted. Callers may try another compatible host.
+fn host_quarantined() -> Refusal {
+    let mut status = Status::failed_precondition("host is quarantined");
+    status
+        .metadata_mut()
+        .insert("capture-slot", MetadataValue::from_static("quarantined"));
+    status
+        .metadata_mut()
+        .insert("grpc-retry-pushback-ms", MetadataValue::from(RETRY_AFTER_MS));
+    status.into()
+}
+
 fn invalid(message: impl Into<String>) -> Refusal {
     Status::invalid_argument(message.into()).into()
 }
@@ -431,7 +443,7 @@ impl Jobs {
             }
             Slot::Quarantined(_) => {
                 self.reject("quarantined");
-                return Err(Status::failed_precondition("host is quarantined").into());
+                return Err(host_quarantined());
             }
         }
         // Budget retained output (log + images). Transient per-command output

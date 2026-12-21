@@ -35,6 +35,30 @@ rust_binary(
 )
 
 rust_test(
+    name = "capture_client_test",
+    size = "small",
+    crate = ":capture_client",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":capture-client",
+    edition = "2024",
+    deps = all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "router_test",
     size = "medium",
     srcs = glob(["tests/*.rs"]),

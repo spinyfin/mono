@@ -1,6 +1,6 @@
 //! Operator caller; credentials are file paths and never printed.
 use anyhow::{Context, Result};
-use capture_client::{ConfigFiles, Router, request_uuid};
+use capture_client::{COMPLETED_RETENTION_MS, ConfigFiles, Router, request_uuid};
 use capture_protocol::v1::{Deadlines, PinnedSource, SubmitJobRequest};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -40,6 +40,10 @@ enum Action {
         render_profile: String,
         #[arg(long)]
         request_id: Option<String>,
+        /// Absolute job deadline as Unix milliseconds. Defaults to now plus one
+        /// hour. Pass the printed value with the same `--request-id` to replay.
+        #[arg(long)]
+        deadline_unix_ms: Option<u64>,
     },
     Status {
         request_id: String,
@@ -57,6 +61,12 @@ enum Action {
         request_id: String,
         artifact: String,
         output: PathBuf,
+    },
+    /// Drop completed journal mappings older than the given age. Unresolved
+    /// requests are kept so a replay can still find its host.
+    Archive {
+        #[arg(long, default_value_t = COMPLETED_RETENTION_MS / 1000)]
+        older_than_seconds: u64,
     },
 }
 
@@ -81,27 +91,21 @@ async fn main() -> Result<()> {
             plan,
             render_profile,
             request_id,
+            deadline_unix_ms,
         } => {
             let request_id = request_uuid(&request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?;
+            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+            let deadline_unix_ms = deadline_unix_ms.unwrap_or(now_ms.saturating_add(3_600_000));
             println!("request_id={request_id}");
-            let request = SubmitJobRequest {
-                request_uuid: request_id,
-                source: Some(PinnedSource {
-                    repository,
-                    commit_sha: commit,
-                    ..Default::default()
-                }),
-                plan_json: tokio::fs::read(plan).await?,
-                required_render_profile: render_profile,
-                deadlines: Some(Deadlines {
-                    absolute_unix_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64 + 3_600_000,
-                    preparation_ms: 300_000,
-                    build_ms: 1_800_000,
-                    capture_ms: 300_000,
-                    cleanup_ms: 60_000,
-                }),
-                ..Default::default()
-            };
+            println!("deadline_unix_ms={deadline_unix_ms}");
+            let request = submit_job_request(
+                request_id,
+                repository,
+                commit,
+                tokio::fs::read(plan).await?,
+                render_profile,
+                deadline_unix_ms,
+            );
             println!("{:?}", router.submit(request, None, deadline).await?);
         }
         Action::Status { request_id } => {
@@ -149,6 +153,74 @@ async fn main() -> Result<()> {
             router.download(&request_id, artifact, &mut file, deadline).await?;
             println!("verified {} bytes", artifact.size);
         }
+        Action::Archive { older_than_seconds } => {
+            let removed = router.archive_completed(Duration::from_secs(older_than_seconds))?;
+            println!("archived={removed}");
+        }
     }
     Ok(())
+}
+
+fn submit_job_request(
+    request_id: String,
+    repository: String,
+    commit: String,
+    plan_json: Vec<u8>,
+    render_profile: String,
+    deadline_unix_ms: u64,
+) -> SubmitJobRequest {
+    SubmitJobRequest {
+        request_uuid: request_id,
+        source: Some(PinnedSource {
+            repository,
+            commit_sha: commit,
+            ..Default::default()
+        }),
+        plan_json,
+        required_render_profile: render_profile,
+        deadlines: Some(Deadlines {
+            absolute_unix_ms: deadline_unix_ms,
+            preparation_ms: 300_000,
+            build_ms: 1_800_000,
+            capture_ms: 300_000,
+            cleanup_ms: 60_000,
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capture_protocol::request::request_hash;
+
+    #[test]
+    fn the_same_deadline_and_payload_hash_on_replay() {
+        let first = submit_job_request(
+            "00000000-0000-4000-8000-000000000001".into(),
+            "mono".into(),
+            "a".repeat(40),
+            b"{}".to_vec(),
+            String::new(),
+            1_700_000_000_000,
+        );
+        let replay = submit_job_request(
+            "00000000-0000-4000-8000-000000000001".into(),
+            "mono".into(),
+            "a".repeat(40),
+            b"{}".to_vec(),
+            String::new(),
+            1_700_000_000_000,
+        );
+        assert_eq!(request_hash(&first), request_hash(&replay));
+        let shifted = submit_job_request(
+            first.request_uuid.clone(),
+            "mono".into(),
+            "a".repeat(40),
+            b"{}".to_vec(),
+            String::new(),
+            1_700_000_000_001,
+        );
+        assert_ne!(request_hash(&first), request_hash(&shifted));
+    }
 }

@@ -709,3 +709,88 @@ async fn an_explicit_content_conflict_is_not_reconciled_as_a_success() {
     assert_eq!(root.script.launches(), 1);
     host.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaying_the_same_request_id_and_deadline_reconciles() {
+    let pki = Pki::new();
+    let root = Root::new();
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let router = client.open();
+    let mut submission = request(1);
+    let job = router.submit(submission.clone(), None, deadline()).await.unwrap();
+    router
+        .watch(&job.request_uuid, 0, deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    let again = router.submit(submission.clone(), None, deadline()).await.unwrap();
+    assert_eq!(again.request_uuid, job.request_uuid);
+    assert_eq!(router.telemetry().routing.reconciled, 1);
+    submission.deadlines.as_mut().unwrap().absolute_unix_ms += 1;
+    submission = fake::seal(submission);
+    assert!(
+        router
+            .submit(submission, None, deadline())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("different content")
+    );
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_drops_completed_mappings_and_keeps_unresolved() {
+    let pki = Pki::new();
+    let root = Root::new();
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let router = client.open();
+    let finished = router.submit(request(1), None, deadline()).await.unwrap();
+    router
+        .watch(&finished.request_uuid, 0, deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    root.script.pause_at("build");
+    let live = router.submit(request(2), None, deadline()).await.unwrap();
+    root.script.wait_paused();
+    assert_eq!(router.archive_completed(Duration::ZERO).unwrap(), 1);
+    assert!(
+        router
+            .status(&finished.request_uuid, deadline())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown capture request")
+    );
+    router.status(&live.request_uuid, deadline()).await.unwrap();
+    root.script.release();
+    router.cancel(&live.request_uuid, deadline()).await.unwrap();
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quarantined_host_does_not_permanently_refuse_the_request() {
+    let pki = Pki::new();
+    let sick = Root::new();
+    sick.script.fail_at("verify");
+    let sick_jobs = sick.open(Limits::default());
+    let first = sick_jobs
+        .submit(capture_test_support::fake::CLIENT, request(90))
+        .unwrap();
+    fake::wait_for(&sick_jobs, &fake::by_id(&first), JobState::Quarantined);
+    let quarantined = Host::start(&pki, Some(sick_jobs)).await;
+    let free = Root::new();
+    let healthy = Host::start(&pki, Some(free.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&quarantined, &healthy]);
+    let router = client.open();
+    let job = router.submit(request(1), None, deadline()).await.unwrap();
+    router
+        .watch(&job.request_uuid, 0, deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(free.script.launches(), 1);
+    assert_eq!(sick.script.launches(), 1);
+    quarantined.stop().await;
+    healthy.stop().await;
+}

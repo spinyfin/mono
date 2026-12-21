@@ -5,6 +5,7 @@ mod router;
 mod transfer;
 
 pub use config::{ConfigFiles, Host, Inventory};
+pub use journal::{COMPLETED_RETENTION_MS, MAX_MAPPINGS};
 pub use router::{OutcomeUnknown, Router, RoutingTelemetry, Telemetry, TransferTelemetry};
 pub use transfer::Upload;
 
