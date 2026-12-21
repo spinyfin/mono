@@ -1,4 +1,4 @@
-load("@mono_crates//:defs.bzl", "all_crate_deps")
+load("@mono_crates_rs//boss-coordinator-thread-reconciler:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 exports_files(["Cargo.toml"])
@@ -14,7 +14,10 @@ rust_library(
         "//tools/boss/engine/coordinator-chat",
         "//tools/boss/engine/work-db",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_library(
@@ -30,7 +33,10 @@ rust_library(
         "//tools/boss/engine/coordinator-chat",
         "//tools/boss/engine/work-db:work_db_test_support",
         "//tools/boss/protocol",
-    ] + all_crate_deps(normal = True),
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
 )
 
 rust_test(
@@ -38,6 +44,7 @@ rust_test(
     size = "small",
     crate = ":coordinator-thread-reconciler",
     deps = all_crate_deps(
+        cargo_only = True,
         normal = True,
         normal_dev = True,
     ),
