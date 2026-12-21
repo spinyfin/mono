@@ -146,6 +146,10 @@ fn is_non_work_item_surface(surface: &str) -> bool {
     if surface == "handoff verify id" {
         return true;
     }
+    // Coordinator thread namespace (`thr_…` or thread title), not work-item T/P short ids.
+    if surface.starts_with("coordinator thread ") && (surface.ends_with(" selector") || surface.ends_with(" id")) {
+        return true;
+    }
     false
 }
 
