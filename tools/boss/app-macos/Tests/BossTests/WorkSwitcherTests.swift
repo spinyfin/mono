@@ -661,9 +661,10 @@ final class WorkSwitcherTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(clamped.width, WorkSwitcherTitlebarHost.minimumSwitcherWidth)
 
             fixture.placeToggle(atX: 40, width: 32)
+            let narrowTitlebar = try fixture.titlebarView()
             XCTAssertNil(
                 WorkSwitcherTitlebarHost.computeFrame(
-                    in: fixture.titlebarView(),
+                    in: narrowTitlebar,
                     window: fixture.window,
                     hosting: hosting
                 ),
@@ -750,7 +751,7 @@ final class WorkSwitcherTests: XCTestCase {
             )
             let container = try XCTUnwrap(host.installedContainerView)
 
-            func switcherLabel() -> String? {
+            @MainActor func switcherLabel() -> String? {
                 AccessibilityTestHelpers.withAccessibilityTree {
                     pump(container.hosting)
                     guard let node = AccessibilityTestHelpers.findIdentifier("work.recentSwitcher", in: container) else {
