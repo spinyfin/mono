@@ -2381,6 +2381,15 @@ impl WorkDb {
                 |row| row.get(0),
             )
             .optional()?;
+        let freshness_enabled: Option<String> = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'review_batch_head_freshness'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let expected_head_observation_generation =
+            expected_head_observation_generation.filter(|_| freshness_enabled.as_deref() != Some("false"));
         if let (Some(expected), Some(current)) = (expected_head_observation_generation, current_generation)
             && current != expected
         {

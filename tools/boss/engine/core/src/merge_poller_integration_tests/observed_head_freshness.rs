@@ -43,6 +43,7 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
                         .build(),
                 )
                 .build();
+            let before_admission = self.db.pr_head_observation_generation(&self.root).unwrap();
             let crate::work::ReviewBatchDispatch::Created { batch, executions } = self
                 .db
                 .create_pre_merge_review_batch(input, "https://github.com/spinyfin/mono")
@@ -50,6 +51,12 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
             else {
                 panic!("HEAD_B batch must be admitted");
             };
+            if self.db.get_metadata("review_batch_head_freshness").unwrap().as_deref() == Some("false") {
+                assert_eq!(
+                    self.db.pr_head_observation_generation(&self.root).unwrap(),
+                    before_admission
+                );
+            }
             let exec_id = executions[0].id.clone();
             let _ = self
                 .db
@@ -91,6 +98,12 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
                 .unwrap();
             *guard = Some((batch.id, exec_id, submitted.proposal.id));
         }
+        if self.db.get_metadata("review_batch_head_freshness").unwrap().as_deref() == Some("false") {
+            self.db.connect().unwrap().execute(
+                "UPDATE tasks SET pr_head_observation_generation = pr_head_observation_generation + 1 WHERE id = ?1",
+                [&self.root],
+            ).unwrap();
+        }
         // Return the stale probe observation for HEAD_A.
         Ok(boss_observation_contracts::PrLifecycleProbe::builder()
             .url(pr_url)
@@ -107,6 +120,15 @@ impl boss_observation_contracts::MergeProbe for OverlappingHeadBAdmissionProbe {
 
 #[tokio::test]
 async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdict() {
+    overlapping_admission_poll(false).await;
+}
+
+#[tokio::test]
+async fn flag_off_admission_does_not_fence_poll_after_generation_advances() {
+    overlapping_admission_poll(true).await;
+}
+
+async fn overlapping_admission_poll(flag_off: bool) {
     let dir = tempdir().unwrap();
     let db = Arc::new(WorkDb::open(dir.path().join("boss.db")).unwrap());
     let (_product_id, root) = make_chore_in_review(&db, "PR owner", PR_URL);
@@ -115,6 +137,9 @@ async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdic
         .execute("UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1", [&root, HEAD_B])
         .unwrap();
 
+    if flag_off {
+        db.set_metadata("review_batch_head_freshness", "false").unwrap();
+    }
     let publisher = Arc::new(RecordingPublisher::default());
     let handler = WorkerCompletionHandler::new(
         db.clone(),
@@ -160,8 +185,8 @@ async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdic
         .unwrap();
     assert_eq!(
         stored_head.as_deref(),
-        Some(HEAD_B),
-        "stale probe for HEAD_A must not overwrite pr_head_sha"
+        Some(if flag_off { HEAD_A } else { HEAD_B }),
+        "only the enabled freshness fence rejects an older poll"
     );
     assert_eq!(
         db.review_batch(&batch_b_id).unwrap().unwrap().status,
@@ -178,4 +203,56 @@ async fn stale_poll_for_head_a_cannot_retire_newer_batch_b_or_its_pending_verdic
         boss_protocol::ProposalState::Proposed,
         "stale probe for HEAD_A must not supersede HEAD_B pending verdict"
     );
+}
+
+#[tokio::test]
+async fn failing_ci_persists_poll_observation_in_the_same_pass() {
+    for budget in [0, 3] {
+        let dir = tempdir().unwrap();
+        let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+        let (_, root) = make_chore_in_review(&db, "Failing PR", PR_URL);
+        db.set_ci_attempt_budget(&root, Some(budget)).unwrap();
+        let probe = StubProbe::new();
+        probe
+            .states
+            .lock()
+            .unwrap()
+            .insert(PR_URL.to_owned(), Ok(probe_ci_failing(PR_URL, HEAD_A)));
+        let publisher = RecordingPublisher::default();
+        let outcome = run_one_pass(&db, probe.as_ref(), &publisher, None, None, Some(&core_host())).await;
+        assert_eq!(outcome.ci_flagged, 1);
+        assert!(
+            publisher
+                .runtime_reasons()
+                .await
+                .iter()
+                .any(|reason| reason == "pr_poll_state_updated")
+        );
+        let (head, detail, mergeable, reason): (Option<String>, Option<String>, Option<String>, Option<String>) = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT pr_head_sha, ci_required_detail, pr_mergeable_state, blocked_reason FROM tasks WHERE id = ?1",
+                [&root],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(head.as_deref(), Some(HEAD_A));
+        assert!(
+            detail.as_deref().is_some_and(|text| text.contains("ci/test")),
+            "{detail:?}"
+        );
+        assert_eq!(mergeable.as_deref(), Some("mergeable"));
+        if budget > 0 {
+            assert!(db.active_ci_remediation_for_work_item(&root).unwrap().is_some());
+        }
+        assert_eq!(
+            reason.as_deref(),
+            if budget == 0 {
+                Some("ci_failure_exhausted")
+            } else {
+                None
+            }
+        );
+    }
 }

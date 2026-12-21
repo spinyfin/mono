@@ -497,7 +497,14 @@ fn create_review_batch_in_tx(
         members.push(insert_batch_member_in_tx(tx, &batch_id, input_member, &now)?);
     }
 
-    if input.phase == ReviewBatchPhase::PreMerge {
+    let freshness_enabled: Option<String> = tx
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'review_batch_head_freshness'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if input.phase == ReviewBatchPhase::PreMerge && freshness_enabled.as_deref() != Some("false") {
         // Advance the cycle root's head-observation generation so any in-flight
         // poll probe that predates this admission is recognised as stale and
         // cannot overwrite `pr_head_sha` or supersede this newer batch.
