@@ -126,6 +126,41 @@ pub(crate) fn stage_execution_terminal(
     if let Some(execution) = query_execution(conn, execution_id)? {
         crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
         crate::execution_guardrails::settle_active_waits_for_terminal_execution(conn, &execution)?;
+        if execution.kind == ExecutionKind::PrReview {
+            let in_open_batch = if crate::schema_init::table_exists(conn, "pr_review_batches")? {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM pr_review_batch_members m
+                        JOIN pr_review_batches b ON b.id = m.batch_id
+                        WHERE m.execution_id = ?1
+                          AND b.status NOT IN ('completed', 'failed')
+                    )",
+                    params![execution_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            let has_verdict = if crate::schema_init::table_exists(conn, "pr_review_verdicts")? {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pr_review_verdicts WHERE execution_id = ?1)",
+                    params![execution_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            if !in_open_batch && !has_verdict {
+                let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                    conn,
+                    pending,
+                    &execution.work_item_id,
+                    "review_ended_without_verdict",
+                    None,
+                )?;
+            }
+        }
     }
     let host_id: Option<String> = conn
         .query_row(

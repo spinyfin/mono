@@ -10,6 +10,18 @@ pub(super) struct ReconcileInput<'a> {
     pub allows_settle: bool,
 }
 
+pub(super) enum ReconcileOutcome {
+    /// Bounce handling does not apply (or made no changes); continue settling.
+    NotApplicable,
+    /// Bounce attached an already-completed full pair review and held the
+    /// intent as `awaiting_delta_review`; reload the intent and continue
+    /// settling in the same pass so the completed verdict can proceed without
+    /// waiting for another poll or review event.
+    ContinueWithCompletedReview,
+    /// Bounce produced a settled outcome for this pass.
+    Settled(Settled),
+}
+
 pub(super) async fn reconcile(
     db: &WorkDb,
     intent: &MergeIntent,
@@ -17,39 +29,39 @@ pub(super) async fn reconcile(
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     dispatcher: &dyn DeltaReviewDispatcher,
     options: SettleOptions,
-) -> anyhow::Result<Option<Settled>> {
+) -> anyhow::Result<ReconcileOutcome> {
     let ReconcileInput {
         task,
         head,
         allows_settle,
     } = input;
     let Some(approved) = intent.approved_head_sha.as_deref().filter(|approved| *approved != head) else {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     };
     if (intent.reason.is_some()
         && !(intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW)
             && intent.decided_head_sha.as_deref() != Some(head)))
         || db.merge_intent_repair_pending(intent)?
     {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     }
     if db.merge_intent_remediation(intent)?.fix_owed {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     }
     if db.merge_intent_review_fix_head_accounted(intent, head)? {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     }
     let automatic = db.merge_bounce_has_automatic_chain(intent, head)?;
     if automatic && !automatic_bounce_ready(task) {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     }
     let awaiting_delta = intent.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW);
     if !automatic {
         if db.merge_bounce_has_legacy_receipt(intent, head)? {
-            return Ok(None);
+            return Ok(ReconcileOutcome::NotApplicable);
         }
         if !allows_settle && !awaiting_delta {
-            return Ok(None);
+            return Ok(ReconcileOutcome::NotApplicable);
         }
     }
     let Some(reason) = (if let Some(bounce) = intent.head_bounce.as_ref().filter(|bounce| bounce.current_head == head) {
@@ -59,7 +71,7 @@ pub(super) async fn reconcile(
     } else {
         Some(MergeHeadBounceReason::HumanOrUnknownChanges)
     }) else {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     };
     let bounce = MergeHeadBounce {
         approved_head: approved.into(),
@@ -71,7 +83,7 @@ pub(super) async fn reconcile(
     } else if db.record_merge_head_bounce(&intent.id, &bounce)? {
         true
     } else {
-        return Ok(None);
+        return Ok(ReconcileOutcome::NotApplicable);
     };
     if reason == MergeHeadBounceReason::HumanOrUnknownChanges {
         let mut detail = bounce.explanation();
@@ -87,7 +99,7 @@ pub(super) async fn reconcile(
             decided_head_sha: Some(head.into()),
         };
         db.end_merge_intent(&intent.id, &end)?;
-        return Ok(Some(Settled::Ended(end)));
+        return Ok(ReconcileOutcome::Settled(Settled::Ended(end)));
     }
     // Keep the existing scope and explicit-owner-decision check. Full review
     // is still required even when that comparison calls the repair equivalent.
@@ -107,8 +119,9 @@ pub(super) async fn reconcile(
                 db.record_merge_intent_delta_review_batch(&intent.id, head, &batch.id)?;
             }
             if !(awaiting_delta && intent.decided_head_sha.as_deref() == Some(head)) {
-                progress |= db.hold_merge_intent_for_delta_review(&intent.id, head)?;
+                let _ = db.hold_merge_intent_for_delta_review(&intent.id, head)?;
             }
+            return Ok(ReconcileOutcome::ContinueWithCompletedReview);
         } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher).await?
             != continuation::Assessment::Unchanged
         {
@@ -118,9 +131,9 @@ pub(super) async fn reconcile(
         progress = true;
     }
     if progress {
-        Ok(Some(Settled::ReviewProgress))
+        Ok(ReconcileOutcome::Settled(Settled::ReviewProgress))
     } else {
-        Ok(None)
+        Ok(ReconcileOutcome::NotApplicable)
     }
 }
 

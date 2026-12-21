@@ -553,3 +553,126 @@ async fn merge_flow_producers_publish_events_after_commit() {
         })
     );
 }
+
+#[tokio::test]
+async fn wait_satisfied_producers_publish_only_when_merge_intent_is_active() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    let mut sub = db
+        .event_bus()
+        .subscribe(TopicFilter::kind(EventKind::MergeIntentWaitSatisfied));
+
+    let exec_without_intent = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+
+    // Without an active merge intent, review skips and standalone review exits
+    // emit nothing on MergeIntentWaitSatisfied.
+    db.record_settled_review_skip(
+        &exec_without_intent.id,
+        &task,
+        Some("head-0"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+    )
+    .unwrap();
+    assert!(db.cancel_running_execution(&exec_without_intent.id).unwrap());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv())
+            .await
+            .is_err(),
+        "must not publish MergeIntentWaitSatisfied when no merge intent is active"
+    );
+
+    // Record an active merge intent; now every wait-satisfying transition emits.
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+
+    // 1. Review skipped publishes `review_skipped`.
+    let skip_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    db.record_settled_review_skip(
+        &skip_exec.id,
+        &task,
+        Some("head-2"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "review_skipped".into(),
+            head_sha: Some("head-2".into()),
+        })
+    );
+
+    // 2. Standalone PrReview execution ending without a verdict publishes
+    //    `review_ended_without_verdict`.
+    let review_exec = db
+        .create_execution(
+            CreateExecutionInput::builder()
+                .work_item_id(&task)
+                .kind(ExecutionKind::PrReview)
+                .status(ExecutionStatus::Running)
+                .build(),
+        )
+        .unwrap();
+    assert!(db.cancel_running_execution(&review_exec.id).unwrap());
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "review_ended_without_verdict".into(),
+            head_sha: None,
+        })
+    );
+
+    // 3. Settling a CI remediation publishes `ci_remediation_settled`.
+    let item = db.get_work_item(&task).unwrap();
+    let ci_attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(item.product_id())
+                .work_item_id(&task)
+                .pr_url(pr)
+                .pr_number(1)
+                .head_branch("feat/merge-audit")
+                .head_sha_at_trigger("head-2")
+                .attempt_kind("worker")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("ci remediation inserted");
+    db.mark_ci_remediation_succeeded(&ci_attempt.id, Some("head-3"))
+        .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "ci_remediation_settled".into(),
+            head_sha: Some("head-3".into()),
+        })
+    );
+}

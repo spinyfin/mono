@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use boss_event_bus::{Event, EventBus};
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG};
+use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG, MERGE_FLOW_REVIEW_WAKEUP_FLAG};
 use boss_observation_contracts::{
     DesignDetection, OpenPrCiStatus, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState,
 };
@@ -460,5 +460,82 @@ async fn subscriber_timeout_releases_apply_lock_and_processes_next_event() {
         .await;
     // The next event needs the same apply lock; reaching the host proves both
     // cancellation released it and the sequential subscriber kept processing.
+    handle.abort();
+}
+
+#[tokio::test]
+async fn review_wakeup_flag_gates_wait_satisfied_without_affecting_other_merge_events() {
+    let pr = "https://github.com/example/merge-flow/pull/9105";
+    let (db, bus, id) = seed_in_review_with_intent(pr);
+    let probe = StubProbe::new();
+    probe.set_with_base_head(
+        pr,
+        PrLifecycleState::Open(OpenPrStatus {
+            mergeability: OpenPrMergeability::Clean,
+            ci: OpenPrCiStatus::Clean,
+        }),
+        "base-1",
+        "head-1",
+    );
+    let host = Arc::new(RecordingMergeHost::default());
+    let dir = tempdir().unwrap();
+    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("feature-flags.toml")));
+    assert!(
+        flags.is_enabled(MERGE_FLOW_REVIEW_WAKEUP_FLAG),
+        "merge_flow_review_wakeup must default ON"
+    );
+
+    let ready = Arc::new(Notify::new());
+    let handle = spawn_merge_flow_subscriber(
+        MergeFlowSubscriberServices::builder()
+            .work_db(db.clone())
+            .probe(probe.clone())
+            .publisher(Arc::new(RecordingPublisher::default()))
+            .host(host.clone())
+            .event_bus(bus.clone())
+            .feature_flags(flags.clone())
+            .ready(ready.clone())
+            .build(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("subscriber ready");
+
+    // With flag ON (default), MergeIntentWaitSatisfied immediately wakes settlement.
+    bus.publish(Event::MergeIntentWaitSatisfied {
+        work_item_id: id.clone(),
+        pr_url: pr.into(),
+        reason: "review_verdict_applied".into(),
+        head_sha: Some("head-1".into()),
+    });
+    host.wait_for(|h| h.after_conflict_resumed.load(Ordering::SeqCst) >= 1)
+        .await;
+    assert_eq!(host.after_conflict_resumed.load(Ordering::SeqCst), 1);
+
+    // Turning merge_flow_review_wakeup OFF suppresses MergeIntentWaitSatisfied...
+    flags.set(MERGE_FLOW_REVIEW_WAKEUP_FLAG, false).unwrap();
+    bus.publish(Event::MergeIntentWaitSatisfied {
+        work_item_id: id.clone(),
+        pr_url: pr.into(),
+        reason: "review_skipped".into(),
+        head_sha: Some("head-1".into()),
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        host.after_conflict_resumed.load(Ordering::SeqCst),
+        1,
+        "flag OFF must ignore MergeIntentWaitSatisfied"
+    );
+
+    // ...while existing MergeIntentReadyToSettle events still work normally.
+    bus.publish(Event::MergeIntentReadyToSettle {
+        work_item_id: id,
+        pr_url: pr.into(),
+        head_sha: Some("head-1".into()),
+    });
+    host.wait_for(|h| h.after_conflict_resumed.load(Ordering::SeqCst) >= 2)
+        .await;
+    assert_eq!(host.after_conflict_resumed.load(Ordering::SeqCst), 2);
+
     handle.abort();
 }

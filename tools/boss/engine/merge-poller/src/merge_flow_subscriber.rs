@@ -7,7 +7,11 @@
 //! - [`Event::PrMergeabilityConflicting`] (PR mergeability changed to conflicting
 //!   while a merge intent is active),
 //! - [`Event::MergeIntentReadyToSettle`] (conflict resolution landed or PR
-//!   mergeability/CI became clean+green while a merge intent is active).
+//!   mergeability/CI became clean+green while a merge intent is active),
+//! - [`Event::MergeIntentWaitSatisfied`] (a review verdict was applied, a
+//!   review was skipped, a review run or batch ended without a verdict, a
+//!   review hold or scope decision cleared, or CI remediation settled while a
+//!   merge intent is active; gated by `merge_flow_review_wakeup`, default ON).
 //!
 //! When an event arrives, this subscriber acquires the same per-PR apply lock
 //! (`with_pr_apply_locks`) as the merge-poller sweep, re-reads authoritative DB
@@ -27,7 +31,7 @@ use std::sync::Arc;
 
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter, spawn_supervised};
 use boss_execution_contracts::{CubeClient, ExecutionPublisher};
-use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG};
+use boss_feature_flags::{FeatureFlagsStore, MERGE_FLOW_EVENT_BUS_FLAG, MERGE_FLOW_REVIEW_WAKEUP_FLAG};
 use boss_observation_contracts::CompletionRequests;
 use boss_work_db::{PendingMergeCheck, TaskStatus, WorkDb, WorkItem};
 
@@ -62,6 +66,12 @@ impl MergeFlowSubscriberServices {
             .as_deref()
             .is_none_or(|flags| flags.is_enabled(MERGE_FLOW_EVENT_BUS_FLAG))
     }
+
+    fn review_wakeup_enabled(&self) -> bool {
+        self.feature_flags
+            .as_deref()
+            .is_none_or(|flags| flags.is_enabled(MERGE_FLOW_REVIEW_WAKEUP_FLAG))
+    }
 }
 
 /// Topic filter covering every merge-flow event this subscriber reacts to.
@@ -71,6 +81,7 @@ pub fn merge_flow_topic_filter() -> TopicFilter {
         EventKind::DirectMergeAttemptFailed,
         EventKind::PrMergeabilityConflicting,
         EventKind::MergeIntentReadyToSettle,
+        EventKind::MergeIntentWaitSatisfied,
     ])
 }
 
@@ -111,6 +122,7 @@ enum MergeFlowTrigger<'a> {
     DirectMergeFailed { classification: &'a str },
     MergeabilityConflicting,
     ReadyToSettle,
+    WaitSatisfied,
     RecoveryScan,
 }
 
@@ -191,6 +203,23 @@ pub async fn handle_merge_flow_event(services: &MergeFlowSubscriberServices, eve
             work_item_id, pr_url, ..
         } => {
             reconcile_item_for_trigger(services, work_item_id, pr_url, MergeFlowTrigger::ReadyToSettle).await;
+        }
+        Event::MergeIntentWaitSatisfied {
+            work_item_id,
+            pr_url,
+            reason,
+            ..
+        } => {
+            if !services.review_wakeup_enabled() {
+                return;
+            }
+            tracing::debug!(
+                work_item_id,
+                pr_url,
+                reason,
+                "merge flow subscriber: wait satisfied; re-evaluating active merge request",
+            );
+            reconcile_item_for_trigger(services, work_item_id, pr_url, MergeFlowTrigger::WaitSatisfied).await;
         }
         _ => {}
     }
@@ -366,7 +395,7 @@ async fn reconcile_item_unlocked(
                     .as_ref()
                     .is_none_or(|owed| owed.declined_reason.is_none() && owed.stopped_attempt_reason.is_none())
         }
-        MergeFlowTrigger::ReadyToSettle => {
+        MergeFlowTrigger::ReadyToSettle | MergeFlowTrigger::WaitSatisfied => {
             (active_intent.is_some() || resolving_requested)
                 && active_github_intent.is_none()
                 && !trunk_live_in_queue

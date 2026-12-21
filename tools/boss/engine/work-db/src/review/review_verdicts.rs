@@ -526,7 +526,15 @@ impl WorkDb {
         {
             crate::review_batches::resolve_admission_deferred_attention_for_cycle_in_tx(&tx, cycle_root_id, head)?;
         }
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+            &tx,
+            &mut pending,
+            cycle_root_id,
+            "review_skipped",
+            resolved_head.as_deref(),
+        )?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(())
     }
 

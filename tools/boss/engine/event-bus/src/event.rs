@@ -85,6 +85,18 @@ pub enum Event {
         pr_url: String,
         head_sha: Option<String>,
     },
+    /// A local review or remediation wait condition that can unblock an active
+    /// merge request settled (for example, a review verdict was applied, a
+    /// review was skipped, a review run or batch ended without a verdict, a
+    /// review hold or scope decision cleared, or CI remediation settled), so
+    /// the merge-flow subscriber should re-evaluate the standing merge request
+    /// immediately without waiting for another PR poll transition.
+    MergeIntentWaitSatisfied {
+        work_item_id: String,
+        pr_url: String,
+        reason: String,
+        head_sha: Option<String>,
+    },
 }
 
 /// The discriminant of an [`Event`], with no payload — what
@@ -110,6 +122,7 @@ pub enum EventKind {
     DirectMergeAttemptFailed,
     PrMergeabilityConflicting,
     MergeIntentReadyToSettle,
+    MergeIntentWaitSatisfied,
 }
 
 impl EventKind {
@@ -138,6 +151,7 @@ impl EventKind {
             EventKind::DirectMergeAttemptFailed => "direct_merge_attempt_failed",
             EventKind::PrMergeabilityConflicting => "pr_mergeability_conflicting",
             EventKind::MergeIntentReadyToSettle => "merge_intent_ready_to_settle",
+            EventKind::MergeIntentWaitSatisfied => "merge_intent_wait_satisfied",
         }
     }
 }
@@ -164,6 +178,7 @@ impl Event {
             Event::DirectMergeAttemptFailed { .. } => EventKind::DirectMergeAttemptFailed,
             Event::PrMergeabilityConflicting { .. } => EventKind::PrMergeabilityConflicting,
             Event::MergeIntentReadyToSettle { .. } => EventKind::MergeIntentReadyToSettle,
+            Event::MergeIntentWaitSatisfied { .. } => EventKind::MergeIntentWaitSatisfied,
         }
     }
 
@@ -196,6 +211,7 @@ impl Event {
             Event::DirectMergeAttemptFailed { work_item_id, .. } => work_item_id.clone(),
             Event::PrMergeabilityConflicting { work_item_id, .. } => work_item_id.clone(),
             Event::MergeIntentReadyToSettle { work_item_id, .. } => work_item_id.clone(),
+            Event::MergeIntentWaitSatisfied { work_item_id, .. } => work_item_id.clone(),
         }
     }
 }

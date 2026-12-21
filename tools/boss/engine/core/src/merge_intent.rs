@@ -867,7 +867,8 @@ async fn settle_with_delta_options(
     if options.auto_review_bounce
         && !task.has_in_progress_revision
         && let (Some(head), Some(dispatcher)) = (current_head.as_deref(), delta_review)
-        && let Some(result) = bounce::reconcile(
+    {
+        match bounce::reconcile(
             db,
             &intent,
             bounce::ReconcileInput {
@@ -880,13 +881,23 @@ async fn settle_with_delta_options(
             options,
         )
         .await?
-    {
-        if matches!(result, Settled::Ended(_))
-            && let Some(parked) = parked_trunk.as_ref()
         {
-            db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+            bounce::ReconcileOutcome::NotApplicable => {}
+            bounce::ReconcileOutcome::ContinueWithCompletedReview => {
+                let Some(refreshed) = db.active_merge_intent(&candidate.work_item_id, &candidate.pr_url)? else {
+                    return Ok(Some(Settled::ReviewProgress));
+                };
+                intent = refreshed;
+            }
+            bounce::ReconcileOutcome::Settled(result) => {
+                if matches!(result, Settled::Ended(_))
+                    && let Some(parked) = parked_trunk.as_ref()
+                {
+                    db.retire_trunk_merge_intent(&parked.id, "cancelled")?;
+                }
+                return Ok(Some(result));
+            }
         }
-        return Ok(Some(result));
     }
     if !allows_settle && intent.reason.as_deref() != Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW) {
         let reason = match task.blocked_reason.as_deref() {

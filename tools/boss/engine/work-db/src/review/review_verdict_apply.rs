@@ -964,6 +964,15 @@ impl WorkDb {
                 &batch.target_sha,
             )?;
         }
+        if batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && !stale_head {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &batch.cycle_root_id,
+                "review_verdict_applied",
+                Some(verdict.target_sha.as_str()),
+            )?;
+        }
 
         // A clean pass can leave every row in the same status. Publish the
         // changed projection after commit rather than relying on a later

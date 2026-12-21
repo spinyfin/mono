@@ -1228,6 +1228,15 @@ pub(crate) fn fail_review_batch_with_attention(
     {
         crate::cascade_dependents_after_prereq_status_change(pending, tx, &released_id, "in_review", now)?;
     }
+    if batch.phase == ReviewBatchPhase::PreMerge {
+        let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+            tx,
+            pending,
+            &batch.cycle_root_id,
+            "review_ended_without_verdict",
+            Some(&batch.target_sha),
+        )?;
+    }
     Ok(())
 }
 
@@ -1701,6 +1710,15 @@ impl WorkDb {
         for released_id in &released {
             crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, released_id, "in_review", &now)?;
         }
+        if !released.is_empty() {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &cycle_root_id,
+                "review_hold_released",
+                Some(target_sha),
+            )?;
+        }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(if released.iter().any(|id| id == revision_id) {
             ReviewHoldSettlement::Released {
@@ -1742,6 +1760,13 @@ impl WorkDb {
         let mut pending = PendingEvents::new();
         if released {
             crate::cascade_dependents_after_prereq_status_change(&mut pending, &tx, work_item_id, "in_review", &now)?;
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                work_item_id,
+                "review_hold_released",
+                None,
+            )?;
         }
         commit_and_publish(tx, pending, &self.event_bus)?;
         Ok(released)
@@ -2794,12 +2819,12 @@ impl WorkDb {
             // releases a revision held for a reaped batch's head until a
             // replacement generation decides that head, and nothing does once
             // the generation cap allows no replacement.
-            if let Some((phase, target_sha)) = reaped_target
-                && phase == ReviewBatchPhase::PreMerge.as_str()
-                && deleted_at.is_none()
-            {
+            let pre_merge_reaped_target = reaped_target.as_ref().and_then(|(phase, target_sha)| {
+                (phase == ReviewBatchPhase::PreMerge.as_str() && deleted_at.is_none()).then_some(target_sha.as_str())
+            });
+            if let Some(target_sha) = pre_merge_reaped_target {
                 for released_id in
-                    release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, &target_sha, &now)?
+                    release_held_revision_after_terminal_batch_in_tx(&tx, &cycle_root_id, target_sha, &now)?
                 {
                     crate::cascade_dependents_after_prereq_status_change(
                         &mut pending,
@@ -2867,7 +2892,7 @@ impl WorkDb {
                 crate::workitems::insert_attention_item_row(
                     &tx,
                     &CreateAttentionItemInput::builder()
-                        .work_item_id(cycle_root_id)
+                        .work_item_id(&cycle_root_id)
                         .kind(PR_REVIEW_BATCH_STALE_ATTENTION_KIND)
                         .title("Automated reviewer: review batch reaped")
                         .body_markdown(format!(
@@ -2881,6 +2906,15 @@ impl WorkDb {
                              head unreviewed for a human to decide."
                         ))
                         .build(),
+                )?;
+            }
+            if !pr_ended && let Some(target_sha) = pre_merge_reaped_target {
+                let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                    &tx,
+                    &mut pending,
+                    &cycle_root_id,
+                    "review_ended_without_verdict",
+                    Some(target_sha),
                 )?;
             }
             commit_and_publish(tx, pending, &self.event_bus)?;

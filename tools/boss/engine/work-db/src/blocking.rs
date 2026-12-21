@@ -1933,7 +1933,17 @@ impl WorkDb {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let updated = mark_ci_remediation_succeeded_in_tx(&tx, attempt_id, head_sha_after)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        if let Some(ref attempt) = updated {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &attempt.work_item_id,
+                "ci_remediation_settled",
+                head_sha_after.or(attempt.head_sha_after.as_deref()),
+            )?;
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(updated)
     }
 
@@ -2030,7 +2040,15 @@ impl WorkDb {
             params![work_item_id],
         )?;
         crate::merge_intent_continuation::clear_ci_budget_exhausted_on_card(&tx, &work_item_id)?;
-        tx.commit()?;
+        let mut pending = PendingEvents::new();
+        let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+            &tx,
+            &mut pending,
+            &work_item_id,
+            "ci_remediation_settled",
+            head_sha.or(updated.head_sha_after.as_deref()),
+        )?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(Some(updated))
     }
 
@@ -2456,10 +2474,18 @@ impl WorkDb {
             )?;
         }
         let updated = query_ci_remediation(&tx, attempt_id)?;
+        let mut pending = PendingEvents::new();
         if let Some(ref row) = updated {
             ci_repair_outcomes::mark_exclusion_in_tx(&tx, attempt_id, CiRepairExclusion::Rebase, row)?;
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &row.work_item_id,
+                "ci_remediation_settled",
+                head_sha.or(row.head_sha_after.as_deref()),
+            )?;
         }
-        tx.commit()?;
+        commit_and_publish(tx, pending, self.event_bus())?;
         Ok(updated)
     }
 }

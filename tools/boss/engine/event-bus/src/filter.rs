@@ -43,6 +43,7 @@ impl TopicFilter {
             EventKind::DirectMergeAttemptFailed,
             EventKind::PrMergeabilityConflicting,
             EventKind::MergeIntentReadyToSettle,
+            EventKind::MergeIntentWaitSatisfied,
         ])
     }
 
