@@ -119,7 +119,6 @@ mod critical_requests;
 mod decision_notifications;
 mod decisions;
 #[cfg(test)]
-#[path = "app/design_docs/tests/socket_tests.rs"]
 mod design_doc_socket_tests;
 mod dispatch;
 mod dispatch_focus;
