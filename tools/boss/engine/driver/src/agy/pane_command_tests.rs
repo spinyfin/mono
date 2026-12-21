@@ -14,6 +14,8 @@ fn environment(root: &Path) -> AgyProcessEnvironment {
 
 #[test]
 fn model_id_rung_is_the_suffix_only() {
+    assert_eq!(model_id_rung("gemini-helium-xhigh"), Some("xhigh"));
+    assert_eq!(model_id_rung("gemini-helium-max"), None);
     assert_eq!(model_id_rung("gemini-4-hydrogen-xhigh"), Some("xhigh"));
     assert_eq!(model_id_rung("gemini-3.8-flash-low"), Some("low"));
     assert_eq!(model_id_rung("gemini-4-carbon"), None);
@@ -105,6 +107,7 @@ fn every_selected_gemini_family_launches_with_matching_thinking_level() {
     let environment = environment(tmp.path());
     let menu = &super::super::AGY_DESCRIPTOR.model_menu;
     for (family, expected_rung) in [
+        ("gemini-helium", "xhigh"),
         ("gemini-4-hydrogen", "xhigh"),
         ("gemini-4-neon", "xhigh"),
         ("gemini-4-carbon", "high"),

@@ -1557,6 +1557,11 @@ impl ServerState {
                 .get(boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG)
                 .unwrap_or(true),
         );
+        boss_engine_driver::set_agy_helium_default_enabled(
+            feature_flags
+                .get(boss_feature_flags::AGY_HELIUM_DEFAULT_FLAG)
+                .unwrap_or(true),
+        );
         work_db.set_metadata(
             boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG,
             &feature_flags

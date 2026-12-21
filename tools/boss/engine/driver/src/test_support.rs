@@ -23,6 +23,7 @@ use super::{
 thread_local! {
     pub(crate) static OPENCODE_HOMES_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(crate) static BEDROCK_OPENCODE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static AGY_HELIUM_DEFAULT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static CLAUDE_CONFIG_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
         std::cell::RefCell::new(None)
     };
@@ -62,6 +63,27 @@ pub fn bedrock_opencode_override(enabled: bool) -> BedrockOpencodeOverride {
 impl Drop for BedrockOpencodeOverride {
     fn drop(&mut self) {
         BEDROCK_OPENCODE_OVERRIDE.with(|value| value.set(self.prior));
+    }
+}
+
+/// Thread-scoped switch for current-thread runtime tests of the
+/// `agy_helium_default` flag. Set/unset RPCs update this override instead of
+/// racing unrelated tests' process-wide selection.
+pub struct AgyHeliumDefaultOverride {
+    prior: Option<bool>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub fn agy_helium_default_override(enabled: bool) -> AgyHeliumDefaultOverride {
+    AgyHeliumDefaultOverride {
+        prior: AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| value.replace(Some(enabled))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl Drop for AgyHeliumDefaultOverride {
+    fn drop(&mut self) {
+        AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| value.set(self.prior));
     }
 }
 

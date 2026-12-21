@@ -1,72 +1,100 @@
 use super::*;
 
 #[test]
-fn agy_generic_pool_automation_keeps_hydrogen() {
-    let cfg = resolve_spawn_config(
-        &SpawnResolutionInput::builder()
-            .task_driver("agy")
-            .execution_kind(&ExecutionKind::ChoreImplementation)
-            .pool_model_override(PoolModelTier::Strong)
-            .reasoning(ReasoningMode::Investigation)
-            .effort_level(EffortLevel::Large)
-            .build(),
-    )
-    .unwrap();
-    assert_eq!(cfg.model, "gemini-4-hydrogen-xhigh");
+fn agy_generic_pool_automation_uses_helium_and_reverts_when_flag_off() {
+    let input = SpawnResolutionInput::builder()
+        .task_driver("agy")
+        .execution_kind(&ExecutionKind::ChoreImplementation)
+        .pool_model_override(PoolModelTier::Strong)
+        .reasoning(ReasoningMode::Investigation)
+        .effort_level(EffortLevel::Large)
+        .build();
+    let cfg = resolve_spawn_config(&input).unwrap();
+    assert_eq!(cfg.model, "gemini-helium-xhigh");
+
+    let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
+    let legacy_cfg = resolve_spawn_config(&input).unwrap();
+    assert_eq!(legacy_cfg.model, "gemini-4-hydrogen-xhigh");
 }
 
 #[test]
 fn agy_execution_roles_override_inherited_reasoning_and_pool() {
-    for (kind, family) in [
-        (ExecutionKind::Progression, "hydrogen"),
-        (ExecutionKind::AutomationTriage, "hydrogen"),
-        (ExecutionKind::AnswerAgent, "hydrogen"),
-        (ExecutionKind::ConflictResolution, "hydrogen"),
-        (ExecutionKind::CiRemediation, "hydrogen"),
-        (ExecutionKind::PrReview, "neon"),
-        (ExecutionKind::PrReviewGuide, "neon"),
-        (ExecutionKind::ProductDesign, "carbon"),
-        (ExecutionKind::ProjectDesign, "carbon"),
-        (ExecutionKind::InvestigationImplementation, "carbon"),
+    for (kind, expected_default, expected_legacy) in [
+        (ExecutionKind::Progression, "gemini-helium", "gemini-4-hydrogen"),
+        (ExecutionKind::AutomationTriage, "gemini-helium", "gemini-4-hydrogen"),
+        (ExecutionKind::AnswerAgent, "gemini-helium", "gemini-4-hydrogen"),
+        (ExecutionKind::ConflictResolution, "gemini-helium", "gemini-4-hydrogen"),
+        (ExecutionKind::CiRemediation, "gemini-helium", "gemini-4-hydrogen"),
+        (ExecutionKind::PrReview, "gemini-helium", "gemini-4-neon"),
+        (ExecutionKind::PrReviewGuide, "gemini-helium", "gemini-4-neon"),
+        (ExecutionKind::ProductDesign, "gemini-4-carbon", "gemini-4-carbon"),
+        (ExecutionKind::ProjectDesign, "gemini-4-carbon", "gemini-4-carbon"),
+        (
+            ExecutionKind::InvestigationImplementation,
+            "gemini-4-carbon",
+            "gemini-4-carbon",
+        ),
     ] {
-        let cfg = resolve_spawn_config(
-            &SpawnResolutionInput::builder()
-                .task_driver("agy")
-                .execution_kind(&kind)
-                .kind(&TaskKind::Design)
-                .reasoning(ReasoningMode::Investigation)
-                .pool_model_override(PoolModelTier::Strong)
-                .effort_level(EffortLevel::Large)
-                .build(),
-        )
-        .unwrap();
-        let rung = if family == "carbon" { "high" } else { "xhigh" };
-        assert_eq!(cfg.model, format!("gemini-4-{family}-{rung}"), "{kind}");
+        let input = SpawnResolutionInput::builder()
+            .task_driver("agy")
+            .execution_kind(&kind)
+            .kind(&TaskKind::Design)
+            .reasoning(ReasoningMode::Investigation)
+            .pool_model_override(PoolModelTier::Strong)
+            .effort_level(EffortLevel::Large)
+            .build();
+        let rung = if expected_default == "gemini-4-carbon" {
+            "high"
+        } else {
+            "xhigh"
+        };
+        let cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(cfg.model, format!("{expected_default}-{rung}"), "{kind}");
         assert_eq!(cfg.effort_value, Some(rung));
         assert_eq!(cfg.model_source, ModelResolutionSource::ExecutionKind);
+
+        let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
+        let legacy_cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(legacy_cfg.model, format!("{expected_legacy}-{rung}"), "legacy {kind}");
+        assert_eq!(legacy_cfg.effort_value, Some(rung));
+        assert_eq!(legacy_cfg.model_source, ModelResolutionSource::ExecutionKind);
     }
 }
 
 #[test]
 fn agy_revision_provenance_distinguishes_mechanical_and_review_work() {
-    for (prefix, family) in [
-        (boss_protocol::CREATED_VIA_CI_FIX_PREFIX, "hydrogen"),
-        (boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX, "hydrogen"),
-        (boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX, "neon"),
+    for (prefix, expected_default, expected_legacy) in [
+        (
+            boss_protocol::CREATED_VIA_CI_FIX_PREFIX,
+            "gemini-helium",
+            "gemini-4-hydrogen",
+        ),
+        (
+            boss_protocol::CREATED_VIA_MERGE_CONFLICT_PREFIX,
+            "gemini-helium",
+            "gemini-4-hydrogen",
+        ),
+        (
+            boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX,
+            "gemini-helium",
+            "gemini-4-neon",
+        ),
     ] {
         let origin = format!("{prefix}123");
-        let cfg = resolve_spawn_config(
-            &SpawnResolutionInput::builder()
-                .task_driver("agy")
-                .execution_kind(&ExecutionKind::RevisionImplementation)
-                .created_via(&origin)
-                .kind(&TaskKind::Revision)
-                .reasoning(ReasoningMode::Standard)
-                .effort_level(EffortLevel::Medium)
-                .build(),
-        )
-        .unwrap();
-        assert_eq!(cfg.model, format!("gemini-4-{family}-high"));
+        let input = SpawnResolutionInput::builder()
+            .task_driver("agy")
+            .execution_kind(&ExecutionKind::RevisionImplementation)
+            .created_via(&origin)
+            .kind(&TaskKind::Revision)
+            .reasoning(ReasoningMode::Standard)
+            .effort_level(EffortLevel::Medium)
+            .build();
+        let cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(cfg.model, format!("{expected_default}-high"));
+
+        let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
+        let legacy_cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(legacy_cfg.model, format!("{expected_legacy}-high"));
     }
 }
 
@@ -86,14 +114,16 @@ fn agy_design_and_investigation_rows_and_default() {
         assert_eq!(cfg.model, "gemini-4-carbon-medium");
     }
     for reasoning in [None, Some(ReasoningMode::Standard)] {
-        let cfg = resolve_spawn_config(
-            &SpawnResolutionInput::builder()
-                .task_driver("agy")
-                .maybe_reasoning(reasoning)
-                .build(),
-        )
-        .unwrap();
-        assert_eq!(cfg.model, "gemini-4-neon-medium");
+        let input = SpawnResolutionInput::builder()
+            .task_driver("agy")
+            .maybe_reasoning(reasoning)
+            .build();
+        let cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(cfg.model, "gemini-helium-medium");
+
+        let _legacy = boss_engine_driver::test_support::agy_helium_default_override(false);
+        let legacy_cfg = resolve_spawn_config(&input).unwrap();
+        assert_eq!(legacy_cfg.model, "gemini-4-neon-medium");
     }
 }
 

@@ -22,7 +22,7 @@ fn post_merge_effort_changes_only_the_post_merge_reviewer() {
             .updated_at("1")
             .execution_id("execution")
             .build();
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None, false).unwrap();
         let post_merge = role == ReviewBatchMemberRole::PostMergeReviewer;
         assert_eq!(
             config.effort_level,
@@ -180,7 +180,7 @@ fn sonnet_is_permanent_only_for_claude_post_merge_reviewers() {
             .updated_at("1")
             .execution_id("execution")
             .build();
-        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None).unwrap();
+        let config = super::resolve_batch_reviewer_spawn(&registry, &member, None, None, false).unwrap();
         assert_eq!(config.driver, driver);
         assert_eq!(config.model, expected, "{role:?}");
         let post_merge = role == ReviewBatchMemberRole::PostMergeReviewer;

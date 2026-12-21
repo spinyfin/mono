@@ -2774,7 +2774,10 @@ pub use provider_limit::{
     HardDriverRefusal, ProviderLimitKind, ProviderLimitSignal, classify_hard_driver_refusal,
     format_quota_terminal_detail, redact_diagnostic,
 };
-pub use registry::{DriverRegistry, UnknownDriverSlug, bedrock_opencode_acp_enabled, set_bedrock_opencode_acp_enabled};
+pub use registry::{
+    DriverRegistry, UnknownDriverSlug, agy_helium_default_enabled, bedrock_opencode_acp_enabled,
+    live_agy_review_member_model, set_agy_helium_default_enabled, set_bedrock_opencode_acp_enabled,
+};
 
 pub mod test_support;
 

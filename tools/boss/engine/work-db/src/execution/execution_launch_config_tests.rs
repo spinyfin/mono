@@ -14,8 +14,8 @@ fn run_model(db: &WorkDb, run_id: &str) -> Option<String> {
 #[test]
 fn agy_selected_model_is_recorded_on_execution_run_and_allocation() {
     for (effort, reasoning, expected) in [
-        (EffortLevel::Small, ReasoningMode::Standard, "gemini-4-hydrogen-medium"),
-        (EffortLevel::Large, ReasoningMode::Standard, "gemini-4-neon-xhigh"),
+        (EffortLevel::Small, ReasoningMode::Standard, "gemini-helium-medium"),
+        (EffortLevel::Large, ReasoningMode::Standard, "gemini-helium-xhigh"),
         (EffortLevel::Large, ReasoningMode::Investigation, "gemini-4-carbon-high"),
     ] {
         let (_dir, db) = open_db();

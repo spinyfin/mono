@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BEDROCK_OPENCODE_ACP_ENABLED: AtomicBool = AtomicBool::new(true);
+static AGY_HELIUM_DEFAULT_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn bedrock_opencode_acp_enabled() -> bool {
     crate::test_support::BEDROCK_OPENCODE_OVERRIDE
@@ -26,6 +27,57 @@ pub fn set_bedrock_opencode_acp_enabled(enabled: bool) {
     });
     if !scoped {
         BEDROCK_OPENCODE_ACP_ENABLED.store(enabled, Ordering::Release);
+    }
+}
+
+/// Whether Antigravity (`agy`) uses Gemini Helium for light, standard, and
+/// review tiers (mirroring the `agy_helium_default` feature flag). When `false`,
+/// Antigravity reverts to the legacy Hydrogen (light) + Neon (standard/review) split.
+pub fn agy_helium_default_enabled() -> bool {
+    crate::test_support::AGY_HELIUM_DEFAULT_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or_else(|| AGY_HELIUM_DEFAULT_ENABLED.load(Ordering::Acquire))
+}
+
+/// Family an unstarted agy review member should launch with under the live
+/// `agy_helium_default` descriptor. Supervisors already re-resolve through
+/// their role path and return `None` here. Ordinary members use the review
+/// tier (Helium, or Neon when the flag is off). The Small default (Helium,
+/// or Hydrogen when the flag is off) is only the light-fallback slot:
+/// `AgyReviewer` in a single-reviewer batch. A member recovery moved onto
+/// agy keeps the review tier even in a solo batch. Effort, driver assignment,
+/// and in-flight runs are out of scope.
+pub fn live_agy_review_member_model(
+    requested_driver: &str,
+    role: boss_protocol::ReviewBatchMemberRole,
+    single_reviewer: bool,
+) -> Option<&'static str> {
+    if requested_driver != boss_protocol::DRIVER_SLUG_AGY || role == boss_protocol::ReviewBatchMemberRole::Supervisor {
+        return None;
+    }
+    let registry = DriverRegistry::default();
+    let menu = &registry.get("agy").expect("agy registered").descriptor().model_menu;
+    Some(
+        if role == boss_protocol::ReviewBatchMemberRole::AgyReviewer && single_reviewer {
+            (menu.default_model_for_level)(boss_protocol::EffortLevel::Small)
+        } else {
+            (menu.review_model_for_tier)(boss_protocol::ReviewModelTier::Balanced)
+        },
+    )
+}
+
+/// Mirror the live `agy_helium_default` engine feature flag.
+pub fn set_agy_helium_default_enabled(enabled: bool) {
+    let scoped = crate::test_support::AGY_HELIUM_DEFAULT_OVERRIDE.with(|value| {
+        if value.get().is_some() {
+            value.set(Some(enabled));
+            true
+        } else {
+            false
+        }
+    });
+    if !scoped {
+        AGY_HELIUM_DEFAULT_ENABLED.store(enabled, Ordering::Release);
     }
 }
 
@@ -501,6 +553,8 @@ mod tests {
             assert_eq!(registry.native_owner_for_model(model), Some("claude"));
         }
         assert_eq!(registry.native_owner_for_model("gpt-6-astra"), Some("codex"));
+        assert_eq!(registry.native_owner_for_model("gemini-helium"), Some("agy"));
+        assert_eq!(registry.native_owner_for_model("gemini-helium-high"), Some("agy"));
         assert_eq!(registry.native_owner_for_model("gemini-4-neon"), Some("agy"));
         assert_eq!(registry.native_owner_for_model("unknown-model"), None);
     }
@@ -610,7 +664,41 @@ mod tests {
         assert_eq!(driver.descriptor().agent_rules_filename, "AGENTS.md");
         assert_eq!(driver.descriptor().binary, "agy");
         assert_eq!(driver.descriptor().label, "Antigravity");
+        assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-helium");
+        let _legacy = crate::test_support::agy_helium_default_override(false);
         assert_eq!(driver.descriptor().model_menu.engine_default, "gemini-4-neon");
+    }
+
+    #[test]
+    fn live_agy_review_member_model_follows_the_helium_flag() {
+        use boss_protocol::ReviewBatchMemberRole::{AgyReviewer, ClaudeReviewer, Supervisor};
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, false),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, true),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", ClaudeReviewer, true),
+            Some("gemini-helium")
+        );
+        assert_eq!(super::live_agy_review_member_model("agy", Supervisor, false), None);
+        assert_eq!(super::live_agy_review_member_model("claude", AgyReviewer, false), None);
+        let _legacy = crate::test_support::agy_helium_default_override(false);
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, false),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", AgyReviewer, true),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(
+            super::live_agy_review_member_model("agy", ClaudeReviewer, true),
+            Some("gemini-4-neon")
+        );
     }
 
     /// Acceptance: `--driver codex` resolves in the registry and the
