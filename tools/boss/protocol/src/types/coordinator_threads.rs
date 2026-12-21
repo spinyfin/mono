@@ -90,6 +90,117 @@ pub struct CoordinatorThreadSummary {
     pub links: Vec<CoordinatorThreadLink>,
 }
 
+/// Operations on [`crate::FrontendRequest::CoordinatorThreads`].
+///
+/// Flattened onto the request under `op`, so the wire form is
+/// `{"type":"coordinator_threads","op":"list",...}`. Gated to interactive
+/// `PeerClass::Coordinator` and human terminal callers (refused to `Worker`,
+/// `Progression`, and `BackgroundCoordinator`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CoordinatorThreadsOperation {
+    /// List threads scoped to one product (defaulting to the app's selected
+    /// product) or across all products when `all_products` is set.
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<String>,
+        #[serde(default)]
+        all_products: bool,
+        #[serde(default)]
+        include_closed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+    },
+    /// Show thread metadata, linked targets, and redacted cross-session
+    /// excerpts from perpetual `WorkDb` history.
+    Show {
+        /// Thread id (`thr_...`) or title query.
+        selector: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Attach a turn and/or work-item/project link to an existing thread or
+    /// create a new manual thread with `new_title`.
+    Tag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<String>,
+        /// `"current"` or a durable `turn_uid` (`<session_id>:turn:<n>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        /// Work-item or project selector/id to link.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    /// Remove a turn tag and/or work-item/project link from a thread.
+    Untag {
+        thread_id: String,
+        /// `"current"` or a durable `turn_uid` (`<session_id>:turn:<n>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        /// Work-item or project selector/id to unlink.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<String>,
+    },
+    /// Rename a thread (marks `title_source = "manual"`) and optionally update
+    /// its status line.
+    Rename {
+        thread_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_line: Option<String>,
+    },
+    /// Manually close a thread (`status = "closed"`, `close_reason = "manual"`).
+    Close { thread_id: String },
+    /// Reopen a closed, resolved, or expired thread (`status = "active"`).
+    Reopen { thread_id: String },
+}
+
+/// One redacted cross-session excerpt returned by
+/// [`CoordinatorThreadsOperation::Show`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
+pub struct CoordinatorThreadExcerpt {
+    pub item_uid: String,
+    pub session_id: String,
+    pub turn_uid: String,
+    pub created_at_ms: u64,
+    pub driver: String,
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+/// Outcome of [`crate::FrontendRequest::CoordinatorThreads`], carried on
+/// [`crate::FrontendEvent::CoordinatorThreadsResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoordinatorThreadsOutcome {
+    List {
+        threads: Vec<CoordinatorThreadSummary>,
+        threads_enabled: bool,
+    },
+    Show {
+        thread: Box<CoordinatorThreadSummary>,
+        excerpts: Vec<CoordinatorThreadExcerpt>,
+        total_items: usize,
+        truncated: bool,
+        threads_enabled: bool,
+    },
+    Updated {
+        thread: Box<CoordinatorThreadSummary>,
+        #[serde(default)]
+        tagged_items: usize,
+        #[serde(default)]
+        untagged_items: usize,
+        threads_enabled: bool,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +231,87 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<CoordinatorChatItemThreadTags>(&serde_json::to_string(&tags).unwrap()).unwrap(),
             tags
+        );
+    }
+
+    #[test]
+    fn coordinator_threads_operations_and_outcomes_roundtrip() {
+        let ops = [
+            CoordinatorThreadsOperation::List {
+                product_id: Some("prod_a".into()),
+                all_products: false,
+                include_closed: true,
+                search: Some("cache".into()),
+            },
+            CoordinatorThreadsOperation::Show {
+                selector: "thr_example".into(),
+                limit: Some(25),
+            },
+            CoordinatorThreadsOperation::Tag {
+                thread_id: None,
+                new_title: Some("Cache migration".into()),
+                product_id: Some("prod_a".into()),
+                turn: Some("current".into()),
+                link: Some("boss/T19".into()),
+            },
+            CoordinatorThreadsOperation::Untag {
+                thread_id: "thr_example".into(),
+                turn: Some("gen:1:turn:2".into()),
+                link: Some("task_1".into()),
+            },
+            CoordinatorThreadsOperation::Rename {
+                thread_id: "thr_example".into(),
+                title: "Renamed".into(),
+                status_line: Some("Waiting on review".into()),
+            },
+            CoordinatorThreadsOperation::Close {
+                thread_id: "thr_example".into(),
+            },
+            CoordinatorThreadsOperation::Reopen {
+                thread_id: "thr_example".into(),
+            },
+        ];
+        for op in ops {
+            let encoded = serde_json::to_value(&op).unwrap();
+            assert!(encoded["op"].is_string(), "{encoded}");
+            assert_eq!(
+                serde_json::from_value::<CoordinatorThreadsOperation>(encoded).unwrap(),
+                op
+            );
+        }
+
+        let thread = CoordinatorThreadSummary::builder()
+            .id("thr_example")
+            .primary_product_id("product_a")
+            .title("Cache rollout")
+            .creation_trigger(CoordinatorThreadCreationTrigger::Manual)
+            .created_at(1)
+            .updated_at(2)
+            .last_activity_at(2)
+            .build();
+        let outcome = CoordinatorThreadsOutcome::Show {
+            thread: Box::new(thread),
+            excerpts: vec![
+                CoordinatorThreadExcerpt::builder()
+                    .item_uid("gen:1:user-1")
+                    .session_id("gen:1")
+                    .turn_uid("gen:1:turn:1")
+                    .created_at_ms(1_700_000_000_000)
+                    .driver("claude")
+                    .kind("message")
+                    .role("operator")
+                    .text("Let's migrate the cache.")
+                    .build(),
+            ],
+            total_items: 1,
+            truncated: false,
+            threads_enabled: true,
+        };
+        let encoded = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(encoded["type"], "show");
+        assert_eq!(
+            serde_json::from_value::<CoordinatorThreadsOutcome>(encoded).unwrap(),
+            outcome
         );
     }
 }

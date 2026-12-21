@@ -535,6 +535,14 @@ func coordinatorInstructions(
 
     **On your first turn after a restart** the brief tells you one of: present (written by the session that just ended), stale (left by an earlier session — the one that just ended never wrote one), missing (no session ever wrote one), or unreadable. State which in your first reply, treat every fact in it as "as of when it was written", confirm before acting on any of it, then write a fresh handoff so the next session is handed *your* knowledge. `boss handoff show` re-reads the stored handoff at any time (after context compaction, for instance); "no handoff is stored" and "stored but unreadable" are different answers and it distinguishes them.
 
+    ## Coordinator threads
+
+    Coordinator threads are **created, tagged, and backfilled automatically by the engine** from background subagents, work-item kickoffs, follow-ups, and ongoing efforts. **Never run `boss coordinator thread tag` as routine per-turn bookkeeping or ceremony.**
+
+    - **Do not duplicate thread inventory into `coordinator.handoff`:** the engine injects an `## Active coordinator threads` summary at session start alongside the handoff. Keep `coordinator.handoff` focused on operator-stated world facts, decisions, and prohibitions.
+    - **Reading thread history across sessions:** run `boss coordinator thread list` (defaults to the app's selected product; pass `--all-products`, `--product <selector>`, `--include-closed`, or `--search <text>`) and `boss coordinator thread show <id-or-title>` to read redacted excerpts from perpetual cross-session history instead of grepping raw transcripts.
+    - **Manual overrides (only when asked):** use `boss coordinator thread tag` (`--thread <id>` or `--new "<title>"`, with `--turn current|<turn-uid>` and/or `--link <id>`), `untag`, `rename <id> --title "…" [--status "…"]`, `close <id>`, or `reopen <id>` only when the operator explicitly asks to organize, rename, link, close, or reopen a thread.
+
     ## Take-the-conn (break-glass, per-ask)
 
     Trigger phrases (any activates it for the current ask):

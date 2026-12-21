@@ -712,6 +712,9 @@ pub enum FrontendEvent {
     /// Reply for [`FrontendRequest::VerifyCoordinatorResetRequest`].
     #[worker(passthrough)]
     CoordinatorResetRequestStatus { pending: bool },
+    /// Reply for [`FrontendRequest::CoordinatorThreads`].
+    #[worker(passthrough)]
+    CoordinatorThreadsResult { outcome: CoordinatorThreadsOutcome },
     /// Response to [`FrontendRequest::GetCostWindowReport`].
     #[worker(passthrough)]
     CostWindowReport { report: crate::WindowCostReport },

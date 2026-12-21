@@ -347,6 +347,16 @@ remaining_requests! {
         operation: CoordinatorChatOperation,
     },
 
+    /// Interactive coordinator and human-terminal thread operations (`boss
+    /// coordinator thread`). The operation sits flat beside `type` under `op`;
+    /// see [`CoordinatorThreadsOperation`]. Refused to `Worker`, `Progression`,
+    /// and `BackgroundCoordinator`. Replies with
+    /// [`FrontendEvent::CoordinatorThreadsResult`].
+    CoordinatorThreads {
+        #[serde(flatten)]
+        operation: CoordinatorThreadsOperation,
+    },
+
     /// Create a new attention (question or followup member). The engine
     /// finds or creates the owning group based on the association and
     /// source fields in the input. Replies with

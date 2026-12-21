@@ -67,6 +67,10 @@ pub const START_BRIEF_FILENAME: &str = "handoff-brief.txt";
 /// session-start brief.
 pub const START_BRIEF_GATEKEEPER_LIMIT: u32 = 10;
 
+/// Maximum open coordinator threads rendered in the session-start brief's
+/// `## Active coordinator threads` section.
+pub const START_BRIEF_ACTIVE_THREADS_LIMIT: u32 = 20;
+
 /// Metadata sidecar storing sanitized prior-conversation recovery state beside
 /// the coordinator's private input home. Keyed to `previous_spawn_token` so
 /// failed target startups retain it across Retry or Return-to-Claude.
@@ -414,6 +418,16 @@ pub(crate) struct StartBriefInputs<'a> {
     /// Sanitized prior-conversation recovery excerpt/metadata when switching
     /// drivers or replacing without a fresh handoff.
     pub(crate) switch_recovery: Option<&'a SwitchRecoveryBrief>,
+    /// Open coordinator threads across products, rendered alongside
+    /// `coordinator.handoff` when present.
+    pub(crate) active_threads: Option<&'a [boss_protocol::CoordinatorThreadSummary]>,
+    /// Optional product id -> slug lookup for rendering active thread badges.
+    pub(crate) active_threads_product_slugs: Option<&'a std::collections::HashMap<String, String>>,
+    /// True when more open threads exist beyond `START_BRIEF_ACTIVE_THREADS_LIMIT`.
+    #[builder(default)]
+    pub(crate) active_threads_truncated: bool,
+    /// A failed active-threads read must not look like no active threads exist.
+    pub(crate) active_threads_error: Option<&'a str>,
 }
 
 pub(crate) fn when(epoch: i64, now: i64) -> String {
@@ -511,6 +525,94 @@ pub fn render_background_activity_section(
     out
 }
 
+/// Render open coordinator threads as an engine-maintained orientation section
+/// alongside `coordinator.handoff`. Returns an empty string when there are no
+/// active threads and no read error.
+pub fn render_active_threads_section(
+    threads: Option<&[boss_protocol::CoordinatorThreadSummary]>,
+    product_slugs: Option<&std::collections::HashMap<String, String>>,
+    truncated: bool,
+    error: Option<&str>,
+    now_epoch_secs: i64,
+) -> String {
+    if let Some(error) = error {
+        return format!(
+            "\n## Active coordinator threads\n\n\
+             Active coordinator threads unreadable: {error}. Run `boss coordinator thread list --all-products` \
+             to inspect open threads.\n"
+        );
+    }
+    let Some(threads) = threads.filter(|t| !t.is_empty()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push_str("\n## Active coordinator threads\n\n");
+    out.push_str(
+        "Engine-managed open threads across products (complements `coordinator.handoff` above; do not duplicate \
+         thread inventory into the handoff, and do not manually tag routine turns). Run \
+         `boss coordinator thread show <id-or-title>` to read redacted cross-session excerpts from perpetual \
+         history, or `boss coordinator thread list [--all-products]` to refresh.\n",
+    );
+    for thread in threads {
+        let products = if thread.product_ids.is_empty() {
+            vec![
+                product_slugs
+                    .and_then(|map| map.get(&thread.primary_product_id))
+                    .map(String::as_str)
+                    .unwrap_or(thread.primary_product_id.as_str())
+                    .to_owned(),
+            ]
+        } else {
+            thread
+                .product_ids
+                .iter()
+                .map(|pid| {
+                    product_slugs
+                        .and_then(|map| map.get(pid))
+                        .cloned()
+                        .unwrap_or_else(|| pid.clone())
+                })
+                .collect()
+        };
+        let title = escape_untrusted_data(thread.title.trim()).replace('\n', " ");
+        let activity_secs = thread.last_activity_at / 1000;
+        let activity = if activity_secs > 0 {
+            when(activity_secs, now_epoch_secs)
+        } else {
+            "unknown".to_owned()
+        };
+        out.push_str(&format!(
+            "- `{}` [{}] {} ({}, {}; last activity {activity})",
+            thread.id,
+            products.join(", "),
+            title,
+            thread.status.as_str(),
+            thread.creation_trigger.as_str(),
+        ));
+        let status_line = thread.status_line.trim();
+        if !status_line.is_empty() {
+            out.push_str(&format!(" — {}", escape_untrusted_data(status_line).replace('\n', " ")));
+        }
+        if !thread.links.is_empty() {
+            let links = thread
+                .links
+                .iter()
+                .map(|l| format!("{}:{}", l.target_kind.as_str(), l.target_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(" [links: {links}]"));
+        }
+        out.push('\n');
+    }
+    if truncated {
+        out.push_str(&format!(
+            "Showing the {START_BRIEF_ACTIVE_THREADS_LIMIT} most recently active threads; run \
+             `boss coordinator thread list --all-products` to see all.\n"
+        ));
+    }
+    out
+}
+
 /// Render the session-start brief handed to a fresh coordinator session
 /// as its initial prompt. Pure over its inputs.
 pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
@@ -526,6 +628,10 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
         background_activity,
         background_activity_error,
         switch_recovery,
+        active_threads,
+        active_threads_product_slugs,
+        active_threads_truncated,
+        active_threads_error,
     } = inputs;
     let mut out = String::new();
     out.push_str("[Boss coordinator session start: automatic handoff brief from the engine]\n\n");
@@ -674,6 +780,14 @@ pub(crate) fn compose_start_brief(inputs: StartBriefInputs<'_>) -> String {
             dir.display()
         ));
     }
+
+    out.push_str(&render_active_threads_section(
+        active_threads,
+        active_threads_product_slugs,
+        active_threads_truncated,
+        active_threads_error,
+        now,
+    ));
 
     out.push_str(&crate::coordinator_guidance::render_brief_section(
         guidance,
@@ -1362,5 +1476,56 @@ mod tests {
             entries,
             vec![std::ffi::OsString::from(SWITCH_RECOVERY_METADATA_FILENAME)]
         );
+    }
+
+    #[test]
+    fn active_threads_section_renders_threads_truncation_and_errors() {
+        assert!(render_active_threads_section(Some(&[]), None, false, None, NOW).is_empty());
+
+        let err = render_active_threads_section(None, None, false, Some("db locked"), NOW);
+        assert!(err.contains("## Active coordinator threads"), "{err}");
+        assert!(
+            err.contains("Active coordinator threads unreadable: db locked"),
+            "{err}"
+        );
+        assert!(err.contains("boss coordinator thread list --all-products"), "{err}");
+
+        let thread = boss_protocol::CoordinatorThreadSummary::builder()
+            .id("thr_cas")
+            .primary_product_id("prod_boss")
+            .title("CAS migration")
+            .status_line("Active · 2/4 tasks done")
+            .creation_trigger(boss_protocol::CoordinatorThreadCreationTrigger::OngoingEffort)
+            .created_at((NOW - 3600) * 1000)
+            .updated_at((NOW - 60) * 1000)
+            .last_activity_at((NOW - 60) * 1000)
+            .product_ids(vec!["prod_boss".into()])
+            .links(vec![boss_protocol::CoordinatorThreadLink {
+                target_kind: boss_protocol::CoordinatorThreadLinkKind::Project,
+                target_id: "proj_cas".into(),
+                product_id: Some("prod_boss".into()),
+            }])
+            .build();
+        let slugs = std::collections::HashMap::from([("prod_boss".to_owned(), "boss".to_owned())]);
+        let brief = compose_start_brief(
+            StartBriefInputs::builder()
+                .state(&HandoffState::Missing)
+                .reason(CoordinatorStartReason::FirstCreation)
+                .now_epoch_secs(NOW)
+                .guidance(&[])
+                .active_threads(std::slice::from_ref(&thread))
+                .active_threads_product_slugs(&slugs)
+                .active_threads_truncated(true)
+                .build(),
+        );
+        assert!(brief.contains("## Active coordinator threads"), "{brief}");
+        assert!(
+            brief.contains("`thr_cas` [boss] CAS migration (active, ongoing_effort;"),
+            "{brief}"
+        );
+        assert!(brief.contains("Active · 2/4 tasks done"), "{brief}");
+        assert!(brief.contains("[links: project:proj_cas]"), "{brief}");
+        assert!(brief.contains("boss coordinator thread show <id-or-title>"), "{brief}");
+        assert!(brief.contains("Showing the 20 most recently active threads"), "{brief}");
     }
 }

@@ -97,7 +97,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: crate::gatekeeper::GatekeeperCommand,
     },
-    /// Read-only interactive coordinator inspection for the background coordinator.
+    /// Coordinator conversation inspection and coordinator thread management.
     Coordinator {
         #[command(subcommand)]
         command: crate::coordinator::CoordinatorCommand,

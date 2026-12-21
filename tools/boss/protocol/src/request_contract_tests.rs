@@ -396,6 +396,73 @@ fn coordinator_chat_fetch_is_a_read_and_mutating_ops_are_not_replayable() {
 }
 
 #[test]
+fn coordinator_threads_reads_are_bulk_replayable_and_writes_are_ordered_unreplayable() {
+    for operation in [
+        CoordinatorThreadsOperation::List {
+            product_id: None,
+            all_products: false,
+            include_closed: false,
+            search: None,
+        },
+        CoordinatorThreadsOperation::Show {
+            selector: "thr_a".into(),
+            limit: None,
+        },
+    ] {
+        let request = FrontendRequest::CoordinatorThreads { operation };
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Always, AdmissionLane::Bulk),
+            "{request:?}"
+        );
+        assert_eq!(
+            worker_progression(&request),
+            (WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            "{request:?}"
+        );
+        assert_eq!(request_contract(&request).coordinator, CoordinatorAccess::Allow);
+    }
+    for operation in [
+        CoordinatorThreadsOperation::Tag {
+            thread_id: Some("thr_a".into()),
+            new_title: None,
+            product_id: None,
+            turn: Some("current".into()),
+            link: None,
+        },
+        CoordinatorThreadsOperation::Untag {
+            thread_id: "thr_a".into(),
+            turn: Some("current".into()),
+            link: None,
+        },
+        CoordinatorThreadsOperation::Rename {
+            thread_id: "thr_a".into(),
+            title: "Renamed".into(),
+            status_line: None,
+        },
+        CoordinatorThreadsOperation::Close {
+            thread_id: "thr_a".into(),
+        },
+        CoordinatorThreadsOperation::Reopen {
+            thread_id: "thr_a".into(),
+        },
+    ] {
+        let request = FrontendRequest::CoordinatorThreads { operation };
+        assert_eq!(
+            replay_admission(&request),
+            (ReplayContract::Never, AdmissionLane::Ordered),
+            "{request:?}"
+        );
+        assert_eq!(
+            worker_progression(&request),
+            (WorkerAccess::Coordinator, ProgressionAccess::Deny),
+            "{request:?}"
+        );
+        assert_eq!(request_contract(&request).coordinator, CoordinatorAccess::Allow);
+    }
+}
+
+#[test]
 fn pr_status_refresh_leaves_the_bulk_lane_but_stays_replayable() {
     let status = |refresh| FrontendRequest::GetPrStatus {
         run_id: "run".into(),
@@ -697,6 +764,18 @@ R::CoordinatorChat { operation } => match operation {
             | CoordinatorChatOperation::CloseThread { .. }
             | CoordinatorChatOperation::ReopenThread { .. }
             | CoordinatorChatOperation::MarkThreadSeen { .. } => {
+                ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
+        },
+R::CoordinatorThreads { operation } => match operation {
+            CoordinatorThreadsOperation::List { .. } | CoordinatorThreadsOperation::Show { .. } => {
+                bulk_read(WorkerAccess::Coordinator, ProgressionAccess::Deny)
+            }
+            CoordinatorThreadsOperation::Tag { .. }
+            | CoordinatorThreadsOperation::Untag { .. }
+            | CoordinatorThreadsOperation::Rename { .. }
+            | CoordinatorThreadsOperation::Close { .. }
+            | CoordinatorThreadsOperation::Reopen { .. } => {
                 ordered_unreplayable(WorkerAccess::Coordinator, ProgressionAccess::Deny)
             }
         },

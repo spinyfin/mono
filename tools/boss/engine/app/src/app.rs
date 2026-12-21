@@ -113,6 +113,7 @@ mod coordinator_state;
 mod coordinator_thread_followup;
 mod coordinator_thread_reconciliation;
 mod coordinator_threads;
+mod coordinator_threads_cli;
 mod cost_runtime;
 mod critical_requests;
 mod decision_notifications;

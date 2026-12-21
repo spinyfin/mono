@@ -35,6 +35,8 @@ pub(super) use crate::types::ConflictRulesView;
 pub(super) use crate::types::CoordinatorGuidanceView;
 pub(super) use crate::types::CoordinatorHandoffAuthorizationDelivery;
 pub(super) use crate::types::CoordinatorHandoffView;
+pub(super) use crate::types::CoordinatorThreadsOperation;
+pub(super) use crate::types::CoordinatorThreadsOutcome;
 pub(super) use crate::types::CreateAttentionInput;
 pub(super) use crate::types::CreateAttentionItemInput;
 pub(super) use crate::types::CreateAutomationInput;

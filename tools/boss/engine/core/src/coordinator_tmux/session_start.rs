@@ -117,6 +117,7 @@ pub(super) async fn start_new(
         BriefCredential {
             spawn_token: &spawn_token,
             codex_inline_handoff_write: chat.is_some_and(|ctx| ctx.codex_inline_handoff_write),
+            threads_enabled: spawn.threads_enabled,
         },
     );
 
@@ -265,6 +266,9 @@ pub(super) struct BriefCredential<'a> {
     /// The `codex_coordinator_inline_handoff_write` kill switch: a Codex
     /// session is told to write its handoff inline instead of from stdin.
     pub(super) codex_inline_handoff_write: bool,
+    /// The `coordinator_threads` kill switch: when enabled, injects the
+    /// engine-rendered `## Active coordinator threads` section.
+    pub(super) threads_enabled: bool,
 }
 
 /// Compose the session-start handoff brief for a fresh coordinator
@@ -288,6 +292,7 @@ pub(super) fn prepare_session_start_brief(
     let BriefCredential {
         spawn_token,
         codex_inline_handoff_write,
+        threads_enabled,
     } = credential;
     let state = work_db.coordinator_handoff_state();
     let now = boss_engine_utils::epoch_time::now_epoch_secs();
@@ -311,6 +316,38 @@ pub(super) fn prepare_session_start_brief(
                 (None, Some(format!("{error:#}")))
             }
         };
+    let (active_threads, active_threads_truncated, active_threads_error) = if threads_enabled {
+        let query_limit = coordinator_handoff::START_BRIEF_ACTIVE_THREADS_LIMIT.saturating_add(1);
+        match work_db.list_all_coordinator_threads(false, None, query_limit) {
+            Ok(mut threads) => {
+                let cap = coordinator_handoff::START_BRIEF_ACTIVE_THREADS_LIMIT as usize;
+                let truncated = threads.len() > cap;
+                if truncated {
+                    threads.truncate(cap);
+                }
+                (Some(threads), truncated, None)
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "coordinator handoff: could not read active coordinator threads"
+                );
+                (None, false, Some(format!("{error:#}")))
+            }
+        }
+    } else {
+        (None, false, None)
+    };
+    let active_threads_product_slugs = active_threads
+        .as_ref()
+        .filter(|t| !t.is_empty())
+        .and_then(|_| work_db.list_products().ok())
+        .map(|products| {
+            products
+                .into_iter()
+                .map(|p| (p.id, p.slug))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
     let switch_recovery = previous
         .and_then(|prev| coordinator_handoff::load_switch_recovery_for_previous(working_directory, &prev.spawn_token));
     let brief = coordinator_handoff::compose_start_brief(
@@ -326,6 +363,10 @@ pub(super) fn prepare_session_start_brief(
             .maybe_background_activity(background_activity.as_ref())
             .maybe_background_activity_error(background_activity_error.as_deref())
             .maybe_switch_recovery(switch_recovery.as_ref())
+            .maybe_active_threads(active_threads.as_deref())
+            .maybe_active_threads_product_slugs(active_threads_product_slugs.as_ref())
+            .active_threads_truncated(active_threads_truncated)
+            .maybe_active_threads_error(active_threads_error.as_deref())
             .build(),
     );
     let (handoff_written_at, written_by_previous) = match &state {
@@ -438,6 +479,7 @@ mod tests {
             BriefCredential {
                 spawn_token: "fallback-token",
                 codex_inline_handoff_write: true,
+                threads_enabled: true,
             },
         );
         assert!(prompt.contains(&db.coordinator_handoff_authorization().unwrap().unwrap()));
@@ -480,6 +522,7 @@ mod tests {
             BriefCredential {
                 spawn_token: "codex-token",
                 codex_inline_handoff_write,
+                threads_enabled: true,
             },
         )
     }
@@ -517,5 +560,79 @@ mod tests {
             "Codex brief must not recommend a command the interactive coordinator is denied: {prompt}"
         );
         assert!(prompt.contains("first coordinator session on this engine"), "{prompt}");
+    }
+
+    #[test]
+    fn start_brief_injects_active_coordinator_threads_alongside_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = codex_db();
+        let product = db
+            .create_product(
+                boss_protocol::CreateProductInput::builder()
+                    .name("Boss")
+                    .repo_remote_url("https://github.com/spinyfin/mono")
+                    .build(),
+            )
+            .unwrap();
+        let open = boss_protocol::CoordinatorThreadSummary::builder()
+            .id("thr_open")
+            .primary_product_id(&product.id)
+            .title("NativeLink CAS split")
+            .status_line("Active · 1/3 tasks done")
+            .creation_trigger(boss_protocol::CoordinatorThreadCreationTrigger::OngoingEffort)
+            .created_at(1_700_000_000_000)
+            .updated_at(1_700_000_000_000)
+            .last_activity_at(1_700_000_000_000)
+            .product_ids(vec![product.id.clone()])
+            .build();
+        let mut closed = open.clone();
+        closed.id = "thr_closed".into();
+        closed.title = "Closed work".into();
+        closed.status = boss_protocol::CoordinatorThreadStatus::Closed;
+        db.save_coordinator_thread(&open).unwrap();
+        db.save_coordinator_thread(&closed).unwrap();
+
+        let enabled_prompt = prepare_session_start_brief(
+            &db,
+            dir.path(),
+            None,
+            CoordinatorStartReason::FirstCreation,
+            &[],
+            None,
+            BriefCredential {
+                spawn_token: "codex-token",
+                codex_inline_handoff_write: true,
+                threads_enabled: true,
+            },
+        );
+        assert!(
+            enabled_prompt.contains("## Active coordinator threads"),
+            "{enabled_prompt}"
+        );
+        assert!(enabled_prompt.contains("thr_open"), "{enabled_prompt}");
+        assert!(enabled_prompt.contains("NativeLink CAS split"), "{enabled_prompt}");
+        assert!(
+            enabled_prompt.contains(&format!("[{}]", product.slug)),
+            "{enabled_prompt}"
+        );
+        assert!(!enabled_prompt.contains("thr_closed"), "{enabled_prompt}");
+
+        let disabled_prompt = prepare_session_start_brief(
+            &db,
+            dir.path(),
+            None,
+            CoordinatorStartReason::FirstCreation,
+            &[],
+            None,
+            BriefCredential {
+                spawn_token: "codex-token",
+                codex_inline_handoff_write: true,
+                threads_enabled: false,
+            },
+        );
+        assert!(
+            !disabled_prompt.contains("## Active coordinator threads"),
+            "{disabled_prompt}"
+        );
     }
 }

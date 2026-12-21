@@ -1633,6 +1633,16 @@ fn tag_cases_6() -> Vec<TagCase> {
             expected_tag: "coordinator_conversation_result",
         },
         TagCase {
+            label: "CoordinatorThreadsResult",
+            event: FrontendEvent::CoordinatorThreadsResult {
+                outcome: crate::CoordinatorThreadsOutcome::List {
+                    threads: vec![],
+                    threads_enabled: true,
+                },
+            },
+            expected_tag: "coordinator_threads_result",
+        },
+        TagCase {
             label: "CoordinatorHandoffResult",
             event: FrontendEvent::CoordinatorHandoffResult {
                 handoff: Some(coordinator_handoff()),
@@ -2653,6 +2663,7 @@ fn every_variant_is_pinned(e: &FrontendEvent) {
         | FrontendEvent::CoordinatorHandoffResult { .. }
         | FrontendEvent::CoordinatorHandoffSet { .. }
         | FrontendEvent::CoordinatorResetRequestStatus { .. }
+        | FrontendEvent::CoordinatorThreadsResult { .. }
         | FrontendEvent::CoordinatorGuidanceList { .. }
         | FrontendEvent::WorkerTierDenied { .. }
         | FrontendEvent::UnpopulateProjectResult { .. }
