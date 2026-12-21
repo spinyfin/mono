@@ -1583,7 +1583,8 @@ impl Accepted {
             let publisher = server_state.publisher.clone();
             let experiments = boss_engine_runtime::review_verdict_apply_sweep::ReviewVerdictExperiments::new(
                 server_state.feature_flags.clone(),
-            );
+            )
+            .with_max_review_cycles(server_state.max_review_cycles);
             boss_work_db::db_diagnostics::spawn(async move {
                 let created = boss_work_db::db_diagnostics::spawn_blocking(move || {
                     boss_engine_runtime::review_verdict_apply_sweep::apply_review_verdict_proposal_with(

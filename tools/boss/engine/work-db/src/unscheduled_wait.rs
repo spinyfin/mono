@@ -635,6 +635,7 @@ pub(crate) struct ReviewAttentionHolds {
     human: HashSet<String>,
     pub(crate) capacity: HashSet<String>,
     settle_skips: bool,
+    merge_request_authorized_roots: HashSet<String>,
 }
 
 pub(crate) fn review_attention_holds_among(
@@ -646,6 +647,7 @@ pub(crate) fn review_attention_holds_among(
         human: HashSet::new(),
         capacity: HashSet::new(),
         settle_skips: true,
+        merge_request_authorized_roots: HashSet::new(),
     };
     if ids.is_empty() {
         return Ok(holds);
@@ -656,11 +658,20 @@ pub(crate) fn review_attention_holds_among(
          SELECT value ->> 0, value ->> 1 FROM json_each(?1)), {}",
         super::review_badge::family_recursive_sql!()
     );
+    let authorizes =
+        super::merge_request_review_policy::authorizes_head_review_sql("owner.id", Some("owner.pr_head_sha"));
     let mut stmt = conn.prepare(&format!(
         "{family} SELECT o.card, a.kind, a.title, a.work_item_id IN (o.card, o.id)
          FROM owners o CROSS JOIN family f ON f.root = o.id
          CROSS JOIN work_attention_items a INDEXED BY work_attention_items_work_item_idx ON a.work_item_id = f.id
          WHERE a.status = 'open' AND a.kind IN ('pr_review_cycle_bound', ?2)
+         UNION ALL SELECT DISTINCT o.id, 'merge_request_authorizes', '', 1
+         FROM merge_intents active_mi
+         CROSS JOIN owners o ON o.id = active_mi.work_item_id
+         CROSS JOIN tasks owner ON owner.id = o.id
+         WHERE active_mi.status = 'active'
+           AND NULLIF(TRIM(owner.pr_head_sha), '') IS NOT NULL
+           AND {authorizes}
          UNION ALL SELECT NULL, '', '', {enabled}",
         enabled = super::review_skip_policy::ENABLED_SQL
     ))?;
@@ -684,7 +695,9 @@ pub(crate) fn review_attention_holds_among(
             holds.settle_skips = own;
             continue;
         };
-        if kind == "pr_review_cycle_bound" && own {
+        if kind == "merge_request_authorizes" {
+            holds.merge_request_authorized_roots.insert(card);
+        } else if kind == "pr_review_cycle_bound" && own {
             holds.human.insert(card);
         } else if kind == PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND
             && title == super::review_batches::REVIEW_POOL_SLOT_ATTENTION_TITLE
@@ -985,6 +998,7 @@ fn classify_review(
         human,
         capacity: pool_full,
         settle_skips,
+        merge_request_authorized_roots,
     } = review_attention_holds_among(conn, &ids_of(&rest), &roots)?;
 
     let mut owners: Vec<String> = rest.iter().map(|task| roots[&task.id].clone()).collect();
@@ -994,7 +1008,7 @@ fn classify_review(
     // query on boards without them. Reuse the result for the labels below.
     if !settle_skips {
         rest.retain(|task| {
-            if human.contains(&task.id) {
+            if human.contains(&task.id) && !merge_request_authorized_roots.contains(&roots[&task.id]) {
                 name(waits, task, HUMAN_REVIEW);
                 false
             } else {
@@ -1013,7 +1027,7 @@ fn classify_review(
                 .get(&roots[&task.id])
                 .and_then(|review| review.gate_outcome.as_deref())
                 .is_some_and(|outcome| crate::review_verdicts::SKIPPED_GATE_OUTCOMES.contains(&outcome));
-            if !skip && human.contains(&task.id) {
+            if !skip && human.contains(&task.id) && !merge_request_authorized_roots.contains(&roots[&task.id]) {
                 name(waits, task, HUMAN_REVIEW);
                 return false;
             }
@@ -1178,8 +1192,9 @@ fn classify_review(
                         TaskStatus::Todo | TaskStatus::Active | TaskStatus::Blocked
                     )
             });
+        let merge_request_authorizes = merge_request_authorized_roots.contains(&roots[&task.id]);
         if let Some(label) = match outcome {
-            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) => {
+            Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP) if !merge_request_authorizes => {
                 Some("AI review skipped: cycle limit reached. Start a review explicitly")
             }
             Some(crate::REVIEW_GATE_OUTCOME_SKIPPED_NOOP) => Some(
@@ -1188,7 +1203,7 @@ fn classify_review(
             _ => None,
         } {
             name_composed(waits, task, HUMAN_REVIEW, label.to_owned(), true, None);
-        } else if human.contains(&task.id) {
+        } else if human.contains(&task.id) && !merge_request_authorizes {
             name(waits, task, HUMAN_REVIEW);
         } else if revision_pending {
             name(waits, task, DISPATCH_WAIT_REASON_REVISION_PENDING);

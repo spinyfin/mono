@@ -165,7 +165,14 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
     ) -> Result<ReviewVerdictApplication> {
-        self.apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, || {})
+        self.apply_observed_review_verdict_proposal_inner(
+            proposal_id,
+            pr_checker,
+            observation,
+            false,
+            boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+            || {},
+        )
     }
 
     /// Like [`Self::apply_observed_review_verdict_proposal_reporting`], with
@@ -178,11 +185,32 @@ impl WorkDb {
         observation: ReviewVerdictObservation,
         hold_merge_intent_for_review_fix: bool,
     ) -> Result<ReviewVerdictApplication> {
+        self.apply_observed_review_verdict_proposal_reporting_with_max_cycles(
+            proposal_id,
+            pr_checker,
+            observation,
+            hold_merge_intent_for_review_fix,
+            boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+        )
+    }
+
+    /// Like [`Self::apply_observed_review_verdict_proposal_reporting_with_options`],
+    /// passing the configured `max_review_cycles` so post-cap findings churn
+    /// under a held merge request is bounded to at most one findings round.
+    pub fn apply_observed_review_verdict_proposal_reporting_with_max_cycles(
+        &self,
+        proposal_id: &str,
+        pr_checker: &dyn PrStateChecker,
+        observation: ReviewVerdictObservation,
+        hold_merge_intent_for_review_fix: bool,
+        max_review_cycles: usize,
+    ) -> Result<ReviewVerdictApplication> {
         self.apply_observed_review_verdict_proposal_inner(
             proposal_id,
             pr_checker,
             observation,
             hold_merge_intent_for_review_fix,
+            max_review_cycles,
             || {},
         )
     }
@@ -196,7 +224,14 @@ impl WorkDb {
         before_commit: impl FnOnce(),
     ) -> Result<Option<String>> {
         Ok(self
-            .apply_observed_review_verdict_proposal_inner(proposal_id, pr_checker, observation, false, before_commit)?
+            .apply_observed_review_verdict_proposal_inner(
+                proposal_id,
+                pr_checker,
+                observation,
+                false,
+                boss_engine_storage_values::pool_policy::DEFAULT_MAX_REVIEW_CYCLES,
+                before_commit,
+            )?
             .remediation_id)
     }
 
@@ -206,6 +241,7 @@ impl WorkDb {
         pr_checker: &dyn PrStateChecker,
         observation: ReviewVerdictObservation,
         hold_merge_intent_for_review_fix: bool,
+        max_review_cycles: usize,
         before_commit: impl FnOnce(),
     ) -> Result<ReviewVerdictApplication> {
         let nothing = ReviewVerdictApplication {
@@ -326,8 +362,11 @@ impl WorkDb {
         // A pre-merge verdict that passed the live head check above proves its target is the PR's
         // head right now. That is an observation of the PR, and the card's review state is keyed
         // on the stored head, so it is recorded with the verdict (see `record_live_pr_head_in_tx`).
-        let live_head = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge && superseding_head.is_none())
-            .then(|| batch.target_sha.clone());
+        // When `superseding_head` is present and no newer batch exists yet, it also came from a
+        // live `pr_checker.inspect` observation and updates `pr_head_sha` when an active merge
+        // request needs a review of that current head.
+        let live_head = (batch.phase == boss_protocol::ReviewBatchPhase::PreMerge)
+            .then(|| superseding_head.clone().unwrap_or_else(|| batch.target_sha.clone()));
         // A `PostMerge` batch's created_via carries its own durable
         // `post_merge:` sub-prefix (still matching every
         // `starts_with(CREATED_VIA_PR_REVIEW_PREFIX)` check elsewhere) so
@@ -494,6 +533,15 @@ impl WorkDb {
         } else if let Some(existing) = existing {
             Some(existing)
         } else if revision_warranted {
+            let post_cap_hold_exhausted = batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+                && self.release_post_cap_merge_intent_hold_if_exhausted(
+                    &batch.cycle_root_id,
+                    &batch.pr_url,
+                    max_review_cycles,
+                )?;
+            let allow_hold = hold_merge_intent_for_review_fix
+                && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge
+                && !post_cap_hold_exhausted;
             Some(self.materialize_review_findings(
                 ReviewFindingsMaterialization {
                     origin_task: &origin_task,
@@ -501,8 +549,7 @@ impl WorkDb {
                     created_via: &created_via,
                     title: &title,
                     instructions: &instructions,
-                    hold_merge_intent_for_review_fix: hold_merge_intent_for_review_fix
-                        && batch.phase == boss_protocol::ReviewBatchPhase::PreMerge,
+                    hold_merge_intent_for_review_fix: allow_hold,
                 },
                 pr_checker,
             )?)
@@ -931,6 +978,27 @@ impl WorkDb {
                 record_live_pr_head_in_tx(&tx, batch, live_head, generation)?;
             }
             advance_cycle_root_to_in_review_in_tx(&mut pending, &tx, &batch.cycle_root_id, &now)?;
+        } else if let Some((live_head, generation)) = live_head
+            && crate::merge_request_review_policy::authorizes_head_review_in_tx(
+                &tx,
+                &batch.cycle_root_id,
+                Some(live_head),
+            )?
+        {
+            let has_newer_batch: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pr_review_batches
+                    WHERE cycle_root_id = ?1
+                      AND phase = 'pre_merge'
+                      AND target_sha != ?2
+                      AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))
+                )",
+                params![batch.cycle_root_id, batch.target_sha, batch.created_at, batch.id],
+                |row| row.get(0),
+            )?;
+            if !has_newer_batch {
+                record_live_pr_head_in_tx(&tx, batch, live_head, generation)?;
+            }
         }
 
         // A revision under this chain root that is held `active` pending

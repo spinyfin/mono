@@ -1034,3 +1034,100 @@ async fn sweep_records_the_head_of_a_revision_deferred_for_a_full_pool() {
         .is_empty()
     );
 }
+
+/// Regression for mono#4781: an active merge request waits on review while
+/// `review_cycle` has reached the cap, the current head `1e665f9d` already
+/// recorded `skipped_cycle_cap`, and the earlier review batch on `977f5471`
+/// finishes later as `stale_head`. Once that stale-head verdict lands,
+/// deferred review admission must mint a pre-merge review batch for `1e665f9d`.
+#[tokio::test]
+async fn standing_merge_request_recovers_current_head_after_cycle_cap_skip_and_stale_head_verdict() {
+    let dir = tempdir().unwrap();
+    let db = WorkDb::open(dir.path().join("boss.db")).unwrap();
+    let root = in_review_root(&db);
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+             SET pr_head_sha = '1e665f9d', last_reviewed_sha = 'prior-clean', review_cycle = 3
+             WHERE id = ?1",
+            [&root],
+        )
+        .unwrap();
+
+    // Merge requested at 15:19 while an older review batch on 977f5471 is still running.
+    db.record_merge_intent(&root, PR_URL, Some("977f5471")).unwrap();
+    let (older_batch, older_execs) = settled_batch(&db, &root, "977f5471");
+
+    // 16:13: current head 1e665f9d is skipped with `skipped_cycle_cap`.
+    let writer = db
+        .create_execution(
+            boss_protocol::CreateExecutionInput::builder()
+                .work_item_id(&root)
+                .kind(ExecutionKind::RevisionImplementation)
+                .status(boss_protocol::ExecutionStatus::Completed)
+                .build(),
+        )
+        .unwrap();
+    db.record_settled_review_skip(
+        &writer.id,
+        &root,
+        Some("1e665f9d"),
+        crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+        Some("prior-clean"),
+    )
+    .unwrap();
+
+    let publisher = RecordingPublisher::default();
+    // While the older batch on 977f5471 is still non-terminal (`collecting`), admission waits for it.
+    assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
+
+    // 16:14:01: the batch on 977f5471 finishes after the head moved and is recorded as `stale_head`.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE pr_review_batches SET status = 'completed' WHERE id = ?1",
+            [&older_batch.id],
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_review_verdicts
+             (id, execution_id, work_item_id, head_sha, findings_count, revision_warranted, gate_outcome, created_at, batch_id)
+             VALUES ('stale-977f5471', ?1, ?2, '977f5471', 0, 0, ?3, '2', ?4)",
+            rusqlite::params![
+                older_execs[0].id,
+                root,
+                crate::work::REVIEW_GATE_OUTCOME_STALE_HEAD,
+                older_batch.id,
+            ],
+        )
+        .unwrap();
+
+    // Without the feature flag, `skipped_cycle_cap` suppresses readmission even after `stale_head`.
+    db.set_merge_request_current_head_review(false).unwrap();
+    assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
+
+    // Without an active merge request, the cycle cap continues limiting automatic review churn.
+    db.set_merge_request_current_head_review(true).unwrap();
+    let intent = db.active_merge_intent(&root, PR_URL).unwrap().unwrap();
+    db.withdraw_merge_request(&root).unwrap();
+    assert!(db.active_merge_intent(&root, PR_URL).unwrap().is_none(), "{intent:?}");
+    assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
+
+    // With an active merge request and default-on flag, the sweep admits a review on 1e665f9d.
+    db.record_merge_intent(&root, PR_URL, Some("1e665f9d")).unwrap();
+    let outcome = sweep(&db, &publisher, "1e665f9d").await;
+    assert_eq!(outcome.review_admission_recovered, 1, "{outcome:?}");
+    let batches = batches_for(&db, &root);
+    assert_eq!(
+        batches,
+        vec![
+            (1, "977f5471".to_owned(), "completed".to_owned()),
+            (1, "1e665f9d".to_owned(), "collecting".to_owned()),
+        ]
+    );
+    // Subsequent sweep passes are idempotent once the current head has a live batch.
+    assert_eq!(sweep(&db, &publisher, "1e665f9d").await.review_admission_recovered, 0);
+}

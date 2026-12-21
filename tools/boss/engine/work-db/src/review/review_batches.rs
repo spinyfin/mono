@@ -979,6 +979,23 @@ pub(crate) fn resolve_admission_deferred_attention_for_cycle_in_tx(
     Ok(())
 }
 
+pub(crate) fn resolve_cycle_bound_attention_for_cycle_in_tx(tx: &Transaction<'_>, cycle_root_id: &str) -> Result<()> {
+    let ids = crate::chain_helpers::collect_chain_revision_ids_including_deleted(tx, cycle_root_id)?;
+    for id in ids {
+        crate::resolve_attention_kind_in_tx(
+            tx,
+            &id,
+            boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND,
+        )?;
+    }
+    crate::resolve_attention_kind_in_tx(
+        tx,
+        cycle_root_id,
+        boss_engine_storage_values::attention_kinds::PR_REVIEW_CYCLE_BOUND_ATTENTION_KIND,
+    )?;
+    Ok(())
+}
+
 /// Drop never-started pre-merge batches whose members cannot dispatch under
 /// the current focus set or an all-spawns pause, freeing their reservations.
 ///
@@ -1976,15 +1993,31 @@ impl WorkDb {
         // snapshot the ExistingBatch/LegacyExecution reads above did.
         // A requested review keeps its origin through automatic retries.
         let suppress_skip = !explicit_origin && crate::review_skip_policy::enabled(&tx)?;
+        let merge_request_authorizes = !explicit
+            && !delta
+            && crate::merge_request_review_policy::authorizes_head_review_in_tx(
+                &tx,
+                &input.cycle_root_id,
+                Some(&input.target_sha),
+            )?;
+        let skip_blocks = |tx: &Transaction<'_>, work_item_id: &str, target_sha: &str| -> Result<bool> {
+            if !suppress_skip {
+                return Ok(false);
+            }
+            if merge_request_authorizes {
+                WorkDb::noop_skip_recorded_at_head_in_tx(tx, work_item_id, target_sha)
+            } else {
+                WorkDb::skip_recorded_at_head_in_tx(tx, work_item_id, target_sha)
+            }
+        };
         let already_reviewed = !explicit
             && !delta
             && (WorkDb::already_reviewed_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?
-                || (suppress_skip
-                    && WorkDb::skip_recorded_at_head_in_tx(&tx, &input.cycle_root_id, &input.target_sha)?)
+                || skip_blocks(&tx, &input.cycle_root_id, &input.target_sha)?
                 || match &input.legacy_task_id {
                     Some(task_id) => {
                         WorkDb::already_reviewed_at_head_in_tx(&tx, task_id, &input.target_sha)?
-                            || (suppress_skip && WorkDb::skip_recorded_at_head_in_tx(&tx, task_id, &input.target_sha)?)
+                            || skip_blocks(&tx, task_id, &input.target_sha)?
                     }
                     None => false,
                 });
@@ -2070,6 +2103,9 @@ impl WorkDb {
         crate::review_batch_quota::reconcile_single_review_batch_for_quota_in_tx(&tx, &batch.id, &mut pending)?;
         let batch = review_batch_by_id_in(&tx, &batch.id)?.unwrap_or(batch);
         resolve_admission_deferred_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id, &batch.target_sha)?;
+        if merge_request_authorizes {
+            resolve_cycle_bound_attention_for_cycle_in_tx(&tx, &batch.cycle_root_id)?;
+        }
         if explicit {
             crate::resolve_attention_kind_in_tx(&tx, &batch.cycle_root_id, crate::CHURN_GUARD_PARKED_ATTENTION_KIND)?;
         }

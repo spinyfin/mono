@@ -257,3 +257,193 @@ fn verdict_apply_does_not_replace_a_head_the_poller_recorded_since() {
         (Some(HEAD_A.to_owned()), Some("success".to_owned()))
     );
 }
+
+#[test]
+fn stale_head_verdict_under_active_merge_request_records_live_head_and_queues_readmission() {
+    for (has_merge_request, flag_enabled, expect_head_recorded) in
+        [(false, true, false), (true, false, false), (true, true, true)]
+    {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let root = create_test_chore_manual(&db, product.id, "Merge request stale-head target").id;
+        bind_open_pr(&db, &root);
+        raw(&db)
+            .execute(
+                "UPDATE tasks SET pr_head_sha = ?2, ci_required_state = 'success', pr_mergeable_state = 'mergeable'
+                 WHERE id = ?1",
+                params![root, HEAD_A],
+            )
+            .unwrap();
+        db.set_merge_request_current_head_review(flag_enabled).unwrap();
+        if has_merge_request {
+            db.record_merge_intent(&root, PR_URL, Some(HEAD_A)).unwrap();
+        }
+        // Suppose HEAD_B also already recorded `skipped_cycle_cap` before HEAD_A's batch landed.
+        let writer = db
+            .create_execution(
+                CreateExecutionInput::builder()
+                    .work_item_id(root.clone())
+                    .kind(ExecutionKind::RevisionImplementation)
+                    .status(ExecutionStatus::Completed)
+                    .build(),
+            )
+            .unwrap();
+        db.record_settled_review_skip(
+            &writer.id,
+            &root,
+            Some(HEAD_B),
+            crate::work::REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            Some("head-0"),
+        )
+        .unwrap();
+        let (_, proposal) = stage_clean_verdict_with_key(&db, &root, HEAD_A, "verdict-stale");
+
+        let applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+            &db,
+            &proposal,
+            &checker_at(HEAD_B),
+            &|_| Vec::new(),
+            &crate::review_verdict_apply_sweep::ReviewVerdictExperiments::default(),
+        )
+        .unwrap();
+        finish_review_runs(&db, &root);
+
+        let case = format!("has_merge_request={has_merge_request} flag_enabled={flag_enabled}");
+        let outcome: String = raw(&db)
+            .query_row(
+                "SELECT gate_outcome FROM pr_review_verdicts WHERE proposal_id = ?1",
+                [&proposal],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, crate::work::REVIEW_GATE_OUTCOME_STALE_HEAD, "{case}");
+        assert!(applied.remediation_id.is_none(), "{case}");
+
+        if expect_head_recorded {
+            assert_eq!(
+                applied.changed_pr.as_ref().map(|p| p.pr_url.as_str()),
+                Some(PR_URL),
+                "{case}"
+            );
+            assert_eq!(
+                stored_head_and_ci(&db, &root),
+                (Some(HEAD_B.to_owned()), None),
+                "{case}"
+            );
+            assert_eq!(
+                card(&db, &root).ai_review_state.as_deref(),
+                Some("not_reviewed"),
+                "{case}"
+            );
+            assert_eq!(
+                db.list_tasks_awaiting_pre_merge_review_admission()
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| c.task_id)
+                    .collect::<Vec<_>>(),
+                vec![root],
+                "{case}"
+            );
+        } else {
+            assert_eq!(
+                stored_head_and_ci(&db, &root),
+                (Some(HEAD_A.to_owned()), Some("success".to_owned())),
+                "{case}"
+            );
+            // Even once the merge poller observes HEAD_B, `skipped_cycle_cap` suppresses readmission
+            // when no merge request is active or when the feature flag is off.
+            db.set_pr_status_observation(&root, "mergeable", None, Some(HEAD_B), "2026-12-21T18:00:00Z")
+                .unwrap();
+            assert!(
+                db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty(),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn post_cap_findings_churn_under_active_merge_request_allows_one_fix_round_then_ends_intent() {
+    let (_dir, db) = open_db();
+    let flags_dir = tempfile::tempdir().unwrap();
+    let flags = std::sync::Arc::new(boss_feature_flags::FeatureFlagsStore::new(
+        flags_dir.path().join("feature-flags.toml"),
+    ));
+    flags.load().unwrap();
+    flags
+        .set(boss_feature_flags::MERGE_INTENT_KEEP_MINOR_REVIEW_FIX_FLAG, true)
+        .unwrap();
+    let experiments = crate::review_verdict_apply_sweep::ReviewVerdictExperiments::new(flags)
+        .with_max_review_cycles(1)
+        .with_comment_poster(std::sync::Arc::new(|_, _| Ok(())));
+
+    let product = create_test_product(&db);
+    let root = create_test_chore_manual(&db, product.id, "Post-cap findings bound").id;
+    bind_open_pr(&db, &root);
+    // Start already at the cycle cap (`review_cycle = 1`, `max_review_cycles = 1`) from an earlier head.
+    raw(&db)
+        .execute(
+            "UPDATE tasks
+             SET pr_head_sha = ?2, last_reviewed_sha = 'head-0', review_cycle = 1,
+                 ci_required_state = 'success', pr_mergeable_state = 'mergeable'
+             WHERE id = ?1",
+            params![root, HEAD_A],
+        )
+        .unwrap();
+    db.record_merge_intent(&root, PR_URL, Some(HEAD_A)).unwrap();
+
+    // First post-cap review on HEAD_A (`review_cycle` advances 1 -> 2) finds blocking defects:
+    // the active merge request stays held (`waiting_for_review_fix`) across this one remediation round.
+    let (_, first_proposal) = stage_findings_verdict(&db, &root, HEAD_A);
+    let first_applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &first_proposal,
+        &checker_at(HEAD_A),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    finish_review_runs(&db, &root);
+    let first_revision = first_applied
+        .remediation_id
+        .expect("first post-cap findings verdict mints a remediation revision");
+    let held_intent = db
+        .active_merge_intent(&root, PR_URL)
+        .unwrap()
+        .expect("active merge request stays held across the first post-cap findings revision");
+    assert_eq!(
+        held_intent.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX)
+    );
+
+    // The first findings revision pushes HEAD_B, and the second post-cap review (`review_cycle` 2 -> 3)
+    // still finds blocking defects. Post-cap findings churn is now exhausted: the hold is released so
+    // inserting the second revision ends the merge request (`invalidated` / `non_remediation_revision`).
+    revision_pushes_head_b(&db, &first_revision);
+    let (_, second_proposal) = stage_findings_verdict(&db, &root, HEAD_B);
+    let second_applied = crate::review_verdict_apply_sweep::apply_review_verdict_proposal_with(
+        &db,
+        &second_proposal,
+        &checker_at(HEAD_B),
+        &|_| Vec::new(),
+        &experiments,
+    )
+    .unwrap();
+    finish_review_runs(&db, &root);
+    let second_revision = second_applied
+        .remediation_id
+        .expect("second findings verdict still mints its revision");
+    assert_ne!(second_revision, first_revision);
+    assert!(
+        db.active_merge_intent(&root, PR_URL).unwrap().is_none(),
+        "second post-cap findings round must end the held merge request instead of looping indefinitely"
+    );
+    let ended_intent = card(&db, &root)
+        .merge_intent
+        .expect("ended merge request remains visible on the card");
+    assert_eq!(ended_intent.status, boss_protocol::MERGE_INTENT_INVALIDATED);
+    assert_eq!(
+        ended_intent.reason.as_deref(),
+        Some(boss_protocol::MERGE_INTENT_REASON_NON_REMEDIATION_REVISION)
+    );
+}

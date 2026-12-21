@@ -490,3 +490,162 @@ fn disabling_settlement_restores_admission_for_skipped_heads() {
         assert_eq!(matches!(dispatch, crate::ReviewBatchDispatch::AlreadyReviewed), enabled);
     }
 }
+
+#[test]
+fn active_merge_request_authorizes_review_across_cycle_cap_and_stale_head() {
+    let pr_url = "https://github.com/test/repo/pull/7";
+    for with_stale_head_batch in [false, true] {
+        let (db, product, id, execution) = fixture();
+        if with_stale_head_batch {
+            complete_stale_head_batch(&db, &id, "old");
+        } else {
+            verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+        }
+        db.record_settled_review_skip(
+            &execution,
+            &id,
+            Some("new"),
+            REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+            Some("old"),
+        )
+        .unwrap();
+        db.create_attention_item(
+            CreateAttentionItemInput::builder()
+                .work_item_id(&id)
+                .kind("pr_review_cycle_bound")
+                .title("cycle limit")
+                .body_markdown("Review must be started explicitly")
+                .build(),
+        )
+        .unwrap();
+
+        // Without an active merge request, the cycle-cap skip stays settled and hands back to a human.
+        assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+        assert_eq!(
+            db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+            Some("human_review")
+        );
+        assert!(matches!(
+            db.create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+                .unwrap(),
+            crate::ReviewBatchDispatch::AlreadyReviewed
+        ));
+
+        // Recording an active merge request authorises pre-merge AI review of the current head.
+        db.record_merge_intent(&id, pr_url, Some("old")).unwrap();
+        assert_eq!(
+            db.list_tasks_awaiting_pre_merge_review_admission()
+                .unwrap()
+                .into_iter()
+                .map(|c| c.task_id)
+                .collect::<Vec<_>>(),
+            vec![id.clone()]
+        );
+        let waiting_card = card(&db, &product, &id);
+        assert_eq!(waiting_card.ai_review_state.as_deref(), Some("not_reviewed"));
+        let popover = waiting_card
+            .merge_popover_status
+            .expect("active merge request carries merge popover status");
+        assert_eq!(popover.next_actor.as_deref(), Some("boss"), "{popover:?}");
+        assert_ne!(popover.action.as_deref(), Some("start_review"), "{popover:?}");
+
+        // Disabling `merge_request_current_head_review` restores the cycle-cap suppression.
+        db.set_merge_request_current_head_review(false).unwrap();
+        assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+        assert_eq!(
+            db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+            Some("human_review")
+        );
+        assert!(matches!(
+            db.create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+                .unwrap(),
+            crate::ReviewBatchDispatch::AlreadyReviewed
+        ));
+
+        // Re-enabling admits the pre-merge batch, surfaces `review_reservation` while deferred,
+        // and resolves the open cycle-bound attention item on batch creation.
+        db.set_merge_request_current_head_review(true).unwrap();
+        db.file_admission_deferred_attention(&id, pr_url).unwrap();
+        assert_eq!(
+            db.get_task_runtime(&id).unwrap().dispatch_wait_reason.as_deref(),
+            Some("review_reservation")
+        );
+        let dispatch = db
+            .create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+            .unwrap();
+        assert!(
+            matches!(dispatch, crate::ReviewBatchDispatch::Created { .. }),
+            "expected Created, got {dispatch:?}"
+        );
+        assert!(
+            db.list_open_attention_items_of_kind("pr_review_cycle_bound")
+                .unwrap()
+                .is_empty(),
+            "admitting an authorised merge-request review must resolve stale cycle-bound attention"
+        );
+    }
+}
+
+#[test]
+fn owner_override_waiting_for_checks_and_noop_skip_do_not_force_review() {
+    let pr_url = "https://github.com/test/repo/pull/7";
+
+    // An owner-override Merge press on an unreviewed head while checks run records
+    // `reason = 'waiting_for_checks'` with `approved_head_sha = 'new'`. That press
+    // intentionally overrides AI review on `'new'` and must not trigger review there,
+    // unless a newer head `'newer'` is pushed afterward.
+    let (db, _, id, execution) = fixture();
+    verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+        Some("old"),
+    )
+    .unwrap();
+    db.record_waiting_merge_intent(&id, pr_url, "new").unwrap();
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+    assert!(matches!(
+        db.create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+            .unwrap(),
+        crate::ReviewBatchDispatch::AlreadyReviewed
+    ));
+
+    db.connect()
+        .unwrap()
+        .execute("UPDATE tasks SET pr_head_sha = 'newer' WHERE id = ?1", [&id])
+        .unwrap();
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("newer"),
+        REVIEW_GATE_OUTCOME_SKIPPED_CYCLE_CAP,
+        Some("old"),
+    )
+    .unwrap();
+    assert_eq!(
+        db.list_tasks_awaiting_pre_merge_review_admission().unwrap().len(),
+        1,
+        "a head pushed after the owner-approved head still requires review"
+    );
+
+    // An equivalent-patch noop skip remains settled even under an active merge request.
+    let (db, _, id, execution) = fixture();
+    verdict(&db, &id, REVIEW_GATE_OUTCOME_COMPLETED_CLEAN);
+    db.record_settled_review_skip(
+        &execution,
+        &id,
+        Some("new"),
+        REVIEW_GATE_OUTCOME_SKIPPED_NOOP_CLEAN,
+        Some("old"),
+    )
+    .unwrap();
+    db.record_merge_intent(&id, pr_url, Some("old")).unwrap();
+    assert!(db.list_tasks_awaiting_pre_merge_review_admission().unwrap().is_empty());
+    assert!(matches!(
+        db.create_pre_merge_review_batch(skip_batch_input(&id, "new"), "https://github.com/test/repo")
+            .unwrap(),
+        crate::ReviewBatchDispatch::AlreadyReviewed
+    ));
+}

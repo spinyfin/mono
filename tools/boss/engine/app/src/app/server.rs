@@ -2167,7 +2167,8 @@ async fn serve_scoped(
         server_state.execution_coordinator.clone(),
         server_state.dispatch_events.clone(),
         verdict_sweep::DEFAULT_INTERVAL,
-        verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone()),
+        verdict_sweep::ReviewVerdictExperiments::new(server_state.feature_flags.clone())
+            .with_max_review_cycles(server_state.max_review_cycles),
         server_state.publisher.clone(),
     );
 
