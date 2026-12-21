@@ -162,7 +162,7 @@ async fn revision_delivery_automatically_regenerates_guide_and_preserves_feedbac
             calls.clone(),
             source_capture_packet(pr_url, "base", "revised-head"),
         ));
-    boss_engine_completion::tests::report_pr_created(&db, &execution.id, pr_url);
+    boss_engine_completion::tests::report_pr_created(db, &execution.id, pr_url);
     let outcome = handler
         .finalize_declared_run_done(&execution.id, boss_protocol::RunDoneOutcome::Delivered)
         .await;
