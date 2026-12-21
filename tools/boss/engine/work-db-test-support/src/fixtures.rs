@@ -7,8 +7,10 @@ use boss_protocol::{
 use boss_work_db::WorkDb;
 use boss_work_db_fixtures::WorkDbFixtures;
 
+/// Default product repository URL (`git@github.com:spinyfin/mono.git`) used when a helper does not take a URL.
 pub const TEST_REPO_REMOTE_URL: &str = "git@github.com:spinyfin/mono.git";
 
+/// Insert or replace a `host_capabilities` row. Product and chore helpers seed `local` / `driver=claude` this way.
 pub fn insert_host_capability(db: &WorkDb, host_id: &str, capability: &str, source: &str) {
     let conn = db.connect().unwrap();
     conn.execute(
@@ -19,6 +21,7 @@ pub fn insert_host_capability(db: &WorkDb, host_id: &str, capability: &str, sour
     .unwrap();
 }
 
+/// Create a product, seeding the local `driver=claude` host capability first. `None` leaves `repo_remote_url` unset.
 pub fn create_test_product_with_repo(db: &WorkDb, name: &str, repo_remote_url: Option<&str>) -> Product {
     insert_host_capability(db, "local", "driver=claude", "auto");
     db.create_product(
@@ -30,20 +33,24 @@ pub fn create_test_product_with_repo(db: &WorkDb, name: &str, repo_remote_url: O
     .unwrap()
 }
 
+/// Create a named product at [`TEST_REPO_REMOTE_URL`], seeding the local `driver=claude` host capability.
 pub fn create_test_product_named(db: &WorkDb, name: &str) -> Product {
     create_test_product_with_repo(db, name, Some(TEST_REPO_REMOTE_URL))
 }
 
+/// Create a product named `Boss` at [`TEST_REPO_REMOTE_URL`], seeding the local `driver=claude` host capability.
 pub fn create_test_product(db: &WorkDb) -> Product {
     create_test_product_named(db, "Boss")
 }
 
+/// Create a chore with default autostart, seeding the local `driver=claude` host capability first.
 pub fn create_test_chore(db: &WorkDb, product_id: impl Into<String>, name: impl Into<String>) -> Task {
     insert_host_capability(db, "local", "driver=claude", "auto");
     db.fixture_chore(CreateChoreInput::builder().product_id(product_id).name(name).build())
         .unwrap()
 }
 
+/// Create a chore with `autostart` false, seeding the local `driver=claude` host capability first.
 pub fn create_test_chore_manual(db: &WorkDb, product_id: impl Into<String>, name: impl Into<String>) -> Task {
     insert_host_capability(db, "local", "driver=claude", "auto");
     db.fixture_chore(

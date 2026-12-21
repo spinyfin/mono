@@ -8,14 +8,20 @@ use boss_work_db::{PrBaseVerdict, PrInspect, PrOpenState, PrStateChecker};
 /// Test double: returns a preset state for known PR URLs.
 #[derive(Clone)]
 pub struct FakePrStateChecker {
+    /// Base-branch verdict returned for every PR URL.
     pub base: PrBaseVerdict,
+    /// Per-URL open-state overrides; URLs missing from this map fall back to the `default` field.
     pub states: HashMap<String, PrOpenState>,
+    /// Open state for URLs that have no override in [`Self::states`].
     pub default: PrOpenState,
+    /// Head SHA attached to every [`PrInspect`] result, shared across all inspected PRs.
     pub head_sha: Option<String>,
+    /// Head ref name attached to every [`PrInspect`] result, shared across all inspected PRs.
     pub head_ref_name: Option<String>,
 }
 
 impl FakePrStateChecker {
+    /// Checker whose unknown URLs use `state`; base is [`PrBaseVerdict::NotChecked`] and inspect head fields are `None`.
     pub fn always(state: PrOpenState) -> Self {
         Self {
             base: PrBaseVerdict::NotChecked,
@@ -26,21 +32,25 @@ impl FakePrStateChecker {
         }
     }
 
+    /// Set the shared base-branch verdict returned for every PR URL.
     pub fn with_base(mut self, verdict: PrBaseVerdict) -> Self {
         self.base = verdict;
         self
     }
 
+    /// Override open state for `url`; other URLs still fall back to the default from [`Self::always`].
     pub fn with(mut self, url: &str, state: PrOpenState) -> Self {
         self.states.insert(url.to_owned(), state);
         self
     }
 
+    /// Set the head SHA returned by every `inspect` call, shared by every inspected PR.
     pub fn with_head_sha(mut self, sha: impl Into<String>) -> Self {
         self.head_sha = Some(sha.into());
         self
     }
 
+    /// Set the head ref name returned by every `inspect` call, shared by every inspected PR.
     pub fn with_head_ref_name(mut self, name: impl Into<String>) -> Self {
         self.head_ref_name = Some(name.into());
         self
