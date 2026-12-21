@@ -189,7 +189,6 @@ fn remote_driver_config_paths(workspace: &str, descriptor: &crate::driver::Drive
 }
 
 #[cfg(test)]
-#[cfg(test)]
 pub use boss_execution_contracts::{CollectOutcome, HostAdapter};
 #[cfg(not(test))]
 use boss_execution_contracts::{CollectOutcome, HostAdapter};
