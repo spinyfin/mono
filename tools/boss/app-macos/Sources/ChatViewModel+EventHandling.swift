@@ -1133,7 +1133,7 @@ extension ChatViewModel {
             let result = focusAgentRun(runId)
             engine.sendFocusWorkerPaneResponse(requestId: requestId, result: result)
         case .revealWorkItem(let workItemId, let productId):
-            revealWorkCard(workItemId, productID: productId) { [weak self] result in
+            handleEngineRevealWorkItem(workItemId, productID: productId) { [weak self] result in
                 self?.engine.sendRevealWorkItemResponse(requestId: requestId, result: result)
             }
         case .openDocument(let path):

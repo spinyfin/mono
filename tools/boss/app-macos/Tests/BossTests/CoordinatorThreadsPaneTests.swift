@@ -58,7 +58,9 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         products: [String] = [],
         links: [CoordinatorThreadLink] = [],
         reportedAt: UInt64? = nil,
-        lastSeenAt: UInt64? = nil
+        lastSeenAt: UInt64? = nil,
+        updatedAt: UInt64 = 0,
+        closedAt: UInt64? = nil
     ) -> CoordinatorThreadSummary {
         CoordinatorThreadSummary(
             id: id,
@@ -66,9 +68,11 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
             title: title ?? id,
             statusLine: statusLine,
             status: status,
+            updatedAtMs: updatedAt,
             lastActivityAtMs: activity,
             reportedAtMs: reportedAt,
             lastSeenAtMs: lastSeenAt,
+            closedAtMs: closedAt,
             productIds: products.isEmpty ? [product] : products,
             links: links
         )
@@ -221,6 +225,7 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         XCTAssertEqual(model.otherProductSlugs(of: model.visibleThreads[0]), ["alpha"])
         XCTAssertEqual(recorder.lists.count, listsBeforeSwitch + 1)
         XCTAssertEqual(recorder.lists.last?.productId, "prod_b")
+        XCTAssertEqual(recorder.lists.last?.includeClosed, true)
 
         model.setSelectedProduct(nil)
         XCTAssertTrue(model.visibleThreads.isEmpty)
@@ -249,6 +254,33 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         model.applyUpdate(upserted: [thread("fresh")], removedIds: [], itemThreads: [], threadsEnabled: true)
         model.applyList(threads: [thread("kept")], threadsEnabled: true, requestId: "req-2")
         XCTAssertEqual(Set(model.visibleThreads.map(\.id)), ["kept", "fresh"])
+    }
+
+    func testLateListDoesNotOverwriteANewerPush() {
+        let (model, recorder) = makeModel()
+        model.sessionRegistered()
+        model.setSelectedProduct("prod_a")
+        model.applyUpdate(
+            upserted: [thread("a", statusLine: "old", updatedAt: 10)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        model.refresh()
+        let listId = "req-\(recorder.lists.count)"
+        model.applyUpdate(
+            upserted: [thread("a", statusLine: "new", updatedAt: 20)],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        model.applyList(
+            threads: [thread("a", statusLine: "old", updatedAt: 10)],
+            threadsEnabled: true,
+            requestId: listId
+        )
+        XCTAssertEqual(model.visibleThreads.first?.statusLine, "new")
+        XCTAssertEqual(model.visibleThreads.first?.updatedAtMs, 20)
     }
 
     func testFetchOverlayOnlyAddsThreads() {
@@ -284,12 +316,22 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         XCTAssertTrue(model.closedThreads.isEmpty)
         XCTAssertEqual(model.threadIds(forItemUid: "gen:g:1"), [])
 
-        // Turning it back on re-lists the product instead of waiting for a push.
+        // Turning it back on re-lists open and closed threads so the Closed
+        // button is reachable without waiting for a chat Fetch.
         let listsWhileOff = recorder.lists.count
-        model.applyList(threads: [thread("a")], threadsEnabled: true, requestId: nil)
+        model.applyList(threads: [], threadsEnabled: true, requestId: nil)
         XCTAssertTrue(model.threadsEnabled)
         XCTAssertGreaterThan(recorder.lists.count, listsWhileOff)
-        XCTAssertEqual(model.visibleThreads.map(\.id), ["a"])
+        XCTAssertEqual(recorder.lists.last?.includeClosed, true)
+        let reenableId = "req-\(recorder.lists.count)"
+        model.applyList(
+            threads: [thread("c", status: .closed)],
+            threadsEnabled: true,
+            requestId: reenableId
+        )
+        XCTAssertTrue(model.visibleThreads.isEmpty)
+        XCTAssertEqual(model.closedThreads.map(\.id), ["c"])
+        XCTAssertTrue(model.isPaneVisible)
     }
 
     // MARK: - Closed threads
@@ -332,6 +374,52 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
         )
         XCTAssertEqual(model.visibleThreads.map(\.id), ["open"], "a search answer is not an open-thread list")
         XCTAssertEqual(model.closedThreads.map(\.id), ["old"])
+    }
+
+    func testSwitchingToAProductWithOnlyClosedThreadsLoadsThem() {
+        let (model, recorder) = makeModel()
+        model.sessionRegistered()
+        model.setSelectedProduct("prod_a")
+        model.applyList(
+            threads: [thread("open_a")],
+            threadsEnabled: true,
+            requestId: "req-\(recorder.lists.count)"
+        )
+        XCTAssertEqual(model.visibleThreads.map(\.id), ["open_a"])
+
+        model.setSelectedProduct("prod_b")
+        XCTAssertTrue(model.visibleThreads.isEmpty)
+        XCTAssertTrue(model.closedThreads.isEmpty)
+        XCTAssertFalse(model.isPaneVisible)
+        XCTAssertEqual(recorder.lists.last, ListCall(productId: "prod_b", includeClosed: true, search: nil))
+
+        model.applyList(
+            threads: [thread("closed_b", product: "prod_b", status: .closed)],
+            threadsEnabled: true,
+            requestId: "req-\(recorder.lists.count)"
+        )
+        XCTAssertTrue(model.visibleThreads.isEmpty)
+        XCTAssertEqual(model.closedThreads.map(\.id), ["closed_b"])
+        XCTAssertTrue(model.isPaneVisible)
+    }
+
+    func testRevealLabelsRefreshWhenTheLookupChanges() {
+        let (model, _) = makeModel()
+        var labels: [String: String] = [:]
+        model.revealLabel = { labels[$0.targetId] }
+        model.setSelectedProduct("prod_a")
+        let link = CoordinatorThreadLink(kind: .project, targetId: "proj_1", productId: "prod_a")
+        model.applyUpdate(
+            upserted: [thread("a", links: [link])],
+            removedIds: [],
+            itemThreads: [],
+            threadsEnabled: true
+        )
+        XCTAssertEqual(model.chipLabel(for: link), "Project")
+
+        labels["proj_1"] = "P3"
+        model.refreshRevealLabels()
+        XCTAssertEqual(model.chipLabel(for: link), "P3")
     }
 
     // MARK: - Mutations
@@ -393,6 +481,35 @@ final class CoordinatorThreadsPaneTests: XCTestCase {
 
         model.apply(.threads(threads: [thread("a"), thread("b", activity: 500)], threadsEnabled: true), requestId: nil)
         XCTAssertEqual(model.threads.visibleThreads.map(\.id), ["b", "a"])
+    }
+
+    func testResyncRefetchesThreadsEvenWhenTheChatBackendGuardReturnsEarly() {
+        let model = CoordinatorChatModel()
+        var listCount = 0
+        model.threads.listThreads = { _, includeClosed, _ in
+            XCTAssertTrue(includeClosed)
+            listCount += 1
+            return "req-\(listCount)"
+        }
+        model.threads.sessionRegistered()
+        model.threads.setSelectedProduct("prod_a")
+        let afterSelect = listCount
+        XCTAssertGreaterThan(afterSelect, 0)
+
+        model.handleResyncRequired()
+        XCTAssertEqual(listCount, afterSelect + 1, "resync must refetch threads even when chat is inactive")
+    }
+
+    func testClosedPopoverTimestampHelpIsTheExactLocalTime() {
+        let closed = thread("c", status: .closed, activity: 1_700_000_000_000, closedAt: 1_700_000_000_000)
+        XCTAssertEqual(
+            CoordinatorClosedThreadsPopover.timestampHelp(for: closed),
+            FriendlyDate.absolute(epochSeconds: Int64(1_700_000_000))
+        )
+        XCTAssertNotEqual(
+            CoordinatorClosedThreadsPopover.refreshKey(productId: "prod_a", search: ""),
+            CoordinatorClosedThreadsPopover.refreshKey(productId: "prod_b", search: "")
+        )
     }
 
     // MARK: - Presentation

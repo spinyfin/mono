@@ -6,8 +6,8 @@ import Foundation
 /// thread snapshot the engine sends (list answers, `Fetch` overlays, and live
 /// `coordinator.chat` pushes) and projects the slice for the product the
 /// chooser is on. Because the cache holds threads of every product, switching
-/// product re-projects instantly; a `ListThreads` request then refreshes the
-/// slice in the background.
+/// product re-projects instantly; a `ListThreads` request with closed
+/// threads included then refreshes the slice in the background.
 ///
 /// Respects the engine's `coordinator_threads` kill switch: when the engine
 /// reports `threads_enabled == false` the cache is dropped and the pane hides.
@@ -25,6 +25,10 @@ final class CoordinatorThreadsModel: ObservableObject {
     @Published private(set) var selectedProductId: String?
     /// Product slug by product id, for the `+ <slug>` badges.
     @Published private(set) var productSlugs: [String: String] = [:]
+    /// Short labels (`P3`, `T12`) for reveal chips, keyed by canonical id.
+    /// Published so the pane re-renders when the work tree loads after the
+    /// threads themselves.
+    @Published private(set) var revealLabels: [String: String] = [:]
     /// The last close, reopen, or list request the engine refused.
     @Published private(set) var actionError: String?
 
@@ -48,11 +52,13 @@ final class CoordinatorThreadsModel: ObservableObject {
     /// evicts a thread a newer push already touched.
     private var cacheEpoch = 0
     private var touchedEpoch: [String: Int] = [:]
-    private struct PendingOpenList {
+    private struct PendingList {
         let productId: String
         let epoch: Int
+        /// Full product snapshot: missing open and archived rows may be evicted.
+        let evictMissing: Bool
     }
-    private var pendingOpenLists: [String: PendingOpenList] = [:]
+    private var pendingLists: [String: PendingList] = [:]
     private var pendingBackgroundRequests: Set<String> = []
 
     // MARK: - Projection
@@ -74,7 +80,7 @@ final class CoordinatorThreadsModel: ObservableObject {
     }
 
     func chipLabel(for link: CoordinatorThreadLink) -> String {
-        if let label = revealLabel(link) { return label }
+        if let label = revealLabels[link.targetId] { return label }
         return link.kind == .project ? "Project" : "Work item"
     }
 
@@ -92,6 +98,7 @@ final class CoordinatorThreadsModel: ObservableObject {
         guard threadsEnabled, let productId = selectedProductId else {
             setIfChanged(&visibleThreads, [])
             setIfChanged(&closedThreads, [])
+            refreshRevealLabels()
             return
         }
         let scoped = threadsById.values
@@ -99,6 +106,7 @@ final class CoordinatorThreadsModel: ObservableObject {
             .sorted { ($0.lastActivityAtMs, $0.id) > ($1.lastActivityAtMs, $1.id) }
         setIfChanged(&visibleThreads, scoped.filter { $0.status.isOpen })
         setIfChanged(&closedThreads, scoped.filter { $0.status.isArchived })
+        refreshRevealLabels()
     }
 
     private func setIfChanged<T: Equatable>(_ value: inout T, _ new: T) {
@@ -129,15 +137,16 @@ final class CoordinatorThreadsModel: ObservableObject {
 
     func connectionLost() {
         isSessionRegistered = false
-        pendingOpenLists.removeAll()
+        pendingLists.removeAll()
         pendingBackgroundRequests.removeAll()
     }
 
-    /// Asks the engine for the selected product's open threads.
+    /// Asks the engine for the selected product's open and closed threads so
+    /// the Closed button is reachable after a product switch or re-enable.
     func refresh() {
         guard isSessionRegistered, let productId = selectedProductId else { return }
-        if let requestId = listThreads(productId, false, nil) {
-            pendingOpenLists[requestId] = PendingOpenList(productId: productId, epoch: cacheEpoch)
+        if let requestId = listThreads(productId, true, nil) {
+            pendingLists[requestId] = PendingList(productId: productId, epoch: cacheEpoch, evictMissing: true)
         }
     }
 
@@ -146,8 +155,27 @@ final class CoordinatorThreadsModel: ObservableObject {
         guard isSessionRegistered, let productId = selectedProductId else { return }
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if let requestId = listThreads(productId, true, trimmed.isEmpty ? nil : trimmed) {
+            pendingLists[requestId] = PendingList(productId: productId, epoch: cacheEpoch, evictMissing: false)
             pendingBackgroundRequests.insert(requestId)
         }
+    }
+
+    /// Recomputes chip labels from the current work-tree lookup. Call when
+    /// projects, tasks, or chores change without a thread update.
+    func refreshRevealLabels() {
+        guard threadsEnabled else {
+            setIfChanged(&revealLabels, [:])
+            return
+        }
+        var labels: [String: String] = [:]
+        for thread in threadsById.values {
+            for link in thread.revealTargets where labels[link.targetId] == nil {
+                if let label = revealLabel(link) {
+                    labels[link.targetId] = label
+                }
+            }
+        }
+        setIfChanged(&revealLabels, labels)
     }
 
     // MARK: - Actions
@@ -187,15 +215,15 @@ final class CoordinatorThreadsModel: ObservableObject {
         if let requestId { pendingBackgroundRequests.remove(requestId) }
         guard setEnabled(threadsEnabled) else { return }
         setIfChanged(&actionError, nil)
-        let pendingList = requestId.flatMap { pendingOpenLists.removeValue(forKey: $0) }
-        store(threads)
-        if let pendingList {
-            // An open-thread list is authoritative for its product: forget
-            // open threads it no longer holds, unless a push touched them
-            // after the request left.
+        let pendingList = requestId.flatMap { pendingLists.removeValue(forKey: $0) }
+        store(threads, requestEpoch: pendingList?.epoch, keepNewer: true)
+        if let pendingList, pendingList.evictMissing {
+            // A full product list is authoritative: forget open and archived
+            // threads it no longer holds, unless a push touched them after
+            // the request left.
             let returned = Set(threads.map(\.id))
             for thread in threadsById.values
-            where thread.status.isOpen
+            where (thread.status.isOpen || thread.status.isArchived)
                 && thread.belongs(toProduct: pendingList.productId)
                 && !returned.contains(thread.id)
                 && touchedEpoch[thread.id, default: 0] <= pendingList.epoch {
@@ -248,7 +276,7 @@ final class CoordinatorThreadsModel: ObservableObject {
     @discardableResult
     func handleRequestError(_ message: String, requestId: String?) -> Bool {
         guard let requestId else { return false }
-        let wasList = pendingOpenLists.removeValue(forKey: requestId) != nil
+        let wasList = pendingLists.removeValue(forKey: requestId) != nil
         let wasBackground = pendingBackgroundRequests.remove(requestId) != nil
         guard wasList || wasBackground else { return false }
         actionError = Self.cleanError(message)
@@ -271,10 +299,22 @@ final class CoordinatorThreadsModel: ObservableObject {
         return enabled
     }
 
-    private func store(_ threads: [CoordinatorThreadSummary]) {
+    private func store(
+        _ threads: [CoordinatorThreadSummary],
+        requestEpoch: Int? = nil,
+        keepNewer: Bool = false
+    ) {
         guard !threads.isEmpty else { return }
         cacheEpoch += 1
         for thread in threads {
+            if keepNewer, let existing = threadsById[thread.id] {
+                if let requestEpoch, touchedEpoch[thread.id, default: 0] > requestEpoch {
+                    continue
+                }
+                if existing.updatedAtMs > thread.updatedAtMs {
+                    continue
+                }
+            }
             threadsById[thread.id] = thread
             touchedEpoch[thread.id] = cacheEpoch
         }

@@ -320,9 +320,11 @@ struct CoordinatorClosedThreadsPopover: View {
         }
         .padding(10)
         .frame(width: 340)
-        .task(id: search) {
+        .task(id: Self.refreshKey(productId: threads.selectedProductId, search: search)) {
             // Debounce typing; the first pass (empty or restored search) runs
-            // immediately so the list is fresh when the popover opens.
+            // immediately so the list is fresh when the popover opens. The
+            // product id is part of the task identity so a switch while the
+            // popover is open refetches the new product's closed threads.
             if !search.isEmpty {
                 try? await Task.sleep(for: Self.searchDebounce)
                 guard !Task.isCancelled else { return }
@@ -344,6 +346,7 @@ struct CoordinatorClosedThreadsPopover: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .help(Self.timestampHelp(for: thread) ?? "")
             }
             Spacer(minLength: 4)
             Button("Reopen") {
@@ -365,5 +368,15 @@ struct CoordinatorClosedThreadsPopover: View {
             parts.append(thread.statusLine)
         }
         return parts.joined(separator: " · ")
+    }
+
+    static func timestampHelp(for thread: CoordinatorThreadSummary) -> String? {
+        let endedMs = thread.closedAtMs ?? thread.lastActivityAtMs
+        guard endedMs > 0 else { return nil }
+        return FriendlyDate.absolute(epochSeconds: Int64(endedMs / 1_000))
+    }
+
+    static func refreshKey(productId: String?, search: String) -> String {
+        "\(productId ?? "")\u{1e}\(search)"
     }
 }

@@ -633,6 +633,10 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// Called when the engine reports outbound-queue eviction (`resync_required`).
     func handleResyncRequired() {
+        // Thread state is independent of the chat-backend guard: a kill-switch
+        // flip, close, or product-scoped change missed during the gap must
+        // still refetch even when chat itself is inactive.
+        threads.refresh()
         guard isAppRegistered, isBackendActive || failureReason != nil else { return }
         ensureSubscribed()
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)

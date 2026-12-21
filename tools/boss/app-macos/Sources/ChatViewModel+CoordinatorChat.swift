@@ -74,6 +74,13 @@ extension ChatViewModel {
         threads.revealLabel = { [weak self] link in
             self?.coordinatorThreadRevealLabel(for: link)
         }
+        refreshCoordinatorThreadRevealLabels()
+    }
+
+    /// Push work-tree short ids into the threads pane so chips update when
+    /// projects, tasks, or chores load after the thread list.
+    func refreshCoordinatorThreadRevealLabels() {
+        coordinatorChat.threads.refreshRevealLabels()
     }
 
     /// `P<n>` or `T<n>` for a linked project or work item the board knows.

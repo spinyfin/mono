@@ -305,6 +305,78 @@ final class RevealClearsFiltersTests: XCTestCase {
         guard case .success = result else { return XCTFail("a stale deadline must not overwrite success") }
     }
 
+    func testEngineRevealOfAProjectFocusesTheProjectBoard() {
+        let model = makeModel()
+        model.applyEventForTest(makeWorkTreeEvent())
+        model.setNavigationMode(.agents)
+        XCTAssertEqual(model.navigationMode, .agents)
+
+        model.applyEventForTest(.engineRequest(
+            requestId: "reveal-proj",
+            request: .revealWorkItem(workItemId: "proj_test", productId: "prod_test")
+        ))
+
+        XCTAssertEqual(model.navigationMode, .work)
+        XCTAssertEqual(model.currentSelectedProductID, "prod_test")
+        XCTAssertEqual(model.selectedProjectFilterIDs, ["proj_test"])
+    }
+
+    func testEngineRevealOfAProjectIdSucceedsBeforeTheTreeLoads() {
+        let model = makeModel()
+        model.setNavigationMode(.agents)
+        XCTAssertNil(model.project(withID: "proj_other"))
+
+        model.applyEventForTest(.engineRequest(
+            requestId: "reveal-proj",
+            request: .revealWorkItem(workItemId: "proj_other", productId: "prod_test")
+        ))
+
+        XCTAssertEqual(model.navigationMode, .work)
+        XCTAssertEqual(model.selectedProjectFilterIDs, ["proj_other"])
+    }
+
+    func testThreadRevealLabelsUpdateWhenTheWorkTreeLoads() {
+        let model = makeModel()
+        let link = CoordinatorThreadLink(kind: .project, targetId: "proj_test", productId: "prod_test")
+        model.coordinatorChat.threads.loadFixture(
+            threads: [
+                CoordinatorThreadSummary(
+                    id: "thr_1",
+                    primaryProductId: "prod_test",
+                    title: "Cache rollout",
+                    links: [link]
+                ),
+            ],
+            selectedProductId: "prod_test",
+            productSlugs: ["prod_test": "test"]
+        )
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: link), "Project")
+
+        var project = WorkProject(
+            id: "proj_test",
+            productID: "prod_test",
+            name: "Test Project",
+            slug: "test-project",
+            description: "",
+            goal: "",
+            status: "active",
+            priority: "medium",
+            createdAt: "2026-05-26T00:00:00Z",
+            updatedAt: "2026-05-26T00:00:00Z"
+        )
+        project.shortID = 3
+        model.applyEventForTest(.workTree(
+            product: model.products[0],
+            projects: [project],
+            tasks: [],
+            chores: [],
+            taskRuntimes: [],
+            dependencies: [],
+            ideas: []
+        ))
+        XCTAssertEqual(model.coordinatorChat.threads.chipLabel(for: link), ShortIDLabel.project(3))
+    }
+
     func testLoadedTreeMissingDeferredTargetFailsWithReason() {
         let model = makeModel()
         var result: EngineRevealResult?

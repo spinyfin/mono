@@ -344,6 +344,26 @@ extension ChatViewModel {
     /// onto its parent's card redirects to the parent. The returned
     /// `RevealCardResult` describes target resolution only. The completion
     /// reports success only after the view confirms the card is visible.
+    /// Engine `RevealWorkItem` for a canonical task, chore, or project id.
+    /// Projects have no kanban card; they focus the project's board instead.
+    func handleEngineRevealWorkItem(
+        _ workItemId: String,
+        productID: String,
+        completion: ((EngineRevealResult) -> Void)? = nil
+    ) {
+        if isProjectRevealID(workItemId) {
+            focusProjectBoard(workItemId, productID: productID)
+            completion?(.success)
+            return
+        }
+        _ = revealWorkCard(workItemId, productID: productID, completion: completion)
+    }
+
+    /// Canonical project ids (`proj_…`) plus any already-loaded project row.
+    func isProjectRevealID(_ id: String) -> Bool {
+        id.hasPrefix("proj_") || project(withID: id) != nil
+    }
+
     @discardableResult
     func revealWorkCard(
         _ taskID: String, productID: String,
