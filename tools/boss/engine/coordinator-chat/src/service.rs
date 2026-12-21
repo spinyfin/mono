@@ -27,7 +27,9 @@
 //! learn something.
 
 mod actor;
+mod launch_mode;
 mod lines;
+pub use launch_mode::CodexLaunchModeGate;
 mod push;
 
 use std::collections::{HashMap, HashSet};
@@ -76,6 +78,9 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// shorten them.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct ServiceTuning {
+    /// Show supported native Codex child launch modes; evaluated at publication time.
+    #[builder(default)]
+    pub codex_launch_mode_gate: CodexLaunchModeGate,
     /// Whether queued thread filters are shown to the agent at dispatch.
     #[builder(default)]
     pub thread_filter_gate: ThreadFilterGate,

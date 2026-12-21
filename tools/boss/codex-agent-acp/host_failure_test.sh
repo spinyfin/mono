@@ -5,7 +5,7 @@ export TMPDIR="${TEST_TMPDIR:?}"
 smoke="$1"
 fixtures="${TEST_TMPDIR:?}/fixtures"
 mkdir -p "${fixtures}"
-printf '%s\n' '#!/bin/bash' 'echo 2.14.1-boss.1' >"${fixtures}/adapter"
+printf '%s\n' '#!/bin/bash' 'echo 2.14.1-boss.2' >"${fixtures}/adapter"
 printf '%s\n' '#!/bin/bash' 'echo 0.177.3' >"${fixtures}/cli"
 printf '%s\n' '#!/bin/bash' \
   'if [[ "$1" == "--help" ]]; then exit 0; fi' \

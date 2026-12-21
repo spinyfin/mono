@@ -228,6 +228,10 @@ impl ServerState {
             flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
                 && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)
         });
+        let flags = self.feature_flags.clone();
+        ctx.service_tuning.codex_launch_mode_gate = boss_engine_coordinator_chat::CodexLaunchModeGate::new(move || {
+            flags.is_enabled(boss_feature_flags::CODEX_CHILD_LAUNCH_MODE_FLAG)
+        });
         ctx
     }
 

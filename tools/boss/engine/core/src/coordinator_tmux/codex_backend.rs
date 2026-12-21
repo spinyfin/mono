@@ -200,11 +200,11 @@ pub fn validate_initialize(result: &Value) -> Result<()> {
         .pointer("/agentInfo/version")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // Stock 2.14.1 holds native child sessions open. Only the qualified patch
-    // is admitted until a later packaged release has been qualified.
+    // Stock 2.14.1 holds native child sessions open. Both qualified patches
+    // preserve asynchronous children; boss.2 also reports their launch mode.
     ensure!(
-        version == "2.14.1-boss.1",
-        "Codex coordinator requires qualified adapter 2.14.1-boss.1 (got {version})"
+        matches!(version, "2.14.1-boss.1" | "2.14.1-boss.2"),
+        "Codex coordinator requires qualified adapter 2.14.1-boss.1 or 2.14.1-boss.2 (got {version})"
     );
     let caps = result
         .pointer("/_meta/jetbrains/air/capabilities")

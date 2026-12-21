@@ -9,7 +9,7 @@ Before enabling the owner opt-in, review the [integrated acceptance ledger](../d
 1. Native coordinator chat enabled: **Settings → Feature Flags → `coordinator_native_chat` = ON**.
 2. Codex coordinator kill switch enabled: **Settings → Feature Flags → `coordinator_codex` = ON**.
 3. Valid Codex login on the host (`codex login` in a terminal) so `~/.codex/auth.json` exists and passes auth-shape validation.
-4. Packaged runtime binaries (`boss-agent-host`, qualified `codex-acp` `2.14.1-boss.1`, and `codex-cli`) present in the Boss bundle.
+4. Packaged runtime binaries (`boss-agent-host`, qualified `codex-acp` `2.14.1-boss.2` or the compatible `2.14.1-boss.1`, and `codex-cli`) present in the Boss bundle.
 
 ## Switching Drivers (Claude ↔ Codex)
 
