@@ -405,7 +405,7 @@ public final class DiffNSView: NSView {
             let oldY = scrollView.contentView.bounds.minY
             let wasRepositioning = isRepositioning
             isRepositioning = true
-            scrollClip(toY: clamped(model.offset(of: scrollRestore.top) - scrollRestore.inset))
+            scrollClip(toY: clamped(model.offset(of: scrollRestore.top, keepingInset: scrollRestore.inset)))
             isRepositioning = wasRepositioning
             let delta = scrollView.contentView.bounds.minY - oldY
             request?.offset += delta
@@ -491,7 +491,7 @@ public final class DiffNSView: NSView {
             if canvas.frame.size != canvasSize { canvas.setFrameSize(canvasSize) }
             if let top, let inset {
                 let oldY = scrollView.contentView.bounds.minY
-                scrollClip(toY: clamped(model.offset(of: top) - inset))
+                scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset)))
                 let delta = scrollView.contentView.bounds.minY - oldY
                 request?.offset += delta
                 hunkCursor?.offset += delta
@@ -518,7 +518,7 @@ public final class DiffNSView: NSView {
         reposition {
             updateGeometry()
             if let top, let inset, let current = self.model {
-                scrollClip(toY: clamped(current.offset(of: top) - inset))
+                scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset)))
             }
         }
     }
@@ -665,7 +665,7 @@ public final class DiffNSView: NSView {
             reposition {
                 updateGeometry()
                 if let top, let inset, let current = self.model {
-                    scrollClip(toY: clamped(current.offset(of: top) - inset))
+                    scrollClip(toY: clamped(current.offset(of: top, keepingInset: inset)))
                 }
             }
         } else {

@@ -319,22 +319,23 @@ extension DiffCanvasView {
         var columnOffset = head.offset
         var affinity = head.affinity
         while remaining > 0 {
-            guard let line = layout.line(at: row, side: side) else { break }
-            let laidOut = laidOutLine(line, at: row, side: side, in: layout)
-            if laidOut.wraps, laidOut.fragments.count > 1 {
-                let current = fragmentIndex(for: columnOffset, affinity: affinity, of: laidOut)
-                let nextIndex = current + (forward ? 1 : -1)
-                if laidOut.fragments.indices.contains(nextIndex) {
-                    remaining -= 1
-                    let isLast = nextIndex == laidOut.fragments.count - 1
-                    let next = index(atX: x, of: laidOut.fragments[nextIndex], isLast: isLast,
-                                     in: laidOut.text.string)
-                    columnOffset = next.offset
-                    affinity = next.affinity
-                    continue
+            let current = layout.line(at: row, side: side)
+            if let line = current {
+                let laidOut = laidOutLine(line, at: row, side: side, in: layout)
+                if laidOut.wraps, laidOut.fragments.count > 1 {
+                    let currentIndex = fragmentIndex(for: columnOffset, affinity: affinity, of: laidOut)
+                    let nextIndex = currentIndex + (forward ? 1 : -1)
+                    if laidOut.fragments.indices.contains(nextIndex) {
+                        remaining -= 1
+                        let landed = index(atX: x, of: laidOut, fragment: nextIndex, row: row, line: line, in: layout)
+                        columnOffset = landed.offset
+                        affinity = landed.affinity
+                        continue
+                    }
                 }
             }
             guard let next = layout.lineRow(from: row, forward: forward, side: side) else {
+                guard let line = current else { return head }
                 let end = forward ? layout.string(of: line, inFile: row.file).utf16.count : 0
                 return DiffTextPosition(row: row, offset: end)
             }
@@ -343,18 +344,22 @@ extension DiffCanvasView {
             guard let nextLine = layout.line(at: row, side: side) else { return head }
             let nextLaidOut = laidOutLine(nextLine, at: row, side: side, in: layout)
             let fragIndex = forward ? 0 : nextLaidOut.fragments.count - 1
-            let isLast = fragIndex == nextLaidOut.fragments.count - 1
-            let landed = index(atX: x, of: nextLaidOut.fragments[fragIndex], isLast: isLast,
-                               in: nextLaidOut.text.string)
+            let landed = index(atX: x, of: nextLaidOut, fragment: fragIndex, row: row, line: nextLine, in: layout)
             columnOffset = landed.offset
             affinity = landed.affinity
         }
         return DiffTextPosition(row: row, offset: columnOffset, affinity: affinity)
     }
 
-    private func index(atX x: CGFloat, of fragment: LineText.Fragment, isLast: Bool,
-                       in string: String) -> (offset: Int, affinity: DiffCaretAffinity) {
-        let upper = fragmentEnd(fragment, isLast: isLast, in: string)
+    /// Like a click: past the drawn part of a cut line is the end of the whole line.
+    private func index(atX x: CGFloat, of laidOut: LaidOutLine, fragment fragIndex: Int, row: DiffRowPosition,
+                       line: DiffLine, in layout: DiffLayout) -> (offset: Int, affinity: DiffCaretAffinity) {
+        let fragment = laidOut.fragments[fragIndex]
+        let isLast = fragIndex == laidOut.fragments.count - 1
+        if laidOut.text.isTruncated, isLast, x >= fragment.width {
+            return (layout.string(of: line, inFile: row.file).utf16.count, .downstream)
+        }
+        let upper = fragmentEnd(fragment, isLast: isLast, in: laidOut.text.string)
         let raw = x >= fragment.width
             ? upper
             : min(max(fragment.range.lowerBound, CTLineGetStringIndexForPosition(fragment.line, CGPoint(x: x, y: 0))),

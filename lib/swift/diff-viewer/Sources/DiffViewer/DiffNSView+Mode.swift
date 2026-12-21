@@ -38,7 +38,7 @@ extension DiffNSView {
             updateGeometry()
             var offset = clip.minY
             if let kept, let position = layout.position(of: kept.row) {
-                offset = layout.offset(of: position) - kept.inset
+                offset = layout.offset(of: position, keepingInset: kept.inset)
             }
             offset = clamped(offset)
             // A file asked for stays the current one.

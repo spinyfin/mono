@@ -352,6 +352,14 @@ package struct DiffLayout {
 
     package func offset(of position: DiffRowPosition) -> CGFloat { heights.offset(of: position) }
     package func height(of position: DiffRowPosition) -> CGFloat { heights.height(of: position) }
+
+    /// Where to scroll to keep `position` `inset` below the top of the view. A
+    /// wrapped row can shrink under a view scrolled part-way into it, so the
+    /// part scrolled off is limited to what is left of the row after its first line.
+    package func offset(of position: DiffRowPosition, keepingInset inset: CGFloat) -> CGFloat {
+        let limit = -max(0, heights.height(of: position) - metrics.lineHeight)
+        return heights.offset(of: position) - max(inset, limit)
+    }
     package func position(atOffset y: CGFloat) -> DiffRowPosition? { heights.position(atOffset: y) }
     package func position(after position: DiffRowPosition) -> DiffRowPosition? { heights.position(after: position) }
 

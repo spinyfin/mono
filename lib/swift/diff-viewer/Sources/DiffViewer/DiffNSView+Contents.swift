@@ -69,7 +69,7 @@ extension DiffNSView {
         reposition {
             updateGeometry()
             guard let top, let inset else { return }
-            scrollClip(toY: clamped(model.offset(of: top) - inset))
+            scrollClip(toY: clamped(model.offset(of: top, keepingInset: inset)))
             // What was asked for has moved with the rows.
             let delta = scrollView.contentView.bounds.minY - clip.minY
             request?.offset += delta

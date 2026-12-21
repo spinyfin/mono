@@ -41,37 +41,29 @@ struct RowPainter {
             draw(fragment.line, colored: laidOut.isColored, x: codeX, baseline: baseline(ofFragment: index, in: row))
         }
 
-        var badgeLine = max(0, laidOut.fragments.count - 1)
         var cursor = laidOut.fragments.last?.width ?? laidOut.width
-        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : .greatestFiniteMagnitude
+        let availableWidth = laidOut.wraps ? layout.wrapWidth(column) : nil
         var labelFrame: CGRect?
         let badges: [(text: String, color: NSColor?, isMoveLabel: Bool)] = [
             laidOut.text.isTruncated ? (LineText.truncatedBadge, nil, false) : nil,
             line.hasNoFinalNewline ? (LineText.noFinalNewlineBadge, nil, false) : nil,
             moveLabel.map { ($0, theme.moveText, true) },
         ].compactMap { $0 }
-
-        for entry in badges {
-            let measured = LineText.badgeWidth(entry.text, font: metrics.font)
-            if laidOut.wraps, availableWidth.isFinite, availableWidth > 0 {
-                if cursor > 0, cursor + metrics.advance + measured > availableWidth + 0.5 {
-                    badgeLine += 1
-                    cursor = 0
-                } else if cursor > 0 {
-                    cursor += metrics.advance
-                }
-            } else {
-                cursor += metrics.advance
-            }
-            let badgeRow = fragmentBand(badgeLine, in: row)
-            let badge = drawBadge(entry.text, x: codeX + cursor, in: badgeRow, color: entry.color)
+        let widths = badges.map { LineText.badgeWidth($0.text, font: metrics.font) }
+        let placements = LineText.badgePlacements(lastFragmentWidth: cursor, badgeWidths: widths,
+                                                  advance: metrics.advance,
+                                                  availableWidth: laidOut.wraps ? availableWidth : nil)
+        let lastLine = max(0, laidOut.fragments.count - 1)
+        for (entry, placement) in zip(badges, placements) {
+            let badgeRow = fragmentBand(lastLine + placement.line, in: row)
+            let badge = drawBadge(entry.text, x: codeX + placement.x, in: badgeRow, color: entry.color)
             if entry.isMoveLabel {
                 let clipped = badge.frame.intersection(clipRect)
                 if clipped.width > 0.5, clipped.height > 0.5 {
                     labelFrame = clipped
                 }
             }
-            cursor += badge.width
+            cursor = placement.x + badge.width
         }
         context.restoreGState()
 

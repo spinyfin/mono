@@ -27,6 +27,21 @@ final class DiffWrapTests: XCTestCase {
         XCTAssertEqual(layout.rowCount(inFile: 0), 3)
     }
 
+    func testARestoredScrollOffsetNeverLeavesTheShrunkRow() {
+        let layout = DiffLayout(document: diffDocument(addedFile("README.md", lines: [long, "after"])),
+                                metrics: metrics, viewportWidth: 400)
+        let row = DiffRowPosition(file: 0, row: 2)
+        let rowHeight = layout.height(of: row)
+        XCTAssertGreaterThan(rowHeight, metrics.lineHeight)
+        // Scrolled into the row, within its height: kept as it was.
+        XCTAssertEqual(layout.offset(of: row, keepingInset: -metrics.lineHeight),
+                       layout.offset(of: row) + metrics.lineHeight)
+        // Scrolled further into the row than it is now tall: stays on its last line.
+        XCTAssertEqual(layout.offset(of: row, keepingInset: -rowHeight * 5),
+                       layout.offset(of: row) + rowHeight - metrics.lineHeight)
+        XCTAssertEqual(layout.offset(of: row, keepingInset: 7), layout.offset(of: row) - 7)
+    }
+
     func testACodeFileStaysOneLineTall() {
         let document = diffDocument(modifiedFile("main.swift", old: long, new: long + "x"))
         let layout = DiffLayout(document: document, metrics: metrics, mode: .sideBySide, viewportWidth: 500)
