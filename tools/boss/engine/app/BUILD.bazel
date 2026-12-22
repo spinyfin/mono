@@ -124,9 +124,7 @@ rust_library(
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
     visibility = ["//tools/boss/engine/app-test-support:__pkg__"],
-    deps = APP_FIXTURE_LIB_DEPS + [
-        "//tools/boss/worker-processes",
-    ] + all_crate_deps(
+    deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
