@@ -1,5 +1,4 @@
 use super::helpers::*;
-use boss_work_db::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 /// T2381/PR#1861 regression: a row that another watcher flipped to

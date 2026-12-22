@@ -5,7 +5,6 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 /// When a `revision_implementation` execution has a non-empty `pr_url`,

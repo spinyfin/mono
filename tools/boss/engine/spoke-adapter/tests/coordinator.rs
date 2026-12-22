@@ -1,6 +1,5 @@
 //! The real dispatch coordinator against the authenticated scripted spoke.
 use super::{short, support::*, workspace_slack};
-use boss_work_db::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 pub(crate) use super::support::{

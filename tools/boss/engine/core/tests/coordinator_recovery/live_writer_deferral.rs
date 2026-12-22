@@ -12,7 +12,7 @@ use super::helpers::*;
 use boss_engine_runtime::conflict_ladder::{LadderOutcome, try_mechanical_rungs};
 use boss_engine_runtime::work::{
     ConflictResolution, ConflictResolutionInsertInput, CreateRevisionInput, FakePrStateChecker, PendingMergeCheck,
-    PrOpenState, WorkDbTestCreators,
+    PrOpenState,
 };
 use boss_engine_test_git::jj::JjRepo;
 use boss_execution_contracts::RebaseOutcome;

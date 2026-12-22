@@ -4,7 +4,6 @@
 //! with a bound PR keeps it in review and files the admission-deferred
 //! attention atomically.
 
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_PREFIX, CreateRevisionInput, ExecutionStatus, FinishExecutionRunInput, TaskKind, TaskStatus,
     WorkItem,

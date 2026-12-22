@@ -1,5 +1,4 @@
 use super::*;
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 fn apply_findings(db: &WorkDb, root: &str, sha: &str) -> String {

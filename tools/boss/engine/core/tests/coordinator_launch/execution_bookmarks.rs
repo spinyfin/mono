@@ -1,7 +1,7 @@
 use super::helpers::*;
 use boss_engine_recovery::execution_bookmark::LocalJj;
 use boss_engine_recovery_fixtures::create;
-use boss_engine_runtime::work::{FakePrStateChecker, PrOpenState, WorkDbTestCreators};
+use boss_engine_runtime::work::{FakePrStateChecker, PrOpenState};
 use boss_engine_test_git::jj::JjRepo;
 use boss_work_db_fixtures::WorkDbFixtures;
 

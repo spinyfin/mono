@@ -2,7 +2,6 @@
 //! revision, merged-origin follow-up, merge-during-apply race, and
 //! proposal-id idempotency.
 
-use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{
     ProposalKind, ProposalState, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
     ReviewClassification, ReviewLanguageBucket, ReviewProfile, TaskKind, TaskStatus,

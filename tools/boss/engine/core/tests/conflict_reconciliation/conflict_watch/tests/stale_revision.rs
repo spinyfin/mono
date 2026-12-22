@@ -3,7 +3,6 @@
 //! [`retire_moot_conflict_revisions`].
 
 use super::helpers::*;
-use boss_work_db::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Detect a conflict, returning `(attempt_id, revision_id)` of the

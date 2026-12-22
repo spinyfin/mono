@@ -11,7 +11,6 @@
 
 use super::helpers::*;
 use crate::conflict_remediation::{ConflictRemediationJob, ConflictRemediationQueue, RemediationDisposition};
-use boss_work_db::WorkDbTestCreators;
 use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Stands in for a mechanical ladder that has not concluded: the conflict
