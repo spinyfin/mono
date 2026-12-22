@@ -70,7 +70,7 @@ extension ChatViewModel {
                         ref: DesignDocRef(
                             repoRemoteURL: resolved.repoRemoteURL,
                             path: resolved.path,
-                            gitRef: resolved.branch
+                            gitRef: resolved.contentRef
                         ),
                         title: displayName,
                         artifact: resolved.commentArtifact,

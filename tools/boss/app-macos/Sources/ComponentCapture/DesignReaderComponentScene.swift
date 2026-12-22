@@ -68,10 +68,14 @@ enum DesignReaderComponentScene {
                  prURL: "https://github.com/spinyfin/mono/pull/5366", deletedAt: nil, createdAt: "", updatedAt: "")
     }
 
-    static func reply(ref: String) -> ResolveProjectDesignDocOutput {
-        ResolveProjectDesignDocOutput(projectID: "project", state: .resolved(
-            resolved: ResolvedDesignDoc(repoRemoteURL: repo, branch: ref, path: path, kind: .sameProduct(productID: "product")),
-            workspacePath: "/tmp/unrelated-design-reader-workspace",
+    static func reply(ref: String, branch: String = "main") -> ResolveProjectDesignDocOutput {
+        let fetchRef = ref == branch ? nil : ref
+        return ResolveProjectDesignDocOutput(projectID: "project", state: .resolved(
+            resolved: ResolvedDesignDoc(
+                repoRemoteURL: repo, branch: branch, fetchRef: fetchRef, path: path,
+                kind: .sameProduct(productID: "product")
+            ),
+            workspacePath: fetchRef == nil ? "/tmp/unrelated-design-reader-workspace" : nil,
             webURL: "\(repo)/blob/\(ref)/\(path)",
             rawContentURL: "https://raw.githubusercontent.com/spinyfin/mono/\(ref)/\(path)"
         ))

@@ -191,6 +191,7 @@ fn project_design_doc_state_roundtrips_all_variants() {
         resolved: ResolvedDesignDoc {
             repo_remote_url: "https://github.com/foo/bar.git".into(),
             branch: "main".into(),
+            fetch_ref: None,
             path: "docs/x.md".into(),
             kind: ResolvedDesignDocKind::SameProduct {
                 product_id: "prod_1".into(),
@@ -202,7 +203,27 @@ fn project_design_doc_state_roundtrips_all_variants() {
     };
     let raw = serde_json::to_value(&resolved).unwrap();
     assert_eq!(raw["type"], "resolved");
+    assert!(raw["resolved"].get("fetch_ref").is_none());
     assert_eq!(serde_json::from_value::<ProjectDesignDocState>(raw).unwrap(), resolved,);
+
+    let decoded: ProjectDesignDocState = serde_json::from_value(json!({
+        "type": "resolved",
+        "resolved": {
+            "repo_remote_url": "https://github.com/foo/bar.git",
+            "branch": "main",
+            "path": "docs/x.md",
+            "kind": {"type": "same_product", "product_id": "prod_1"}
+        },
+        "web_url": "https://github.com/foo/bar/blob/main/docs/x.md"
+    }))
+    .unwrap();
+    match decoded {
+        ProjectDesignDocState::Resolved { resolved, .. } => {
+            assert!(resolved.fetch_ref.is_none());
+            assert_eq!(resolved.content_ref(), "main");
+        }
+        other => panic!("expected resolved, got {other:?}"),
+    }
 
     let broken = ProjectDesignDocState::Broken {
         reason: "no repo".into(),
@@ -373,6 +394,7 @@ fn resolve_project_design_doc_output_roundtrips() {
             resolved: ResolvedDesignDoc {
                 repo_remote_url: "https://github.com/foo/bar.git".into(),
                 branch: "main".into(),
+                fetch_ref: None,
                 path: "docs/x.md".into(),
                 kind: ResolvedDesignDocKind::External,
             },

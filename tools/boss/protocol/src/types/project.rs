@@ -236,9 +236,26 @@ pub enum ProjectDesignDocState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResolvedDesignDoc {
     pub branch: String,
+    /// Git ref used to fetch content and to build `web_url` /
+    /// `raw_content_url`. When absent, consumers fetch [`Self::branch`].
+    /// Set to an immutable plan SHA while approval is pending, or `HEAD`
+    /// after a confirmed merge, without changing the logical branch used
+    /// for `pr_doc` comment identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_ref: Option<String>,
     pub kind: ResolvedDesignDocKind,
     pub path: String,
     pub repo_remote_url: String,
+}
+
+impl ResolvedDesignDoc {
+    /// Ref to pass to GitHub content fetches and to embed in viewer URLs.
+    pub fn content_ref(&self) -> &str {
+        match self.fetch_ref.as_deref().map(str::trim) {
+            Some(git_ref) if !git_ref.is_empty() => git_ref,
+            _ => self.branch.as_str(),
+        }
+    }
 }
 
 /// Where the resolved design doc actually lives relative to the

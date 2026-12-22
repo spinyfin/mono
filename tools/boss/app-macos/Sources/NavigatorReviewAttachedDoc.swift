@@ -23,7 +23,7 @@ struct NavigatorReviewAttachedDoc: Equatable {
             ref: DesignDocRef(
                 repoRemoteURL: resolved.repoRemoteURL,
                 path: resolved.path,
-                gitRef: resolved.branch
+                gitRef: resolved.contentRef
             ),
             webURL: webURL,
             title: (resolved.path as NSString).lastPathComponent,

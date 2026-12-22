@@ -197,46 +197,28 @@ pub async fn handle_resolve_project_design_doc(ctx: Dispatch, req: FrontendReque
     let FrontendRequest::ResolveProjectDesignDoc { project_id } = req else {
         unreachable!()
     };
-    if services.design_doc_review_revision_enabled() {
-        match work_db.resolve_project_design_doc_for_reader(&project_id) {
-            // Non-GitHub pointers still use the existing optional workspace
-            // fast path. GitHub documents never need a leased workspace.
-            Ok(output)
-                if matches!(
-                    &output.state,
-                    boss_protocol::ProjectDesignDocState::Resolved {
-                        raw_content_url: None,
-                        ..
-                    }
-                ) => {}
-            Ok(output) => {
-                send_response(&sink, &request_id, FrontendEvent::ProjectDesignDocResolved { output });
-                return;
-            }
-            Err(err) => {
-                send_work_error(&sink, &request_id, &err);
-                return;
-            }
+    // Build a (repo_remote_url -> workspace_path) lookup so the
+    // resolver can hand the open dispatcher an absolute
+    // workspace path for `$EDITOR` / renderer fast-path.
+    // First-match wins when multiple workspaces lease the
+    // same repo — any of them resolves the file equally well.
+    let leased_repo_paths = match work_db.list_in_flight_repo_workspaces() {
+        Ok(paths) => paths,
+        Err(err) => {
+            // The workspace map is only a fast path; resolved/broken state
+            // and the web URL do not depend on it.
+            tracing::warn!(error = %err, "design doc resolve: in-flight workspace lookup failed; resolving without it");
+            Default::default()
         }
-    }
-    {
-        // Build a (repo_remote_url -> workspace_path) lookup so the
-        // resolver can hand the open dispatcher an absolute
-        // workspace path for `$EDITOR` / renderer fast-path.
-        // First-match wins when multiple workspaces lease the
-        // same repo — any of them resolves the file equally well.
-        let leased_repo_paths = match work_db.list_in_flight_repo_workspaces() {
-            Ok(paths) => paths,
-            Err(err) => {
-                // The workspace map is only a fast path; resolved/broken state
-                // and the web URL do not depend on it.
-                tracing::warn!(error = %err, "design doc resolve: in-flight workspace lookup failed; resolving without it");
-                Default::default()
-            }
-        };
-        match work_db.resolve_project_design_doc(&project_id, |repo| leased_repo_paths.get(repo).cloned()) {
-            Ok(output) => send_response(&sink, &request_id, FrontendEvent::ProjectDesignDocResolved { output }),
-            Err(err) => send_work_error(&sink, &request_id, &err),
-        }
+    };
+    let lookup = |repo: &str| leased_repo_paths.get(repo).cloned();
+    let result = if services.design_doc_review_revision_enabled() {
+        work_db.resolve_project_design_doc_for_reader(&project_id, lookup)
+    } else {
+        work_db.resolve_project_design_doc(&project_id, lookup)
+    };
+    match result {
+        Ok(output) => send_response(&sink, &request_id, FrontendEvent::ProjectDesignDocResolved { output }),
+        Err(err) => send_work_error(&sink, &request_id, &err),
     }
 }

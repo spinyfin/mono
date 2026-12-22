@@ -3,7 +3,10 @@ use super::*;
 use async_trait::async_trait;
 use boss_engine_design_docs::{DesignDocsService, GitHubTreeSource};
 use boss_github::trees::{BlobFetch, RepoTree, TreeApiError, TreeApiErrorKind};
-use boss_protocol::{CreateProductInput, CreateProjectInput, DesignDocContent, ProjectDesignDocState};
+use boss_protocol::{
+    CommentAnchor, CreateCommentInput, CreateProductInput, CreateProjectInput, DesignDocContent, ProjectDesignDocState,
+    TaskKind,
+};
 use boss_rpc_handler_context::test_support::{RecordingSink, make_session_sink};
 use std::sync::{
     Mutex,
@@ -15,6 +18,8 @@ const PR: &str = "https://github.com/spinyfin/mono/pull/5366";
 const DOC: &str = "tools/boss/docs/designs/engine-as-a-service-networked-engine-api-with-a-remote-coordinator-chat.md";
 const REVIEWED: &str = "0720827462db0bccbcd08e85eda443fce60f5921";
 const REVISED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PR_BRANCH: &str = "design-pr-5366";
+const WORKSPACE: &str = "/tmp/design-ws";
 
 type BlobRequest = (String, String, String, String);
 
@@ -56,11 +61,12 @@ impl GitHubTreeSource for Source {
         let text = match git_ref {
             REVIEWED => format!("# Reviewed design\n{}", "Full design paragraph.\n".repeat(8000)),
             REVISED => "# Revised design".into(),
+            PR_BRANCH => "# Post-approval design on the PR branch".into(),
             "HEAD" => "# Merged design on the default branch".into(),
             _ => {
                 return Err(TreeApiError {
                     kind: TreeApiErrorKind::NotFound,
-                    message: "absent at main".into(),
+                    message: "absent at that ref".into(),
                 });
             }
         };
@@ -166,8 +172,8 @@ impl Fixture {
             .unwrap();
         let conn = db.connect().unwrap();
         conn.execute(
-            "UPDATE projects SET design_doc_path = ?2, design_doc_branch = 'main' WHERE id = ?1",
-            (&project.id, DOC),
+            "UPDATE projects SET design_doc_path = ?2, design_doc_branch = 'main', design_doc_repo_remote_url = ?3 WHERE id = ?1",
+            (&project.id, DOC, REPO),
         )
         .unwrap();
         conn.execute("UPDATE tasks SET status = 'blocked', blocked_reason = 'awaiting_operator_answer', pr_url = ?2, pr_head_sha = ?3 WHERE id = ?1", (&design.id, PR, REVIEWED)).unwrap();
@@ -200,7 +206,7 @@ impl Fixture {
             .build()
     }
 
-    async fn resolve(&self) -> boss_protocol::ResolvedDesignDoc {
+    async fn resolve_output(&self) -> boss_protocol::ResolveProjectDesignDocOutput {
         handle_resolve_project_design_doc(
             self.context(),
             FrontendRequest::ResolveProjectDesignDoc {
@@ -209,32 +215,51 @@ impl Fixture {
         )
         .await;
         match self.sink.next().await.unwrap().payload {
-            FrontendEvent::ProjectDesignDocResolved { output } => match output.state {
-                ProjectDesignDocState::Resolved {
-                    resolved,
-                    workspace_path,
-                    raw_content_url,
-                    web_url,
-                } => {
-                    assert!(workspace_path.is_none());
-                    assert!(raw_content_url.unwrap().contains(&resolved.branch));
-                    assert!(web_url.contains(&resolved.branch));
-                    resolved
-                }
-                state => panic!("unexpected {state:?}"),
-            },
+            FrontendEvent::ProjectDesignDocResolved { output } => output,
             event => panic!("unexpected {event:?}"),
+        }
+    }
+
+    async fn resolve(&self) -> boss_protocol::ResolvedDesignDoc {
+        match self.resolve_output().await.state {
+            ProjectDesignDocState::Resolved {
+                resolved,
+                workspace_path,
+                raw_content_url,
+                web_url,
+            } => {
+                let content_ref = resolved.content_ref().to_owned();
+                if resolved.fetch_ref.is_some() {
+                    assert!(
+                        workspace_path.is_none(),
+                        "a pinned review revision must not use a leased workspace"
+                    );
+                }
+                assert!(
+                    raw_content_url
+                        .as_deref()
+                        .is_some_and(|url| url_embeds_ref(url, &content_ref)),
+                    "raw URL {raw_content_url:?} must embed {content_ref}"
+                );
+                assert!(
+                    url_embeds_ref(&web_url, &content_ref),
+                    "web URL {web_url} must embed {content_ref}"
+                );
+                resolved
+            }
+            state => panic!("unexpected {state:?}"),
         }
     }
 
     async fn click(&self) -> DesignDocContent {
         let resolved = self.resolve().await;
+        let git_ref = resolved.content_ref().to_owned();
         design_docs::handle_get_product_design_doc(
             self.context(),
             FrontendRequest::GetProductDesignDoc {
                 repo_remote_url: resolved.repo_remote_url,
                 path: resolved.path,
-                git_ref: resolved.branch,
+                git_ref,
             },
         )
         .await;
@@ -243,6 +268,81 @@ impl Fixture {
             event => panic!("unexpected {event:?}"),
         }
     }
+
+    fn approve_and_point_at_pr_branch(&self) {
+        let conn = self.db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET status = 'in_review', blocked_reason = NULL WHERE id = ?1",
+            [&self.design],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE project_plan_proposals SET review_status = 'approved' WHERE design_task_id = ?1",
+            [&self.design],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET design_doc_branch = ?2 WHERE id = ?1",
+            (&self.project, PR_BRANCH),
+        )
+        .unwrap();
+    }
+
+    fn lease_workspace(&self) {
+        self.db
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE work_executions SET repo_remote_url = ?2, cube_lease_id = 'lease', workspace_path = ?3 WHERE work_item_id = ?1",
+                (&self.design, REPO, WORKSPACE),
+            )
+            .unwrap();
+    }
+
+    fn comment_on(&self, resolved: &boss_protocol::ResolvedDesignDoc) -> String {
+        format!(
+            "pr_doc:{}:{}:{}",
+            resolved.repo_remote_url, resolved.branch, resolved.path
+        )
+    }
+
+    fn seed_revision_comment(&self, artifact_id: &str) {
+        let comment = self
+            .db
+            .create_comment(CreateCommentInput {
+                artifact_kind: "pr_doc".to_owned(),
+                artifact_id: artifact_id.to_owned(),
+                doc_version: "v0".to_owned(),
+                anchor: CommentAnchor {
+                    exact: "design paragraph".to_owned(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                },
+                body: "please tighten this section".to_owned(),
+                author: "user:reviewer@example.com".to_owned(),
+                plain_text_projection_version: 1,
+            })
+            .unwrap();
+        self.db.set_comment_intent(&comment.id, "revision", 0.9).unwrap();
+    }
+
+    fn assert_revise_owner(&self, resolved: &boss_protocol::ResolvedDesignDoc) {
+        let artifact_id = self.comment_on(resolved);
+        let owner = self
+            .db
+            .resolve_doc_owner("pr_doc", &artifact_id)
+            .unwrap()
+            .expect("resolved artifact must own comments");
+        assert_eq!(owner.task_id, self.design);
+        assert_eq!(owner.task_kind, TaskKind::Design);
+        let banner = self.db.comments_banner_state("pr_doc", &artifact_id).unwrap();
+        assert_eq!(banner.doc_kind, Some(TaskKind::Design));
+        assert!(banner.revisable);
+    }
+}
+
+fn url_embeds_ref(url: &str, git_ref: &str) -> bool {
+    url.contains(git_ref) || url.contains(&git_ref.replace('/', "%2F"))
 }
 
 #[tokio::test]
@@ -297,9 +397,11 @@ async fn new_plan_revision_uses_its_own_body_cache_entry() {
         .unwrap()
         .execute("UPDATE tasks SET pr_head_sha = ?2 WHERE id = ?1", (&f.design, REVISED))
         .unwrap();
+    let resolved = f.resolve().await;
+    assert_eq!(resolved.branch, "main");
     assert_eq!(
-        f.resolve().await.branch,
-        REVIEWED,
+        resolved.fetch_ref.as_deref(),
+        Some(REVIEWED),
         "a push alone must not replace the reviewed plan"
     );
     f.db.connect()
@@ -330,6 +432,9 @@ async fn confirmed_merge_uses_default_branch_even_if_the_detector_pointer_is_sti
             (&f.design, PR),
         )
         .unwrap();
+    let resolved = f.resolve().await;
+    assert_eq!(resolved.branch, "deleted/pr-branch");
+    assert_eq!(resolved.fetch_ref.as_deref(), Some("HEAD"));
     assert_eq!(
         f.click().await,
         DesignDocContent::loaded("# Merged design on the default branch")
@@ -357,7 +462,9 @@ async fn another_repository_or_rebound_pr_cannot_inherit_the_plan_sha() {
             [&f.project],
         )
         .unwrap();
-    assert_eq!(f.resolve().await.branch, "main");
+    let other = f.resolve().await;
+    assert_eq!(other.branch, "main");
+    assert!(other.fetch_ref.is_none());
     f.db.connect()
         .unwrap()
         .execute(
@@ -372,7 +479,9 @@ async fn another_repository_or_rebound_pr_cannot_inherit_the_plan_sha() {
             [&f.design],
         )
         .unwrap();
-    assert_eq!(f.resolve().await.branch, "main");
+    let rebound = f.resolve().await;
+    assert_eq!(rebound.branch, "main");
+    assert!(rebound.fetch_ref.is_none());
 }
 
 #[tokio::test]
@@ -396,4 +505,163 @@ async fn missing_review_revision_is_reported_instead_of_fetching_main() {
         matches!(f.sink.next().await.unwrap().payload, FrontendEvent::WorkError { message } if message.contains("no reviewed GitHub revision"))
     );
     assert!(f.source.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn same_card_follows_approval_later_pr_push_merge_and_revise_ownership() {
+    let f = Fixture::new();
+    f.lease_workspace();
+    let blocked = f.resolve().await;
+    assert_eq!(blocked.repo_remote_url, REPO);
+    assert_eq!(blocked.path, DOC);
+    assert_eq!(blocked.branch, "main");
+    assert_eq!(blocked.fetch_ref.as_deref(), Some(REVIEWED));
+    f.seed_revision_comment(&f.comment_on(&blocked));
+    f.assert_revise_owner(&blocked);
+    assert!(
+        matches!(f.click().await, DesignDocContent::Loaded { ref markdown, .. } if markdown.starts_with("# Reviewed design"))
+    );
+    assert_eq!(f.source.calls.lock().unwrap().last().unwrap().3, REVIEWED);
+
+    f.approve_and_point_at_pr_branch();
+    let in_review = f.resolve_output().await;
+    let ProjectDesignDocState::Resolved {
+        resolved,
+        workspace_path,
+        ..
+    } = in_review.state
+    else {
+        panic!("ordinary Review must stay resolved");
+    };
+    assert_eq!(resolved.branch, PR_BRANCH);
+    assert!(resolved.fetch_ref.is_none(), "approval must unpin the reviewed SHA");
+    assert_eq!(workspace_path.as_deref(), Some(WORKSPACE));
+    f.seed_revision_comment(&f.comment_on(&resolved));
+    f.assert_revise_owner(&resolved);
+    assert_eq!(
+        f.click().await,
+        DesignDocContent::loaded("# Post-approval design on the PR branch")
+    );
+    assert_eq!(f.source.calls.lock().unwrap().last().unwrap().3, PR_BRANCH);
+
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO pr_merge_evidence(root_task_id, canonical_pr_url, observed_at) VALUES (?1, ?2, 'now')",
+            (&f.design, PR),
+        )
+        .unwrap();
+    let merged = f.resolve().await;
+    assert_eq!(merged.branch, PR_BRANCH);
+    assert_eq!(merged.fetch_ref.as_deref(), Some("HEAD"));
+    assert_eq!(
+        f.click().await,
+        DesignDocContent::loaded("# Merged design on the default branch")
+    );
+    assert_eq!(f.source.calls.lock().unwrap().last().unwrap().3, "HEAD");
+}
+
+#[tokio::test]
+async fn done_without_merge_evidence_uses_default_branch_head() {
+    let f = Fixture::new();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET status = 'done', blocked_reason = NULL WHERE id = ?1",
+            [&f.design],
+        )
+        .unwrap();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET review_status = 'approved' WHERE design_task_id = ?1",
+            [&f.design],
+        )
+        .unwrap();
+    let resolved = f.resolve().await;
+    assert_eq!(resolved.branch, "main");
+    assert_eq!(resolved.fetch_ref.as_deref(), Some("HEAD"));
+    assert_eq!(
+        f.click().await,
+        DesignDocContent::loaded("# Merged design on the default branch")
+    );
+}
+
+#[tokio::test]
+async fn missing_sha_after_approval_falls_back_to_the_stored_pointer() {
+    let f = Fixture::new();
+    f.approve_and_point_at_pr_branch();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE project_plan_proposals SET pr_head_sha = NULL WHERE design_task_id = ?1",
+            [&f.design],
+        )
+        .unwrap();
+    let resolved = f.resolve().await;
+    assert_eq!(resolved.branch, PR_BRANCH);
+    assert!(resolved.fetch_ref.is_none());
+    assert_eq!(
+        f.click().await,
+        DesignDocContent::loaded("# Post-approval design on the PR branch")
+    );
+}
+
+#[tokio::test]
+async fn planless_ordinary_design_uses_the_stored_pointer() {
+    let f = Fixture::new();
+    f.approve_and_point_at_pr_branch();
+    f.lease_workspace();
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM project_plan_proposals WHERE design_task_id = ?1",
+            [&f.design],
+        )
+        .unwrap();
+    let output = f.resolve_output().await;
+    let ProjectDesignDocState::Resolved {
+        resolved,
+        workspace_path,
+        ..
+    } = output.state
+    else {
+        panic!("plan-less ordinary design must stay resolved");
+    };
+    assert_eq!(resolved.branch, PR_BRANCH);
+    assert!(resolved.fetch_ref.is_none());
+    assert_eq!(workspace_path.as_deref(), Some(WORKSPACE));
+    f.seed_revision_comment(&f.comment_on(&resolved));
+    f.assert_revise_owner(&resolved);
+    assert_eq!(
+        f.click().await,
+        DesignDocContent::loaded("# Post-approval design on the PR branch")
+    );
+}
+
+#[tokio::test]
+async fn ordinary_github_path_keeps_workspace_path_for_cli() {
+    let f = Fixture::new();
+    f.approve_and_point_at_pr_branch();
+    f.lease_workspace();
+    let output = f.resolve_output().await;
+    match output.state {
+        ProjectDesignDocState::Resolved {
+            workspace_path,
+            resolved,
+            ..
+        } => {
+            assert!(resolved.fetch_ref.is_none());
+            assert_eq!(workspace_path.as_deref(), Some(WORKSPACE));
+        }
+        state => panic!("unexpected {state:?}"),
+    }
+    f.services.enabled.store(false, Ordering::SeqCst);
+    let without_flag = f.resolve_output().await;
+    match without_flag.state {
+        ProjectDesignDocState::Resolved { workspace_path, .. } => {
+            assert_eq!(workspace_path.as_deref(), Some(WORKSPACE));
+        }
+        state => panic!("unexpected {state:?}"),
+    }
 }

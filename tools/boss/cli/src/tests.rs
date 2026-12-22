@@ -1599,6 +1599,7 @@ fn resolved_state(kind: ResolvedDesignDocKind, local: bool) -> ProjectDesignDocS
         resolved: ResolvedDesignDoc {
             repo_remote_url: "git@github.com:spinyfin/mono.git".to_owned(),
             branch: "main".to_owned(),
+            fetch_ref: None,
             path: "tools/boss/docs/designs/foo.md".to_owned(),
             kind,
         },
@@ -1747,6 +1748,7 @@ fn lint_skips_resolved_pointer_with_existing_file() {
         resolved: ResolvedDesignDoc {
             repo_remote_url: "git@github.com:spinyfin/mono.git".to_owned(),
             branch: "main".to_owned(),
+            fetch_ref: None,
             path: "tools/boss/docs/designs/alpha.md".to_owned(),
             kind: ResolvedDesignDocKind::SameProduct {
                 product_id: "prod_1".into(),
@@ -1771,6 +1773,7 @@ fn lint_flags_resolved_pointer_with_missing_file_as_broken() {
         resolved: ResolvedDesignDoc {
             repo_remote_url: "git@github.com:spinyfin/mono.git".to_owned(),
             branch: "main".to_owned(),
+            fetch_ref: None,
             path: "tools/boss/docs/designs/alpha-renamed.md".to_owned(),
             kind: ResolvedDesignDocKind::SameProduct {
                 product_id: "prod_1".into(),
@@ -1825,6 +1828,7 @@ fn lint_skips_unverified_pointer_by_default() {
         resolved: ResolvedDesignDoc {
             repo_remote_url: "https://github.com/myorg/wiki.git".to_owned(),
             branch: "main".to_owned(),
+            fetch_ref: None,
             path: "designs/alpha.md".to_owned(),
             kind: ResolvedDesignDocKind::External,
         },
@@ -1853,6 +1857,7 @@ fn lint_includes_unverified_when_flag_set() {
         resolved: ResolvedDesignDoc {
             repo_remote_url: "https://github.com/myorg/wiki.git".to_owned(),
             branch: "main".to_owned(),
+            fetch_ref: None,
             path: "designs/alpha.md".to_owned(),
             kind: ResolvedDesignDocKind::External,
         },

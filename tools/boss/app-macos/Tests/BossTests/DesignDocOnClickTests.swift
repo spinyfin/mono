@@ -114,8 +114,16 @@ final class DesignDocOnClickTests: XCTestCase {
         XCTAssertEqual(requests.last?["git_ref"] as? String, DesignReaderComponentScene.reviewed)
         let reviewedRef = model.pendingAsyncViewerRef!
         model.applyProductDesignDocContent(ref: reviewedRef, content: .loaded(markdown: "# Reviewed", staleReason: nil, retryable: false))
-        guard case .loaded(_, let markdown, _) = model.asyncMarkdownViewerVM.state else { return XCTFail("Expected loaded viewer") }
+        guard case .loaded(_, let markdown, let artifact) = model.asyncMarkdownViewerVM.state else { return XCTFail("Expected loaded viewer") }
         XCTAssertEqual(markdown, "# Reviewed")
+        XCTAssertEqual(
+            artifact,
+            CommentArtifactRef.prDoc(
+                repoRemoteURL: DesignReaderComponentScene.repo,
+                branch: "main",
+                path: DesignReaderComponentScene.path
+            )
+        )
 
         model.openWorkItemDoc(task)
         model.applyResolvedProjectDesignDoc(DesignReaderComponentScene.reply(ref: DesignReaderComponentScene.revised))
@@ -126,5 +134,32 @@ final class DesignDocOnClickTests: XCTestCase {
         model.applyProductDesignDocContent(ref: revisedRef, content: .failed(reason: "GitHub could not read this revision", retryable: false))
         guard case .failed(_, let message) = model.asyncMarkdownViewerVM.state else { return XCTFail("Fetch errors must stay visible") }
         XCTAssertEqual(message, "GitHub could not read this revision")
+    }
+
+    func testApprovedCardClickFetchesPRBranchAndKeysCommentsOnThatBranch() {
+        let model = DesignReaderComponentScene.makeModel()
+        var requests: [[String: Any]] = []
+        model.engine.outboundRecorder = { requests.append($0) }
+        model.asyncMarkdownViewerOpener = {}
+        model.openWorkItemDoc(DesignReaderComponentScene.task())
+        model.applyResolvedProjectDesignDoc(
+            DesignReaderComponentScene.reply(ref: "design-pr-5366", branch: "design-pr-5366")
+        )
+        XCTAssertEqual(requests.last?["git_ref"] as? String, "design-pr-5366")
+        model.applyProductDesignDocContent(
+            ref: model.pendingAsyncViewerRef!,
+            content: .loaded(markdown: "# Post-approval design on the PR branch", staleReason: nil, retryable: false)
+        )
+        guard case .loaded(_, _, let artifact) = model.asyncMarkdownViewerVM.state else {
+            return XCTFail("Expected loaded viewer")
+        }
+        XCTAssertEqual(
+            artifact,
+            CommentArtifactRef.prDoc(
+                repoRemoteURL: DesignReaderComponentScene.repo,
+                branch: "design-pr-5366",
+                path: DesignReaderComponentScene.path
+            )
+        )
     }
 }
