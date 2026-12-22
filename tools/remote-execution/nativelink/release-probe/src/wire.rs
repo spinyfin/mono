@@ -153,3 +153,29 @@ pub struct Operation {
     #[prost(message, optional, tag = "5")]
     pub response: Option<prost_types::Any>,
 }
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FindMissing {
+    #[prost(message, repeated, tag = "2")]
+    pub blob_digests: Vec<Digest>,
+    #[prost(int32, tag = "3")]
+    pub digest_function: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Missing {
+    #[prost(message, repeated, tag = "2")]
+    pub missing_blob_digests: Vec<Digest>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Read {
+    #[prost(string, tag = "1")]
+    pub resource_name: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ReadResponse {
+    #[prost(bytes = "vec", tag = "10")]
+    pub data: Vec<u8>,
+}

@@ -6,6 +6,7 @@
 //! and executes N new, uniquely signed executables, which is the workload the
 //! Developer Tools privacy grant exempts from macOS's first-run assessment. The
 //! caller measures the assessment daemons' CPU time around this invocation.
+mod audit;
 mod wire;
 
 use prost::Message;
@@ -234,7 +235,7 @@ async fn probe(endpoint: String, host: &str, os: &str, worker_id: &str, kind: Ki
 }
 
 fn parse_args(args: &[String]) -> Result<(Kind, &[String]), Error> {
-    let usage = "usage: release-probe [--fresh-executables N] http://hub:50051 host macos|linux exact-worker-id";
+    let usage = "usage: release-probe [--fresh-executables N] http://hub:50051 host macos|linux exact-worker-id; or release-probe --cas-audit http://hub:50051 manifest.tsv";
     let (kind, rest) = match args {
         [flag, count, rest @ ..] if flag == "--fresh-executables" => {
             let count: u32 = count.parse().map_err(|_| usage)?;
@@ -256,6 +257,20 @@ fn parse_args(args: &[String]) -> Result<(Kind, &[String]), Error> {
 
 fn main() -> Result<(), Error> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, directories @ ..] = args.as_slice()
+        && flag == "--cas-manifest"
+        && !directories.is_empty()
+    {
+        return audit::manifest(directories);
+    }
+    if let [flag, endpoint, manifest] = args.as_slice()
+        && flag == "--cas-audit"
+    {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(audit::run(endpoint, manifest));
+    }
     let (kind, args) = parse_args(&args)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
