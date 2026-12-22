@@ -1383,6 +1383,11 @@ extension EngineClient {
 
     // MARK: - Gatekeeper digest parsers
 
+    func parseAttentionReport(_ payload: [String: Any]) -> AttentionReport? {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        return try? AttentionReport.decode(data)
+    }
+
     func parseGatekeeperDigest(_ payload: [String: Any]) -> GatekeeperDigest? {
         guard let rawEvents = payload["events"] as? [[String: Any]] else {
             return nil
