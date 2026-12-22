@@ -2,8 +2,6 @@
 //! prompt + resolved effort/model config ([`ComposedWorkerSpawn`]), fetching
 //! PR review context and diffs for the `pr_review` path.
 
-#[cfg(test)]
-use boss_work_db_test_support::WorkDbFixtures as _;
 use std::path::Path;
 pub mod application;
 
@@ -2233,6 +2231,7 @@ mod review_guide_profile_tests {
     //! Review-guide spawn profile tests: the fixed Astra profile.
 
     use super::*;
+    use boss_work_db_test_support::WorkDbFixtures as _;
 
     #[test]
     fn resolve_review_guide_spawn_config_pins_codex_astra_medium() {
