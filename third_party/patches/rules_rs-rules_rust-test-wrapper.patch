@@ -262,7 +262,7 @@ diff -ruN a/rust/private/test_wrapper.bat b/rust/private/test_wrapper.bat
 diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 --- /dev/null
 +++ b/rust/private/test_wrapper.sh
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,218 @@
 +#!/usr/bin/env bash
 +# Copyright 2024 The Bazel Authors. All rights reserved.
 +#
@@ -384,6 +384,9 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +
 +# Filter tests for this shard.
 +# test_index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX
++# Targets can opt into longest-first cost balancing by declaring a JSON
++# profile in data and pointing RUST_TEST_SHARD_WEIGHTS at its rootpath. It
++# contains positive integer default_ms and a tests map of names to costs.
 +#
 +# Partition in python3, not awk and not a bash `for` loop over the list. A
 +# loop runs its body once per enumerated test, and macOS ships bash 3.2, where
@@ -401,12 +404,40 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +fi
 +if ! partition_out=$(printf '%s\n' "${test_list}" | python3 -c '
 +import sys
++import os
 +total = int(sys.argv[1])
 +shard = int(sys.argv[2])
 +lines = sys.stdin.read().splitlines()
++if total <= 0 or not 0 <= shard < total:
++    raise ValueError("invalid shard index/count")
++profile_path = os.environ.get("RUST_TEST_SHARD_WEIGHTS")
++if profile_path:
++    import heapq
++    import json
++    # The profile is a placement hint, never a test inventory. Enumerated new
++    # tests use the default weight; stale profile entries cannot run a test.
++    with open(profile_path) as source:
++        profile = json.load(source)
++    default = profile["default_ms"]
++    weights = profile["tests"]
++    if not isinstance(weights, dict):
++        raise ValueError("shard weights must be an object")
++    if any(type(value) is not int or value <= 0 for value in [default, *weights.values()]):
++        raise ValueError("shard weights must be positive integer milliseconds")
++    # Longest estimated case first; total cost, case count, then shard index
++    # break placement ties. Name breaks equal-cost ties independently of the
++    # enumeration order. No runtime host or random input affects assignment.
++    loads = [(0, 0, index) for index in range(total)]
++    assigned = {}
++    for name in sorted(lines, key=lambda name: (-weights.get(name, default), name)):
++        cost, count, index = heapq.heappop(loads)
++        assigned[name] = index
++        heapq.heappush(loads, (cost + weights.get(name, default), count + 1, index))
++else:
++    assigned = {name: index % total for index, name in enumerate(lines)}
 +sys.stdout.write(str(len(lines)) + "\n")
-+for i, line in enumerate(lines):
-+    if i % total == shard:
++for line in lines:
++    if assigned[line] == shard:
 +        sys.stdout.write(line + "\n")
 +' "${TEST_TOTAL_SHARDS}" "${TEST_SHARD_INDEX}"); then
 +    echo "rust_test wrapper: partitioning the enumerated tests into shard ${TEST_SHARD_INDEX} of ${TEST_TOTAL_SHARDS} failed; cannot run the shard." >&2
@@ -436,7 +467,7 @@ diff -ruN a/rust/private/test_wrapper.sh b/rust/private/test_wrapper.sh
 +set +f
 +IFS="$saved_ifs"
 +
-+# Partitioning is `index % TEST_TOTAL_SHARDS == TEST_SHARD_INDEX`, so a shard is
++# Both partitioners populate every shard when tests >= shards, so a shard is
 +# legitimately empty only when there are fewer tests than shards. Empty with
 +# tests available means the partition step itself broke -- fail loudly instead
 +# of reporting the green that used to mask exactly that.
