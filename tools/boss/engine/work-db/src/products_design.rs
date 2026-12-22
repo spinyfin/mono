@@ -345,7 +345,7 @@ impl WorkDb {
             .as_deref()
             .is_some_and(|url| boss_github::pr_url::same_pr(url, pr_url))
             || !boss_github::pr_url::repo_from_pr_url_lenient(pr_url)
-                .is_some_and(|repo| repo_component_matches(&repo, &resolved.repo_remote_url))
+                .is_some_and(|repo| repo_component_matches(repo, &resolved.repo_remote_url))
         {
             return Ok(output);
         }
