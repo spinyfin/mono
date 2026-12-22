@@ -173,9 +173,8 @@ async fn prerequisite_yes_creates_chore_edge_and_note_then_redispatches_when_it_
     assert_eq!(prerequisites_of(&state, &task_id), vec![prerequisite.id.clone()]);
 
     // The brief records the approval.
-    let timestamp = chrono::DateTime::from_timestamp(history[0].answered_at.as_ref().unwrap().parse().unwrap(), 0)
-        .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let timestamp =
+        boss_engine_utils::iso8601::format_epoch_iso8601(history[0].answered_at.as_ref().unwrap().parse().unwrap());
     assert_eq!(
         task.description,
         format!(

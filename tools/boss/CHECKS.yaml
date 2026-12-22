@@ -150,7 +150,7 @@ checks:
           message: "Format user-visible dates and times with FriendlyDate (tools/boss/app-macos/Sources/FriendlyDate.swift); extend it if a new shape is needed."
           severity: error
         - name: swift-date-format-style
-          pattern: '(\.formatted\(\s*(date:|\.dateTime|\.relative|\.iso8601)|format:\s*\.(dateTime|relative|iso8601)|style:\s*\.(date|time|relative|offset|timer)\b)'
+          pattern: '(\.formatted\(\s*(date:|\.dateTime|\.relative|\.iso8601)|(^|[^:A-Za-z0-9_])(format:\s*\.(dateTime|relative|iso8601)|style:\s*\.(date|time|relative|offset|timer)\b))'
           message: "Format user-visible dates and times with FriendlyDate, not a SwiftUI/Foundation date style."
           severity: error
         - name: raw-timestamp-string
@@ -187,10 +187,13 @@ checks:
           pattern: '%Z|(%H:%M(:%S(%\.?[369]?f)?)?|%T)Z'
           message: "Do not hand-write a zoned timestamp format. Use boss_engine_utils::iso8601::format_epoch_iso8601 (or try_format_epoch_iso8601) and let the app localize display text."
           severity: error
-        # `... epoch {x}` inside a string. A marker's audit stamp
+        # `... epoch {x}` inside a string literal. A marker's audit stamp
         # (`{MARKER} epoch {now}:`, `[engine-x] epoch {now}:`) is allowed
-        # because the app localizes it.
+        # because the app localizes it. Stay within one quoted literal (allowing
+        # `\` escapes and `\` line continuations, never unescaped newlines) and
+        # require a format placeholder `{...}` so a closing `"` followed by Rust
+        # code like `if gen != epoch {` never matches.
         - name: raw-epoch-in-prose
-          pattern: '"([^"]*([^}\]"A-Za-z0-9_ ]|[^}\]"] ))?epoch \{'
+          pattern: '"(( |\\\r?\n|\\[tnr])*|(\\.|\\\r?\n|[^"\\\r\n])*([^"\\\r\nA-Za-z0-9_ ]|(\\[^tnr\r\n]|[^"\\\r\n}\] ])( |\\\r?\n|\\[tnr])+))epoch \{([A-Za-z_][A-Za-z0-9_]*|\d+)?(:[^}"\r\n]*)?\}(\\.|\\\r?\n|[^"\\\r\n])*"'
           message: "Do not show epoch seconds in prose. Emit an RFC 3339 instant (boss_engine_utils::iso8601::format_epoch_iso8601) and let the app localize it."
           severity: error
