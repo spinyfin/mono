@@ -510,6 +510,10 @@ async fn stop_dispatch_reaches_github_within_its_stack_budget() {
             .build(),
     )
     .unwrap();
+    server_state
+        .feature_flags
+        .set(boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG, false)
+        .unwrap();
     let slot_id = 7;
     let (execution_id, _workspace) =
         seed_parked_revision(&server_state, "https://github.com/spinyfin/mono/pull/1613", slot_id);
