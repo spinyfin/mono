@@ -117,6 +117,7 @@ final class CoordinatorChatModel: ObservableObject {
             cachedTranscriptItems = nil
             cachedKnownAgentsByIdentity = nil
             cachedTimelineEntries = nil
+            syncLiveAgentBoxes()
             if hasUncheckedResolvedExternalBoundary() {
                 logUnrecognizedSources(in: transcriptItems)
             }
@@ -162,6 +163,7 @@ final class CoordinatorChatModel: ObservableObject {
     private var cachedTimelineEntries: [CoordinatorChatTimelineEntry]?
     private var cachedHistoricalSessionItems: [String: [CoordinatorChatItem]]?
     private var cachedHistoricalKnownAgentsBySession: [String: [String: CoordinatorChatAgentItem]]?
+    private var liveAgentBoxesByItemId: [String: CoordinatorChatLiveAgentBox] = [:]
     private var loggedUnrecognizedSourceIds: Set<String> = []
     private var checkedExternalBoundaryVersions: [String: UInt64] = [:]
     private(set) var transcriptBuildCount = 0
@@ -191,11 +193,55 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// Resolves nested agent tool/child items for either a live or historical row.
     func agentDescendants(of entry: CoordinatorChatTimelineItem) -> [CoordinatorChatItem] {
+        guard entry.item.agent != nil else { return [] }
         if entry.isLive {
             return agentDescendants(of: entry.item)
         }
         let sessionItems = historicalItemsBySession()[entry.sessionId] ?? []
         return CoordinatorChatAgentItem.descendants(of: entry.item, in: sessionItems)
+    }
+
+    func liveAgentBox(for item: CoordinatorChatItem) -> CoordinatorChatLiveAgentBox? {
+        guard let agent = item.agent else { return nil }
+        if let existing = liveAgentBoxesByItemId[item.id] {
+            return existing
+        }
+        let box = CoordinatorChatLiveAgentBox(
+            item: item,
+            agent: agent,
+            descendants: agentDescendants(of: item)
+        )
+        liveAgentBoxesByItemId[item.id] = box
+        return box
+    }
+
+    private func syncLiveAgentBoxes() {
+        guard !liveAgentBoxesByItemId.isEmpty else { return }
+        if items.isEmpty {
+            liveAgentBoxesByItemId.removeAll()
+            return
+        }
+        var itemsById: [String: CoordinatorChatItem] = [:]
+        itemsById.reserveCapacity(items.count)
+        for item in items {
+            itemsById[item.id] = item
+        }
+        for (itemId, box) in liveAgentBoxesByItemId {
+            guard let current = itemsById[itemId], let currentAgent = current.agent else {
+                liveAgentBoxesByItemId.removeValue(forKey: itemId)
+                continue
+            }
+            if box.item != current {
+                box.item = current
+            }
+            if box.agent != currentAgent {
+                box.agent = currentAgent
+            }
+            let nextDescendants = agentDescendants(of: current)
+            if box.descendants != nextDescendants {
+                box.descendants = nextDescendants
+            }
+        }
     }
 
     /// Resolves the known background agent for a standalone `.peer` message in
@@ -1405,11 +1451,11 @@ final class CoordinatorChatModel: ObservableObject {
             )
             return
         }
-        if CoordinatorChatFollowState.traceEnabled {
+        if CoordinatorChatFollowState.isTracing {
             switch event.update {
-            case let .item(item): print("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
-            case let .delta(delta): print("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")
-            case .state: print("CHAT_MODEL state scrollVersion=\(scrollVersion)")
+            case let .item(item): CoordinatorChatFollowState.emitTrace("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
+            case let .delta(delta): CoordinatorChatFollowState.emitTrace("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")
+            case .state: CoordinatorChatFollowState.emitTrace("CHAT_MODEL state scrollVersion=\(scrollVersion)")
             case .threads: break
             }
         }
@@ -1874,12 +1920,16 @@ final class CoordinatorChatModel: ObservableObject {
 
         let updatedTimeline = timelineEntries
         if !hadEntriesBefore && !updatedTimeline.isEmpty {
-            bumpScrollVersion()
+            CoordinatorChatFollowState.emitTrace("CHAT_MODEL historyPage initialFill entries=\(updatedTimeline.count)")
+            bumpScrollVersion(reason: "historyInitialFill")
         } else if hadEntriesBefore,
                   let afterFirst = updatedTimeline.first?.id,
                   afterFirst != firstEntryIdBefore
         {
             historyPrependVersion &+= 1
+            CoordinatorChatFollowState.emitTrace("CHAT_MODEL historyPage prepend version=\(historyPrependVersion) firstBefore=\(firstEntryIdBefore ?? "nil") firstAfter=\(afterFirst) countBefore=\(previousTimeline.count) countAfter=\(updatedTimeline.count)")
+        } else {
+            CoordinatorChatFollowState.emitTrace("CHAT_MODEL historyPage noPrepend kind=\(String(describing: matchedPending?.kind)) countBefore=\(previousTimeline.count) countAfter=\(updatedTimeline.count)")
         }
 
         // An older page can consist solely of rows the live transcript already
@@ -2384,8 +2434,9 @@ final class CoordinatorChatModel: ObservableObject {
         }
     }
 
-    private func bumpScrollVersion() {
+    private func bumpScrollVersion(reason: StaticString = #function) {
         scrollVersion &+= 1
+        CoordinatorChatFollowState.emitTrace("CHAT_MODEL bumpScrollVersion=\(scrollVersion) reason=\(reason)")
     }
 
     private static func itemOrder(_ lhs: CoordinatorChatItem, _ rhs: CoordinatorChatItem) -> Bool {

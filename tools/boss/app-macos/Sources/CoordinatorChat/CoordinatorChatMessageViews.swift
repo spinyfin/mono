@@ -25,7 +25,8 @@ struct CoordinatorChatItemRow: View, @MainActor Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.item == rhs.item
             && lhs.agentItems == rhs.agentItems
-            && lhs.peerAgent == rhs.peerAgent
+            && lhs.peerAgent?.sessionId == rhs.peerAgent?.sessionId
+            && lhs.peerAgent?.name == rhs.peerAgent?.name
             && lhs.coordinatorIsWaiting == rhs.coordinatorIsWaiting
             && lhs.generation == rhs.generation
             && lhs.permissionAnswer == rhs.permissionAnswer

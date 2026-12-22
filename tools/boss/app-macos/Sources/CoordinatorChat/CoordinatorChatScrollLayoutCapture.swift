@@ -66,6 +66,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         private var lastKnownGeometry: CoordinatorChatScrollGeometry?
         private var anchorDistanceFromBottom: CGFloat?
         private var lastCompensatedDocHeight: CGFloat?
+        private var keepPinnedAtBottomDuringPrepend = false
         private var isCompensatingPrepend = false
         private var prependSettleWorkItem: DispatchWorkItem?
 
@@ -79,6 +80,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         func noteContentVersion(_ version: UInt64) {
             guard version != lastContentVersion else { return }
             lastContentVersion = version
+            follow.trace("layoutCapture contentVersion=\(version)")
             // A live tail append grows the document below the viewport; stop
             // compensating for an earlier top prepend so it cannot shift down.
             clearPrependAnchor()
@@ -87,21 +89,38 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         func noteHistoryPrependVersion(_ version: UInt64) {
             guard version != lastHistoryPrependVersion else { return }
             lastHistoryPrependVersion = version
-            guard !follow.isFollowing else {
-                clearPrependAnchor()
+            if follow.isFollowing {
+                if follow.shouldFollowLayout,
+                   let baseline = lastKnownGeometry ?? currentGeometry,
+                   baseline.contentSize.height > 0,
+                   baseline.isAtBottom
+                {
+                    anchorDistanceFromBottom = nil
+                    lastCompensatedDocHeight = nil
+                    keepPinnedAtBottomDuringPrepend = true
+                    follow.trace("layoutCapture prependVersion=\(version) keepPinnedAtBottom docHeight=\(baseline.contentSize.height)")
+                    armPrependSettleTimer()
+                    applyPinnedPrependCompensationIfNeeded()
+                } else {
+                    follow.trace("layoutCapture prependVersion=\(version) ignoredWhileFollowing")
+                    clearPrependAnchor()
+                }
                 return
             }
+            keepPinnedAtBottomDuringPrepend = false
             if anchorDistanceFromBottom == nil {
                 if let baseline = lastKnownGeometry ?? currentGeometry {
                     anchorDistanceFromBottom = max(0, baseline.contentSize.height - baseline.offsetY)
                     lastCompensatedDocHeight = baseline.contentSize.height
                 }
             }
+            follow.trace("layoutCapture prependVersion=\(version) anchorDistance=\(anchorDistanceFromBottom ?? -1)")
             armPrependSettleTimer()
             applyPrependAnchorIfNeeded()
         }
 
         func clearPrependAnchor() {
+            keepPinnedAtBottomDuringPrepend = false
             anchorDistanceFromBottom = nil
             lastCompensatedDocHeight = nil
             prependSettleWorkItem?.cancel()
@@ -139,6 +158,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
             }
             lastCompensatedDocHeight = docHeight
             if abs(desiredY - currentOrigin.y) >= 0.5 {
+                follow.trace("layoutCapture prependScroll from=\(currentOrigin.y) to=\(desiredY) docHeight=\(docHeight) targetDistance=\(targetDistance)")
                 isCompensatingPrepend = true
                 scroll.contentView.scroll(to: NSPoint(x: currentOrigin.x, y: desiredY))
                 scroll.reflectScrolledClipView(scroll.contentView)
@@ -147,6 +167,30 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     if isLiveScrolling || follow.isUserScrolling {
                         anchorDistanceFromBottom = max(0, adjusted.contentSize.height - adjusted.offsetY)
                     }
+                    follow.noteProgrammaticAnchorAdjustment(adjusted)
+                }
+                isCompensatingPrepend = false
+            }
+            armPrependSettleTimer()
+        }
+
+        private func applyPinnedPrependCompensationIfNeeded() {
+            guard keepPinnedAtBottomDuringPrepend,
+                  follow.shouldFollowLayout,
+                  let scroll,
+                  let document
+            else { return }
+            let docHeight = document.frame.height
+            let viewportHeight = scroll.contentView.bounds.height
+            let maxOffset = max(0, docHeight + scroll.contentInsets.bottom - viewportHeight)
+            let currentOrigin = scroll.contentView.bounds.origin
+            if abs(maxOffset - currentOrigin.y) >= 0.5 {
+                follow.trace("layoutCapture pinnedPrependScroll from=\(currentOrigin.y) to=\(maxOffset) docHeight=\(docHeight)")
+                isCompensatingPrepend = true
+                scroll.contentView.scroll(to: NSPoint(x: currentOrigin.x, y: maxOffset))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                if let adjusted = currentGeometry {
+                    lastKnownGeometry = adjusted
                     follow.noteProgrammaticAnchorAdjustment(adjusted)
                 }
                 isCompensatingPrepend = false
@@ -263,7 +307,13 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func documentFrameChanged() {
-            if anchorDistanceFromBottom != nil {
+            if keepPinnedAtBottomDuringPrepend {
+                if !follow.shouldFollowLayout {
+                    clearPrependAnchor()
+                } else {
+                    applyPinnedPrependCompensationIfNeeded()
+                }
+            } else if anchorDistanceFromBottom != nil {
                 if follow.isFollowing {
                     // Tail-follow resumed mid-settle: a stale anchor would only
                     // suppress layout catch-up until the settle timer fires.
@@ -312,6 +362,7 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
                     // that change only the scroll viewport inside an unchanged window.
                     guard documentFrameChanged, self.currentGeometry?.isAtBottom == false else { return }
                 }
+                self.follow.trace("layoutCapture layoutChanged prevDoc=\(previous?.document.height ?? -1) doc=\(layout.document.height) docChanged=\(documentChanged) winChanged=\(windowChanged)")
                 self.follow.layoutChanged?()
             }
         }

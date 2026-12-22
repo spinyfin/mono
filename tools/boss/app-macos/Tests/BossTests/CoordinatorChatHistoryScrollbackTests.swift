@@ -1140,4 +1140,506 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             "viewport anchor distance from bottom must remain stable across history prepend (before=\(distanceFromBottomBefore), after=\(distanceFromBottomAfter))"
         )
     }
+
+    func testTimelineSegmentsMountMultiScreenMarkdownWhileKeepingOrdinaryRunsLazy() {
+        let multiScreenUnderFourKB = (1...45).map { idx in
+            "- Multi-list item \(idx) with markdown structure"
+        }.joined(separator: "\n")
+        XCTAssertLessThan(multiScreenUnderFourKB.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        var items: [CoordinatorChatItem] = (1...20).map { idx in
+            makeMessage(id: "mid-\(idx)", seq: UInt64(idx), tsMs: UInt64(idx * 10), role: .coordinator, text: "Mid \(idx)")
+        }
+        items.append(makeMessage(id: "tall-md", seq: 60, tsMs: 900, role: .coordinator, text: multiScreenUnderFourKB))
+        items += (1...4).map { idx in
+            makeMessage(id: "tail-\(idx)", seq: UInt64(70 + idx), tsMs: UInt64(1_000 + idx * 10), role: .coordinator, text: "Tail \(idx)")
+        }
+
+        let entries = items.map { item in
+            CoordinatorChatTimelineEntry.item(CoordinatorChatTimelineItem(
+                id: item.id,
+                sessionId: "gen:live",
+                generationId: "live",
+                item: item,
+                isLive: true
+            ))
+        }
+        let segments = CoordinatorChatTimelineSegment.segments(of: entries)
+        XCTAssertEqual(
+            segments.map(\.id),
+            [
+                "lazy-start-mid-1",
+                "mounted-tall-md",
+                "lazy-start-tail-1",
+            ],
+            "Multi-screen markdown messages under 4 KB must stay mounted while ordinary runs remain lazy"
+        )
+    }
+
+    func testIdleTranscriptWithLargeMessagesAndBackgroundAgentNeverJumpsOrOscillates() throws {
+        let longestCollapsibleUserText = "# Full specification\n\n"
+            + (1...210).map { idx in
+                "- Requirement \(idx): preserve scroll offset stability across cross-session history, lazy segments, mounted oversized messages, and background agent activity."
+            }.joined(separator: "\n")
+        XCTAssertGreaterThan(longestCollapsibleUserText.utf8.count, 18_000)
+
+        let largeUserText = "# Detailed context\n\n"
+            + (1...80).map { idx in
+                "- Context item \(idx): verify cross-session scroll stability across mounted markdown rows and lazy runs."
+            }.joined(separator: "\n")
+        XCTAssertGreaterThan(largeUserText.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let oversizedTableReply = CoordinatorChatGrowingRowsFixture.reply(42, sections: 12)
+        XCTAssertGreaterThan(oversizedTableReply.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let oversizedMultiListReply = (1...17).map { section in
+            "### Section \(section): coordinator findings\n\n"
+                + "1. Verified workspace state and inspected recent commits.\n"
+                + "   - Detail A with `inline code` wrapping across the chat column.\n"
+                + "   - Detail B with `CoordinatorChatFollowState` trace correlation.\n"
+                + "2. Next items queued for background verification.\n\n"
+        }.joined()
+        XCTAssertGreaterThan(oversizedMultiListReply.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let subFourKBManyLineReply = (1...11).map { section in
+            "### Analysis \(section)\n\n"
+                + "1. First finding with `inline_identifier`:\n"
+                + "   - Sub-bullet one wrapping across the chat column width.\n"
+                + "   - Sub-bullet two wrapping across the chat column width.\n"
+                + "   - Sub-bullet three wrapping across the chat column width.\n"
+                + "2. Second finding:\n"
+                + "   - Action item A.\n"
+                + "   - Action item B.\n\n"
+        }.joined()
+        XCTAssertLessThan(subFourKBManyLineReply.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let fiveSectionTableReply = CoordinatorChatGrowingRowsFixture.reply(99, sections: 5)
+        XCTAssertLessThan(fiveSectionTableReply.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let threeSectionLazyReply = CoordinatorChatGrowingRowsFixture.reply(77, sections: 3)
+        XCTAssertLessThan(threeSectionLazyReply.utf8.count, CoordinatorChatTimelineSegment.mountedMessageBytes)
+
+        let startedMs = UInt64(Date().timeIntervalSince1970 * 1_000) - 45_000
+        var liveItems: [CoordinatorChatItem] = []
+        var seq: UInt64 = 0
+        func nextSeq() -> UInt64 {
+            seq += 1
+            return seq
+        }
+
+        liveItems.append(makeMessage(
+            id: "live-longest-user-1", seq: nextSeq(), tsMs: startedMs,
+            role: .operator, text: longestCollapsibleUserText
+        ))
+        let bgLazyAgentSeq = nextSeq()
+        for idx in 1...24 {
+            if idx == 12 {
+                liveItems.append(CoordinatorChatItem(
+                    id: "bg-agent-lazy", seq: bgLazyAgentSeq, updatedSeq: bgLazyAgentSeq, tsMs: startedMs + 120,
+                    kind: .agent(CoordinatorChatAgentItem(
+                        sessionId: "bg-sess-lazy", name: "Check lazy run stability", status: .running,
+                        parentSessionId: nil, endedTsMs: nil, latestActivity: "Scanning targets", launchMode: .background
+                    ))
+                ))
+            }
+            let s = nextSeq()
+            liveItems.append(CoordinatorChatItem(
+                id: "live-t1-tool-\(idx)", seq: s, updatedSeq: s, tsMs: startedMs + UInt64(idx * 10),
+                kind: .toolCall(CoordinatorChatToolCallItem(
+                    toolCallId: "live-t1-tool-\(idx)", blockedByAutoMode: false, status: .completed,
+                    title: "Read file \(idx)", toolKind: .read, input: "path \(idx)",
+                    nonExecutionKind: nil, output: "ok", parentToolCallId: nil, toolName: "Read"
+                ))
+            ))
+        }
+        liveItems.append(makeMessage(
+            id: "live-multilist-1", seq: nextSeq(), tsMs: startedMs + 400,
+            role: .coordinator, text: oversizedMultiListReply
+        ))
+        let bgAgentSeq = nextSeq()
+        liveItems.append(CoordinatorChatItem(
+            id: "bg-agent", seq: bgAgentSeq, updatedSeq: bgAgentSeq, tsMs: startedMs + 500,
+            kind: .agent(CoordinatorChatAgentItem(
+                sessionId: "bg-sess-1", name: "Audit scroll geometry", status: .running,
+                parentSessionId: nil, endedTsMs: nil, latestActivity: "Running checks", launchMode: .background
+            ))
+        ))
+        liveItems.append(makeMessage(
+            id: "live-large-user-2", seq: nextSeq(), tsMs: startedMs + 600,
+            role: .operator, text: largeUserText
+        ))
+        liveItems.append(makeMessage(
+            id: "live-table-2", seq: nextSeq(), tsMs: startedMs + 700,
+            role: .coordinator, text: oversizedTableReply
+        ))
+        for idx in 1...50 {
+            let s = nextSeq()
+            if idx == 25 {
+                liveItems.append(makeMessage(
+                    id: "live-lazy-3sec", seq: s, tsMs: startedMs + 800 + UInt64(idx * 10),
+                    role: .coordinator, text: threeSectionLazyReply
+                ))
+            } else if idx == 50 {
+                liveItems.append(makeMessage(
+                    id: "live-sub4k-manyline", seq: s, tsMs: startedMs + 800 + UInt64(idx * 10),
+                    role: .coordinator, text: subFourKBManyLineReply
+                ))
+            } else {
+                liveItems.append(CoordinatorChatItem(
+                    id: "live-tail-tool-\(idx)", seq: s, updatedSeq: s, tsMs: startedMs + 800 + UInt64(idx * 10),
+                    kind: .toolCall(CoordinatorChatToolCallItem(
+                        toolCallId: "live-tail-tool-\(idx)", blockedByAutoMode: false, status: .completed,
+                        title: "Check target \(idx)", toolKind: .execute, input: "cmd \(idx)",
+                        nonExecutionKind: nil, output: "pass", parentToolCallId: nil, toolName: "Bash"
+                    ))
+                ))
+            }
+        }
+        let endInitialSeq = nextSeq()
+        liveItems.append(CoordinatorChatItem(
+            id: "live-end-init", seq: endInitialSeq, updatedSeq: endInitialSeq, tsMs: startedMs + 1_500,
+            kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                agentInitiated: false, error: nil, origin: .human, stopReason: "end_turn"
+            ))
+        ))
+
+        let model = CoordinatorChatModel(publishInterval: .zero)
+        var fetchReqId: String?
+        var histReqIds: [(id: String, cursor: String?)] = []
+        model.fetch = { _ in
+            let id = "fetch-init"
+            fetchReqId = id
+            return id
+        }
+        model.fetchHistory = { cursor, _, _ in
+            let id = "hist-\(histReqIds.count + 1)"
+            histReqIds.append((id, cursor))
+            return id
+        }
+
+        let probe = CoordinatorChatRenderProbe()
+        let host = NSHostingView(
+            rootView: HostedCoordinatorChatPanel(model: model)
+                .environment(\.coordinatorChatRenderProbe, probe)
+        )
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 680),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        defer { window.contentView = nil }
+
+        model.appSessionRegistered()
+        model.apply(
+            .fetch(CoordinatorChatFetchOutcome(
+                generation: "gen-live",
+                items: liveItems,
+                lastSeq: seq,
+                state: makeState(phase: .idle, lastSeq: seq),
+                inProgress: nil
+            )),
+            requestId: fetchReqId
+        )
+        settle(host)
+
+        let scroll = try XCTUnwrap(CoordinatorChatFollowFixture.findScroll(in: host))
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertEqual(probe.isFollowing?(), true)
+        XCTAssertLessThanOrEqual(document.frame.height - scroll.contentView.bounds.maxY, 2)
+
+        // Phase 1: Delayed initial FetchHistory prepend arriving after the live
+        // transcript is already rendered and pinned at the bottom must not flash
+        // older messages onto the viewport.
+        var maxPinnedPrependGap: CGFloat = 0
+        let prependObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scroll.contentView,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                let gap = max(0, document.frame.height - scroll.contentView.bounds.maxY)
+                maxPinnedPrependGap = max(maxPinnedPrependGap, gap)
+            }
+        }
+        let histPage1: [CoordinatorChatHistoricalItem] = (1...30).map { idx in
+            let text = idx == 5 ? longestCollapsibleUserText
+                : (idx == 18 ? oversizedMultiListReply : "Archived session row \(idx) from previous generation.")
+            let item = makeMessage(
+                id: "prev-\(idx)",
+                seq: UInt64(idx),
+                tsMs: startedMs - 100_000 + UInt64(idx * 100),
+                role: idx.isMultiple(of: 2) ? .coordinator : .operator,
+                text: text
+            )
+            return makeHistorical(sessionId: "gen:gen-prev", turnSeq: idx, item: item)
+        }
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: histPage1,
+                sessionDividers: [
+                    makeDivider(sessionId: "gen:gen-prev", startedAtMs: startedMs - 120_000, generationId: "gen-prev"),
+                    makeDivider(sessionId: "gen:gen-live", startedAtMs: startedMs - 1_000, generationId: "gen-live"),
+                ],
+                nextCursor: "cursor-older-1"
+            )),
+            requestId: histReqIds.first?.id
+        )
+        settle(host)
+        NotificationCenter.default.removeObserver(prependObserver)
+        XCTAssertEqual(probe.isFollowing?(), true)
+        XCTAssertLessThanOrEqual(
+            maxPinnedPrependGap,
+            20,
+            "Prepending older history while pinned at bottom must not flash older rows (maxGap=\(maxPinnedPrependGap))"
+        )
+
+        // Phase 2: Stream and finalize an oversized reply, append an external
+        // notification turn ending with a multi-table reply + Turn ended, settle,
+        // and verify idle background-agent updates never move the scroll offset.
+        let streamBytes = Array(oversizedMultiListReply.utf8)
+        var offset = 0
+        while offset < streamBytes.count {
+            let end = min(streamBytes.count, offset + 900)
+            model.apply(CoordinatorChatTopicEvent(
+                generation: "gen-live",
+                update: .delta(CoordinatorChatMessageDelta(
+                    itemId: "live-streamed-reply",
+                    seq: nextSeq(),
+                    offset: offset,
+                    text: String(decoding: streamBytes[offset..<end], as: UTF8.self)
+                ))
+            ))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.015))
+            offset = end
+        }
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-live",
+            update: .item(makeMessage(
+                id: "live-streamed-reply", seq: nextSeq(), tsMs: startedMs + 4_000,
+                role: .coordinator, text: oversizedMultiListReply
+            ))
+        ))
+        let endStreamSeq = nextSeq()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-live",
+            update: .item(CoordinatorChatItem(
+                id: "live-end-stream", seq: endStreamSeq, updatedSeq: endStreamSeq, tsMs: startedMs + 4_050,
+                kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                    agentInitiated: false, error: nil, origin: .human, stopReason: "end_turn"
+                ))
+            ))
+        ))
+        let extBoundarySeq = nextSeq()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-live",
+            update: .item(CoordinatorChatItem(
+                id: "live-ext-boundary", seq: extBoundarySeq, updatedSeq: extBoundarySeq, tsMs: startedMs + 4_100,
+                kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                    agentInitiated: true, error: nil, origin: .taskNotification, stopReason: "end_turn",
+                    originDetail: "<task-notification><status>completed</status></task-notification>"
+                ))
+            ))
+        ))
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-live",
+            update: .item(makeMessage(
+                id: "live-ext-reply", seq: nextSeq(), tsMs: startedMs + 4_150,
+                role: .coordinator, text: fiveSectionTableReply
+            ))
+        ))
+        let finalTurnEndSeq = nextSeq()
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-live",
+            update: .item(CoordinatorChatItem(
+                id: "live-end-final", seq: finalTurnEndSeq, updatedSeq: finalTurnEndSeq, tsMs: startedMs + 4_200,
+                kind: .turnBoundary(CoordinatorChatTurnBoundaryItem(
+                    agentInitiated: false, error: nil, origin: .human, stopReason: "end_turn"
+                ))
+            ))
+        ))
+        settle(host)
+
+        let idleBaselineMinY = scroll.contentView.bounds.minY
+        let idleBaselineDocH = document.frame.height
+        let idleScrollVersion = model.scrollVersion
+        let idleCommandsBefore = probe.scrollCommands
+        XCTAssertLessThanOrEqual(idleBaselineDocH - scroll.contentView.bounds.maxY, 2)
+
+        var idleOffsets: [CGFloat] = [idleBaselineMinY]
+        var idleDocHeights: [CGFloat] = [idleBaselineDocH]
+        var maxIdleBottomGap: CGFloat = max(0, idleBaselineDocH - scroll.contentView.bounds.maxY)
+        let idleBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scroll.contentView,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                idleOffsets.append(scroll.contentView.bounds.minY)
+                let gap = max(0, document.frame.height - scroll.contentView.bounds.maxY)
+                maxIdleBottomGap = max(maxIdleBottomGap, gap)
+            }
+        }
+        let idleFrameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: document,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                idleDocHeights.append(document.frame.height)
+                let gap = max(0, document.frame.height - scroll.contentView.bounds.maxY)
+                maxIdleBottomGap = max(maxIdleBottomGap, gap)
+            }
+        }
+
+        for tick in 1...16 {
+            let sAgent = nextSeq()
+            model.apply(CoordinatorChatTopicEvent(
+                generation: "gen-live",
+                update: .item(CoordinatorChatItem(
+                    id: "bg-agent", seq: bgAgentSeq, updatedSeq: sAgent, tsMs: startedMs + 500,
+                    kind: .agent(CoordinatorChatAgentItem(
+                        sessionId: "bg-sess-1", name: "Audit scroll geometry", status: .running,
+                        parentSessionId: nil, endedTsMs: nil,
+                        latestActivity: tick.isMultiple(of: 2) ? "Inspecting target \(tick)" : "Running verification pass \(tick)",
+                        launchMode: .background
+                    ))
+                ))
+            ))
+            let sLazyAgent = nextSeq()
+            model.apply(CoordinatorChatTopicEvent(
+                generation: "gen-live",
+                update: .item(CoordinatorChatItem(
+                    id: "bg-agent-lazy", seq: bgLazyAgentSeq, updatedSeq: sLazyAgent, tsMs: startedMs + 120,
+                    kind: .agent(CoordinatorChatAgentItem(
+                        sessionId: "bg-sess-lazy", name: "Check lazy run stability", status: .running,
+                        parentSessionId: nil, endedTsMs: nil,
+                        latestActivity: "Lazy run tick \(tick)",
+                        launchMode: .background
+                    ))
+                ))
+            ))
+            let sChild = nextSeq()
+            model.apply(CoordinatorChatTopicEvent(
+                generation: "gen-live",
+                update: .item(CoordinatorChatItem(
+                    id: "bg-child-\(tick)", seq: sChild, updatedSeq: sChild, tsMs: startedMs + 500 + UInt64(tick),
+                    kind: .toolCall(CoordinatorChatToolCallItem(
+                        toolCallId: "bg-child-\(tick)", blockedByAutoMode: false, status: .completed,
+                        title: "Subagent tool \(tick)", toolKind: .read, input: nil,
+                        nonExecutionKind: nil, output: nil, parentToolCallId: nil, toolName: "Read",
+                        agentSessionId: "bg-sess-1"
+                    ))
+                ))
+            ))
+            let stateWithUsage = CoordinatorChatConnectionState(
+                authState: .authenticated, cancelRequested: false, lastSeq: seq, phase: .idle,
+                supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+                agentName: nil, agentVersion: nil, mode: nil, model: nil, sessionId: nil,
+                usage: CoordinatorChatUsage(size: 200_000, used: UInt64(40_000 + tick * 250))
+            )
+            model.apply(CoordinatorChatTopicEvent(generation: "gen-live", update: .state(stateWithUsage)))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            host.layoutSubtreeIfNeeded()
+        }
+        NotificationCenter.default.removeObserver(idleBoundsObserver)
+        NotificationCenter.default.removeObserver(idleFrameObserver)
+
+        XCTAssertEqual(probe.isFollowing?(), true)
+        XCTAssertEqual(model.scrollVersion, idleScrollVersion, "Idle background updates must not bump scrollVersion")
+        XCTAssertEqual(probe.scrollCommands, idleCommandsBefore, "Idle background updates must not issue scroll commands")
+        XCTAssertLessThanOrEqual(
+            (idleOffsets.max() ?? idleBaselineMinY) - (idleOffsets.min() ?? idleBaselineMinY),
+            1.0,
+            "Idle transcript scroll offset jumped during background agent activity: \(idleOffsets)"
+        )
+        XCTAssertLessThanOrEqual(
+            (idleDocHeights.max() ?? idleBaselineDocH) - (idleDocHeights.min() ?? idleBaselineDocH),
+            1.0,
+            "Idle transcript document height jumped during background agent activity: \(idleDocHeights)"
+        )
+        XCTAssertLessThanOrEqual(maxIdleBottomGap, 2.0, "Idle transcript moved away from bottom: maxGap=\(maxIdleBottomGap)")
+
+        // Phase 3: Scroll up into history to trigger pagination, return via
+        // Jump to latest, and verify resting at bottom does not oscillate.
+        for _ in 0..<25 {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 2_200)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+            if histReqIds.count >= 2 { break }
+        }
+        XCTAssertEqual(probe.isFollowing?(), false)
+        if histReqIds.count >= 2 {
+            let olderPage = (1...20).map { idx in
+                makeHistorical(
+                    sessionId: "gen:gen-oldest",
+                    turnSeq: idx,
+                    item: makeMessage(
+                        id: "oldest-\(idx)",
+                        seq: UInt64(idx),
+                        tsMs: startedMs - 300_000 + UInt64(idx * 100),
+                        role: idx.isMultiple(of: 2) ? .coordinator : .operator,
+                        text: idx == 10 ? oversizedMultiListReply : "Oldest session row \(idx)."
+                    )
+                )
+            }
+            model.apply(
+                .history(CoordinatorChatHistoryPage(
+                    items: olderPage,
+                    sessionDividers: [makeDivider(sessionId: "gen:gen-oldest", startedAtMs: startedMs - 310_000, generationId: "gen-oldest")],
+                    nextCursor: nil
+                )),
+                requestId: histReqIds.last?.id
+            )
+        }
+        settle(host)
+
+        try AccessibilityTestHelpers.withAccessibilityTree {
+            let jump = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-jump-to-latest", in: host))
+            XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
+        }
+        settle(host)
+        XCTAssertEqual(probe.isFollowing?(), true)
+
+        let returnedMinY = scroll.contentView.bounds.minY
+        var postReturnOffsets: [CGFloat] = [returnedMinY]
+        var maxReturnGap: CGFloat = max(0, document.frame.height - scroll.contentView.bounds.maxY)
+        let returnObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scroll.contentView,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                postReturnOffsets.append(scroll.contentView.bounds.minY)
+                maxReturnGap = max(maxReturnGap, max(0, document.frame.height - scroll.contentView.bounds.maxY))
+            }
+        }
+        for tick in 1...10 {
+            let sAgent = nextSeq()
+            model.apply(CoordinatorChatTopicEvent(
+                generation: "gen-live",
+                update: .item(CoordinatorChatItem(
+                    id: "bg-agent", seq: bgAgentSeq, updatedSeq: sAgent, tsMs: startedMs + 500,
+                    kind: .agent(CoordinatorChatAgentItem(
+                        sessionId: "bg-sess-1", name: "Audit scroll geometry", status: .running,
+                        parentSessionId: nil, endedTsMs: nil,
+                        latestActivity: "Post-return check \(tick)",
+                        launchMode: .background
+                    ))
+                ))
+            ))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+            host.layoutSubtreeIfNeeded()
+        }
+        NotificationCenter.default.removeObserver(returnObserver)
+
+        XCTAssertLessThanOrEqual(
+            (postReturnOffsets.max() ?? returnedMinY) - (postReturnOffsets.min() ?? returnedMinY),
+            1.0,
+            "Returning to bottom must not oscillate while idle: \(postReturnOffsets)"
+        )
+        XCTAssertLessThanOrEqual(maxReturnGap, 2.0, "Transcript must stay pinned at bottom after Jump to latest")
+    }
 }

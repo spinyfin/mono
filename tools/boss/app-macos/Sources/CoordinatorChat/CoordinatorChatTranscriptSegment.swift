@@ -11,9 +11,11 @@ enum CoordinatorChatTimelineSegment: Identifiable {
     case mounted(CoordinatorChatTimelineEntry)
     case lazy([CoordinatorChatTimelineEntry], anchorAtEnd: Bool)
 
-    /// Messages longer than this many UTF-8 bytes stay mounted. Only message
-    /// rows show unbounded text without being expanded by the reader.
+    /// Messages longer than this many UTF-8 bytes or newline breaks stay
+    /// mounted so multi-screen markdown replies do not skew `LazyVStack`
+    /// height estimates across short tool-call and turn-boundary rows.
     static let mountedMessageBytes = 4 * 1024
+    static let mountedMessageLines = 40
 
     /// A run this short that ends at an oversized message is mounted too:
     /// virtualizing it saves little, and an estimated height above the message
@@ -54,7 +56,7 @@ enum CoordinatorChatTimelineSegment: Identifiable {
                 segments.append(.mounted(entry))
             case let .item(timelineItem):
                 if case let .message(message) = timelineItem.item.kind,
-                   message.text.utf8.count > mountedMessageBytes
+                   isOversizedMessage(message)
                 {
                     flushRun(beforeOversizedMessage: true)
                     segments.append(.mounted(entry))
@@ -67,5 +69,19 @@ enum CoordinatorChatTimelineSegment: Identifiable {
         }
         flushRun(beforeOversizedMessage: false)
         return segments
+    }
+
+    static func isOversizedMessage(_ message: CoordinatorChatMessageItem) -> Bool {
+        if message.text.utf8.count > mountedMessageBytes {
+            return true
+        }
+        var newlines = 0
+        for byte in message.text.utf8 where byte == UInt8(ascii: "\n") {
+            newlines += 1
+            if newlines > mountedMessageLines {
+                return true
+            }
+        }
+        return false
     }
 }
