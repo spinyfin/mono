@@ -14,9 +14,15 @@ enum CoordinatorThreadsPaneComponentScene {
         let model = CoordinatorChatModel()
         let threads = model.threads
         threads.revealLabel = { link in labels[link.targetId] }
+        let fixtures = try context.fixtureFile.map { path in
+            let client = EngineClient(socketPath: "/tmp/unused-thread-completion-capture.sock")
+            return try client.parseCoordinatorThreadSummaries(
+                JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path)))
+            )
+        } ?? fixtureThreads(for: state)
         threads.loadFixture(
-            threads: fixtureThreads(for: state),
-            selectedProductId: productId,
+            threads: fixtures,
+            selectedProductId: fixtures.first?.primaryProductId ?? productId,
             productSlugs: [productId: "cache", otherProductId: "rollout", thirdProductId: "docs"]
         )
         if state == "closed-search" {

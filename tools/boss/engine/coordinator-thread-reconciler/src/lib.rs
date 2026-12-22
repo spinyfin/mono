@@ -10,10 +10,12 @@ use boss_protocol::{
 use boss_work_db::WorkDb;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod completion;
 mod memo;
 mod proof;
 mod selectors;
 mod work;
+pub use completion::reconcile_completed_agents;
 pub use memo::Reconciler;
 pub use work::reconcile_work;
 

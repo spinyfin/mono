@@ -6,6 +6,8 @@ use boss_protocol::{CreateProductInput, WorkItemPatch};
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
 
+mod native_completion;
+
 #[tokio::test]
 async fn detached_notice_flushes_when_an_empty_chat_is_attached() {
     let (state, _dir) = test_server_state();
@@ -275,13 +277,34 @@ async fn start_thread_service(
     boss_engine_coordinator_chat_mock_host::MockHost,
     ChatService,
 ) {
+    start_thread_service_with_driver(state, established, false).await
+}
+
+async fn start_thread_service_with_driver(
+    state: &Arc<ServerState>,
+    established: bool,
+    codex: bool,
+) -> (
+    tempfile::TempDir,
+    boss_engine_coordinator_chat_mock_host::MockHost,
+    ChatService,
+) {
     let host_dir = tempfile::Builder::new().prefix("threads").tempdir().unwrap();
     let generation = GenerationStore::new(host_dir.path().join("chat")).create().unwrap();
-    let initial = if established {
+    let mut initial = if established {
         boss_engine_coordinator_chat_mock_host::session_established_records("root-session")
     } else {
         Vec::new()
     };
+    if codex {
+        for record in &mut initial {
+            let mut value: serde_json::Value = serde_json::from_str(&record.line).unwrap();
+            if value.pointer("/result/agentInfo").is_some() {
+                value["result"]["agentInfo"]["name"] = json!("codex-acp");
+                record.line = value.to_string();
+            }
+        }
+    }
     std::fs::write(
         generation.wire_path(),
         initial
