@@ -2,9 +2,9 @@
 use crate::coordinator::ExecutionCoordinator;
 use crate::work::{CreateAttentionItemInput, WorkDb};
 
-pub(crate) use boss_engine_storage_values::attention_kinds::ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND as RECOVERABLE_WORK;
+pub use boss_engine_storage_values::attention_kinds::ABANDONED_EXECUTION_BOOKMARK_ATTENTION_KIND as RECOVERABLE_WORK;
 
-pub(crate) async fn run_one_pass(db: &WorkDb, coordinator: &ExecutionCoordinator) -> anyhow::Result<usize> {
+pub async fn run_one_pass(db: &WorkDb, coordinator: &ExecutionCoordinator) -> anyhow::Result<usize> {
     let executions = db.terminal_bookmark_executions(
         crate::abandoned_branch_pr_sweep::TERMINATION_GRACE_SECS,
         crate::abandoned_branch_pr_sweep::MAX_LOOKBACK_SECS,

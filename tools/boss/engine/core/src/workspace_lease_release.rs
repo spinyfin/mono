@@ -418,7 +418,7 @@ fn promote_legacy_occupancy_keep(db: &WorkDb, execution: &WorkExecution) {
     );
 }
 
-pub(crate) fn previous_occupancy_keep(db: &WorkDb, execution: &WorkExecution) -> bool {
+pub fn previous_occupancy_keep(db: &WorkDb, execution: &WorkExecution) -> bool {
     promote_legacy_occupancy_keep(db, execution);
     db.list_attention_items(&execution.id).is_ok_and(|items| {
         items

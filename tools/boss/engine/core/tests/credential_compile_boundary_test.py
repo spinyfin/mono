@@ -41,6 +41,8 @@ RUNTIME_ROOTS = (
     "//tools/boss/engine/core:engine_lib_test",
     "//tools/boss/engine/engine-test-support:engine-test-support",
     "//tools/boss/engine/core:coordinator_admission_test",
+    "//tools/boss/engine/core:coordinator_recovery_test",
+    "//tools/boss/engine/core:coordinator_launch_test",
 )
 GITHUB_ROOTS = (
     "//tools/boss/github_tracker:github_tracker",

@@ -192,7 +192,7 @@ pub(crate) const RUNG_SMALL_RESOLUTION_AGENT: i64 = 2;
 pub(crate) const RUNG2_MAX_RESIDUAL_FILES: usize = 1;
 /// Result of running the mechanical rungs against a fresh conflict attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LadderOutcome {
+pub enum LadderOutcome {
     /// A mechanical rung produced a resolution: the attempt is retired, the
     /// parent is back in Review, and the success events are published. The
     /// caller must NOT spawn a worker revision.
@@ -378,7 +378,7 @@ pub(crate) fn rung2_eligible(residual_conflict_files: Option<usize>) -> bool {
 /// Any error along the lease → position → rebase path is non-fatal: it is
 /// logged and treated as "rung 1 unavailable", so a transient cube/GitHub
 /// failure degrades to today's worker path rather than dropping the signal.
-pub(crate) async fn try_mechanical_rungs(
+pub async fn try_mechanical_rungs(
     work_db: &WorkDb,
     publisher: &dyn ExecutionPublisher,
     cube_client: &dyn CubeClient,

@@ -300,3 +300,34 @@ impl ExecutionRunner for FakeExecutionRunner {
         })
     }
 }
+
+/// Configure a shared jj test repository with `main` exported as `origin`.
+pub fn configure_recovery_origin(shared: &std::path::Path) {
+    use boss_engine_test_git::jj::JjRepo;
+    JjRepo::run(
+        shared,
+        &["config", "set", "--repo", "revset-aliases.\"trunk()\"", "main"],
+    );
+    JjRepo::run(shared, &["bookmark", "set", "main", "-r", "@"]);
+    JjRepo::run(shared, &["git", "export"]);
+    JjRepo::run(
+        shared,
+        &[
+            "git",
+            "remote",
+            "add",
+            "origin",
+            shared.join(".jj/repo/store/git").to_str().unwrap(),
+        ],
+    );
+}
+
+/// Preserve unpublished work from `workspace` for execution `id` and record its tip in `db`.
+pub async fn preserve_work(db: &WorkDb, id: &str, workspace: &Path) {
+    use boss_engine_recovery::execution_bookmark::{LocalJj, preserve};
+    let record = db.execution_bookmark(id).unwrap();
+    let saved = preserve(&LocalJj, &record, workspace, None, None).await.unwrap();
+    if let Some(tip) = saved.tip {
+        db.record_preserved_tip(id, &tip).unwrap();
+    }
+}

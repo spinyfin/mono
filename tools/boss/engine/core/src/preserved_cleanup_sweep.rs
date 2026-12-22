@@ -42,13 +42,13 @@ use crate::work::{
 /// Executions examined per list per pass.
 pub(crate) const BATCH_SIZE: usize = 50;
 /// How soon a record whose references could not be forgotten is tried again.
-pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Which records failed recently, kept across passes by the sweep loop.
 #[derive(Debug, Default)]
-pub(crate) struct Backoff {
+pub struct Backoff {
     /// Set by the sweep loop from the feature flag before each pass.
-    pub(crate) archive_retention: bool,
+    pub archive_retention: bool,
     failed_at: HashMap<String, Instant>,
     superseded_cursor: Option<String>,
     closed_chain_cursor: Option<String>,
@@ -67,7 +67,7 @@ impl Backoff {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct CleanupReport {
+pub struct CleanupReport {
     pub superseded: usize,
     pub closed_chain: usize,
     pub references_forgotten: usize,
@@ -76,14 +76,14 @@ pub(crate) struct CleanupReport {
 }
 
 impl CleanupReport {
-    pub(crate) fn has_activity(&self) -> bool {
+    pub fn has_activity(&self) -> bool {
         self.superseded + self.closed_chain + self.failed > 0
     }
 }
 
 /// One pass over the executions whose preserved references are finished with.
 /// A failure on one record is logged and backed off; it never stops the rest.
-pub(crate) async fn run_one_pass(
+pub async fn run_one_pass(
     db: &WorkDb,
     coordinator: &ExecutionCoordinator,
     backoff: &mut Backoff,
@@ -92,7 +92,7 @@ pub(crate) async fn run_one_pass(
 }
 
 /// [`run_one_pass`] with an injectable clock and batch size.
-pub(crate) async fn run_one_pass_with(
+pub async fn run_one_pass_with(
     db: &WorkDb,
     coordinator: &ExecutionCoordinator,
     backoff: &mut Backoff,
@@ -163,7 +163,7 @@ pub(crate) async fn run_one_pass_with(
 
 /// Forget one execution's references and record that they are gone. Returns how
 /// many references were forgotten.
-pub(crate) async fn forget_one(
+pub async fn forget_one(
     db: &WorkDb,
     coordinator: &ExecutionCoordinator,
     cleanup: &PreservedCleanup,

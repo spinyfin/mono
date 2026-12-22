@@ -6,7 +6,7 @@ pub use coordinator_tmux::inbox::{
 };
 
 pub mod abandoned_branch_pr_sweep;
-mod abandoned_execution_bookmarks;
+pub mod abandoned_execution_bookmarks;
 pub mod agent_jsonl_discovery;
 pub mod agent_jsonl_progress;
 pub use boss_execution_runner::answer_agent;
@@ -93,8 +93,6 @@ pub mod attachment_retention_sweep;
 pub mod attachment_server;
 pub mod codex_guard_trace;
 pub mod codex_home_retention_sweep;
-#[cfg(test)]
-mod coordinator_tests;
 pub mod dispatch_failure_recovery_sweep;
 pub mod durable_liveness;
 pub mod grok_home_retention_sweep;
@@ -171,7 +169,7 @@ pub mod legacy_store_cleanup;
 pub mod orphan_sweep;
 pub mod planner;
 pub mod pool_claim_sweep;
-mod preserved_cleanup_sweep;
+pub mod preserved_cleanup_sweep;
 pub use boss_metrics::population_progress;
 pub use boss_metrics::population_timing;
 pub mod populator;

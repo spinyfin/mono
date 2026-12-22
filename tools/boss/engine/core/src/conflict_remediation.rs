@@ -211,7 +211,7 @@ impl LadderRemediationJob {
     /// Swap the live `gh` checker for a double. Test seam only — production
     /// must re-check against real GitHub state, which is the whole point of
     /// [`Self::abort_reason`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_pr_checker(mut self, pr_checker: Arc<dyn PrStateChecker>) -> Self {
         self.pr_checker = pr_checker;
         self
