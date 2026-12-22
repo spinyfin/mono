@@ -126,7 +126,6 @@ async fn measure(root: PathBuf) -> anyhow::Result<()> {
                     settings_dir,
                 )?),
                 codex_sandbox_enforced: false,
-                disable_ci_polling_guard: false,
             };
             let began = Instant::now();
             driver.write_permission_config(&input, settings_dir).await?;

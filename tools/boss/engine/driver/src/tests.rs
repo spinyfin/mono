@@ -427,7 +427,6 @@ fn tool_use_interception_config_fields_are_accessible() {
         is_standard_worker: true,
         is_reviewer: false,
         is_review_guide: false,
-        disable_ci_polling_guard: false,
         run_id: Some("run-1".into()),
         workspace_path: Some(PathBuf::from("/ws")),
     };
@@ -1566,45 +1565,6 @@ fn interception_uses_resolved_feature_flags_path_only_for_local_workers() {
             .feature_flags_path
             .is_none()
     );
-}
-
-#[test]
-fn disable_ci_polling_guard_defaults_false_and_propagates_for_local_and_remote() {
-    let mut input = crate::PermissionInput::builder()
-        .worker_kind(crate::WorkerKind::Standard)
-        .workspace_path(PathBuf::from("/workspace"))
-        .events_socket_path(PathBuf::from("/data/events.sock"))
-        .boss_event_path(PathBuf::from("/bin/boss-event"))
-        .run_id("run")
-        .lease_id("lease")
-        .execution_kind("chore_implementation")
-        .is_remote(false)
-        .build();
-    assert!(!input.disable_ci_polling_guard);
-
-    let default_built_config = crate::ToolUseInterceptionConfig::builder()
-        .is_revision(false)
-        .is_standard_worker(true)
-        .is_reviewer(false)
-        .build();
-    assert!(!default_built_config.disable_ci_polling_guard);
-
-    for is_remote in [false, true] {
-        input.is_remote = is_remote;
-        input.disable_ci_polling_guard = false;
-        let default_cfg = crate::ToolUseInterceptionConfig::from_permission_input(&input);
-        assert!(
-            !default_cfg.disable_ci_polling_guard,
-            "default disable_ci_polling_guard must stay false (is_remote={is_remote})"
-        );
-
-        input.disable_ci_polling_guard = true;
-        let off_cfg = crate::ToolUseInterceptionConfig::from_permission_input(&input);
-        assert!(
-            off_cfg.disable_ci_polling_guard,
-            "explicit-off disable_ci_polling_guard must propagate (is_remote={is_remote})"
-        );
-    }
 }
 
 #[test]

@@ -1117,7 +1117,6 @@ fn materialize_guards_writes_executables() {
         is_standard_worker: false,
         is_reviewer: false,
         is_review_guide: false,
-        disable_ci_polling_guard: false,
         run_id: Some("r".into()),
         workspace_path: Some(tmp.path().to_path_buf()),
     };
@@ -1144,7 +1143,6 @@ fn materialize_guards_adds_static_analysis_guard_for_reviewer() {
         is_standard_worker: false,
         is_reviewer: true,
         is_review_guide: false,
-        disable_ci_polling_guard: false,
         run_id: Some("r".into()),
         workspace_path: Some(tmp.path().to_path_buf()),
     };
@@ -1181,7 +1179,6 @@ fn full_interception(tmp: &Path) -> (PathBuf, ToolUseInterceptionConfig) {
             is_standard_worker: true,
             is_reviewer: false,
             is_review_guide: false,
-            disable_ci_polling_guard: false,
             run_id: Some("r".into()),
             workspace_path: Some(tmp.to_path_buf()),
         },
@@ -1284,7 +1281,6 @@ fn git_store_guard_is_armed_through_the_trace_shim_and_refuses_store_writes() {
         is_standard_worker: true,
         is_reviewer: false,
         is_review_guide: false,
-        disable_ci_polling_guard: false,
         run_id: Some("r".into()),
         workspace_path: Some(layout.workspace.clone()),
     };
@@ -1359,7 +1355,6 @@ fn github_repo_admin_guard_is_armed_through_the_trace_shim_and_honors_kill_switc
         is_standard_worker: true,
         is_reviewer: false,
         is_review_guide: false,
-        disable_ci_polling_guard: false,
         run_id: Some("r".into()),
         workspace_path: Some(workspace.clone()),
     };
@@ -1930,7 +1925,6 @@ fn guide_permission_materialization_requires_socket_and_writes_named_profile() {
         checkleft_guard_script: None,
         git_store_guard_script: None,
         codex_sandbox_enforced: false,
-        disable_ci_polling_guard: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

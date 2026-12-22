@@ -186,11 +186,6 @@ pub struct PermissionInput {
     /// Ignored by every other driver.
     #[builder(default)]
     pub codex_sandbox_enforced: bool,
-    /// Mirrors [`LaunchOptions::disable_ci_polling_guard`] (the inverse of the
-    /// `ci_polling_guard` feature flag). When `true`, drivers omit the CI
-    /// polling guard. Defaults to `false` (guard enabled).
-    #[builder(default)]
-    pub disable_ci_polling_guard: bool,
 }
 
 /// What a driver's [`Capability::PermissionPolicy`] rendering produces,
@@ -1466,12 +1461,6 @@ pub struct ToolUseInterceptionConfig {
     /// at all — rather than the reviewer's publish/write pattern-match.
     #[builder(default)]
     pub is_review_guide: bool,
-    /// Mirrors [`LaunchOptions::disable_ci_polling_guard`] /
-    /// [`PermissionInput::disable_ci_polling_guard`] (the inverse of the
-    /// `ci_polling_guard` feature flag). When `true`, drivers omit the CI
-    /// polling guard. Defaults to `false` (guard enabled).
-    #[builder(default)]
-    pub disable_ci_polling_guard: bool,
     /// Execution / run id — used by Codex to locate the Boss-owned per-run
     /// `CODEX_HOME` when arming hooks. Claude ignores this.
     pub run_id: Option<String>,

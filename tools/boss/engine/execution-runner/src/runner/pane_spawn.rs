@@ -1498,9 +1498,6 @@ impl ExecutionRunner for PaneSpawnRunner {
         launch_options.disable_claude_noninteractive = !self
             .feature_flags
             .is_enabled(crate::feature_flags::CLAUDE_NONINTERACTIVE_WORKERS_FLAG);
-        launch_options.disable_ci_polling_guard = !self
-            .feature_flags
-            .is_enabled(crate::feature_flags::CI_POLLING_GUARD_FLAG);
         launch_options.restore_in_turn_polling = !self
             .feature_flags
             .is_enabled(crate::feature_flags::END_TURN_WHILE_WAITING_FLAG);
@@ -1533,7 +1530,6 @@ impl ExecutionRunner for PaneSpawnRunner {
             checkleft_guard_script: checkleft_guard_script.clone(),
             git_store_guard_script: git_store_guard_script.clone(),
             codex_sandbox_enforced: self.feature_flags.is_enabled("codex_sandbox_enforced"),
-            disable_ci_polling_guard: launch_options.disable_ci_polling_guard,
         };
         let permission_config_began = std::time::Instant::now();
         let permission_artifacts = driver
