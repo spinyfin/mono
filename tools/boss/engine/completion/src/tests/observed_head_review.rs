@@ -505,7 +505,7 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
             .with_branch_verifier(verifier)
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
-        handler.reconcile_observed_head_review(&root, PR, "new").await;
+        handler.reconcile_observed_head_review(&root, PR, "new", None).await;
 
         let case = format!("has_merge_request={has_merge_request} flag_enabled={flag_enabled}");
         let batches = db.review_batches_for_cycle_root(&root).unwrap();
@@ -614,7 +614,7 @@ async fn observed_clean_rebase_approves_waiting_review_fix_and_requests_reconcil
         .with_feature_flags(flags)
         .with_enable_revision_triggered_reviews(true)
         .with_branch_verifier(verifier);
-    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    handler.reconcile_observed_head_review(&root, PR, "new", None).await;
     let intent = db.active_merge_intent(&root, PR).unwrap().unwrap();
     assert_eq!(intent.approved_head_sha.as_deref(), Some("new"));
     assert_eq!(intent.reason, None);
