@@ -3,13 +3,14 @@ import Combine
 import SwiftUI
 import UpdateCore
 import XCTest
+@testable import BoardGestureDiagnostics
 @testable import Boss
 
 /// Drive the real engine and decoder, with 50 running execution records and
 /// 2,673 old done cards in an expanded Done > Earlier section, with no external
 /// agents. AppKit stays offscreen and uses the real chat composer.
 @MainActor
-final class BoardResponsivenessTests: XCTestCase {
+final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
     nonisolated static let doneEarlierCardCount = 2_673
 
     func testInputDuringSnapshotStream() async throws {
@@ -37,6 +38,8 @@ final class BoardResponsivenessTests: XCTestCase {
             """)
         let defaults = UserDefaults(suiteName: "BoardLoad.\(UUID().uuidString)")!
         let model = ChatViewModel(socketPath: fixture.socket, defaults: defaults)
+        gestureBoardTrace = model.boardDiagnostics
+        defer { saveGestureBoardTrace() }
         model.selectedWorkProductID = "load"
         model.setNavigationMode(.work, refreshWorkOnEntry: false)
         model.engine.start()
@@ -87,12 +90,18 @@ final class BoardResponsivenessTests: XCTestCase {
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        defer { window.close() }
+        defer {
+            BoardGestureJournal.shared.preservePreTeardownSnapshot()
+            BoardGestureJournal.shared.record("window close", operation: "teardown")
+            window.close()
+        }
         host.layoutSubtreeIfNeeded()
+        BoardGestureJournal.shared.record("collapse chat", operation: "collapse")
         model.isBossPanelCollapsed = true
         try await wait("chat collapsed") {
             !descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
         }
+        BoardGestureJournal.shared.record("expand chat", operation: "expand")
         model.isBossPanelCollapsed = false
         try await wait("chat expanded") {
             descendants(host).contains { ($0 as? NSTextView)?.isEditable == true }
@@ -134,10 +143,13 @@ final class BoardResponsivenessTests: XCTestCase {
             // Persist unrelated UI state while typing: board-style defaults
             // observation must not introduce a second window invalidation path.
             BossDefaults.store.set(input.string.count, forKey: probeKey)
+            BoardGestureJournal.shared.record("composer input begin")
             input.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
             host.layoutSubtreeIfNeeded()
+            BoardGestureJournal.shared.record("composer input end")
             latencies.append(Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
         }
+        BoardGestureJournal.shared.record("snapshot stream start", operation: "snapshot stream with composer input")
         producer.start()
         try await Task.sleep(for: .seconds(12))
         let tick = await producer.stop()

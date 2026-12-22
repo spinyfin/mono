@@ -1037,6 +1037,35 @@ swift_library(
     deps = [":boss_mac_app_lib"],
 )
 
+# Test-only hooks are shared without compiling their sources into two modules.
+swift_library(
+    name = "board_gesture_diagnostics",
+    testonly = True,
+    srcs = ["Tests/EngineIntegration/BoardGestureDiagnostics.swift"],
+    module_name = "BoardGestureDiagnostics",
+    deps = [":boss_mac_app_lib"],
+)
+
+swift_library(
+    name = "board_gesture_ordering_tests_lib",
+    testonly = True,
+    srcs = ["Tests/EngineIntegration/BoardGestureOrderingTests.swift"],
+    module_name = "BoardGestureOrderingTests",
+    deps = [
+        ":board_gesture_diagnostics",
+        ":boss_mac_app_lib",
+    ],
+)
+
+macos_unit_test(
+    name = "BoardGestureOrderingTests",
+    size = "small",
+    env = XCODE_TEST_ENV,
+    minimum_os_version = "15.0",
+    runner = "//tools/test-sandbox:macos_direct_test_runner",
+    deps = [":board_gesture_ordering_tests_lib"],
+)
+
 # A real socket workload and offscreen AppKit input probe; never starts workers.
 macos_unit_test(
     name = "BoardResponsivenessTests",
@@ -1058,6 +1087,7 @@ swift_library(
     ],
     module_name = "BoardResponsivenessTests",
     deps = [
+        ":board_gesture_diagnostics",
         ":boss_mac_app_lib",
         "//tools/boss/app-macos/Sources/UpdateCore",
     ],
