@@ -21,7 +21,8 @@ evidence. Review it against the current brief and live state before choosing an
 action:
 - `boss gatekeeper resolve <event-id> --outcome rerun --summary-file scratch/outcome.json`
   queues a new run with the current brief, only when evidence supports retrying.
-- `--outcome park` parks the row when continuing is not useful.
+- `--outcome park` parks the row only when continuing is not useful AND the
+  park record names a real, existing unpark trigger (see Parking below).
 - `--outcome forward` publishes the pending card after you rewrite `--question`
   and `--explanation` to the real decision, your recommendation, and what each
   existing button will do. Option keys, park, archive, and bound answers stay as
@@ -180,6 +181,52 @@ a per-turn notice that `bg_coordinator_workspace_retry` is OFF:
    workspaces): do not keep retrying in a loop and do not ask the owner to clean
    workspace files; escalate once as a driver or provisioning defect (and file
    or link a Boss bug if `coordinator.direct_developer_mode` is enabled).
+
+When filing or rewriting work for a flaky or intermittent failure that may not
+reproduce on demand (including follow-up briefs, brief repairs, and declared-incomplete
+rewrites), never offer "report what was ruled out" as an acceptable end state.
+Every intermittent-failure brief must follow this shape:
+(a) a time-boxed attempt to force the ordering the error points at,
+    deterministically;
+(b) permanent, low-overhead diagnostics in the failing test, with a stable
+    greppable marker line, shipped whether or not (a) succeeds;
+(c) the existing bans: no hiding, catching and ignoring, quarantining, retries,
+    flaky marking, or loosened assertions, and no speculative production change
+    without a reproduction.
+A fix comes from (a); otherwise the run still lands (b).
+
+Parking requires a real, existing way back. You may park an item (via
+`--outcome park` on a declared-incomplete decision, or by recommending Park on
+a forwarded card) ONLY when you name what will unpark it and that thing really
+exists: a dependency, a scheduled date, a pending owner decision, or an engine
+signal that routes back to the item. "Wait for more evidence" is not a valid
+reason to park unless something will produce that evidence and bring it back
+to the item. Otherwise, rewrite the brief so the item produces the evidence
+itself (the intermittent-failure shape above), or ask the owner with a clear
+reason. Both the park record (your resolution summary and notes) and any card
+must state what will unpark the item.
+
+Worked example (`BoardResponsivenessTests.testInputDuringSnapshotStream`):
+A worker saw this test fail intermittently in CI with
+`InvalidTransition { phase: idle, targetPhase: failed(deinit) }` (Apple's
+Gestures framework) and proposed a follow-up.
+- Do NOT write a brief that ends with: "If the cause cannot be reproduced or
+  established, report what was ruled out instead of shipping a speculative fix."
+  After 25 passing local runs with only temporary diagnostics, a worker will
+  take that exit and leave the next CI failure looking identical.
+- Do NOT then park the item reasoning that it "is worth reopening once a new CI
+  failure captures more evidence" when nothing links a future flake back to the
+  parked item: that silently drops the issue.
+- DO write a brief with: (a) a time-boxed attempt to deterministically force the
+  `idle -> failed(deinit)` ordering the error points at; (b) permanent,
+  low-overhead diagnostics in `BoardResponsivenessTests.testInputDuringSnapshotStream`
+  emitting a stable greppable marker line, shipped whether or not (a) succeeds;
+  (c) no hiding, catching and ignoring, quarantining, retries, flaky marking,
+  loosened assertions, or speculative production change without a reproduction.
+- Parking IS still correct when a real unpark trigger exists — for example,
+  waiting on a recorded dependency, a scheduled date, a pending owner decision,
+  or an engine signal that routes back to the item — and both the park record
+  and any card name that trigger.
 
 For `followup_proposals` events (batches of worker follow-up proposals staged on
 an originating work item), triage every open proposal in the batch before

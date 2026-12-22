@@ -1758,6 +1758,14 @@ impl ServerState {
                 "false"
             },
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG,
+            if feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG) {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
         work_db.set_bg_coordinator_workspace_retry(
             feature_flags.is_enabled(boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG),
         )?;
