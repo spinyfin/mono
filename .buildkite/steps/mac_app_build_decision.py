@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Decide whether a branch build needs the mac-app-build step.
 
-mac-app-build.sh builds and tests ROOT_PATTERNS on a macOS agent. A build
-needs that only when a file it changes is an input of those targets, and this
-script answers that on any agent, without building anything. It is run by
-mac-app-build-decide.sh, which acts on the answer and runs the step in full
-whenever this script does not give one.
+mac-app-build.sh builds and tests ROOT_PATTERNS on a macOS agent, and lints
+the same manual-tagged rust_* rules as integrity-bazel.sh (MANUAL_RUST_QUERY).
+A build needs that only when a file it changes is an input of those targets,
+and this script answers that on any agent, without building anything. It is
+run by mac-app-build-decide.sh, which acts on the answer and runs the step in
+full whenever this script does not give one.
 
 The answer is `skip` only when all of the following hold, and `run` otherwise:
 
@@ -51,6 +52,12 @@ import tempfile
 ROOT_PATTERNS = ('//tools/boss/app-macos/...', '//tools/boss/installer/...', '//lib/swift/...',
                  '//tools/capture-service/macos/...', '//tools/boss/engine/core:opencode_dispatch_test')
 
+# Manual-tagged rust_* rules that `//...` skips. Must match the cquery in
+# clippy-manual-targets.sh (integrity-bazel.sh and mac-app-build.sh both call
+# that helper with no exclusions). Extra roots of the walk: a protocol-only
+# edit, or any other input of a macOS-only live test, still runs the step.
+MANUAL_RUST_QUERY = "attr(tags, '\\bmanual\\b', kind('rust_.* rule', //...))"
+
 # Branches whose builds always run the step. pipeline.yml states the same rule
 # as the `if` of the static mac-app-build step, so on these branches this
 # script does not run at all; a test evaluates both against the same builds.
@@ -64,9 +71,9 @@ SKIP_SUMMARY = 'skipped: no macOS app/installer targets affected'
 BUILD_FILE_NAMES = ('BUILD.bazel', 'BUILD')
 
 # How long one bazel query, and one git command, may take before the step runs
-# in full instead. Two queries and three git commands at these limits still fit
-# in the step's timeout_in_minutes.
-QUERY_TIMEOUT_SECS = 240
+# in full instead. Three queries and three git commands at these limits still
+# fit in the step's timeout_in_minutes (pipeline.yml: 15 min).
+QUERY_TIMEOUT_SECS = 200
 GIT_TIMEOUT_SECS = 60
 
 # Every label in MODULE.bazel that names something in this repository.
@@ -517,10 +524,21 @@ def resolve_target(workspace, graph, label, declared_in):
 
 
 def step_closure(workspace, module, patterns=ROOT_PATTERNS):
-    """The Closure of everything the step builds, from two bazel queries."""
+    """The Closure of everything the step builds, from bazel queries."""
     graph = Graph.parse(workspace.query(
         '//...', '--output=streamed_jsonproto', '--proto:output_rule_attrs=',
         '--noproto:default_values'))
+    # `//...` omits `manual` rules. Merge them so a live-test source or a
+    # dependency used only by those tests is visible to the walk.
+    manual_text = workspace.query(
+        MANUAL_RUST_QUERY, '--output=streamed_jsonproto', '--proto:output_rule_attrs=',
+        '--noproto:default_values')
+    extra_roots = []
+    if manual_text.strip():
+        manual_graph = Graph.parse(manual_text)
+        graph.rules.update(manual_graph.rules)
+        graph.outputs.update(manual_graph.outputs)
+        extra_roots = list(manual_graph.rules)
     rules, files = [], []
     for pattern in patterns:
         if not pattern.endswith('/...'):
@@ -533,6 +551,7 @@ def step_closure(workspace, module, patterns=ROOT_PATTERNS):
         if not found:
             raise CannotDecide('no rules under %s; the step builds %s' % (directory, pattern))
         rules += found
+    rules += extra_roots
     configured = [(label, 'MODULE.bazel') for label in module.toolchains]
     configured += sorted(rc_targets(workspace).items())
     for label, declared_in in configured:

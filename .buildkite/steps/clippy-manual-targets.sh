@@ -3,10 +3,18 @@
 #
 # Bazel target wildcards skip targets tagged `manual`, so the main
 # build + Clippy invocation never lints them (for example
-# //tools/boss/engine/core:tmux_recovery_integration_test). This sources into a
+# //tools/boss/engine/core:tmux_recovery_integration_test and the macOS-only
+# //tools/boss/engine/core:coordinator_codex_live_test). This sources into a
 # step after ci-env.sh and provides clippy_manual_targets, which lints exactly
 # those targets with --output_groups=clippy_checks only: they are linted but
-# neither built nor executed.
+# neither built nor executed. Credentialed live tests are never run.
+#
+# Integrity (integrity-bazel.sh) and required macOS PR/merge coverage
+# (mac-app-build.sh) both call clippy_manual_targets with no arguments so the
+# selected set cannot drift. bazel-build-test.sh passes the same exclusions as
+# its //... build. mac_app_build_decision.py uses MANUAL_RUST_QUERY, which
+# must stay the same expression as the cquery below (mac_app_build_decision_test
+# compares them).
 #
 # Usage: clippy_manual_targets [-//excluded/pattern/... ...]
 # Each argument is a negative pattern (leading "-") limiting the scope to match

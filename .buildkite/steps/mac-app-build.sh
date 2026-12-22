@@ -3,6 +3,8 @@
 # Linux agents have no Swift toolchain; this step runs on Zakalwe-1 instead.
 # Also builds the installer/pkg targets whose boss_pkg_payload rule transitively
 # depends on //tools/boss/app-macos:Boss and therefore requires macOS.
+# After that build it Clippy-lints the same unscoped `manual` rust_* set as
+# integrity-bazel.sh (compile + Clippy only; those tests are not executed).
 set -euo pipefail
 
 # This step may execute its bazel actions on the remote macOS workers; ci-env.sh
@@ -12,6 +14,7 @@ set -euo pipefail
 CI_REMOTE_EXECUTION_ALLOWED=1
 CI_BAZEL_VERIFY_ONLY=1
 source "$(dirname "${BASH_SOURCE[0]}")/ci-env.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/clippy-manual-targets.sh"
 
 echo "--- :package: [mac-app-build] preparing app packaging"
 
@@ -58,6 +61,18 @@ if ((assemble_app)); then
 else
   echo "[mac-app-build] skipping debug Boss.app assembly; building artifact-independent targets"
   bazel_verify_only build -- //tools/boss/app-macos/... //tools/boss/installer/... //lib/swift/... //tools/capture-service/macos/... -//tools/boss/app-macos:Boss -//tools/boss/installer:boss_pkg_payload -//tools/boss/installer:boss_pkg_unsigned -//tools/boss/installer:release -//tools/boss/installer:boss_pkg_payload_contains_engine_binary_test -//tools/boss/installer:sign_boss_app_plan_test
+fi
+
+# Wildcards skip `manual` Rust targets. Linux bazel-build-test lints the
+# compatible ones and skips the rest with --skip_incompatible_explicit_targets;
+# that skip is a no-op for macOS-only live tests and must not be the required
+# coverage. Lint the same unscoped set as integrity-bazel.sh (compile + Clippy
+# only; the tests are not run and need no credentials).
+echo "--- :bazel: [mac-app-build] manual-target Clippy"
+if ! clippy_manual_targets; then
+  echo "^^^ +++"
+  echo "[mac-app-build] manual-target Clippy FAILED"
+  exit 1
 fi
 
 # Run every macOS Swift test target, not just BossTests, so the UpdateCore

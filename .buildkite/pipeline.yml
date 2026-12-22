@@ -23,7 +23,7 @@
 # (bazel-build-test 16 min, mac-app-build 15 min, checks 8 min), so a cold
 # cache does not reach them.
 #
-# mac-app-build-decide executes nothing remotely. It runs two bazel queries
+# mac-app-build-decide executes nothing remotely. It runs three bazel queries
 # and three git commands, each with a limit of its own that ends in running
 # mac-app-build in full, and its 15 min is above the sum of those limits.
 
