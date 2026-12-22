@@ -678,6 +678,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "boss-coordinator-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bon",
+ "boss-engine-recovery",
+ "boss-engine-test-git",
+ "boss-execution-contracts",
+ "boss-host-execution",
+ "boss-protocol",
+ "boss-work-db",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "boss-coordinator-thread-reconciler"
 version = "0.1.0"
 dependencies = [
@@ -1631,6 +1648,7 @@ dependencies = [
  "boss-command-runner",
  "boss-comment-anchor",
  "boss-conflict-diagnosis",
+ "boss-coordinator-fixtures",
  "boss-coordinator-usage",
  "boss-cost-pricing",
  "boss-cost-report",
@@ -1826,6 +1844,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bon",
+ "boss-coordinator-fixtures",
  "boss-engine-recovery",
  "boss-engine-runtime",
  "boss-engine-storage-values",

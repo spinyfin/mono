@@ -133,6 +133,7 @@ boss-design-doc-fetcher = { path = "../../design-doc-fetcher" }
 boss-pr-review-sources = { path = "../../pr-review-sources" }
 
 [dev-dependencies]
+boss-coordinator-fixtures = { path = "../../coordinator-fixtures" }
 boss-pane-summary = { path = "../../pane-summary" }
 boss-engine-completion = { path = "../../completion", features = ["test-support"] }
 boss-engine-live-status-runtime = { path = "../../live-status-runtime", features = [

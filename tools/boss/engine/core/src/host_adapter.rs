@@ -189,9 +189,6 @@ fn remote_driver_config_paths(workspace: &str, descriptor: &crate::driver::Drive
 }
 
 #[cfg(test)]
-pub(crate) use boss_host_execution::recovery_pr::closed_recovery_pr_error;
-
-#[cfg(test)]
 pub use boss_execution_contracts::{CollectOutcome, HostAdapter};
 #[cfg(not(test))]
 use boss_execution_contracts::{CollectOutcome, HostAdapter};

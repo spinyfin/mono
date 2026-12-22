@@ -239,6 +239,7 @@ rust_test(
     deps = CORE_TEST_DEPS + [
         ":bg_coordinator_adversarial_fixture",
         "//tools/boss/engine/coordinator-chat:mock_host",
+        "//tools/boss/engine/coordinator-fixtures",
         "//tools/boss/engine/pane-summary",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",

@@ -8,6 +8,7 @@ workspace = "../../../.."
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
+boss-coordinator-fixtures = { path = "../coordinator-fixtures" }
 boss-engine-recovery = { path = "../recovery" }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-storage-values = { path = "../storage-values" }
