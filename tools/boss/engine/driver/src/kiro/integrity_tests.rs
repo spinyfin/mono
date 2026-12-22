@@ -390,8 +390,8 @@ async fn untracked_out_of_workspace_foreign_layer_and_unexpected_kind_steering_a
         assert!(!runtime.tmp_dir.join("delivered-prompts.txt").exists());
     }
 
-    // Remove the untracked files from disk so we can test individual rejected dump items cleanly,
-    // and commit a repo-tracked symlink escaping outside the workspace to verify it is still rejected.
+    // Remove the untracked files from disk and commit a repo-tracked symlink escaping
+    // outside the workspace so the remaining end-to-end launch exercises only that symlink.
     fs::remove_file(&untracked_nested).unwrap();
     fs::remove_file(&untracked_alias).unwrap();
     let tracked_escape_dir = fx.workspace.join("tracked-escape");

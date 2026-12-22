@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 struct Fixture {
     dir: tempfile::TempDir,
     command: String,
+    adapter: PathBuf,
     script: PathBuf,
     run_id: String,
 }
@@ -53,10 +54,12 @@ impl Fixture {
                 entry["hooks"][0]["command"].as_str().unwrap().to_owned()
             })
             .unwrap_or_default();
+        let adapter = dir.path().join("hooks/boss-grok-hook-adapter.py");
         let script = dir.path().join("hooks/boss-grok-reviewer-guard.py");
         Self {
             dir,
             command,
+            adapter,
             script,
             run_id,
         }
@@ -100,13 +103,72 @@ impl Fixture {
     }
 
     fn payload_batch(&self, payloads: &[Value]) -> Vec<String> {
-        let canonical: Vec<Value> = payloads.iter().map(canonicalise_grok_payload).collect();
-        crate::test_support::python_batch::run(&mut Command::new("python3"), &self.script, &canonical)
+        const ADAPTER_BATCH_RUNNER: &str = r#"
+import contextlib, io, json, sys
+adapter_path, script_path = sys.argv[1], sys.argv[2]
+with open(adapter_path) as f:
+    adapter_ns = {'__name__': 'boss_grok_hook_adapter', '__file__': adapter_path}
+    exec(compile(f.read(), adapter_path, 'exec'), adapter_ns)
+with open(script_path) as f:
+    script = compile(f.read(), script_path, 'exec')
+canonicalise = adapter_ns['canonicalise']
+translate_decision = adapter_ns['translate_decision']
+payloads = json.load(sys.stdin)
+results = []
+sys.argv = [script_path]
+for payload in payloads:
+    canonical = canonicalise(payload) if isinstance(payload, dict) else payload
+    stdout, stderr = io.StringIO(), io.StringIO()
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO(json.dumps(canonical))
+    status = 0
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            exec(script, {'__name__': '__main__', '__file__': script_path})
+        except SystemExit as exit:
+            status = 0 if exit.code is None else exit.code
+        finally:
+            sys.stdin = old_stdin
+    translated_out, translated_err = io.StringIO(), io.StringIO()
+    translated_status = 0
+    with contextlib.redirect_stdout(translated_out), contextlib.redirect_stderr(translated_err):
+        try:
+            translate_decision(stdout.getvalue(), status)
+        except SystemExit as exit:
+            translated_status = 0 if exit.code is None else exit.code
+    results.append([translated_status, translated_out.getvalue(), translated_err.getvalue() or stderr.getvalue()])
+print(json.dumps(results))
+"#;
+        let mut child = Command::new("python3")
+            .args(["-c", ADAPTER_BATCH_RUNNER])
+            .arg(&self.adapter)
+            .arg(&self.script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn Python reviewer hook matrix");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(payloads).unwrap())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "reviewer batch runner failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let results: Vec<(i32, String, String)> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(results.len(), payloads.len(), "every payload must execute");
+        results
             .into_iter()
             .enumerate()
             .map(|(i, (status, stdout, stderr))| {
                 assert_eq!(status, 0, "reviewer[{i}] exit {status}: {stderr}");
-                translate_reviewer_decision(&stdout)
+                grok_hook_decision(stdout.as_bytes())
             })
             .collect()
     }
@@ -127,74 +189,9 @@ impl Fixture {
     }
 }
 
-/// Same maps as `GROK_HOOK_ADAPTER_SCRIPT`, so the reviewer guard sees the
-/// canonical payload the adapter would feed it. The live adapter path stays
-/// in [`Fixture::payload`] as the end-to-end smoke check.
-fn canonicalise_grok_payload(payload: &Value) -> Value {
-    let Some(obj) = payload.as_object() else {
-        return payload.clone();
-    };
-    let mut out = obj.clone();
-    if let Some(event) = out.remove("hookEventName") {
-        out.insert(
-            "hook_event_name".into(),
-            match event.as_str() {
-                Some("session_start") => json!("SessionStart"),
-                Some("user_prompt_submit") => json!("UserPromptSubmit"),
-                Some("pre_tool_use") => json!("PreToolUse"),
-                Some("post_tool_use") => json!("PostToolUse"),
-                Some("stop") => json!("Stop"),
-                Some("notification") => json!("Notification"),
-                Some("session_end") => json!("SessionEnd"),
-                Some("post_tool_use_failure") => json!("PostToolUseFailure"),
-                Some("permission_denied") => json!("PermissionDenied"),
-                Some("stop_failure") => json!("StopFailure"),
-                Some("subagent_start") => json!("SubagentStart"),
-                Some("subagent_stop") => json!("SubagentStop"),
-                Some("pre_compact") => json!("PreCompact"),
-                Some("post_compact") => json!("PostCompact"),
-                _ => event,
-            },
-        );
-    }
-    if let Some(tool) = out.remove("toolName") {
-        out.insert(
-            "tool_name".into(),
-            match tool.as_str() {
-                Some("run_terminal_command") => json!("Bash"),
-                Some("write") => json!("Write"),
-                Some("search_replace") => json!("Edit"),
-                _ => tool,
-            },
-        );
-    }
-    for (camel, snake) in [
-        ("sessionId", "session_id"),
-        ("toolInput", "tool_input"),
-        ("toolResult", "tool_response"),
-        ("stopHookActive", "stop_hook_active"),
-        ("transcriptPath", "transcript_path"),
-        ("permissionMode", "permission_mode"),
-    ] {
-        if let Some(value) = out.remove(camel) {
-            out.insert(snake.into(), value);
-        }
-    }
-    Value::Object(out)
-}
-
 fn grok_hook_decision(stdout: &[u8]) -> String {
     let result: Value = serde_json::from_slice(stdout).unwrap();
     result["decision"].as_str().unwrap().into()
-}
-
-fn translate_reviewer_decision(stdout: &str) -> String {
-    let result: Value = serde_json::from_str(stdout).unwrap_or_else(|_| json!({"raw": stdout}));
-    match result["decision"].as_str() {
-        Some("approve") | Some("allow") => "allow".into(),
-        Some("block") | Some("deny") => "deny".into(),
-        other => panic!("unrecognised reviewer decision {other:?}: {stdout}"),
-    }
 }
 
 #[test]

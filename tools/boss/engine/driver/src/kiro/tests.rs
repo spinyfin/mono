@@ -1,7 +1,6 @@
 //! Unit and real-launcher PTY relay tests for `KiroDriver`.
 
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1140,67 +1139,40 @@ pub(super) fn python_gate_rejects_dump_items(
 ) {
     let path = control_dir.join("parity-manifest.json");
     initial_prompt::write_private(&path, &serde_json::to_vec(manifest).unwrap()).unwrap();
-    const RUNNER: &str = r#"
-import contextlib, io, json, sys
-script_path, dump_path, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
-script = compile(open(script_path).read(), script_path, "exec")
-cases = json.load(sys.stdin)
-results = []
-for case in cases:
-    doc = json.load(open(dump_path))
+    let dump_path_json = serde_json::to_string(dump_path).unwrap();
+    let setup_python = format!(
+        r#"
+import json
+DUMP_PATH = {dump_path_json}
+def setup(case):
+    with open(DUMP_PATH) as f:
+        doc = json.load(f)
     groups = doc["resolution"]["resources"]
     steering = next(g for g in groups if g["type"] == "steering")
     steering["items"] = case["items"]
-    open(dump_path, "w").write(json.dumps(doc, indent=2))
-    stdout, stderr = io.StringIO(), io.StringIO()
-    status = 0
-    old_argv = sys.argv
-    sys.argv = [script_path, "--phase", "pre-handshake", manifest_path]
-    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-        try:
-            exec(script, {"__name__": "__main__", "__file__": script_path})
-        except SystemExit as exit:
-            status = 0 if exit.code is None else exit.code
-        finally:
-            sys.argv = old_argv
-    results.append([status, stdout.getvalue(), stderr.getvalue()])
-print(json.dumps(results))
-"#;
+    with open(DUMP_PATH, "w") as f:
+        f.write(json.dumps(doc, indent=2))
+"#
+    );
     let payloads: Vec<Value> = cases
         .iter()
         .map(|(label, item)| json!({"label": label, "items": [item]}))
         .collect();
     let mut cmd = Command::new("python3");
-    cmd.arg("-I")
-        .arg("-c")
-        .arg(RUNNER)
-        .arg(control_dir.join("kiro-integrity-check.py"))
-        .arg(dump_path)
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("-I");
     if let Some(jj_bin) = std::env::var_os("BOSS_JJ_BIN").filter(|v| !v.is_empty())
         && let Ok(canon) = fs::canonicalize(PathBuf::from(jj_bin))
     {
         cmd.env("BOSS_JJ_BIN", canon);
     }
-    let mut child = cmd.spawn().expect("spawn python integrity matrix");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&payloads).unwrap())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "integrity batch runner failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    let manifest_str = path.to_string_lossy();
+    let results = crate::test_support::python_batch::run_with_setup(
+        &mut cmd,
+        &control_dir.join("kiro-integrity-check.py"),
+        &["--phase", "pre-handshake", &manifest_str],
+        &setup_python,
+        &payloads,
     );
-    let results: Vec<(i32, String, String)> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(results.len(), cases.len(), "every dump item must execute");
     for ((label, _), (status, _, stderr)) in cases.iter().zip(results) {
         assert_eq!(status, 1, "{label}: {stderr}");
         assert!(

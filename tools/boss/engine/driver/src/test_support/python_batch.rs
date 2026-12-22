@@ -12,11 +12,20 @@ use serde_json::Value;
 const BATCH_RUNNER: &str = r#"
 import contextlib, io, json, sys
 path = sys.argv[1]
-script = compile(open(path).read(), path, 'exec')
+setup_code = sys.argv[2]
+script_args = sys.argv[3:]
+with open(path) as f:
+    script = compile(f.read(), path, 'exec')
+setup_ns = {}
+if setup_code:
+    exec(compile(setup_code, '<batch-setup>', 'exec'), setup_ns)
+setup = setup_ns.get('setup')
 payloads = json.load(sys.stdin)
 results = []
-sys.argv = [path]
+sys.argv = [path, *script_args]
 for payload in payloads:
+    if setup is not None:
+        setup(payload)
     stdout, stderr = io.StringIO(), io.StringIO()
     old_stdin = sys.stdin
     sys.stdin = io.StringIO(json.dumps(payload))
@@ -25,7 +34,7 @@ for payload in payloads:
         try:
             exec(script, {'__name__': '__main__', '__file__': path})
         except SystemExit as exit:
-            status = exit.code or 0
+            status = 0 if exit.code is None else exit.code
         finally:
             sys.stdin = old_stdin
     results.append([status, stdout.getvalue(), stderr.getvalue()])
@@ -33,9 +42,21 @@ print(json.dumps(results))
 "#;
 
 pub(crate) fn run(command: &mut Command, script: &Path, payloads: &[Value]) -> Vec<(i32, String, String)> {
+    run_with_setup(command, script, &[], "", payloads)
+}
+
+pub(crate) fn run_with_setup(
+    command: &mut Command,
+    script: &Path,
+    script_args: &[&str],
+    setup_python: &str,
+    payloads: &[Value],
+) -> Vec<(i32, String, String)> {
     let mut child = command
         .args(["-c", BATCH_RUNNER])
         .arg(script)
+        .arg(setup_python)
+        .args(script_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

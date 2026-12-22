@@ -171,10 +171,11 @@ async fn shell_guard_deadline_denies_a_stalled_policy_guard() {
             Err(error) => panic!("stalled guard must have started: {error}"),
         }
     };
-    stream.set_nonblocking(true).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut started = [0; 7];
     stream.read_exact(&mut started).expect("stalled guard sent started");
     assert_eq!(&started, b"started");
+    stream.set_nonblocking(true).unwrap();
     let result = handle.join().expect("deadline invoke thread");
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("DENY"));
