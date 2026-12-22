@@ -280,6 +280,7 @@ mod tests {
     }
 
     async fn get_with(server: &MockServer, timeout: Duration, retry: GithubRetryPolicy) -> GithubOutcome {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().timeout(timeout).build().expect("client");
         github_get(
             &client,
@@ -299,9 +300,14 @@ mod tests {
     #[tokio::test]
     async fn timeout_then_success_retries_once_and_logs_warn() {
         let server = MockServer::start().await;
+        // Per-attempt timeout has to clear an immediate localhost mock under CI
+        // load; the first mock's delay has to exceed that timeout so only the
+        // first attempt is cancelled.
+        let request_timeout = Duration::from_millis(250);
+        let first_attempt_delay = Duration::from_secs(1);
         Mock::given(method("GET"))
             .and(path("/repos/o/r/pulls"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(80)))
+            .respond_with(ResponseTemplate::new(200).set_delay(first_attempt_delay))
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
@@ -314,7 +320,7 @@ mod tests {
             .await;
 
         let (_guard, buf) = install_warn_capture();
-        let outcome = get(&server, Duration::from_millis(10)).await;
+        let outcome = get(&server, request_timeout).await;
         match outcome {
             GithubOutcome::Success(bytes) => assert_eq!(bytes, b"[]"),
             other => panic!("expected success after retry, got {other:?}"),
