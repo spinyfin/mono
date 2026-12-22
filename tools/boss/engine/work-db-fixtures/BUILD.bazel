@@ -13,9 +13,11 @@ rust_library(
     visibility = [
         "//tools/boss/bossctl:__pkg__",
         "//tools/boss/cli:__pkg__",
+        "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",
         "//tools/boss/engine/core:__pkg__",
         "//tools/boss/engine/pane-summary:__pkg__",
         "//tools/boss/engine/router-fleet:__pkg__",
+        "//tools/boss/engine/utility-usage:__pkg__",
         "//tools/boss/engine/work-db:__pkg__",
         "//tools/boss/engine/work-db-test-support:__pkg__",
     ],

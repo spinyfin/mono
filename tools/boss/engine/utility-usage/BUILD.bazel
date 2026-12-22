@@ -44,6 +44,7 @@ rust_test(
     edition = "2024",
     deps = _DEPS + [
         "//tools/boss/engine/work-db",
+        "//tools/boss/engine/work-db-fixtures",
         "//tools/boss/protocol",
     ] + all_crate_deps(
         cargo_only = True,

@@ -11,4 +11,5 @@ boss-protocol = { path = "../../protocol" }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 tempfile = { workspace = true }
