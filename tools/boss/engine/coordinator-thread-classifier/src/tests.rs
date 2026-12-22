@@ -1,8 +1,16 @@
 use super::*;
-use boss_engine_utility_model::{CallMeter, UtilityTask};
+use boss_engine_utility_model::{
+    CallMeter, MeteredCall, MeteredUtilityModel, UtilityAttribution, UtilityCall, UtilityModel, UtilityModelError,
+    UtilityTask, UtilityUsageSink,
+};
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn unattributed() -> UtilityAttribution {
+    UtilityAttribution::unattributed()
+}
 
 fn turn(uid: &str, owner: &str, reply: &str) -> TurnExcerpt {
     TurnExcerpt {
@@ -217,7 +225,9 @@ async fn classify_followup_sends_a_fenced_prompt_and_parses_the_reply() {
         r#"{"action":"promote_prior_turns","confidence":0.9,"prior_turn_uids":["gen:a:turn:7"],"new_thread":{"title":"Cleanup chores","status_line":"Queued"}}"#,
     ])
     .await;
-    let decision = classify_followup(&call_for(&server), &input()).await.unwrap();
+    let decision = classify_followup(&call_for(&server), &unattributed(), &input())
+        .await
+        .unwrap();
     assert!(
         matches!(decision, FollowupDecision::PromotePriorTurns { .. }),
         "{decision:?}"
@@ -235,7 +245,9 @@ async fn classify_followup_sends_a_fenced_prompt_and_parses_the_reply() {
 async fn an_unparseable_reply_is_retried_once() {
     let server = serve(vec!["not json", r#"{"action":"none"}"#]).await;
     assert_eq!(
-        classify_followup(&call_for(&server), &input()).await.unwrap(),
+        classify_followup(&call_for(&server), &unattributed(), &input())
+            .await
+            .unwrap(),
         FollowupDecision::None
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
@@ -244,7 +256,11 @@ async fn an_unparseable_reply_is_retried_once() {
 #[tokio::test]
 async fn persistent_garbage_is_an_error() {
     let server = serve(vec!["not json"]).await;
-    assert!(classify_followup(&call_for(&server), &input()).await.is_err());
+    assert!(
+        classify_followup(&call_for(&server), &unattributed(), &input())
+            .await
+            .is_err()
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), MAX_ATTEMPTS as usize);
 }
 
@@ -253,10 +269,70 @@ async fn refine_title_returns_the_cleaned_phrase() {
     let server = serve(vec![r#"{"title":"Remote cache CAS migration."}"#]).await;
     let title = refine_title(
         &call_for(&server),
+        &unattributed(),
         "Explore",
         &[turn("t", "Look at the cache", "Reading")],
     )
     .await
     .unwrap();
     assert_eq!(title, "Remote cache CAS migration");
+}
+
+#[derive(Debug, Default)]
+struct RecordingSink {
+    tasks: Mutex<Vec<UtilityTask>>,
+}
+
+impl UtilityUsageSink for RecordingSink {
+    fn record(&self, call: MeteredCall<'_>, _usage: &boss_claude_client::ReportedUsage) {
+        self.tasks.lock().unwrap().push(call.task);
+    }
+}
+
+#[derive(Debug)]
+struct TestModel {
+    endpoint: String,
+}
+
+impl UtilityModel for TestModel {
+    fn provider_id(&self) -> &str {
+        "test"
+    }
+
+    fn resolve(&self, task: UtilityTask) -> Result<UtilityCall, UtilityModelError> {
+        Ok(UtilityCall {
+            provider: "test".to_owned(),
+            endpoint: self.endpoint.clone(),
+            model: "claude-haiku-4-5-20251001".to_owned(),
+            api_key: "test-key".to_owned(),
+            meter: CallMeter::unmetered(task),
+        })
+    }
+}
+
+#[tokio::test]
+async fn classify_followup_reports_usage_through_the_call_config() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content":[{"type":"text","text":"{\"action\":\"none\"}"}],
+            "usage": {"input_tokens": 10, "output_tokens": 4},
+        })))
+        .mount(&server)
+        .await;
+    let sink = Arc::new(RecordingSink::default());
+    let model = MeteredUtilityModel::new(
+        Arc::new(TestModel {
+            endpoint: format!("{}/v1/messages", server.uri()),
+        }),
+        sink.clone(),
+    );
+    let call = model.resolve(UtilityTask::CoordinatorThread).unwrap();
+    assert_eq!(
+        classify_followup(&call, &unattributed(), &input()).await.unwrap(),
+        FollowupDecision::None
+    );
+    let tasks = sink.tasks.lock().unwrap().clone();
+    assert_eq!(tasks, [UtilityTask::CoordinatorThread]);
 }

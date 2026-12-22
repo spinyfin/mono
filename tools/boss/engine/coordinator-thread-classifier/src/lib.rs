@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use boss_claude_client::{self as claude_client, CallConfig, Message, MessagesRequest};
-use boss_engine_utility_model::UtilityCall;
+use boss_claude_client::{self as claude_client, Message, MessagesRequest};
+use boss_engine_utility_model::{UtilityAttribution, UtilityCall};
 
 /// Minimum confidence for an attach or promote decision to be acted on.
 pub const MIN_CONFIDENCE: f64 = 0.75;
@@ -125,16 +125,25 @@ struct TitleReply {
 }
 
 /// Classify one unthreaded owner turn. See the crate docs for the guarantees.
-pub async fn classify_followup(call: &UtilityCall, input: &FollowupInput) -> Result<FollowupDecision, String> {
+pub async fn classify_followup(
+    call: &UtilityCall,
+    attribution: &UtilityAttribution,
+    input: &FollowupInput,
+) -> Result<FollowupDecision, String> {
     let prompt = build_followup_prompt(input, &new_nonce());
-    call_and_parse(call, &prompt, |text| parse_followup_reply(text, input)).await
+    call_and_parse(call, attribution, &prompt, |text| parse_followup_reply(text, input)).await
 }
 
 /// Rewrite a generic seed title as a short noun phrase using the exchanges
 /// already tagged to the thread.
-pub async fn refine_title(call: &UtilityCall, current_title: &str, excerpts: &[TurnExcerpt]) -> Result<String, String> {
+pub async fn refine_title(
+    call: &UtilityCall,
+    attribution: &UtilityAttribution,
+    current_title: &str,
+    excerpts: &[TurnExcerpt],
+) -> Result<String, String> {
     let prompt = build_title_prompt(current_title, excerpts, &new_nonce());
-    call_and_parse(call, &prompt, parse_title_reply).await
+    call_and_parse(call, attribution, &prompt, parse_title_reply).await
 }
 
 fn new_nonce() -> String {
@@ -237,13 +246,13 @@ Respond with ONLY a JSON object, no explanation and no markdown fences, of the s
     out
 }
 
-async fn send(call: &UtilityCall, prompt: &str) -> Result<String, String> {
+async fn send(call: &UtilityCall, attribution: &UtilityAttribution, prompt: &str) -> Result<String, String> {
     let request = MessagesRequest::builder()
         .model(call.model.clone())
         .max_tokens(MAX_TOKENS)
         .messages(vec![Message::user(prompt.to_owned())])
         .build();
-    let config = CallConfig::new(TIMEOUT).with_endpoint(call.endpoint.clone());
+    let config = call.config(TIMEOUT, attribution.clone());
     let response = claude_client::send_messages(&call.api_key, &request, &config)
         .await
         .map_err(|err| err.to_string())?;
@@ -251,14 +260,17 @@ async fn send(call: &UtilityCall, prompt: &str) -> Result<String, String> {
 }
 
 /// Send the prompt and parse the reply, retrying only an unparseable reply.
+/// Transport failures are already retried inside [`claude_client::send_messages`],
+/// so they are not retried here and there is no delay between parse attempts.
 async fn call_and_parse<T>(
     call: &UtilityCall,
+    attribution: &UtilityAttribution,
     prompt: &str,
     parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut last = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
-        let text = send(call, prompt).await?;
+        let text = send(call, attribution, prompt).await?;
         match parse(&text) {
             Ok(value) => return Ok(value),
             Err(err) => {
@@ -277,14 +289,7 @@ fn json_object(text: &str) -> Result<&str, String> {
     if text.is_empty() {
         return Err("model returned an empty response".to_owned());
     }
-    let fenced = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .map(str::trim_start)
-        .and_then(|rest| rest.strip_suffix("```"))
-        .map(str::trim);
-    let candidate = fenced.unwrap_or(text);
-    Ok(boss_engine_utils::json_extract::find_first_balanced_object(candidate).unwrap_or(candidate))
+    Ok(boss_engine_utils::json_extract::extract_json_object(text))
 }
 
 /// First line, whitespace collapsed, wrapping quotes and a trailing period
