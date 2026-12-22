@@ -110,14 +110,16 @@ pub(crate) fn resume(
                     // the sequencing gate will wait for those normally.
                     if task.kind == TaskKind::Revision && query_live_execution_for_work_item(conn, &task.id)?.is_none()
                     {
-                        archive_revision_task(
+                        archive_revision_task_as_actor(
                             conn,
+                            pending,
                             &task.id,
                             now,
                             ArchiveProvenance::new(
                                 "split_prerequisite_continuation",
                                 "Remaining split scope moves to a fresh revision",
                             ),
+                            LAST_STATUS_ACTOR_ENGINE,
                         )?;
                     }
                     let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor(
@@ -180,14 +182,16 @@ pub(crate) fn resume(
                         now,
                         crate::task_status_audit::abandon_cause::PARENT_CLOSED_REVISION,
                     )?;
-                    archive_revision_task(
+                    archive_revision_task_as_actor(
                         conn,
+                        pending,
                         &task.id,
                         now,
                         ArchiveProvenance::new(
                             ARCHIVE_MECHANISM_PARENT_CLOSE_DISPATCH_RECONCILIATION,
                             &format!("Original PR {lifecycle}; split work continues in chore {}", chore.id),
                         ),
+                        LAST_STATUS_ACTOR_ENGINE,
                     )?;
                 }
                 format!(

@@ -174,6 +174,7 @@ pub(super) fn apply(
     )?;
     archive_revision_task_as_actor(
         conn,
+        pending,
         &target,
         &now,
         ArchiveProvenance::new("progression_superseded_revision", &reason),

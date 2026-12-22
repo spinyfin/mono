@@ -148,6 +148,8 @@ pub use boss_engine_live_worker_state::semantic_progress;
 pub mod lost_workspace_sweep;
 pub mod materializer;
 pub use boss_work_db::merge_conflict_handoff;
+#[cfg(test)]
+pub(crate) mod merge_flow_test_stubs;
 pub mod merge_intent;
 pub use boss_engine_merge_intent_review as merge_intent_review;
 pub mod merge_mechanism;

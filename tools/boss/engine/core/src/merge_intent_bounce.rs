@@ -111,15 +111,7 @@ pub(super) async fn reconcile(
     let assessment = if waiting_for_review_fix {
         continuation::assess_review_fix(db, intent, head, review).await?
     } else {
-        continuation::assess(
-            db,
-            intent,
-            head,
-            review,
-            Some(dispatcher),
-            options.repair_return_to_ready,
-        )
-        .await?
+        continuation::assess(db, intent, head, review, Some(dispatcher), options).await?
     };
     let mut progress = bounce_changed;
     if assessment == continuation::Assessment::Approved {
@@ -134,7 +126,8 @@ pub(super) async fn reconcile(
                 return Ok(ReconcileOutcome::ContinueWithCompletedReview);
             }
             return Ok(ReconcileOutcome::Settled(Settled::ReviewProgress));
-        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher).await?
+        } else if continuation::dispatch_delta_review_for_head(db, intent, head, dispatcher, options.review_wakeup)
+            .await?
             != continuation::Assessment::Unchanged
         {
             progress = true;

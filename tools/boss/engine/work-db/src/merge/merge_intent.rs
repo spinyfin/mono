@@ -76,7 +76,7 @@ use boss_protocol::{
     MERGE_INTENT_REASON_NEW_REQUEST, MERGE_INTENT_REASON_NON_REMEDIATION_REVISION, MERGE_INTENT_REASON_PARKED,
     MERGE_INTENT_REASON_PR_REBOUND, MERGE_INTENT_REASON_REMOVED_FROM_MERGE_QUEUE, MERGE_INTENT_REASON_TASK_DELETED,
     MERGE_INTENT_REASON_TASK_FINISHED, MERGE_INTENT_REASON_WAITING_FOR_REVIEW_FIX, MERGE_INTENT_SUPERSEDED,
-    MERGE_INTENT_WITHDRAWN, MergeIntent,
+    MERGE_INTENT_WITHDRAWN, MergeIntent, TaskKind,
 };
 
 pub(crate) const MIGRATION_ID: &str = "20261118_2035_merge_intents";
@@ -940,6 +940,30 @@ pub(crate) fn stage_wait_satisfied_if_active_in_tx(
         head_sha: resolved_head,
     });
     Ok(true)
+}
+
+/// Stage [`boss_event_bus::Event::MergeIntentWaitSatisfied`] when a pre-merge
+/// review-findings revision is archived, deleted, or otherwise closed. Those
+/// closes make [`WorkDb::merge_intent_delta_findings_wait`] return
+/// `AllNonBlocking`; without a wake the standing merge request stays parked.
+pub(crate) fn stage_findings_revision_dropped_if_active_in_tx(
+    conn: &Connection,
+    pending: &mut PendingEvents,
+    task_id: &str,
+) -> Result<bool> {
+    let Some(task) = query_task(conn, task_id)? else {
+        return Ok(false);
+    };
+    if task.kind != TaskKind::Revision || !is_automatic_pr_review_revision_source(&task.created_via) {
+        return Ok(false);
+    }
+    stage_wait_satisfied_if_active_in_tx(
+        conn,
+        pending,
+        task.parent_task_id.as_deref().unwrap_or(task_id),
+        "review_findings_revision_dropped",
+        None,
+    )
 }
 
 /// An ended request already absorbed this merge-conflict dequeue, or ended at

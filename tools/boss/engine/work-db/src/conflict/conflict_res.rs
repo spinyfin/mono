@@ -2159,7 +2159,7 @@ pub(crate) fn close_moot_revision_task_in_tx(
         return Ok(None);
     }
     let now = now_string();
-    if crate::chain_helpers::archive_revision_task_as_actor(conn, &rev.id, &now, provenance, actor)? == 0 {
+    if crate::chain_helpers::archive_revision_task_as_actor(conn, pending, &rev.id, &now, provenance, actor)? == 0 {
         return Ok(None);
     }
     cascade_dependents_after_prereq_status_change(pending, conn, &rev.id, "archived", &now)?;

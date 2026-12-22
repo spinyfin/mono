@@ -497,6 +497,7 @@ pub(crate) fn apply_executable_choice_in_tx(
             })?;
             let archived = archive_revision_task_as_actor(
                 tx,
+                pending,
                 target,
                 now,
                 ArchiveProvenance::new(

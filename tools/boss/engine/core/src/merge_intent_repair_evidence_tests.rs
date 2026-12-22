@@ -72,11 +72,13 @@ impl FixRunningAgain {
 
     /// The parent no longer needs the repair revision.
     fn archive(&self, f: &Fixture) {
-        let archived = crate::work::archive_revision_task(
+        let archived = crate::work::archive_revision_task_as_actor(
             &f.db.connect().unwrap(),
+            &mut boss_work_db::event_publish::PendingEvents::new(),
             &self.revision.id,
             &crate::work::now_string(),
             crate::work::ArchiveProvenance::new("test", "parent moved on"),
+            "engine",
         )
         .unwrap();
         assert_eq!(archived, 1);

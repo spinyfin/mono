@@ -1016,7 +1016,11 @@ impl WorkDb {
                     &mut pending,
                     id,
                 )?;
-                tx.commit()?;
+                crate::merge_intent::stage_findings_revision_dropped_if_active_in_tx(&tx, &mut pending, id)?;
+                for rev_id in &revision_ids {
+                    crate::merge_intent::stage_findings_revision_dropped_if_active_in_tx(&tx, &mut pending, rev_id)?;
+                }
+                self.commit_pending(tx, pending)?;
                 let mut tombstoned_ids = vec![id.to_owned()];
                 tombstoned_ids.extend(revision_ids);
                 Ok(tombstoned_ids)

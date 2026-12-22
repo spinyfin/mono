@@ -677,6 +677,67 @@ async fn wait_satisfied_producers_publish_only_when_merge_intent_is_active() {
             head_sha: Some("head-3".into()),
         })
     );
+
+    // 4. Failing a CI remediation also publishes `ci_remediation_settled`.
+    let failed_attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(item.product_id())
+                .work_item_id(&task)
+                .pr_url(pr)
+                .pr_number(1)
+                .head_branch("feat/merge-audit")
+                .head_sha_at_trigger("head-3-failed")
+                .attempt_kind("worker")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("ci remediation inserted");
+    db.mark_ci_remediation_failed(&failed_attempt.id, "no_push_no_classification")
+        .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "ci_remediation_settled".into(),
+            head_sha: None,
+        })
+    );
+
+    // 5. Abandoning a CI remediation publishes `ci_remediation_settled` with the
+    //    superseding head.
+    let abandoned_attempt = db
+        .insert_ci_remediation(
+            CiRemediationInsertInput::builder()
+                .product_id(item.product_id())
+                .work_item_id(&task)
+                .pr_url(pr)
+                .pr_number(1)
+                .head_branch("feat/merge-audit")
+                .head_sha_at_trigger("head-3-abandoned")
+                .attempt_kind("worker")
+                .consumes_budget(1)
+                .failed_checks("[]")
+                .failure_kind("pr_branch_ci")
+                .build(),
+        )
+        .unwrap()
+        .expect("ci remediation inserted");
+    db.mark_ci_remediation_abandoned_with_head(&abandoned_attempt.id, "superseded_by_resolved_ci", Some("head-4"))
+        .unwrap();
+    assert_eq!(
+        sub.recv().await,
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task.clone(),
+            pr_url: pr.into(),
+            reason: "ci_remediation_settled".into(),
+            head_sha: Some("head-4".into()),
+        })
+    );
 }
 
 #[tokio::test]
@@ -719,6 +780,89 @@ async fn no_op_completion_of_pr_review_findings_revision_wakes_active_merge_inte
             work_item_id: task,
             pr_url: pr.into(),
             reason: "review_findings_revision_completed".into(),
+            head_sha: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn archiving_pr_review_findings_revision_wakes_active_merge_intent() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&task)
+                .description("Address review findings")
+                .created_via(format!("{}prp_findings", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+    let mut sub = db
+        .event_bus()
+        .subscribe(TopicFilter::kind(EventKind::MergeIntentWaitSatisfied));
+    let now = now_string();
+    let mut conn = db.connect().unwrap();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut pending = crate::event_publish::PendingEvents::new();
+    crate::chain_helpers::archive_revision_task_as_actor(
+        &tx,
+        &mut pending,
+        &revision.id,
+        &now,
+        crate::chain_helpers::ArchiveProvenance::new("test_drop_findings", "owner dropped the findings revision"),
+        "engine",
+    )
+    .unwrap();
+    crate::event_publish::commit_and_publish(tx, pending, db.event_bus()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .expect("archiving a findings revision must publish MergeIntentWaitSatisfied"),
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task,
+            pr_url: pr.into(),
+            reason: "review_findings_revision_dropped".into(),
+            head_sha: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn deleting_pr_review_findings_revision_wakes_active_merge_intent() {
+    use boss_event_bus::{Event, EventKind, TopicFilter};
+
+    let (_dir, db, task) = fixture();
+    let pr = "https://github.com/example/repo/pull/1";
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&task)
+                .description("Address review findings")
+                .created_via(format!("{}prp_findings", boss_protocol::CREATED_VIA_PR_REVIEW_PREFIX))
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    db.record_merge_intent(&task, pr, Some("head-1")).unwrap();
+    let mut sub = db
+        .event_bus()
+        .subscribe(TopicFilter::kind(EventKind::MergeIntentWaitSatisfied));
+    db.delete_work_item(&revision.id).unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+            .await
+            .expect("deleting a findings revision must publish MergeIntentWaitSatisfied"),
+        Some(Event::MergeIntentWaitSatisfied {
+            work_item_id: task,
+            pr_url: pr.into(),
+            reason: "review_findings_revision_dropped".into(),
             head_sha: None,
         })
     );

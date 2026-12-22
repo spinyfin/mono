@@ -2117,10 +2117,24 @@ impl WorkDb {
                 AND status IN ('pending', 'running')",
             params![attempt_id, reason, now],
         )?;
-        if rows > 0 {
-            crate::spoke_projection::record_application_on(&tx, application)?;
+        if rows == 0 {
+            tx.commit()?;
+            return Ok(None);
         }
-        finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)
+        crate::spoke_projection::record_application_on(&tx, application)?;
+        let updated = query_ci_remediation(&tx, attempt_id)?;
+        let mut pending = PendingEvents::new();
+        if let Some(ref attempt) = updated {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &attempt.work_item_id,
+                "ci_remediation_settled",
+                attempt.head_sha_after.as_deref(),
+            )?;
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
+        Ok(updated)
     }
 
     /// Abandon every `pending` or `running` `ci_remediations` row for
@@ -2206,10 +2220,23 @@ impl WorkDb {
                 AND status IN ('pending', 'running')",
             params![attempt_id, reason, now, head_sha_after],
         )?;
-        if rows > 0 {
-            crate::ci_superseded_budget::refund_in_tx(&tx, attempt_id)?;
+        if rows == 0 {
+            tx.commit()?;
+            return Ok(None);
         }
-        let abandoned = finish_attempt_update(tx, rows, attempt_id, query_ci_remediation)?;
+        crate::ci_superseded_budget::refund_in_tx(&tx, attempt_id)?;
+        let abandoned = query_ci_remediation(&tx, attempt_id)?;
+        let mut pending = PendingEvents::new();
+        if let Some(ref attempt) = abandoned {
+            let _ = crate::merge_intent::stage_wait_satisfied_if_active_in_tx(
+                &tx,
+                &mut pending,
+                &attempt.work_item_id,
+                "ci_remediation_settled",
+                head_sha_after.or(attempt.head_sha_after.as_deref()),
+            )?;
+        }
+        commit_and_publish(tx, pending, self.event_bus())?;
         if let Some(attempt) = abandoned.as_ref() {
             log_ci_remediation_abandoned(attempt, reason);
         }

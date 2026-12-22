@@ -1,4 +1,5 @@
 use super::*;
+use crate::event_publish::PendingEvents;
 
 pub const ARCHIVE_MECHANISM_CI_WATCH_SUPERSESSION: &str = "ci_watch_supersession";
 pub const ARCHIVE_MECHANISM_CONFLICT_WATCH_SUPERSESSION: &str = "conflict_watch_supersession";
@@ -460,19 +461,12 @@ fn abandon_pending_executions_filtered(
 /// a second call for an already-archived revision reports 0 rows changed, so
 /// callers can use the return value to suppress duplicate logging / attention
 /// items.
-pub fn archive_revision_task(
-    conn: &Connection,
-    rev_id: &str,
-    now: &str,
-    provenance: ArchiveProvenance<'_>,
-) -> Result<usize> {
-    archive_revision_task_as_actor(conn, rev_id, now, provenance, "engine")
-}
-
-/// [`archive_revision_task`] recording `actor` as the writer. A progression run
-/// that retires a dead revision passes `"progression"`.
+/// Stages events in the caller's buffer, which must be committed and published
+/// with the transaction so dropping a findings revision wakes its merge request.
+/// A progression run that retires a dead revision passes `"progression"`.
 pub fn archive_revision_task_as_actor(
     conn: &Connection,
+    pending: &mut PendingEvents,
     rev_id: &str,
     now: &str,
     provenance: ArchiveProvenance<'_>,
@@ -506,6 +500,7 @@ pub fn archive_revision_task_as_actor(
             attentions::lifecycle::REASON_SOURCE_TASK_ARCHIVED,
             now,
         )?;
+        crate::merge_intent::stage_findings_revision_dropped_if_active_in_tx(conn, pending, rev_id)?;
     }
     Ok(rows_changed)
 }
@@ -547,11 +542,13 @@ pub fn resolve_revision_on_parent_close(
             "parent PR merged or closed for chain root {chain_root_id}: revision moot (created_via={})",
             rev.created_via
         );
-        let rows_changed = archive_revision_task(
+        let rows_changed = archive_revision_task_as_actor(
             conn,
+            pending,
             &rev.id,
             now,
             ArchiveProvenance::new(archive_mechanism, &archived_reason),
+            "engine",
         )?;
         if rows_changed > 0 {
             cascade_dependents_after_prereq_status_change(pending, conn, &rev.id, "archived", now)?;
@@ -714,11 +711,13 @@ pub fn resolve_revision_on_parent_close(
     )?;
 
     let archived_reason = format!("parent PR merged: superseded by chore {}", new_chore.id);
-    if archive_revision_task(
+    if archive_revision_task_as_actor(
         conn,
+        pending,
         &rev.id,
         now,
         ArchiveProvenance::new(archive_mechanism, &archived_reason),
+        "engine",
     )? > 0
     {
         cascade_dependents_after_prereq_status_change(pending, conn, &rev.id, "archived", now)?;
@@ -763,7 +762,7 @@ pub fn resolve_revision_on_parent_close(
 /// reach the same conclusion.
 ///
 /// Archiving a revision here also tombstones it (`deleted_at`, see
-/// [`archive_revision_task`]). Because the tombstone lands in the same
+/// [`archive_revision_task_as_actor`]). Because the tombstone lands in the same
 /// UPDATE as the archive, [`collect_chain_revision_ids`]'s
 /// `deleted_at IS NULL` filter can no longer find these rows after this
 /// function returns — callers that must still locate a just-archived

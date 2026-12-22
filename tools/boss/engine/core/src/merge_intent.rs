@@ -53,7 +53,8 @@ pub struct SettleOptions {
     pub delta_ai_review: bool,
     /// Whether `merge_flow_review_wakeup` is enabled. When on, bounce
     /// settlement continues in the same pass after attaching an already-
-    /// completed full-pair review. When off, that pass only records progress.
+    /// completed full-pair review, and recorded delta batches use retry backoff.
+    /// When off, bounce only records progress and failed batches retry immediately.
     pub review_wakeup: bool,
 }
 
@@ -1025,6 +1026,15 @@ async fn settle_with_delta_options(
         return Ok(None);
     }
     if db.merge_intent_repair_pending(&intent)? {
+        // An open findings revision is also a pending repair. Record the
+        // specific wait before this earlier guard returns, so the verdict
+        // wake's settlement is observable even before the delta-status check.
+        if matches!(
+            db.merge_intent_delta_findings_wait(&intent)?,
+            MergeIntentDeltaFindingsWait::Waiting
+        ) {
+            observe_wait(db, &candidate.work_item_id, "waiting_for_review_findings_remediation");
+        }
         return Ok(None);
     }
     if review_fix_settlement
@@ -1132,8 +1142,14 @@ async fn settle_with_delta_options(
                                 return Ok(None);
                             }
                             return Ok(
-                                match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
-                                    .await?
+                                match continuation::dispatch_delta_review_for_head(
+                                    db,
+                                    &intent,
+                                    head,
+                                    dispatcher,
+                                    options.review_wakeup,
+                                )
+                                .await?
                                 {
                                     continuation::Assessment::Unchanged => None,
                                     _ => Some(Settled::ReviewProgress),
@@ -1147,8 +1163,14 @@ async fn settle_with_delta_options(
                                 || db.merge_intent_review_fix_head_accounted(&intent, head)?;
                             if head_accounted {
                                 return Ok(
-                                    match continuation::dispatch_delta_review_for_head(db, &intent, head, dispatcher)
-                                        .await?
+                                    match continuation::dispatch_delta_review_for_head(
+                                        db,
+                                        &intent,
+                                        head,
+                                        dispatcher,
+                                        options.review_wakeup,
+                                    )
+                                    .await?
                                     {
                                         continuation::Assessment::Unchanged => None,
                                         _ => Some(Settled::ReviewProgress),
@@ -1236,7 +1258,7 @@ async fn settle_with_delta_options(
                             &head,
                             review,
                             delta_ai_review.then_some(delta_review).flatten(),
-                            options.repair_return_to_ready,
+                            options,
                         )
                         .await?
                     }

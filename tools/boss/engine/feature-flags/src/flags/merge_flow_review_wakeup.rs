@@ -16,7 +16,8 @@ pub const SPEC: FeatureFlagSpec = FeatureFlagSpec {
          main-snapshot verification and enqueue without waiting for another PR poll change. \
          Also continues bounce settlement in the same pass when an already-completed full-pair \
          review can be reused. Turn off to suppress these wakeups and restore the previous \
-         two-pass bounce settlement.",
+         two-pass bounce settlement and immediate failed-batch redispatch. When enabled, \
+         recorded delta-review batches use an attempt-scaled retry delay.",
     category: "merge",
     default_enabled: true,
     capability_id: None,

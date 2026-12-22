@@ -863,6 +863,7 @@ pub(super) fn archive_revision(
     let now = now_string();
     let archived = archive_revision_task_as_actor(
         conn,
+        pending,
         &revision.id,
         &now,
         ArchiveProvenance::new(ARCHIVE_MECHANISM_PROGRESSION, payload.reason.trim()),

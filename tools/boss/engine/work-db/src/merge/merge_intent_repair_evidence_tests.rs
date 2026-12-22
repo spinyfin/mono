@@ -219,11 +219,13 @@ impl Fixture {
     /// Normal archival of the fix's revision, as the engine does once its
     /// parent no longer needs it.
     fn archive(&self, fix: &Fix) {
-        let archived = crate::chain_helpers::archive_revision_task(
+        let archived = crate::chain_helpers::archive_revision_task_as_actor(
             &self.db.connect().unwrap(),
+            &mut crate::event_publish::PendingEvents::new(),
             &fix.revision,
             &now_string(),
             crate::chain_helpers::ArchiveProvenance::new("test", "parent moved on"),
+            "engine",
         )
         .unwrap();
         assert_eq!(archived, 1, "the revision was live and is now archived");

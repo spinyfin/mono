@@ -22,33 +22,10 @@ use boss_work_db::{
 use tempfile::tempdir;
 
 use super::*;
-use crate::merge_intent::DeltaReviewDispatcher;
-use crate::merge_when_ready::{DirectMergeExecutor, DirectMergeSuccess};
+use crate::merge_flow_test_stubs::{RecordingQueue, StubDeltaReviewDispatcher};
 
 const APPROVED: &str = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
 const RESOLVED: &str = "b9f275e9b9f275e9b9f275e9b9f275e9b9f275e9";
-
-#[derive(Default)]
-struct RecordingQueue {
-    submitted: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl DirectMergeExecutor for RecordingQueue {
-    async fn execute(&self, _: &str) -> Result<DirectMergeSuccess> {
-        panic!("a resumed merge must pin its reviewed head")
-    }
-
-    async fn execute_matching_head(&self, _: &str, head: Option<&str>) -> Result<DirectMergeSuccess> {
-        let head = head.expect("pinned head");
-        self.submitted.lock().unwrap().push(head.into());
-        Ok(DirectMergeSuccess { head_sha: head.into() })
-    }
-
-    async fn disarm(&self, _: &str) -> Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct EquivalentMainSnapshotReview {
@@ -82,48 +59,6 @@ impl boss_engine_merge_intent_review::RepairReview for EquivalentMainSnapshotRev
     }
 }
 
-struct StubDeltaDispatcher {
-    base_sha: String,
-    dispatched: Mutex<Vec<String>>,
-}
-
-impl StubDeltaDispatcher {
-    fn new(base_sha: &str) -> Self {
-        Self {
-            base_sha: base_sha.to_owned(),
-            dispatched: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn dispatched(&self) -> Vec<String> {
-        self.dispatched.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl DeltaReviewDispatcher for StubDeltaDispatcher {
-    async fn dispatch_delta_review(
-        &self,
-        db: &WorkDb,
-        work_item_id: &str,
-        pr_url: &str,
-        expected_head: &str,
-    ) -> Result<ReviewBatchDispatch> {
-        self.dispatched.lock().unwrap().push(expected_head.to_owned());
-        let metadata = serde_json::json!({
-            "state": "OPEN",
-            "baseRefOid": self.base_sha,
-            "headRefOid": expected_head,
-            "files": [{"path": "src/lib.rs"}],
-            "additions": 10,
-            "deletions": 2
-        });
-        let mut input = boss_engine_completion::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
-        input.single_reviewer_light = false;
-        db.request_delta_review_batch_for_pool(input, 16)
-    }
-}
-
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 struct ReviewWakeupFixture {
@@ -132,7 +67,7 @@ struct ReviewWakeupFixture {
     id: String,
     queue: Arc<RecordingQueue>,
     review: Arc<EquivalentMainSnapshotReview>,
-    delta_dispatcher: Arc<StubDeltaDispatcher>,
+    delta_dispatcher: Arc<StubDeltaReviewDispatcher>,
     host: Arc<CoreSweepHost>,
     publisher: Arc<RecordingPublisher>,
     probe: Arc<StubProbe>,
@@ -284,7 +219,7 @@ impl ReviewWakeupFixture {
 
         let queue = Arc::new(RecordingQueue::default());
         let review = Arc::new(EquivalentMainSnapshotReview::default());
-        let delta_dispatcher = Arc::new(StubDeltaDispatcher::new("base111"));
+        let delta_dispatcher = Arc::new(StubDeltaReviewDispatcher::new("base111"));
         let host = Arc::new(
             core_host()
                 .with_merge_executor(queue.clone())
@@ -487,6 +422,154 @@ impl ReviewWakeupFixture {
                 false,
             )
             .unwrap();
+    }
+
+    /// Complete the review batch on `head` with a blocking findings verdict.
+    /// Returns the minted findings-revision id.
+    fn apply_findings_review_verdict(&self, batch_id: &str, head: &str) -> String {
+        let leaf_members: Vec<_> = self
+            .db
+            .review_batch_members(batch_id)
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                !matches!(
+                    m.role,
+                    ReviewBatchMemberRole::Supervisor | ReviewBatchMemberRole::PostMergeReviewer
+                )
+            })
+            .collect();
+        let leaf_findings = serde_json::json!([{
+            "severity": "high",
+            "category": "correctness",
+            "confidence": "high",
+            "file": "src/lib.rs",
+            "location": "fn retry, ~L12",
+            "title": "Off-by-one retry cap",
+            "problem": "The CI fix retries one extra time on terminal errors.",
+            "impact": "Retries after terminal failures.",
+            "suggested_fix": "Stop retrying once max_attempts is reached.",
+            "static_evidence": "Loop condition uses <= instead of <.",
+            "needs_runtime_verification": false
+        }]);
+        let mut source_ids = Vec::new();
+        for member in &leaf_members {
+            let exec_id = member.execution_id.as_deref().unwrap();
+            let prefix = match member.role {
+                ReviewBatchMemberRole::ClaudeReviewer => "claude",
+                ReviewBatchMemberRole::CodexReviewer => "codex",
+                ReviewBatchMemberRole::AgyReviewer => "agy",
+                ReviewBatchMemberRole::GrokReviewer => "grok",
+                _ => unreachable!(),
+            };
+            source_ids.push(format!("{prefix}-1"));
+            let report_payload = boss_protocol::ReviewReportProposalPayload {
+                batch_id: batch_id.to_owned(),
+                target_sha: head.to_owned(),
+                report: serde_json::json!({
+                    "batch_id": batch_id,
+                    "pr_url": self.pr,
+                    "target_sha": head,
+                    "phase": "pre_merge",
+                    "summary": "Found retry bug",
+                    "coverage": {
+                        "files_inspected": ["src/lib.rs"],
+                        "files_omitted": [],
+                        "limitations": []
+                    },
+                    "findings": leaf_findings
+                }),
+            };
+            let submitted = self
+                .db
+                .submit_worker_proposal(SubmitWorkerProposalInput {
+                    execution_id: exec_id,
+                    work_item_id: &self.id,
+                    kind: ProposalKind::ReviewReport,
+                    payload_json: &serde_json::to_string(&report_payload).unwrap(),
+                    idempotency_key: &format!("report-{exec_id}"),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(submitted.proposal.state, ProposalState::Applied);
+        }
+
+        let sup_member = self
+            .db
+            .review_batch_members(batch_id)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.role == ReviewBatchMemberRole::Supervisor)
+            .expect("quorum must dispatch supervisor");
+        let sup_exec_id = sup_member.execution_id.as_deref().unwrap();
+        let payload = serde_json::json!({
+            "batch_id": batch_id,
+            "verdict": {
+                "batch_id": batch_id,
+                "pr_url": self.pr,
+                "target_sha": head,
+                "phase": "pre_merge",
+                "summary": "Found blocking retry bug",
+                "revision_warranted": true,
+                "findings": [{
+                    "id": "C1",
+                    "severity": "high",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "file": "src/lib.rs",
+                    "location": "fn retry, ~L12",
+                    "title": "Off-by-one retry cap",
+                    "detail": "The CI fix retries one extra time on terminal errors. Stop retrying once max_attempts is reached.",
+                    "sources": source_ids
+                }],
+                "rejected": [],
+                "contradictions": []
+            }
+        })
+        .to_string();
+        let proposal = self
+            .db
+            .submit_worker_proposal(SubmitWorkerProposalInput {
+                execution_id: sup_exec_id,
+                work_item_id: &self.id,
+                kind: ProposalKind::ReviewVerdict,
+                payload_json: &payload,
+                idempotency_key: &format!("verdict-{batch_id}"),
+            })
+            .unwrap()
+            .unwrap()
+            .proposal;
+        {
+            let conn = self.db.connect().unwrap();
+            conn.execute(
+                "UPDATE work_executions SET status = 'completed'
+                 WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)",
+                [batch_id],
+            )
+            .unwrap();
+        }
+        let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(head);
+        let inputs = self.db.review_verdict_comparison(&proposal.id).unwrap();
+        let head_observation_generation = self.db.pr_head_observation_generation(&self.id).unwrap();
+        let applied = self
+            .db
+            .apply_observed_review_verdict_proposal_reporting_with_options(
+                &proposal.id,
+                &checker,
+                ReviewVerdictObservation {
+                    inputs,
+                    head_observation_generation,
+                    freshness: Some(PreMergeTargetFreshness::Current),
+                    deletions: Some(vec![]),
+                    severity_gate_bar: boss_pr_review::AlwaysOnCategoryBar::MediumOrAbove,
+                    post_merge_pr_metadata_followup_completion: true,
+                },
+                false,
+            )
+            .unwrap();
+        applied
+            .remediation_id
+            .expect("blocking findings verdict must mint a findings revision")
     }
 
     fn has_merge_deferral(&self, reason: &str) -> bool {
@@ -694,8 +777,9 @@ async fn review_skipped_wakes_waiting_merge_request_and_merges() {
 }
 
 /// When a review batch ends without a verdict (insufficient quorum), the
-/// waiting merge request wakes immediately and re-evaluates (dispatching a
-/// replacement delta review batch) without waiting for a sweep tick.
+/// waiting merge request wakes immediately and re-evaluates. A failed batch
+/// is paced with the same attempt-scaled delay as a dispatch error, so the
+/// replacement is not dispatched until that delay elapses.
 #[tokio::test]
 async fn review_ending_without_verdict_wakes_waiting_merge_request() {
     let f = ReviewWakeupFixture::new(true).await;
@@ -732,10 +816,40 @@ async fn review_ending_without_verdict_wakes_waiting_merge_request() {
     }
     f.db.try_advance_review_batch_quorum(&batch_id).unwrap();
 
-    // 3. The failure immediately wakes the merge-flow subscriber, which sees
-    //    `MergeIntentDeltaReviewStatus::Failed` and dispatches a replacement
-    //    batch without waiting for any sweep tick.
-    f.wait_until("replacement delta review batch dispatched after batch failure", |f| {
+    // 3. The failure wakes the subscriber immediately, but redispatch is paced
+    //    against the last attempt, so a replacement batch is not created yet.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        f.delta_dispatcher.dispatched(),
+        vec![RESOLVED],
+        "failed batch must not burn a replacement attempt before the backoff elapses"
+    );
+    assert!(
+        f.db.active_merge_intent(&f.id, &f.pr).unwrap().is_some(),
+        "merge request must stay active and keep progressing"
+    );
+
+    // 4. After the attempt-scaled delay, a sweep pass dispatches the replacement.
+    let intent_id = f.db.active_merge_intent(&f.id, &f.pr).unwrap().unwrap().id;
+    f.db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE merge_intent_review_attempts
+             SET last_attempt = unixepoch() - 61
+             WHERE intent_id = ?1 AND head_sha = ?2",
+            rusqlite::params![intent_id, RESOLVED],
+        )
+        .unwrap();
+    run_one_pass(
+        f.db.as_ref(),
+        f.probe.as_ref(),
+        f.publisher.as_ref(),
+        None,
+        None,
+        Some(f.host.as_ref()),
+    )
+    .await;
+    f.wait_until("replacement delta review batch dispatched after backoff", |f| {
         f.delta_dispatcher.dispatched().len() >= 2
     })
     .await;
@@ -744,10 +858,41 @@ async fn review_ending_without_verdict_wakes_waiting_merge_request() {
             .unwrap()
             .expect("replacement batch created");
     assert_ne!(latest_batch.id, batch_id);
+}
+
+/// Dropping a pr_review findings revision (archive/delete) wakes the waiting
+/// merge request through the merge-flow subscriber, without a hand-called
+/// settle or a periodic sweep tick.
+#[tokio::test]
+async fn dropping_findings_revision_wakes_waiting_merge_request() {
+    let f = ReviewWakeupFixture::new(true).await;
+    let batch_id = f.start_review_batch(RESOLVED).await;
+
+    f.report_ci_green(RESOLVED);
+    f.wait_until("intent holds awaiting_delta_review for in-flight batch", |f| {
+        f.db.active_merge_intent(&f.id, &f.pr)
+            .unwrap()
+            .is_some_and(|i| i.reason.as_deref() == Some(MERGE_INTENT_REASON_AWAITING_DELTA_REVIEW))
+    })
+    .await;
+
+    let findings_revision = f.apply_findings_review_verdict(&batch_id, RESOLVED);
+    f.wait_until("intent waits on the open findings revision", |f| {
+        f.has_merge_deferral("waiting_for_review_findings_remediation")
+    })
+    .await;
     assert!(
-        f.db.active_merge_intent(&f.id, &f.pr).unwrap().is_some(),
-        "merge request must stay active and keep progressing"
+        f.queue.submitted.lock().unwrap().is_empty(),
+        "open findings revision must keep the merge request from enqueueing"
     );
+
+    f.db.delete_work_item(&findings_revision).unwrap();
+
+    f.wait_until("merge proceeds after the findings revision is dropped", |f| {
+        f.queue.submitted.lock().unwrap().as_slice() == [RESOLVED]
+    })
+    .await;
+    assert_eq!(f.queue.submitted.lock().unwrap().as_slice(), [RESOLVED]);
 }
 
 /// With `merge_flow_review_wakeup` turned OFF, a clean review landing after CI

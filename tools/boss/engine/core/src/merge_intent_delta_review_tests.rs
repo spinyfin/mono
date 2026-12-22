@@ -17,6 +17,7 @@ use boss_work_db::{
 };
 
 use super::*;
+use crate::merge_flow_test_stubs::StubDeltaReviewDispatcher;
 
 const PR: &str = "https://github.com/acme/widget/pull/4652";
 const APPROVED: &str = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
@@ -805,53 +806,6 @@ impl RepairReview for FixedDecisionReview {
     ) -> Result<Decision, boss_engine_merge_intent_review::TransientFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.decision.clone())
-    }
-}
-
-/// Stub delta review dispatcher that mirrors [`LiveDeltaReviewDispatcher`]:
-/// creates a real pre-merge batch in `WorkDb` with `single_reviewer_light = false`
-/// (normal reviewer pair) using `request_delta_review_batch_for_pool`.
-struct StubDeltaReviewDispatcher {
-    base_sha: String,
-    dispatched_heads: Mutex<Vec<String>>,
-    pool_size: usize,
-}
-
-impl StubDeltaReviewDispatcher {
-    fn new(base_sha: &str) -> Self {
-        Self {
-            base_sha: base_sha.to_owned(),
-            dispatched_heads: Mutex::new(Vec::new()),
-            pool_size: 16,
-        }
-    }
-
-    fn dispatched(&self) -> Vec<String> {
-        self.dispatched_heads.lock().unwrap().clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl DeltaReviewDispatcher for StubDeltaReviewDispatcher {
-    async fn dispatch_delta_review(
-        &self,
-        db: &WorkDb,
-        work_item_id: &str,
-        pr_url: &str,
-        expected_head: &str,
-    ) -> anyhow::Result<ReviewBatchDispatch> {
-        self.dispatched_heads.lock().unwrap().push(expected_head.to_owned());
-        let metadata = serde_json::json!({
-            "state": "OPEN",
-            "baseRefOid": self.base_sha,
-            "headRefOid": expected_head,
-            "files": [{"path": "src/lib.rs"}],
-            "additions": 10,
-            "deletions": 2
-        });
-        let mut input = boss_engine_completion::review_batch_input_from_metadata(db, work_item_id, pr_url, metadata)?;
-        input.single_reviewer_light = false;
-        db.request_delta_review_batch_for_pool(input, self.pool_size)
     }
 }
 
@@ -1830,7 +1784,7 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
         defer: true,
     };
     assert_eq!(
-        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher)
+        continuation::dispatch_delta_review_for_head(&f.db, &f.standing().unwrap(), FIXED, &dispatcher, true)
             .await
             .unwrap(),
         continuation::Assessment::Unchanged
@@ -1846,6 +1800,50 @@ async fn admission_deferral_does_not_report_progress_or_spend_attempts() {
             .unwrap();
     assert_eq!(attempts, 0);
     assert!(f.open_decision_chores().is_empty());
+}
+
+#[tokio::test]
+async fn failed_batch_pacing_obeys_review_wakeup_switch() {
+    for review_wakeup in [true, false] {
+        let f = DeltaReviewScene::new(APPROVED, FIXED);
+        let review = FixedDecisionReview::new(Decision::NeedsReview("changed retry handling".into()));
+        let dispatcher = StubDeltaReviewDispatcher::new("base111");
+        let options = SettleOptions {
+            delta_ai_review: true,
+            review_wakeup,
+            ..SettleOptions::default()
+        };
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        let conn = f.db.connect().unwrap();
+        conn.execute(
+            "UPDATE work_executions SET status = 'failed' WHERE kind = 'pr_review'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
+            .unwrap();
+        drop(conn);
+        settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+            .await
+            .unwrap();
+        assert_eq!(dispatcher.dispatched().len(), if review_wakeup { 1 } else { 2 });
+        if review_wakeup {
+            f.db.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+                    [],
+                )
+                .unwrap();
+            settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
+                .await
+                .unwrap();
+            assert_eq!(dispatcher.dispatched().len(), 2);
+        }
+        assert!(f.github.merges().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1872,6 +1870,11 @@ async fn failed_batches_exhaust_as_operational_failure() {
         .unwrap();
         conn.execute("UPDATE pr_review_batches SET status = 'failed'", [])
             .unwrap();
+        conn.execute(
+            "UPDATE merge_intent_review_attempts SET last_attempt = unixepoch() - 1000",
+            [],
+        )
+        .unwrap();
     }
     settle_with_delta_options(&f.db, &f.candidate, &f.github, &review, Some(&dispatcher), options)
         .await
