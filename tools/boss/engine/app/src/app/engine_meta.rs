@@ -610,6 +610,14 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 send_work_error(&sink, &request_id, &err);
                 return;
             }
+            if name == boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG
+                && let Err(err) = server_state
+                    .work_db
+                    .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
             if name == boss_feature_flags::BG_COORDINATOR_WORKSPACE_RETRY_FLAG
                 && let Err(err) = server_state.work_db.set_bg_coordinator_workspace_retry(enabled)
             {
@@ -1069,6 +1077,14 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             }
             if name == boss_feature_flags::MERGE_CONFLICT_ENGINE_OWNED_FLAG
                 && let Err(err) = server_state.work_db.set_merge_conflict_engine_owned(enabled)
+            {
+                send_work_error(&sink, &request_id, &err);
+                return;
+            }
+            if name == boss_feature_flags::BG_COORDINATOR_EVIDENCE_PARKING_POLICY_FLAG
+                && let Err(err) = server_state
+                    .work_db
+                    .set_metadata(name.as_str(), if enabled { "true" } else { "false" })
             {
                 send_work_error(&sink, &request_id, &err);
                 return;
