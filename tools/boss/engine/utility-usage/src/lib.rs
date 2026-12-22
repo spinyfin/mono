@@ -9,7 +9,7 @@
 //! The `utility_call_usage_recording` flag (default on) is read on every
 //! response, so turning it off stops recording without a restart.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::Result;
 use boss_claude_client::ReportedUsage;
@@ -23,6 +23,11 @@ use boss_work_db::utility_call_usage::UtilityCallUsageInput;
 mod tests;
 
 /// `inner`, with every call it resolves recorded in `work_db`'s usage ledger.
+///
+/// The sink holds a [`Weak`] so the process-wide [`boss_engine_utility_model::install`]
+/// cell (first winner, never replaced) cannot keep a dropped engine's database
+/// connection and page cache alive. Production keeps the engine for the process
+/// lifetime; in-process fixtures drop theirs while the cell still holds the wrapper.
 pub fn metered(
     inner: Arc<dyn UtilityModel>,
     work_db: Arc<WorkDb>,
@@ -30,13 +35,16 @@ pub fn metered(
 ) -> Arc<dyn UtilityModel> {
     Arc::new(MeteredUtilityModel::new(
         inner,
-        Arc::new(LedgerUsageSink { work_db, flags }),
+        Arc::new(LedgerUsageSink {
+            work_db: Arc::downgrade(&work_db),
+            flags,
+        }),
     ))
 }
 
 /// The [`UtilityUsageSink`] backed by the ledger.
 pub struct LedgerUsageSink {
-    work_db: Arc<WorkDb>,
+    work_db: Weak<WorkDb>,
     flags: Arc<FeatureFlagsStore>,
 }
 
@@ -54,24 +62,24 @@ struct Resolved {
 }
 
 impl LedgerUsageSink {
-    fn resolve(&self, attribution: &UtilityAttribution) -> Resolved {
+    fn resolve(&self, work_db: &WorkDb, attribution: &UtilityAttribution) -> Resolved {
         let mut owner = attribution.owner_task_id.clone();
         let mut arms = attribution.experiment_arms.clone();
         if let Some(execution_id) = attribution.source_execution_id.as_deref() {
             if owner.is_none() {
-                match self.work_db.get_execution(execution_id) {
+                match work_db.get_execution(execution_id) {
                     Ok(execution) => {
                         owner = Some(
                             execution
                                 .owning_task_id
-                                .unwrap_or_else(|| self.work_db.owning_work_item_id(&execution.work_item_id)),
+                                .unwrap_or_else(|| work_db.owning_work_item_id(&execution.work_item_id)),
                         );
                     }
                     Err(error) => tracing::warn!(execution_id, ?error, "utility usage: no owning task for execution"),
                 }
             }
             if arms.is_none() {
-                match self.work_db.stored_experiment_arms(execution_id) {
+                match work_db.stored_experiment_arms(execution_id) {
                     Ok(StoredExperimentArms::Recorded(recorded)) => arms = Some(recorded),
                     Ok(StoredExperimentArms::NotLaunched | StoredExperimentArms::Unrecorded) => {}
                     Err(error) => tracing::warn!(execution_id, ?error, "utility usage: experiment arms unreadable"),
@@ -81,7 +89,7 @@ impl LedgerUsageSink {
         if owner.is_none()
             && let Some(pr_url) = attribution.pr_url.as_deref()
         {
-            match self.work_db.task_owning_pr(pr_url) {
+            match work_db.task_owning_pr(pr_url) {
                 Ok(task) => owner = task,
                 Err(error) => tracing::warn!(pr_url, ?error, "utility usage: no owning task for PR"),
             }
@@ -93,7 +101,10 @@ impl LedgerUsageSink {
     }
 
     fn try_record(&self, call: MeteredCall<'_>, usage: &ReportedUsage) -> Result<()> {
-        let resolved = self.resolve(call.attribution);
+        let Some(work_db) = self.work_db.upgrade() else {
+            return Ok(());
+        };
+        let resolved = self.resolve(&work_db, call.attribution);
         // A response without an id cannot be deduplicated; it is still one
         // billed response, so it gets an id of its own.
         let call_id = usage
@@ -122,7 +133,7 @@ impl LedgerUsageSink {
             .maybe_source_execution_id(call.attribution.source_execution_id.clone())
             .maybe_experiment_arms(resolved.experiment_arms)
             .build();
-        self.work_db.record_utility_call_usage(&input)?;
+        work_db.record_utility_call_usage(&input)?;
         Ok(())
     }
 }
