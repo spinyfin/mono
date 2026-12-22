@@ -75,6 +75,9 @@ boss-engine-proposal-validation = { path = "../proposal-validation" }
 boss-engine-recovery = { path = "../recovery" }
 boss-protocol = { path = "../../protocol" }
 boss-protocol-spoke = { path = "../../protocol-spoke" }
+capture-client = { path = "../../capture-client" }
+capture-protocol = { path = "../../../capture-service/protocol" }
+base64 = { workspace = true }
 boss-ssh-transport = { path = "../ssh-transport" }
 boss-timer-wheel = { path = "../timer-wheel" }
 boss-event-bus = { path = "../event-bus" }

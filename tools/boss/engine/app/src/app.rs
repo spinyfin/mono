@@ -94,6 +94,7 @@ mod broadcasts;
 mod broadcasts_private_tests;
 mod broker_publisher;
 mod candidates;
+pub(crate) mod capture;
 mod ci_jobs;
 mod ci_log_scope;
 mod ci_remediation;
@@ -710,6 +711,10 @@ pub struct ServerStateOverrides {
         Vec<boss_feature_flags::FeatureFlagSpec>,
         Vec<boss_feature_flags::ExperimentSpec>,
     )>,
+    /// Fake capture router. `None` constructs from the installed endpoint
+    /// manifest and trust bundle under the state root, or reports not-configured.
+    #[builder(skip)]
+    capture_runtime: Option<Arc<dyn capture::CaptureRuntime>>,
 }
 
 #[derive(bon::Builder)]
@@ -1126,6 +1131,10 @@ struct ServerState {
     /// than a workspace because a cube workspace is released and recycled
     /// while the evidence has to outlive the run that produced it.
     attachment_store: boss_engine_attachments::AttachmentStore,
+    /// Worker-facing remote screenshot capture. Routes through the portable
+    /// capture client when the endpoint manifest and trust bundle are
+    /// installed; otherwise every new admission is `not_configured`.
+    capture: Arc<capture::CaptureService>,
     /// Port the evidence HTTP surface actually bound, set by
     /// [`boss_engine_runtime::attachment_server`] once the listener is up.
     ///
@@ -1345,6 +1354,7 @@ impl ServerState {
             boss_event_stable_bin_dir,
             utility_model: utility_model_override,
             feature_flag_registries: feature_flag_registries_override,
+            capture_runtime: capture_runtime_override,
         } = overrides;
         // Constructed here (rather than left to `ServerState::builder`'s
         // default) so it can be injected into `work_db` via
@@ -2082,6 +2092,11 @@ impl ServerState {
             spoke_installation::prepare(work_db.as_ref().clone(), &cfg.work.hub)?
         };
         let hub_stream = spoke_installation.as_ref().map(|prepared| prepared.stream());
+        let capture_for_state = capture::CaptureService::open(
+            &state_root,
+            capture_runtime_override,
+            feature_flags.is_enabled(boss_feature_flags::REMOTE_SCREENSHOT_CAPTURE_FLAG),
+        )?;
         let server_state = Arc::new_cyclic(move |weak_self: &Weak<ServerState>| {
             let mut execution_coordinator_inner = ExecutionCoordinator::with_host_adapter_and_publisher(
                 work_db.clone(),
@@ -2209,6 +2224,7 @@ impl ServerState {
                 .attachment_store(boss_engine_attachments::AttachmentStore::under_state_root(
                     &attachment_state_root,
                 ))
+                .capture(capture_for_state)
                 .event_bus(event_bus)
                 .worker_registry(worker_registry_override.unwrap_or_else(|| {
                     WorkerRegistry::with_sleep_assertion(Arc::new(

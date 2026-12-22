@@ -986,6 +986,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bon",
  "boss-bedrock-throttle",
  "boss-ci-log-reader",
@@ -1065,6 +1066,8 @@ dependencies = [
  "boss-usage-report",
  "boss-work-db",
  "boss-worker-processes",
+ "capture-client",
+ "capture-protocol",
  "chrono",
  "fs4",
  "libc",

@@ -82,6 +82,8 @@ APP_DEPS = [
     "//tools/boss/engine/work-db",
     "//tools/boss/engine/worker-policy",
     "//tools/boss/gh_telemetry",
+    "//tools/boss/capture-client:capture_client",
+    "//tools/capture-service/protocol",
     "//tools/boss/github",
     "//tools/boss/credential-store",
     "//tools/boss/log-files",

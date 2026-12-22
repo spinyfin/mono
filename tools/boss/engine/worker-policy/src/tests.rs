@@ -764,6 +764,74 @@ fn worker_context_result_carries_no_runtime_half_fields() {
     assert_nothing_leaked(&sanitize_event_for_worker(event));
 }
 
+/// Capture replies are `#[worker(passthrough)]`. They still must not grow
+/// host, endpoint, or credential keys on the serialized wire.
+#[test]
+fn capture_events_carry_no_fleet_identity() {
+    fn keys(event: &FrontendEvent) -> Vec<String> {
+        fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, child) in map {
+                        out.push(key.clone());
+                        walk(child, out);
+                    }
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&serde_json::to_value(event).unwrap(), &mut out);
+        out
+    }
+    let events = [
+        FrontendEvent::CaptureJob {
+            job: boss_protocol::CaptureJobView::builder()
+                .cleanup_verified(true)
+                .cursor(1)
+                .fallback_eligible(false)
+                .request_id("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+                .state(boss_protocol::CaptureJobState::Succeeded)
+                .build(),
+        },
+        FrontendEvent::CaptureRefused {
+            refusal: boss_protocol::CaptureRefusal::builder()
+                .code(boss_protocol::CaptureRefusalCode::RemoteUnavailable)
+                .fallback_eligible(true)
+                .message("no eligible capture host before the queue deadline")
+                .request_id("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+                .build(),
+        },
+        FrontendEvent::CaptureLocalFallbackAuthorized {
+            authorization: boss_protocol::CaptureLocalFallbackAuthorization::builder()
+                .after_unavailable("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+                .request_id("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff")
+                .runner_requirement(boss_protocol::CAPTURE_LOCAL_RUNNER_REQUIREMENT)
+                .warning(boss_protocol::CAPTURE_LOCAL_FALLBACK_WARNING)
+                .build(),
+        },
+    ];
+    for event in events {
+        let sanitized = sanitize_event_for_worker(event);
+        assert_nothing_leaked(&sanitized);
+        let found = keys(&sanitized);
+        for forbidden in [
+            "host",
+            "host_id",
+            "endpoint",
+            "credential",
+            "certificate",
+            "private_key",
+        ] {
+            assert!(
+                !found.iter().any(|key| key == forbidden),
+                "capture event leaked {forbidden}"
+            );
+        }
+    }
+}
+
 /// `boss ci log` is reachable by workers (the handler confines it to their own
 /// PR); retrying CI stays coordinator-only.
 #[test]
@@ -772,6 +840,53 @@ fn workers_may_read_ci_logs_but_not_retry_ci_jobs() {
         run_id: Some("exec_1".into()),
         pr: "1".into(),
         job: None,
+    });
+    assert_allowed(FrontendRequest::CancelCapture {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+    });
+    assert_allowed(FrontendRequest::CaptureStatus {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+    });
+    assert_allowed(FrontendRequest::CaptureSubmit {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        repository: "spinyfin/mono".into(),
+        commit_sha: "a".repeat(40),
+        source: boss_protocol::CaptureSourceKind::Remote,
+        plan_json: "{}".into(),
+        selected_states: vec![],
+        required_render_profile: None,
+        wait_timeout_ms: 60_000,
+        build_timeout_ms: None,
+        capture_timeout_ms: None,
+        output_dir: "captures".into(),
+        local_after_unavailable: None,
+        tree_digest: None,
+        upload_id: None,
+    });
+    assert_allowed(FrontendRequest::CaptureUploadSourceChunk {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        upload_id: "up".into(),
+        offset: 0,
+        data_base64: String::new(),
+        manifest_json: None,
+        eof: true,
+    });
+    assert_allowed(FrontendRequest::CaptureWatch {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        cursor: 0,
+        timeout_ms: 1_000,
+    });
+    assert_allowed(FrontendRequest::DownloadCaptureResultChunk {
+        run_id: "e".into(),
+        request_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        artifact: "board.png".into(),
+        offset: 0,
+        max_bytes: 256 * 1024,
     });
     assert_denied(FrontendRequest::RetryCiJob {
         pr: "o/r#1".into(),
