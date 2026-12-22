@@ -341,7 +341,7 @@ fn revision_without_a_waiting_implementation_gets_a_fresh_revision() {
 }
 
 #[test]
-fn parked_no_pr_split_keeps_its_status_and_has_no_continuation_claim() {
+fn parked_no_pr_split_advances_only_the_dependency_lifecycle() {
     let (_dir, db) = open_db();
     let (task, prerequisite) = split(&db, None);
     let before = {
@@ -356,7 +356,7 @@ fn parked_no_pr_split_keeps_its_status_and_has_no_continuation_claim() {
     let execution = latest(&db, &task);
     complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
     let after = query_task(&db.connect().unwrap(), &task).unwrap().unwrap();
-    assert_eq!(after.status, before.status);
+    assert_eq!(after.status, TaskStatus::Todo);
     assert_eq!(after.autostart, before.autostart);
     assert_eq!(after.description, before.description);
     assert_eq!(latest(&db, &task).id, execution.id);

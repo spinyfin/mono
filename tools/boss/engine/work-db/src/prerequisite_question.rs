@@ -965,7 +965,7 @@ fn prerequisite_note_with_chain(input: PrerequisiteNote<'_>) -> String {
     let wait = if parked {
         "This task now depends on it (a `blocks` dependency): it stays parked until the prerequisite is done, and it is then dispatched again. When you resume, assume the prerequisite's change is on `main`; do not redo its work here."
     } else {
-        "This task kept its current status. Once the prerequisite completes, remaining work is scheduled as a revision on an open pull request, or as a new chore if the pull request has ended."
+        "This task kept its current status. Once the prerequisite completes, remaining work is scheduled as a revision on an open pull request, or as a new work item if the pull request has ended."
     };
     let chain_line = if chain_labels.len() >= 2 {
         format!("- **Ordered prerequisite chain:** {}\n", chain_labels.join(" → "))

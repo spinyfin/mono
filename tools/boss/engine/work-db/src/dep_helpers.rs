@@ -1159,9 +1159,7 @@ pub fn cascade_dependents_after_prereq_status_change(
             [crate::split_prerequisite_requests::request_key(&edge.dependent_id)],
             |row| row.get::<_, bool>(0),
         )?;
-        if (pending_split && crate::split_prerequisite_resume::enabled(conn)?)
-            || !parking::upkeep_eligible(conn, &edge.dependent_id)?
-        {
+        if pending_split && crate::split_prerequisite_resume::enabled(conn)? {
             continue;
         }
         repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
