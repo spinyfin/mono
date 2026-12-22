@@ -1,5 +1,14 @@
 import Foundation
 
+func cleanRevealErrorMessage(_ message: String) -> String {
+    let prefix = "reveal_work_item:"
+    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleaned = trimmed.hasPrefix(prefix)
+        ? String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        : trimmed
+    return cleaned.isEmpty ? "Could not reveal this work item." : cleaned
+}
+
 /// Targeted single-item lookup state for Kanban reveals of cards omitted from
 /// the current selective work tree (such as collapsed Done recency buckets).
 struct RevealLookupState {
@@ -8,6 +17,8 @@ struct RevealLookupState {
     var productID: String?
     var cards: [WorkRuntimePatchCard] = []
     var absent: [String] = []
+    var revision: UInt64?
+    var isComplete = false
     var received = false
     var loading: Bool { requestID != nil }
 }
@@ -177,41 +188,20 @@ extension ChatViewModel {
         productID: String,
         cards: [WorkRuntimePatchCard],
         absent: [String],
-        requestID: String?
+        requestID: String?,
+        revision: UInt64?,
+        isComplete: Bool
     ) -> Bool {
         guard let requestID, revealLookup.requestID == requestID else { return false }
         revealLookup.requestID = nil
         revealLookup.received = true
         revealLookup.cards = cards
         revealLookup.absent = absent
+        revealLookup.revision = revision
+        revealLookup.isComplete = isComplete
         guard revealLookup.taskID == pendingRevealScrollID,
               revealLookup.productID == productID,
               revealProductID == productID else { return true }
-        let targetID = revealLookup.taskID ?? ""
-        let patchedTasks = cards.compactMap { card -> WorkTask? in
-            switch card.item {
-            case .task(let task), .chore(let task): return task
-            case .product, .project: return nil
-            }
-        }
-        guard let targetCard = patchedTasks.first(where: { $0.id == targetID }),
-              !absent.contains(targetID) else {
-            finishReveal(.failure(.internalFailure(
-                "Work item \(targetID) is not on the board (it may have been deleted or archived)."
-            )))
-            return true
-        }
-        if targetCard.isFoldedRevision {
-            let parentLoaded = targetCard.parentTaskId.map { pid in
-                patchedTasks.contains(where: { $0.id == pid }) || boardTask(withID: pid) != nil
-            } ?? false
-            if !parentLoaded {
-                finishReveal(.failure(.internalFailure(
-                    "\(revealLabel(for: targetCard)) cannot be shown on the board because its parent task is no longer available."
-                )))
-                return true
-            }
-        }
         finishPendingDoneReveal(productID: productID)
         return true
     }
@@ -227,10 +217,46 @@ extension ChatViewModel {
         return true
     }
 
-    func applyRevealLookupCards(productID: String) {
+    @discardableResult
+    func applyRevealLookupCards(productID: String) -> Bool {
         let lookup = revealLookup
+        guard lookup.productID == productID else { return false }
+        guard lookup.isComplete else {
+            finishReveal(.failure(.internalFailure("Could not completely read the requested work item from the board.")))
+            return false
+        }
+        guard lookup.revision.map({ $0 >= (boardReadFences[productID]?.revision ?? 0) }) ?? true else {
+            if let taskID = lookup.taskID { requestRevealCardLookup(taskID, productID: productID) }
+            return false
+        }
+        noteBoardRevision(lookup.revision, productID: productID)
+        let targetID = lookup.taskID ?? ""
+        let patchedTasks = lookup.cards.compactMap { card -> WorkTask? in
+            switch card.item {
+            case .task(let task), .chore(let task): return task
+            case .product, .project: return nil
+            }
+        }
+        guard let targetCard = patchedTasks.first(where: { $0.id == targetID }),
+              !lookup.absent.contains(targetID) else {
+            finishReveal(.failure(.internalFailure(
+                "Work item \(targetID) is not on the board (it may have been deleted or archived)."
+            )))
+            return false
+        }
+        if targetCard.isFoldedRevision {
+            let parentLoaded = targetCard.parentTaskId.map { pid in
+                patchedTasks.contains(where: { $0.id == pid }) || boardTask(withID: pid) != nil
+            } ?? false
+            if !parentLoaded {
+                finishReveal(.failure(.internalFailure(
+                    "\(revealLabel(for: targetCard)) cannot be shown on the board because its parent task is no longer available."
+                )))
+                return false
+            }
+        }
+
         revealLookup = RevealLookupState()
-        guard lookup.productID == productID, !lookup.cards.isEmpty else { return }
         var runtimes = taskRuntimesByID
         var runtimesChanged = false
         for card in lookup.cards {
@@ -268,6 +294,7 @@ extension ChatViewModel {
                 scheduleWorkTreeRefetch(productID: productID, flow: .itemRefetch)
             }
         }
+        return true
     }
 
     func confirmReveal(cardID: String, generation: UUID) {

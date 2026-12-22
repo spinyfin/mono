@@ -414,10 +414,10 @@ extension ChatViewModel {
                 return
             }
             if revealLookup.taskID == pending && revealLookup.productID == productID && revealLookup.received {
-                if boardReadFences[productID]?.trees.isEmpty == false {
+                if !boardLoad.isLoaded(productID), boardReadFences[productID]?.trees.isEmpty == false {
                     return
                 }
-                applyRevealLookupCards(productID: productID)
+                guard applyRevealLookupCards(productID: productID) else { return }
             }
         } else if revealLookup.taskID == pending {
             revealLookup = RevealLookupState()
@@ -434,6 +434,9 @@ extension ChatViewModel {
 
     func acceptDoneSelection(_ metadata: WorkDoneMetadata, productID: String) -> Bool {
         guard let selection = metadata.selection else { return metadata.summaries.isEmpty }
+        // A reveal pins before its replacement tree is sent. An older tree
+        // must not erase the target during that scheduling gap.
+        guard engine.doneRequests.coversPinnedBuckets(selection, productID: productID) else { return false }
         guard let current = engine.doneRequests.current(productID: productID) else { return true }
         return selection == current
     }

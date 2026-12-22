@@ -1,5 +1,14 @@
 use super::*;
 
+/// Consistent work-item label for reveal diagnostics, including deleted rows.
+pub fn format_reveal_task_label(short_id: Option<i64>, slug: &str, id: &str, name: &str) -> String {
+    match short_id {
+        Some(n) if !slug.is_empty() => format!("{slug}/{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
+        Some(n) => format!("{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
+        None => format!("{id} (\"{name}\")"),
+    }
+}
+
 pub(crate) fn slugify(name: &str) -> String {
     let mut slug = String::new();
     let mut last_was_dash = false;
@@ -233,6 +242,32 @@ pub(crate) fn resolve_friendly_work_item_id_inner(
 }
 
 impl WorkDb {
+    /// Diagnose the board host of a folded revision, propagating database errors.
+    pub fn folded_reveal_parent_issue(&self, id: &str) -> Result<Option<&'static str>> {
+        let conn = self.connect()?;
+        let root_id = crate::chain_root(&conn, id)?;
+        let Some(root) = query_task(&conn, &root_id)? else {
+            return Ok(Some("its parent task was deleted"));
+        };
+        if root.deleted_at.is_some() {
+            return Ok(Some("its parent task was deleted"));
+        }
+        if root.status == TaskStatus::Archived {
+            return Ok(Some("its parent task is archived"));
+        }
+        if root.kind == boss_protocol::TaskKind::Revision {
+            if let Some(parent_id) = &root.parent_task_id
+                && query_task(&conn, parent_id)?.is_none()
+            {
+                return Ok(Some("its parent task was deleted"));
+            }
+            // chain_root returns the last existing revision for broken chains
+            // and bounds corrupt cycles rather than following them forever.
+            return Ok(Some("its parent chain has no board card"));
+        }
+        Ok(None)
+    }
+
     /// When live work-item resolution misses for `reveal_work_item`, check
     /// whether `selector` names a soft-deleted task row so callers can explain
     /// that the item was deleted instead of reporting a generic not-found or
@@ -244,13 +279,7 @@ impl WorkDb {
         }
         let conn = self.connect()?;
         let format_deleted = |short_id: Option<i64>, slug: &str, fallback_id: &str, name: &str| {
-            let label = match short_id {
-                Some(n) if !slug.is_empty() => {
-                    format!("{slug}/{} (\"{name}\")", boss_protocol::short_id_wire_form(n))
-                }
-                Some(n) => format!("{} (\"{name}\")", boss_protocol::short_id_wire_form(n)),
-                None => format!("{fallback_id} (\"{name}\")"),
-            };
+            let label = format_reveal_task_label(short_id, slug, fallback_id, name);
             format!("{label} was deleted and is no longer on the board.")
         };
         match boss_protocol::parse_work_item_selector(selector) {
@@ -1531,6 +1560,22 @@ pub(crate) fn lookup_last_status_actor(conn: &Connection, work_item_id: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_parent_lookup_distinguishes_missing_rows_from_database_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::open_with_cached_schema(dir.path().join("reveal.db")).unwrap();
+        assert_eq!(
+            db.folded_reveal_parent_issue("task_missing").unwrap(),
+            Some("its parent task was deleted")
+        );
+        db.connect()
+            .unwrap()
+            .execute_batch("ALTER TABLE tasks RENAME COLUMN parent_task_id TO unavailable_parent")
+            .unwrap();
+        let error = db.folded_reveal_parent_issue("task_missing").unwrap_err().to_string();
+        assert!(error.contains("parent_task_id"), "{error}");
+    }
 
     // ── slugify ─────────────────────────────────────────────────────────────
 

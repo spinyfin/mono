@@ -1332,7 +1332,7 @@ final class CoordinatorChatModel: ObservableObject {
         if let requestId, pendingRevealRequestIds.remove(requestId) != nil {
             if requestId == latestRevealRequestId {
                 latestRevealRequestId = nil
-                revealErrorMessage = Self.cleanRevealError(message)
+                revealErrorMessage = cleanRevealErrorMessage(message)
                 revealChoices = []
             }
             return true
@@ -2370,14 +2370,6 @@ final class CoordinatorChatModel: ObservableObject {
     private static func cleanSendError(_ message: String) -> String {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "The engine could not accept this message." : trimmed
-    }
-
-    private static func cleanRevealError(_ message: String) -> String {
-        let prefix = "reveal_work_item:"
-        if message.hasPrefix(prefix) {
-            return String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-        }
-        return message
     }
 
     private static func cleanHistoryError(_ message: String) -> String {

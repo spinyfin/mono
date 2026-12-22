@@ -145,6 +145,9 @@ extension ChatViewModel {
                 fence.queuedPatchItemIDs.removeAll()
             }
             boardReadFences[productID] = fence
+            if fence.trees.isEmpty, revealLookup.received {
+                finishPendingDoneReveal(productID: productID)
+            }
             if patchFailed && productID == currentSelectedProductID {
                 refetchBoard(productID: productID)
             }

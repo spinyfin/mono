@@ -563,6 +563,115 @@ final class RevealClearsFiltersTests: XCTestCase {
         return deadlines
     }
 
+    func testRevealIgnoresUnrelatedTreeOnLoadedBoardAndRejectsOldSelection() throws {
+        let model = makeModel()
+        model.applyEventForTest(makeWorkTreeEvent())
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+        model.noteWorkTreeRequested(productID: "prod_test", requestID: "unrelated")
+        XCTAssertEqual(model.revealWorkCard("target", productID: "prod_test"), .deferred)
+        let requestID = try XCTUnwrap(model.revealLookup.requestID)
+        var target = makeTask(id: "target", name: "Yesterday", status: "done")
+        target.completedAt = String(Int64(Date().addingTimeInterval(-86_400).timeIntervalSince1970))
+        let oldSelection = model.engine.doneRequests.current(productID: "prod_test") ?? WorkDoneSelection()
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "prod_test", cards: [revealPatch(target)], absent: [], isComplete: true,
+            requestId: requestID, revision: 10
+        ))
+        XCTAssertEqual(model.revealScrollTarget, "target")
+        XCTAssertTrue(model.engine.doneRequests.isPinned("yesterday", productID: "prod_test"))
+        XCTAssertFalse(model.acceptDoneSelection(WorkDoneMetadata(selection: oldSelection), productID: "prod_test"))
+        model.applyEventForTest(.workTree(
+            product: model.products[0], projects: [], tasks: [], chores: [], taskRuntimes: [],
+            dependencies: [], ideas: [], requestId: "unrelated", revision: 10,
+            doneMetadata: WorkDoneMetadata(selection: oldSelection)
+        ))
+        XCTAssertNotNil(model.boardTask(withID: "target"))
+        model.failBoardRead(requestID: "unrelated")
+        XCTAssertEqual(model.revealScrollTarget, "target")
+    }
+
+    func testBufferedRevealRereadsAfterNewerTreeOrMutation() throws {
+        for newerTree in [false, true] {
+            let model = makeModel()
+            model.isConnected = true
+            model.engine.simulateConnectedForTesting = true
+            defer { model.applyEventForTest(.disconnected) }
+            XCTAssertEqual(model.revealWorkCard("target", productID: "prod_test"), .deferred)
+            model.boardReadFences["prod_test"]?.trees.removeAll()
+            model.noteWorkTreeRequested(productID: "prod_test", requestID: "cold-tree")
+            let requestID = try XCTUnwrap(model.revealLookup.requestID)
+            let target = makeTask(id: "target", name: "Old value")
+            model.applyEventForTest(.workRuntimePatch(
+                productId: "prod_test", cards: [revealPatch(target)], absent: [], isComplete: true,
+                requestId: requestID, revision: 10
+            ))
+            XCTAssertTrue(model.revealLookup.received)
+            if newerTree {
+                XCTAssertTrue(model.acceptWorkTree(productID: "prod_test", requestID: "cold-tree", revision: 11))
+            } else {
+                model.noteBoardRevision(11, item: .task(target))
+                model.failBoardRead(requestID: "cold-tree")
+            }
+            model.finishPendingDoneReveal(productID: "prod_test")
+            XCTAssertNil(model.boardTask(withID: "target"))
+            let retry = try XCTUnwrap(model.revealLookup.requestID)
+            XCTAssertNotEqual(retry, requestID)
+            model.applyEventForTest(.workRuntimePatch(
+                productId: "prod_test", cards: [], absent: ["target"], isComplete: true,
+                requestId: retry, revision: 12
+            ))
+            XCTAssertNil(model.boardTask(withID: "target"))
+            XCTAssertEqual(model.boardReadFences["prod_test"]?.revision, 12)
+        }
+    }
+
+    func testFailedLastTreeWakesBufferedReveal() throws {
+        let model = makeModel()
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+        _ = model.revealWorkCard("target", productID: "prod_test")
+        model.boardReadFences["prod_test"]?.trees.removeAll()
+        model.noteWorkTreeRequested(productID: "prod_test", requestID: "cold-tree")
+        let requestID = try XCTUnwrap(model.revealLookup.requestID)
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "prod_test", cards: [revealPatch(makeTask(id: "target", name: "Target", projectID: nil))],
+            absent: [], isComplete: true, requestId: requestID, revision: 10
+        ))
+        XCTAssertNil(model.revealScrollTarget)
+        model.failBoardRead(requestID: "cold-tree")
+        XCTAssertEqual(model.revealScrollTarget, "target")
+        XCTAssertEqual(model.boardReadFences["prod_test"]?.revision, 10)
+    }
+
+    func testIncompleteRevealReplyReportsReadFailureInsteadOfDeletion() throws {
+        let model = makeModel()
+        model.applyEventForTest(makeWorkTreeEvent())
+        model.isConnected = true
+        model.engine.simulateConnectedForTesting = true
+        defer { model.applyEventForTest(.disconnected) }
+        var result: EngineRevealResult?
+        _ = model.revealWorkCard("target", productID: "prod_test") { result = $0 }
+        let requestID = try XCTUnwrap(model.revealLookup.requestID)
+        model.applyEventForTest(.workRuntimePatch(
+            productId: "prod_test", cards: [], absent: ["target"], isComplete: false,
+            requestId: requestID, revision: 100
+        ))
+        guard case .failure(.internalFailure(let reason)) = result else { return XCTFail("Expected read error") }
+        XCTAssertTrue(reason.contains("completely read"))
+        XCTAssertFalse(reason.contains("deleted"))
+        XCTAssertNotEqual(model.boardReadFences["prod_test"]?.revision, 100)
+    }
+
+    private func revealPatch(_ task: WorkTask) -> WorkRuntimePatchCard {
+        WorkRuntimePatchCard(item: .task(task), runtime: WorkTaskRuntime(
+            workItemID: task.id, executionStatus: nil, runStatus: nil, executionID: nil,
+            dispatchWaitReason: nil, dispatchWaitSince: nil
+        ))
+    }
+
     private func makeTask(
         id: String,
         name: String,

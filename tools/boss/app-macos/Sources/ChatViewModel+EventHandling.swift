@@ -237,7 +237,7 @@ extension ChatViewModel {
                 invalidationClass: invalidationClass
             )
         case .workRuntimePatch(let productId, let cards, let absent, let isComplete, let requestID, let revision):
-            if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID) {
+            if receiveRevealRuntimePatch(productID: productId, cards: cards, absent: absent, requestID: requestID, revision: revision, isComplete: isComplete) {
                 return
             }
             if liveWorkerStates.finishPRCheck(requestID: requestID) {

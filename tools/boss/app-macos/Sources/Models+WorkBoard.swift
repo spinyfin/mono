@@ -1088,6 +1088,10 @@ final class WorkDoneRequests: Sendable {
         state.withLock { $0.pinned[productID]?.contains(bucket) == true }
     }
 
+    func coversPinnedBuckets(_ selection: WorkDoneSelection, productID: String) -> Bool {
+        state.withLock { ($0.pinned[productID] ?? []).isSubset(of: selection.expanded) }
+    }
+
     func setFullHistory(_ full: Bool, productID: String) {
         state.withLock {
             if full { $0.fullHistory.insert(productID) } else { $0.fullHistory.remove(productID) }

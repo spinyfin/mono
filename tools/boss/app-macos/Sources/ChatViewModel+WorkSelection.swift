@@ -379,7 +379,7 @@ extension ChatViewModel {
             if needsProject {
                 pendingRevealScrollID = taskID
                 pendingRevealReconcilesProjectFilter = false
-                armRevealDeadline(taskID: taskID, waitingForTree: true)
+                armRevealDeadline(taskID: taskID, waitingForTree: !boardLoad.isLoaded(productID))
                 return .deferred
             }
             return prepareReveal(taskID)
@@ -434,7 +434,7 @@ extension ChatViewModel {
         if switching || needsHistory {
             pendingRevealScrollID = taskID
             pendingRevealReconcilesProjectFilter = hadProjectFilter
-            armRevealDeadline(taskID: taskID, waitingForTree: true)
+            armRevealDeadline(taskID: taskID, waitingForTree: !boardLoad.isLoaded(productID))
             if usesPagedDoneHistory, target == nil || target.map({ navigatorSection(for: $0) == .landed }) == true {
                 revealPagedDoneHistory(taskID)
             } else if !usesPagedDoneHistory {
@@ -481,7 +481,7 @@ extension ChatViewModel {
             missingProducedTaskIDs.insert(taskID)
             workErrorMessage = "This task no longer exists."
         } else {
-            workErrorMessage = Self.cleanRevealWorkErrorMessage(message)
+            workErrorMessage = cleanRevealErrorMessage(message)
         }
         return true
     }
@@ -492,20 +492,9 @@ extension ChatViewModel {
     func settleRevealWorkError(message: String, requestId: String?) -> Bool {
         let prefix = "reveal_work_item:"
         guard message.hasPrefix(prefix) else { return false }
-        workErrorMessage = Self.cleanRevealWorkErrorMessage(message)
+        workErrorMessage = cleanRevealErrorMessage(message)
         preserveWorkErrorAcrossUpdates = requestId != nil
         return true
-    }
-
-    private static func cleanRevealWorkErrorMessage(_ message: String) -> String {
-        let prefix = "reveal_work_item:"
-        let trimmed: String
-        if message.hasPrefix(prefix) {
-            trimmed = String(message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return trimmed.isEmpty ? "Could not reveal this work item." : trimmed
     }
 
     /// Reset every board filter that could hide a reveal target other than

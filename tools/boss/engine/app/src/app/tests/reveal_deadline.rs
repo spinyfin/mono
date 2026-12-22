@@ -270,3 +270,72 @@ async fn reveal_archived_item_and_orphaned_folded_revision_fail_fast_with_specif
         "non-board items must fail before contacting the app"
     );
 }
+
+#[tokio::test]
+async fn reveal_showability_switch_restores_app_delivery_for_archived_and_folded_items() {
+    let (server, _dir) = test_server_state();
+    let product = boss_engine_runtime::test_support::create_test_product_named(&server.work_db, "Reveal switch");
+    let root = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Root");
+    let middle = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Middle");
+    let leaf = boss_engine_runtime::test_support::create_test_chore(&server.work_db, &product.id, "Leaf");
+    {
+        let conn = server.work_db.connect().unwrap();
+        conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?1", [&root.id])
+            .unwrap();
+        for (child, parent) in [(&middle.id, &root.id), (&leaf.id, &middle.id)] {
+            conn.execute(
+                "UPDATE tasks SET kind = 'revision', status = 'done', parent_task_id = ?2 WHERE id = ?1",
+                rusqlite::params![child, parent],
+            )
+            .unwrap();
+        }
+    }
+    assert!(server.feature_flags.is_enabled("reveal_board_showability"));
+    let error = server.reveal_work_item(&leaf.id).await.unwrap_err().to_string();
+    assert!(error.contains("parent task is archived"), "{error}");
+    {
+        let conn = server.work_db.connect().unwrap();
+        conn.execute(
+            "UPDATE tasks SET deleted_at = '2026-12-01T00:00:00Z' WHERE id = ?1",
+            [&root.id],
+        )
+        .unwrap();
+    }
+    let error = server.reveal_work_item(&leaf.id).await.unwrap_err().to_string();
+    assert!(error.contains("parent task was deleted"), "{error}");
+    {
+        let conn = server.work_db.connect().unwrap();
+        conn.execute("UPDATE products SET status = 'archived' WHERE id = ?1", [&product.id])
+            .unwrap();
+    }
+    assert!(
+        server
+            .reveal_work_item(&product.id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("archived")
+    );
+    server.feature_flags.set("reveal_board_showability", false).unwrap();
+    let sink = make_session_sink();
+    server.register_app_session("app".into(), sink.clone()).await;
+    for id in [&product.id, &root.id, &leaf.id] {
+        let sender = server.clone();
+        let requested = id.clone();
+        let reveal = tokio::spawn(async move { sender.reveal_work_item(&requested).await });
+        let envelope = sink.next().await.expect("switch off must deliver to app");
+        let FrontendEvent::EngineRequest { request_id, .. } = envelope.payload else {
+            panic!("expected app request")
+        };
+        server
+            .deliver_app_response(
+                "app",
+                &request_id,
+                EngineToAppResponse::RevealWorkItem {
+                    result: Ok(boss_protocol::RevealWorkItemResult::default()),
+                },
+            )
+            .await;
+        assert_eq!(reveal.await.unwrap().unwrap(), *id);
+    }
+}

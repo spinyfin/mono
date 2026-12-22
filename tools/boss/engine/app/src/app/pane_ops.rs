@@ -140,18 +140,6 @@ fn format_reveal_app_error(err: &EngineToAppError) -> String {
     }
 }
 
-fn format_reveal_task_label(task: &boss_protocol::Task, product_slug: &str) -> String {
-    match task.short_id {
-        Some(short_id) if !product_slug.is_empty() => format!(
-            "{product_slug}/{} (\"{}\")",
-            boss_protocol::short_id_wire_form(short_id),
-            task.name
-        ),
-        Some(short_id) => format!("{} (\"{}\")", boss_protocol::short_id_wire_form(short_id), task.name),
-        None => format!("{} (\"{}\")", task.id, task.name),
-    }
-}
-
 /// Surfaced by [`ServerState::open_document`]. Separates path-validation
 /// failures (checked engine-side so the app stays a thin reader) from
 /// app-side / transport failures, mirroring [`RevealItemError`].
@@ -1174,10 +1162,11 @@ impl ServerState {
                 return Err(RevealItemError::NotFound(id.to_owned()));
             }
         };
+        let validate_board = self.feature_flags.is_enabled("reveal_board_showability");
         let product_id = item.product_id().to_string();
         let product_slug = match self.work_db.get_work_item(&product_id) {
             Ok(boss_work_db::WorkItem::Product(prod)) => {
-                if prod.status == "archived" {
+                if validate_board && prod.status == "archived" {
                     return Err(RevealItemError::NotOnBoard(format!(
                         "Product \"{}\" is archived and is not shown on the board.",
                         prod.name
@@ -1189,41 +1178,25 @@ impl ServerState {
         };
         let canonical_id = match &item {
             boss_work_db::WorkItem::Task(t) | boss_work_db::WorkItem::Chore(t) => {
-                let label = format_reveal_task_label(t, &product_slug);
-                if t.deleted_at.is_some() {
+                let label = boss_work_db::format_reveal_task_label(t.short_id, &product_slug, &t.id, &t.name);
+                if validate_board && t.deleted_at.is_some() {
                     return Err(RevealItemError::NotOnBoard(format!(
                         "{label} was deleted and is no longer on the board."
                     )));
                 }
-                if t.status == boss_protocol::TaskStatus::Archived {
+                if validate_board && t.status == boss_protocol::TaskStatus::Archived {
                     return Err(RevealItemError::NotOnBoard(format!(
                         "{label} is archived and is not shown on the board."
                     )));
                 }
-                if t.board_folded_revision {
-                    let Some(parent_id) = t.parent_task_id.as_deref() else {
+                if validate_board && t.board_folded_revision {
+                    let issue = self.work_db.folded_reveal_parent_issue(&t.id).map_err(|err| {
+                        RevealItemError::Resolution(format!("Could not read the parent task: {err:#}"))
+                    })?;
+                    if let Some(reason) = issue {
                         return Err(RevealItemError::NotOnBoard(format!(
-                            "{label} has no parent card on the board."
+                            "{label} cannot be shown on the board because {reason}."
                         )));
-                    };
-                    match self.work_db.get_work_item(parent_id) {
-                        Ok(boss_work_db::WorkItem::Task(parent) | boss_work_db::WorkItem::Chore(parent)) => {
-                            if parent.deleted_at.is_some() {
-                                return Err(RevealItemError::NotOnBoard(format!(
-                                    "{label} cannot be shown on the board because its parent task was deleted."
-                                )));
-                            }
-                            if parent.status == boss_protocol::TaskStatus::Archived {
-                                return Err(RevealItemError::NotOnBoard(format!(
-                                    "{label} cannot be shown on the board because its parent task is archived."
-                                )));
-                            }
-                        }
-                        _ => {
-                            return Err(RevealItemError::NotOnBoard(format!(
-                                "{label} cannot be shown on the board because its parent task was deleted."
-                            )));
-                        }
                     }
                 }
                 t.id.clone()
