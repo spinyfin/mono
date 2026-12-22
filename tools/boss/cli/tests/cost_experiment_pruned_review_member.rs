@@ -279,8 +279,8 @@ async fn cost_experiment_succeeds_across_all_experiments_with_pruned_review_batc
     assert!(
         experiments
             .iter()
-            .any(|entry| entry["key"] == "claude_lean_environment_v2" && entry["splits"] == true),
-        "claude_lean_environment_v2 must be registered as a split experiment"
+            .all(|entry| entry["key"] != "claude_lean_environment_v2"),
+        "claude_lean_environment_v2 is retired and must not remain listed"
     );
 
     let mut split_count = 0usize;
@@ -345,6 +345,10 @@ async fn cost_experiment_succeeds_across_all_experiments_with_pruned_review_batc
         &["cost", "experiment", "claude_lean_environment_v2"],
     )?;
     assert!(human.contains("claude_lean_environment_v2"), "{human}");
+    assert!(
+        human.contains("was dropped on 2026-12-22"),
+        "historical readout must say the experiment was dropped; got {human}"
+    );
 
     Ok(())
 }

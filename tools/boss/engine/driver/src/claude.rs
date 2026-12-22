@@ -33,10 +33,7 @@ mod launch_tests;
 mod lean;
 pub mod noninteractive;
 pub mod structured_output;
-pub use lean::{
-    CLAUDE_BASE_DISALLOWED_TOOLS, CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS, CLAUDE_LEAN_PERMISSION_ACKNOWLEDGEMENTS,
-    CLAUDE_LEAN_SETTING_SOURCES,
-};
+pub use lean::CLAUDE_BASE_DISALLOWED_TOOLS;
 
 // ---------------------------------------------------------------------------
 // Claude model / effort menu (design §1.4 / §Mix-and-match)
@@ -882,9 +879,6 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
     if !options.disable_claude_noninteractive {
         disallowed.extend_from_slice(&["EnterPlanMode", "ExitPlanMode"]);
     }
-    if options.lean_environment {
-        disallowed.extend_from_slice(CLAUDE_LEAN_EXTRA_DISALLOWED_TOOLS);
-    }
     args.push(format!("--disallowedTools={}", disallowed.join(",")));
     if let Some(mode) = permission_mode_override {
         // Forced mode (e.g. `dontAsk` for the capability-restricted answer
@@ -903,14 +897,6 @@ pub fn claude_spawn_args(request: SpawnRequest<'_>, options: &LaunchOptions) -> 
     if let Some(settings) = settings_path {
         args.push("--settings".to_owned());
         args.push(settings.display().to_string());
-    }
-    if options.lean_environment {
-        // `--bare` and `--safe-mode` are deliberately avoided: both skip
-        // hooks or project CLAUDE.md discovery that Boss relies on.
-        args.push("--disable-slash-commands".to_owned());
-        args.push("--strict-mcp-config".to_owned());
-        args.push("--setting-sources".to_owned());
-        args.push(CLAUDE_LEAN_SETTING_SOURCES.to_owned());
     }
     args.push("--autocompact".to_owned());
     args.push(crate::CLAUDE_WORKER_AUTO_COMPACT_WINDOW.to_owned());

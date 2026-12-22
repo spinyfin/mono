@@ -1955,8 +1955,7 @@ pub trait AgentDriver: Send + Sync {
     /// from the arm set. The default ignores `options` and returns today's
     /// launch line, so the many `SpawnRequest` struct-literal sites stay
     /// on the control path. Claude always passes `--autocompact` with
-    /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`] and applies
-    /// [`LaunchOptions::lean_environment`].
+    /// [`CLAUDE_WORKER_AUTO_COMPACT_WINDOW`].
     fn spawn_invocation_with_options(&self, request: SpawnRequest<'_>, options: &LaunchOptions) -> SpawnPlan {
         let _ = options;
         self.spawn_invocation(request)

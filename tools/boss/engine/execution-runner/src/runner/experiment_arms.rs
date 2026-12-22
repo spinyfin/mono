@@ -153,15 +153,14 @@ where
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, ExperimentArm,
-        TOKEN_EXPERIMENTS_FLAG,
+        ExperimentArm, INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG,
     };
     use crate::test_support::{create_product, create_ready_chore_execution, create_test_chore, open_db};
     use crate::work::ExecutionLaunchRecord;
     use boss_work_db_test_support::WorkDbFixtures as _;
     use tempfile::TempDir;
 
-    const KEY: &str = CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT;
+    const KEY: &str = INVESTIGATION_ROUTING_EXPERIMENT;
 
     fn flags() -> (TempDir, FeatureFlagsStore) {
         let dir = TempDir::new().unwrap();
@@ -249,15 +248,33 @@ mod tests {
     fn lean_environment_retry_does_not_join_the_new_version() {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(KEY, true).unwrap();
         let execution = execution(&db);
         let old = "claude_lean_environment";
         let recorded: ExperimentArmSet = [(old, ExperimentArm::Treatment)].into_iter().collect();
         launch(&db, &execution, &recorded);
         let arms = resolve(&flags, &db, &execution);
         assert_eq!(arms.get(old), Some(ExperimentArm::Stopped));
-        assert_eq!(arms.get(KEY), None);
-        // Resolving a retry never rewrites the previous launch record.
+        assert_eq!(arms.get("claude_lean_environment_v2"), None);
+        assert_eq!(stored(&db, &execution), recorded);
+    }
+
+    #[test]
+    fn dropped_lean_environment_v2_keeps_recorded_arm_on_retry() {
+        let (_db_dir, db) = open_db();
+        let (_flags_dir, flags) = flags();
+        let execution = execution(&db);
+        let recorded: ExperimentArmSet = [(
+            crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+            ExperimentArm::Treatment,
+        )]
+        .into_iter()
+        .collect();
+        launch(&db, &execution, &recorded);
+        let arms = resolve(&flags, &db, &execution);
+        assert_eq!(
+            arms.get(crate::feature_flags::CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            Some(ExperimentArm::Treatment)
+        );
         assert_eq!(stored(&db, &execution), recorded);
     }
 
@@ -312,7 +329,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         for _ in 0..8 {
             let arms = resolve(&flags, &db, &execution(&db));
             assert_eq!(arms.get(KEY), Some(ExperimentArm::Treatment));
@@ -338,10 +355,10 @@ mod tests {
         launch(&db, &execution, &first);
 
         // Every family treated now, which would flip a control execution.
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         assert_eq!(resolve(&flags, &db, &execution), first);
         // And with the split back on.
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, true).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, true).unwrap();
         assert_eq!(resolve(&flags, &db, &execution), first);
     }
 
@@ -355,7 +372,7 @@ mod tests {
         launch(&db, &execution, &first);
 
         flags.set(KEY, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         let later = resolve(&flags, &db, &execution);
         assert!(later.is_empty());
         assert!(!later.is_treated(KEY));
@@ -366,7 +383,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         // Launched before arms existed: the four-argument writer records none.
         db.record_execution_launch_config(&execution.id, "claude", "opus", None)
@@ -456,7 +473,7 @@ mod tests {
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
         flags.set(KEY, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         let execution = execution(&db);
         launch(&db, &execution, &ExperimentArmSet::new());
         db.connect()
@@ -489,11 +506,11 @@ mod tests {
 
     #[test]
     fn driver_scoped_experiment_records_not_applicable_for_inapplicable_first_launch_and_later_executions() {
-        use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT};
+        use crate::feature_flags::{INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT};
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         flags
             .set(crate::feature_flags::CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true)
             .unwrap();
@@ -502,11 +519,11 @@ mod tests {
         let root = create_test_chore(&db, product, "grok family");
         let first = create_ready_chore_execution(&db, &root.id);
 
-        // First launch on grok: claude_lean_environment records not_applicable,
+        // First launch on grok: investigation_routing records not_applicable,
         // ci_fix_standard_tier_v2 (all drivers) still draws an arm.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
-            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            first_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert!(matches!(
@@ -529,7 +546,7 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
         assert_eq!(
-            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            later_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
@@ -538,28 +555,28 @@ mod tests {
         );
 
         // Turning the experiment off and retrying keeps not_applicable.
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_EXPERIMENT, false).unwrap();
         let retry_arms = resolve_launch_experiment_arms(&flags, &db, &first, "grok");
         assert_eq!(
-            retry_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            retry_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
     }
 
     #[test]
     fn claude_first_family_keeps_its_arm_on_later_non_claude_executions() {
-        use crate::feature_flags::{CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT};
+        use crate::feature_flags::{INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT};
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
 
         let product = create_product(&db);
         let root = create_test_chore(&db, product, "claude family");
         let first = create_ready_chore_execution(&db, &root.id);
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "claude");
         assert_eq!(
-            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            first_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
         launch_on(&db, &first, "claude", &first_arms);
@@ -578,7 +595,7 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "codex");
         assert_eq!(
-            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            later_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::Treatment)
         );
     }
@@ -587,12 +604,12 @@ mod tests {
     fn agy_3p_family_is_not_applicable_to_claude_scope_and_enrols_in_unscoped() {
         use crate::feature_flags::{
             BLOCKING_WAITS_AB_SPLIT_FLAG, BLOCKING_WAITS_EXPERIMENT, CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
-            CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
+            INVESTIGATION_ROUTING_AB_SPLIT_FLAG, INVESTIGATION_ROUTING_EXPERIMENT,
         };
         let (_db_dir, db) = open_db();
         let (_flags_dir, flags) = flags();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT, true).unwrap();
-        flags.set(CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG, false).unwrap();
+        flags.set(INVESTIGATION_ROUTING_EXPERIMENT, true).unwrap();
+        flags.set(INVESTIGATION_ROUTING_AB_SPLIT_FLAG, false).unwrap();
         flags.set(BLOCKING_WAITS_EXPERIMENT, true).unwrap();
         flags.set(BLOCKING_WAITS_AB_SPLIT_FLAG, false).unwrap();
         flags.set(CI_FIX_STANDARD_TIER_V2_EXPERIMENT, true).unwrap();
@@ -605,7 +622,7 @@ mod tests {
         // mark the family not_applicable; unscoped experiments enrol it.
         let first_arms = resolve_launch_experiment_arms(&flags, &db, &first, "agy-3p");
         assert_eq!(
-            first_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            first_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(
@@ -631,7 +648,7 @@ mod tests {
             .unwrap();
         let later_arms = resolve_launch_experiment_arms(&flags, &db, &later, "claude");
         assert_eq!(
-            later_arms.get(CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT),
+            later_arms.get(INVESTIGATION_ROUTING_EXPERIMENT),
             Some(ExperimentArm::NotApplicable)
         );
         assert_eq!(

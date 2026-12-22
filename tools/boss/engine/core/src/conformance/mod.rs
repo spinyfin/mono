@@ -44,7 +44,7 @@
 //!    Live `kiro-cli --version` soft-skips when the binary is absent or reports
 //!    an incompatible version; set `BOSS_REQUIRE_KIRO_CLI=1` to require a
 //!    compatible version. The host binary is not hermetically supplied under Bazel.
-//!    Claude Code is pinned for lean-environment flag acceptance at
+//!    Claude Code is pinned for control launch-flag acceptance at
 //!    `MIN_QUALIFIED_CLAUDE_LEAN_VERSION` (`2.1.332`). Live checks soft-skip
 //!    when `claude` is absent unless `BOSS_REQUIRE_CLAUDE_CLI=1` is set (also
 //!    exercised under Bazel by the opt-in `claude_cli_flags_live_test` twin).

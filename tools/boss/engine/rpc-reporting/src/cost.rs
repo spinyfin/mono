@@ -1649,13 +1649,20 @@ mod tests {
             report.experiments.iter().all(|entry| entry.key != "worker_autocompact"),
             "worker_autocompact is retired and must not remain listed"
         );
+        assert!(
+            report
+                .experiments
+                .iter()
+                .all(|entry| entry.key != "claude_lean_environment_v2"),
+            "claude_lean_environment_v2 is retired and must not remain listed"
+        );
         let listed = report
             .experiments
             .iter()
-            .find(|entry| entry.key == "claude_lean_environment_v2")
-            .expect("claude_lean_environment_v2 is listed");
+            .find(|entry| entry.key == "investigation_routing")
+            .expect("investigation_routing is listed");
         assert_eq!(listed.state, "off", "experiments ship inert");
-        state.feature_flags().set("claude_lean_environment_v2", true).unwrap();
+        state.feature_flags().set("investigation_routing", true).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-2").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1664,13 +1671,13 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "claude_lean_environment_v2")
+                .find(|entry| entry.key == "investigation_routing")
                 .map(|entry| entry.state.as_str()),
             Some("split")
         );
         // Switching a live experiment on changes the listing, not what the families recorded.
         assert_eq!(report.outcomes.arms[0].outcomes.families, 2);
-        state.feature_flags().set("claude_lean_environment_v2", false).unwrap();
+        state.feature_flags().set("investigation_routing", false).unwrap();
         let (_, payload) = ask_experiment(&state, Some("batched_search"), "req-experiment-3").await;
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
@@ -1679,7 +1686,7 @@ mod tests {
             report
                 .experiments
                 .iter()
-                .find(|entry| entry.key == "claude_lean_environment_v2")
+                .find(|entry| entry.key == "investigation_routing")
                 .map(|entry| entry.state.as_str()),
             Some("off")
         );
@@ -2093,6 +2100,7 @@ mod tests {
                 report.outcomes.mixed_families, 1,
                 "families spanning versions leave both comparisons"
             );
+            assert!(report.experiments.iter().all(|entry| entry.key != key));
             if key == "claude_lean_environment" {
                 assert!(
                     report
@@ -2101,7 +2109,16 @@ mod tests {
                         .iter()
                         .any(|note| note.contains("without an outcome decision"))
                 );
-                assert!(report.experiments.iter().all(|entry| entry.key != key));
+            } else {
+                assert!(
+                    report
+                        .outcomes
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("`claude_lean_environment_v2` was dropped on 2026-12-22")),
+                    "{:?}",
+                    report.outcomes.notes
+                );
             }
         }
     }
@@ -2141,12 +2158,10 @@ mod tests {
         let FrontendEvent::ExperimentOutcomesReport { report } = payload else {
             panic!("expected ExperimentOutcomesReport, got {payload:?}");
         };
-        let entry = report
-            .experiments
-            .iter()
-            .find(|e| e.key == "claude_lean_environment_v2")
-            .unwrap();
-        assert_eq!(entry.applicable_drivers, ["claude"]);
+        assert!(
+            report.experiments.iter().all(|e| e.key != "claude_lean_environment_v2"),
+            "retired keys stay off the live listing"
+        );
         assert_eq!(report.outcomes.applicable_drivers, ["claude"]);
         assert_eq!(report.outcomes.arms[0].outcomes.families, 1);
         assert_eq!(report.outcomes.arms[1].outcomes.families, 0);

@@ -49,8 +49,6 @@ fn registry_baseline_order_is_pinned() {
             "progression_agents",
             CONFLICT_RESOLUTION_DEFERRAL_FLAG,
             TOKEN_EXPERIMENTS_FLAG,
-            CLAUDE_LEAN_ENVIRONMENT_EXPERIMENT,
-            CLAUDE_LEAN_ENVIRONMENT_AB_SPLIT_FLAG,
             CI_FIX_STANDARD_TIER_V2_EXPERIMENT,
             CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG,
             INVESTIGATION_ROUTING_EXPERIMENT,
@@ -107,12 +105,7 @@ fn experiment_priority_decides_lane_precedence() {
 
 #[test]
 fn experiment_baseline_order_is_pinned() {
-    let baseline = [
-        "claude_lean_environment_v2",
-        "ci_fix_standard_tier_v2",
-        "investigation_routing",
-        "blocking_waits",
-    ];
+    let baseline = ["ci_fix_standard_tier_v2", "investigation_routing", "blocking_waits"];
     let keys: Vec<_> = EXPERIMENT_REGISTRY
         .iter()
         .map(|spec| spec.key)

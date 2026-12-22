@@ -86,8 +86,8 @@ fn spawn_invocation_always_passes_autocompact_with_no_flag() {
 }
 
 #[test]
-fn spawn_invocation_with_lean_environment_adds_lean_flags_and_preserves_settings() {
-    let settings = PathBuf::from("/tmp/boss-worker-settings/worker-lean.json");
+fn spawn_invocation_keeps_the_usual_claude_environment() {
+    let settings = PathBuf::from("/tmp/boss-worker-settings/worker-control.json");
     let req = SpawnRequest {
         model: "sonnet",
         effort: Some("high"),
@@ -100,39 +100,41 @@ fn spawn_invocation_with_lean_environment_adds_lean_flags_and_preserves_settings
     assert!(!control.command.contains("--disable-slash-commands"));
     assert!(!control.command.contains("--strict-mcp-config"));
     assert!(!control.command.contains("--setting-sources"));
-
-    let treated = ClaudeDriver.spawn_invocation_with_options(
-        req,
-        &LaunchOptions {
-            lean_environment: true,
-            ..LaunchOptions::default()
-        },
-    );
     assert!(
-        treated.command.contains(
-            "--disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode,Artifact,Workflow,ScheduleWakeup,SendFeedback,ReportFindings"
-        ),
-        "lean launch must disallow AskUserQuestion and unused built-in tools; got: {}",
-        treated.command
-    );
-    assert!(treated.command.contains("--disable-slash-commands"));
-    assert!(treated.command.contains("--strict-mcp-config"));
-    assert!(treated.command.contains("--setting-sources project,local"));
-    assert!(
-        treated
+        control
             .command
-            .contains("--settings '/tmp/boss-worker-settings/worker-lean.json'"),
-        "lean launch must keep --settings for Boss hooks; got: {}",
-        treated.command
+            .contains("--disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode"),
+        "control launch must keep the usual disallowed-tools set; got: {}",
+        control.command
     );
-    assert!(!treated.command.contains("--bare"));
-    assert!(!treated.command.contains("--safe-mode"));
-    assert_eq!(treated.env, control.env);
-
     assert!(
-        treated.command.contains("--autocompact 200k"),
-        "lean Claude spawn still auto-compacts; got: {}",
-        treated.command
+        !control.command.contains("Artifact")
+            && !control.command.contains("Workflow")
+            && !control.command.contains("ScheduleWakeup")
+            && !control.command.contains("SendFeedback")
+            && !control.command.contains("ReportFindings"),
+        "retired lean stripping must not remain on the control launch line; got: {}",
+        control.command
+    );
+    assert!(
+        control
+            .command
+            .contains("--settings '/tmp/boss-worker-settings/worker-control.json'"),
+        "control launch must keep --settings for Boss hooks; got: {}",
+        control.command
+    );
+    assert!(!control.command.contains("--bare"));
+    assert!(!control.command.contains("--safe-mode"));
+    assert!(
+        control.command.contains("--autocompact 200k"),
+        "control Claude spawn still auto-compacts; got: {}",
+        control.command
+    );
+    assert_eq!(
+        ClaudeDriver
+            .spawn_invocation_with_options(req, &LaunchOptions::default())
+            .command,
+        control.command
     );
 }
 
