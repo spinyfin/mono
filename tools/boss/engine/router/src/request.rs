@@ -96,6 +96,10 @@ pub enum AllowanceId {
     Gemini,
     ThirdParty,
     KiroPlan,
+    /// Pay-per-token allowance with no quota window, bounded by its adaptive
+    /// concurrency cap (projected by `engine/router-fleet`) and throttle
+    /// signals (429 escalation delivered as driver holds).
+    BedrockPayPerToken,
 }
 
 impl AllowanceId {
@@ -106,6 +110,7 @@ impl AllowanceId {
         Self::Gemini,
         Self::ThirdParty,
         Self::KiroPlan,
+        Self::BedrockPayPerToken,
     ];
 
     pub fn bindings(driver: &str) -> &'static [Self] {
@@ -116,6 +121,7 @@ impl AllowanceId {
             "agy" => &[Self::Gemini],
             "agy-3p" => &[Self::ThirdParty, Self::Gemini],
             "kiro" => &[Self::KiroPlan],
+            "bedrock" => &[Self::BedrockPayPerToken],
             _ => &[],
         }
     }
@@ -128,7 +134,15 @@ impl AllowanceId {
             Self::Gemini => &["agy", "agy-3p"],
             Self::ThirdParty => &["agy-3p"],
             Self::KiroPlan => &["kiro"],
+            Self::BedrockPayPerToken => &["bedrock"],
         }
+    }
+
+    /// True for pay-per-token allowances with no quota window. Admission is
+    /// bounded by per-driver concurrency caps and throttle holds rather than
+    /// quota windows or the bounded unknown-reading ledger.
+    pub fn is_pay_per_token(self) -> bool {
+        matches!(self, Self::BedrockPayPerToken)
     }
 }
 
@@ -285,6 +299,27 @@ impl ConcurrencyCap {
     }
 }
 
+/// Fresh credit-coverage state projected from `work-db` for drivers whose
+/// plan windows can be covered by funded usage credits (`claude_credit_aware`,
+/// `codex_credit_aware`) or Antigravity AI credits (`agy_credit_aware`).
+/// Mirrors `work-db`'s `available()` projection: true only when the driver's
+/// credit-aware switch is on, the observation is fresh, and credits are usable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverCreditCoverage {
+    /// Whether the driver's credit-aware switch is enabled.
+    pub enabled: bool,
+    /// Whether the latest credit observation is fresh and usable according to
+    /// the driver's provider-specific availability check.
+    pub available: bool,
+}
+
+impl DriverCreditCoverage {
+    /// True when funded credits actively cover exhausted plan windows.
+    pub fn covers_plan_window(&self) -> bool {
+        self.enabled && self.available
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub struct DriverState {
@@ -299,6 +334,11 @@ pub struct DriverState {
     /// `None` means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<ConcurrencyCap>,
+    /// Credit-coverage state projected from `work-db` (`claude_credit_aware`,
+    /// `codex_credit_aware`, `agy_credit_aware`). When present and covering,
+    /// exhausted plan windows do not produce a `Held` / `BudgetStop` refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_coverage: Option<DriverCreditCoverage>,
     #[serde(default)]
     #[builder(default)]
     pub windows: Vec<QuotaWindow>,

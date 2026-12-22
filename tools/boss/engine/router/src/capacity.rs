@@ -1,9 +1,21 @@
 //! Allowances, sustainable workers, bands, and free-capacity weights.
+//!
+//! Pay-per-token allowances (`AllowanceId::BedrockPayPerToken`) have no quota
+//! window; they are admitted as `Open` up to their projected concurrency cap
+//! (`engine/router-fleet`) and held on cap saturation or throttle signals
+//! (429 escalation delivered as `DriverState::holds`).
+//!
+//! Plan windows covered by funded Claude usage credits, Codex credits, or
+//! Antigravity AI credits (`DriverState::credit_coverage`) are not budget-stop
+//! holds, matching `work-db`'s `available()` credit-aware projection.
+//!
+//! See `burn.rs` for how worker-hour burn estimation relates to
+//! `engine/driver-pacing` and `engine/quota-calibration`.
 
 use crate::{
     AllowanceId, BOUNDED_ADMISSION_WEIGHT_MILLI, Band, BoundedAdmissionLedger, CapacityBand, CapacityParams,
-    FULL_WINDOW_BPS, FleetSnapshot, HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest, SampleStatus,
-    estimate_burn, prior_burn_bps_for_window,
+    DriverCreditCoverage, FULL_WINDOW_BPS, FleetSnapshot, HOURS_PER_WEEK, Policy, QuotaWindow, Rejection, RouteRequest,
+    SampleStatus, estimate_burn, prior_burn_bps_for_window,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -116,6 +128,9 @@ pub(crate) fn queued_higher_priority(fleet: &FleetSnapshot, id: AllowanceId) -> 
 pub(crate) fn observe_all(fleet: &FleetSnapshot, policy: &CapacityParams) -> BoundedAdmissionLedger {
     let mut ledger = fleet.admission.clone();
     for id in AllowanceId::ALL {
+        if id.is_pay_per_token() {
+            continue;
+        }
         let allowance_windows = unique_windows(fleet, *id);
         ledger = ledger.observe(*id, &allowance_windows, policy);
     }
@@ -192,6 +207,9 @@ fn windows(fleet: &FleetSnapshot, id: AllowanceId) -> impl Iterator<Item = &Quot
 }
 
 fn assess_allowance(id: AllowanceId, work_band: Band, fleet: &FleetSnapshot, policy: &Policy) -> AllowanceView {
+    if id.is_pay_per_token() {
+        return pay_per_token_view(id, fleet);
+    }
     let occupancy = occupancy(fleet, id);
     let queued_higher = queued_higher_priority(fleet, id);
     let collected: Vec<&QuotaWindow> = unique_windows(fleet, id);
@@ -236,6 +254,60 @@ fn unique_windows(fleet: &FleetSnapshot, id: AllowanceId) -> Vec<&QuotaWindow> {
         out.push(window);
     }
     out
+}
+
+fn pay_per_token_view(id: AllowanceId, fleet: &FleetSnapshot) -> AllowanceView {
+    let cap = id
+        .consumers()
+        .first()
+        .and_then(|driver| fleet.drivers.get(*driver))
+        .and_then(|state| state.concurrency.as_ref());
+    match cap {
+        Some(cap) => {
+            let remaining = cap.limit.saturating_sub(cap.occupancy);
+            let spendable_bps = if cap.limit > 0 {
+                u32::try_from(u64::from(remaining).saturating_mul(u64::from(FULL_WINDOW_BPS)) / u64::from(cap.limit))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            AllowanceView {
+                band: if cap.at_limit() {
+                    CapacityBand::Held
+                } else {
+                    CapacityBand::Open
+                },
+                unknown: false,
+                budget_stop: false,
+                stale_capped: false,
+                background_blocked: false,
+                spendable_bps,
+                sustainable_milli: Some(cap.limit.saturating_mul(1_000)),
+                occupancy: cap.occupancy,
+                blocking_reset: BlockingReset::NotBlocked,
+                reason: Some("pay-per-token; bounded by concurrency cap".into()),
+            }
+        }
+        None => {
+            let occupancy = occupancy(fleet, id);
+            AllowanceView {
+                band: CapacityBand::Open,
+                unknown: false,
+                budget_stop: false,
+                stale_capped: false,
+                background_blocked: false,
+                spendable_bps: FULL_WINDOW_BPS,
+                sustainable_milli: Some(
+                    occupancy
+                        .saturating_add(1)
+                        .saturating_mul(BOUNDED_ADMISSION_WEIGHT_MILLI),
+                ),
+                occupancy,
+                blocking_reset: BlockingReset::NotBlocked,
+                reason: Some("pay-per-token; no quota window".into()),
+            }
+        }
+    }
 }
 
 fn unknown_view(occupancy: u32) -> AllowanceView {
@@ -602,8 +674,13 @@ fn combine(
     let reason = strongest_reason(views);
     let pin = request.pins_driver(driver);
     let metered = policy.capacity.metered_for(driver);
+    let credit_covered = fleet
+        .drivers
+        .get(driver)
+        .and_then(|state| state.credit_coverage.as_ref())
+        .is_some_and(DriverCreditCoverage::covers_plan_window);
 
-    if budget_stop && !metered && !pin {
+    if budget_stop && !metered && !pin && !credit_covered {
         return DriverCapacity {
             band: CapacityBand::Held,
             weight: 0,
@@ -616,6 +693,20 @@ fn combine(
                 reason.clone().unwrap_or_else(|| "included budget depleted".into()),
             )),
             reason,
+        };
+    }
+
+    if budget_stop && credit_covered && !metered {
+        let weight = free_milli(driver, views).max(BOUNDED_ADMISSION_WEIGHT_MILLI);
+        return DriverCapacity {
+            band: CapacityBand::Open,
+            weight,
+            spendable_bps,
+            unknown: false,
+            bounded_admission: false,
+            next_eligible_at: None,
+            refusal: None,
+            reason: Some("plan window covered by funded credits".into()),
         };
     }
 
