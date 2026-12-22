@@ -207,17 +207,21 @@ impl ServerState {
         self.work_db.driver_traffic_levels_status().unwrap_or_default()
     }
 
+    fn traffic_split_fallback(&self, levels: DriverTrafficLevelsStatus) -> FrontendEvent {
+        FrontendEvent::DriverTrafficSplitResult {
+            split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
+            routing: DriverEffectiveRouting::default(),
+            levels,
+        }
+    }
+
     pub(super) fn traffic_split_event(&self) -> FrontendEvent {
         let levels = self.driver_traffic_levels_status_if_enabled();
         match self.work_db.driver_availability() {
             Ok(availability) => traffic_split_event(&availability, levels),
             Err(error) => {
                 tracing::warn!(?error, "driver availability: falling back to the configured split");
-                FrontendEvent::DriverTrafficSplitResult {
-                    split: self.work_db.get_driver_traffic_split().unwrap_or_default(),
-                    routing: DriverEffectiveRouting::default(),
-                    levels,
-                }
+                self.traffic_split_fallback(levels)
             }
         }
     }
@@ -241,13 +245,23 @@ impl ServerState {
     }
 
     pub(super) async fn publish_driver_availability_if_changed(self: &Arc<Self>) {
+        let _ = self.publish_and_traffic_split_event().await;
+    }
+
+    /// Evaluate availability once, publish to subscribers only when the
+    /// fingerprint changed, and return the traffic-split event built from that
+    /// same snapshot so callers reply and broadcast cannot drift across a
+    /// clock tick.
+    pub(super) async fn publish_and_traffic_split_event(self: &Arc<Self>) -> FrontendEvent {
+        let levels = self.driver_traffic_levels_status_if_enabled();
         let availability = match self.work_db.driver_availability() {
             Ok(availability) => availability,
             Err(error) => {
                 tracing::warn!(?error, "driver availability: could not load routing snapshot");
-                return;
+                return self.traffic_split_fallback(levels);
             }
         };
+        let event = traffic_split_event(&availability, levels);
         let now = boss_engine_utils::epoch_time::now_epoch_secs();
         let current_conditions = conditions::build_current_conditions(self);
         let dispatch = match self.work_db.driver_dispatch_statuses() {
@@ -284,17 +298,15 @@ impl ServerState {
         self.reschedule_reset_deadline(&availability);
         let Some(credit_presentation_changed) = changed else {
             self.publish_quota_snapshot(false).await;
-            return;
+            return event;
         };
         self.broadcast_engine_health().await;
-        let envelope = FrontendEventEnvelope::push(traffic_split_event(
-            &availability,
-            self.driver_traffic_levels_status_if_enabled(),
-        ));
+        let envelope = FrontendEventEnvelope::push(event.clone());
         self.topic_broker.publish(TOPIC_DRIVER_TRAFFIC_SPLIT, envelope).await;
         // Routing subscribers must also see credit rollback, expiry and real
         // refusals in the quota row without waiting for Preferences to reopen.
         self.publish_quota_snapshot(credit_presentation_changed).await;
+        event
     }
 
     /// Push the quota snapshot when `changed` asks for it, or to close out an

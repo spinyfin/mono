@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 thread_local! {
-    static NOW_SECS: Cell<Option<i64>> = const { Cell::new(None) };
+    static NOW_SECS: Cell<Option<(i64, i64)>> = const { Cell::new(None) };
 }
 
 fn wall_epoch_secs() -> i64 {
@@ -33,7 +33,15 @@ fn wall_epoch_secs() -> i64 {
 /// thread; otherwise the wall clock. Falls back to `0` if the system
 /// clock is set before the epoch.
 pub fn now_epoch_secs() -> i64 {
-    NOW_SECS.with(|now| now.get()).unwrap_or_else(wall_epoch_secs)
+    NOW_SECS
+        .with(|cell| {
+            let (now, step) = cell.get()?;
+            if step != 0 {
+                cell.set(Some((now.saturating_add(step), step)));
+            }
+            Some(now)
+        })
+        .unwrap_or_else(wall_epoch_secs)
 }
 
 /// Holds a thread-local epoch-seconds override for the current thread.
@@ -42,15 +50,25 @@ pub fn now_epoch_secs() -> i64 {
 /// current-thread tokio tests that never hop threads for the eligibility
 /// reads they inject.
 pub struct NowGuard {
-    previous: Option<i64>,
+    previous: Option<(i64, i64)>,
 }
 
 impl NowGuard {
     /// Pin [`now_epoch_secs`] to `now` on this thread until the guard drops.
     pub fn set(now: i64) -> Self {
+        Self::set_with_step(now, 0)
+    }
+
+    /// Pin [`now_epoch_secs`] to `now` and advance it by `step` seconds on
+    /// every read until the guard drops.
+    pub fn set_advancing(now: i64, step: i64) -> Self {
+        Self::set_with_step(now, step)
+    }
+
+    fn set_with_step(now: i64, step: i64) -> Self {
         let previous = NOW_SECS.with(|cell| {
             let previous = cell.get();
-            cell.set(Some(now));
+            cell.set(Some((now, step)));
             previous
         });
         Self { previous }
@@ -58,7 +76,10 @@ impl NowGuard {
 
     /// Advance the pinned clock to `now`.
     pub fn set_to(&self, now: i64) {
-        NOW_SECS.with(|cell| cell.set(Some(now)));
+        NOW_SECS.with(|cell| {
+            let step = cell.get().map_or(0, |(_, step)| step);
+            cell.set(Some((now, step)));
+        });
     }
 }
 
@@ -113,6 +134,22 @@ mod tests {
             assert_eq!(now_epoch_secs(), 1_700_000_000);
             guard.set_to(1_700_000_042);
             assert_eq!(now_epoch_secs(), 1_700_000_042);
+        }
+        let restored = now_epoch_secs();
+        assert!(restored >= wall, "{restored} {wall}");
+        assert!(restored < wall + 5, "{restored} {wall}");
+    }
+
+    #[test]
+    fn now_guard_advancing_steps_on_each_read_and_restores_on_drop() {
+        let wall = wall_epoch_secs();
+        {
+            let guard = NowGuard::set_advancing(1_700_000_000, 1);
+            assert_eq!(now_epoch_secs(), 1_700_000_000);
+            assert_eq!(now_epoch_secs(), 1_700_000_001);
+            guard.set_to(1_700_000_010);
+            assert_eq!(now_epoch_secs(), 1_700_000_010);
+            assert_eq!(now_epoch_secs(), 1_700_000_011);
         }
         let restored = now_epoch_secs();
         assert!(restored >= wall, "{restored} {wall}");
