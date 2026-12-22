@@ -526,9 +526,11 @@ try:
     assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_static, r_static
     assert "nativelink_hub_unexpected_workers 0\n" in r_static, r_static
     assert f"nativelink_hub_expected_workers {static_count}\n" in r_static, r_static
+    assert "Expected required static workers" in r_static, r_static
+    assert "Expected total workers" not in r_static, r_static
     assert f"nativelink_pool_worker_slots_by_tier{{os=\"macos\",tier=\"local\"}} {macos_slots}\n" in r_static, r_static
     assert f"nativelink_pool_worker_slots_by_tier{{os=\"linux\",tier=\"local\"}} {linux_slots}\n" in r_static, r_static
-    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_static, r_static
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"}" not in r_static, r_static
 
     # 2. Full static fleet + az-spot-1 and az-spot-2: distinct host labels, Spot slots visible,
     #    static connected count stays at static_count (never inflated).
@@ -566,7 +568,7 @@ try:
     assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 16\n" in r_one, r_one
     r_zero = mod.render_workers(static_payload)
     assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_zero, r_zero
-    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_zero, r_zero
+    assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"}" not in r_zero, r_zero
 
     # 4. Loss of 1 static worker while 1 or 2 Spot workers keep total connected count
     #    at static_count or static_count + 1: static connected count drops by 1.
@@ -613,30 +615,64 @@ try:
         os.environ.pop("NL_HEALTH_STATIC_WORKERS", None)
         os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS", None)
         os.environ["NL_FLEET_HOSTS_JSON"] = str(fhosts)
+        r_file_static = mod.render_workers(static_payload)
+        assert "nativelink_pool_worker_slots_by_tier{os=\"linux\",tier=\"spot\"} 0\n" in r_file_static, r_file_static
         r_file = mod.render_workers(static_payload + [spot1])
         assert f"nativelink_hub_expected_workers {static_count}\n" in r_file, r_file
         assert f"nativelink_hub_connected_workers {static_count}\n" in r_file, r_file
         assert "nativelink_hub_ephemeral_connected_workers 1\n" in r_file, r_file
+        wrong_os = make_spot_worker("az-spot-1", idx=401, osf="macos")
+        r_os = mod.render_workers(static_payload + [wrong_os])
+        assert "nativelink_hub_unexpected_workers 1\n" in r_os, r_os
+        assert "nativelink_hub_ephemeral_connected_workers 0\n" in r_os, r_os
+        slot_drift = make_spot_worker("az-spot-1", idx=402, slots=8)
+        r_slots = mod.render_workers(static_payload + [slot_drift])
+        assert "nativelink_hub_unexpected_workers 1\n" in r_slots, r_slots
         os.environ.pop("NL_FLEET_HOSTS_JSON", None)
 
-    # 7. Journal silence eviction partitioning: approved Spot silence eviction goes to
-    #    nativelink_hub_ephemeral_worker_silence_evictions_total; static/unapproved silence
-    #    evictions and Spot kill-ack evictions remain on primary fault counters.
+    # Empty static list with an ephemeral list is config_ok=False.
+    os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
+    os.environ["NL_HEALTH_STATIC_WORKERS"] = ""
+    os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+    r_empty_static = mod.render_workers(static_payload + [spot1])
+    assert "nativelink_hub_unexpected_workers " in r_empty_static
+    assert not r_empty_static.endswith("nativelink_hub_unexpected_workers 0\n") and \
+        "nativelink_hub_unexpected_workers 0\n" not in r_empty_static, r_empty_static
+
+    # 7. Journal silence eviction partitioning uses exact validated worker IDs,
+    #    never a host-prefix match. Record IDs from a connected scrape first.
     os.environ["NL_HEALTH_EXPECTED_WORKERS"] = str(static_count)
     os.environ["NL_HEALTH_STATIC_WORKERS"] = ",".join(static_names)
     os.environ["NL_HEALTH_EPHEMERAL_WORKERS"] = "az-spot-1,az-spot-2"
+    os.environ.pop("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", None)
+    mod._validated_ephemeral_ids.clear()
+    mod.render_workers(static_payload + [spot1, spot2])
+    assert mod.classify_journal_line(
+        jline({"message": "Worker timed out, removing from pool",
+               "worker_id": spot1["id"]})
+    ) == ["nativelink_hub_ephemeral_worker_silence_evictions_total"]
     assert mod.classify_journal_line(
         jline({"message": "Worker timed out, removing from pool",
                "worker_id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
-    ) == ["nativelink_hub_ephemeral_worker_silence_evictions_total"]
+    ) == ["nativelink_hub_worker_silence_evictions_total"]
     assert mod.classify_journal_line(
         jline({"message": "Worker timed out, removing from pool",
                "worker_id": "az-spot-9-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
     ) == ["nativelink_hub_worker_silence_evictions_total"]
     assert mod.classify_journal_line(
         jline({"message": "Worker did not acknowledge a kill in time, removing from pool",
-               "worker_id": "az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"})
+               "worker_id": spot1["id"]})
     ) == ["nativelink_hub_worker_kill_ack_evictions_total"]
+
+    # Approved-name workers that never validated (missing tier) stay on the primary counter.
+    mod._validated_ephemeral_ids.clear()
+    missing_tier = make_spot_worker("az-spot-1", idx=301, tier=None)
+    r_missing_tier = mod.render_workers(static_payload + [missing_tier])
+    assert "nativelink_hub_unexpected_workers 1\n" in r_missing_tier, r_missing_tier
+    assert mod.classify_journal_line(
+        jline({"message": "Worker timed out, removing from pool",
+               "worker_id": missing_tier["id"]})
+    ) == ["nativelink_hub_worker_silence_evictions_total"]
 
     # 8. Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores prior behavior.
     os.environ["NL_HEALTH_EPHEMERAL_WORKERS_ENABLED"] = "0"

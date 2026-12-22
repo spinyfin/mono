@@ -147,7 +147,7 @@ unreported() { event "$1" WARN "Worker no longer reports an operation it acknowl
 # with one ordinary line in it.
 reset_hub() {
   now="$(date +%s)"
-  rm -f "${hub}"/*.code "${hub}/requests" "${hub}/journalctl-args" "${hub}/journal.log" "${tmp}/health.state" "${tmp}/alerts"
+  rm -f "${hub}"/*.code "${hub}/requests" "${hub}/journalctl-args" "${hub}/journal.log" "${tmp}/health.state" "${tmp}/health.state.ephemeral-ids" "${tmp}/alerts"
   printf '%s' "$status_ok" > "${hub}/status.body"
   set_workers \
     "$(worker anaplian 3 10 false false)" "$(worker arbitrary 0 12 false false)" \
@@ -532,6 +532,10 @@ elif mode == "duplicate-spot":
     rows.append(row("az-spot-1", "linux", 16, running=1, tier="spot", wid="az-spot-1-22222222-5c8d-6b6c-929e-f6eb2520d280"))
 elif mode == "mismatched-spot-id":
     rows.append(row("az-spot-1", "linux", 16, running=0, tier="spot", wid="rogue-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"))
+elif mode == "spot-wrong-os":
+    rows.append(row("az-spot-1", "macos", 16, running=0, tier="spot"))
+elif mode == "spot-slot-drift":
+    rows.append(row("az-spot-1", "linux", 8, running=0, tier="spot"))
 
 json.dump(rows, open(out_path, "w"))
 ' "$hosts_json" "${hub}/workers.body" "$1"
@@ -570,16 +574,33 @@ check_ephemeral
 expect "spot scale-in to one worker" 0 \
   "healthy: ${static_count}/${static_count} workers, 0 of ${static_total_slots} slots busy (+1 spot: 3 of 16 slots busy), 0 queued"
 
+# Record validated Spot IDs while they are connected, then scale in to zero
+# and evict those exact IDs (keep the ids file; prefix-only matching is not enough).
 reset_hub
+write_fleet_fixture plus-two-spot
+check_ephemeral
+: > "$log"
 write_fleet_fixture legacy-static
-# Three involuntary Spot silence evictions in 10 minutes must not fail static hub health,
-# while remaining visible in the health line.
 event 300 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
-event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-2-2f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
-event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-3f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-2-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
 check_ephemeral
 expect "spot scale-in to zero after three spot silence evictions" 0 \
   "healthy: ${static_count}/${static_count} workers" "0 forced evictions (3 spot silence evictions)"
+
+# Approved-name workers that were never validated (missing tier) stay on the
+# primary eviction counter after they leave the listing.
+reset_hub
+write_fleet_fixture spot-missing-tier
+check_ephemeral
+: > "$log"
+write_fleet_fixture legacy-static
+event 300 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 180 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+event 60 WARN "Worker timed out, removing from pool" '"worker_id":"az-spot-1-1f1e39f0-5c8d-6b6c-929e-f6eb2520d280"'
+check_ephemeral
+expect "unvalidated approved-name silence evictions stay on the primary counter" 1 \
+  "UNHEALTHY: 3 workers were evicted"
 
 # Kill-ack evictions on Spot are unexpected faults and still count toward forced_evictions.
 reset_hub
@@ -633,15 +654,27 @@ check_ephemeral
 expect "queued spot-eligible test with free spot slots trips stuck queue" 1 \
   "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
 
+printf '[{"operation_id":"op-test0","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1","local_only":"0"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued local_only=0 test still uses spot slots" 1 \
+  "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
+
+printf '[{"operation_id":"op-test-false","queued_since_ms":%s,"priority":0,"platform_properties":{"OSFamily":"linux","cpu_count":"1","local_only":"false"},"client_last_seen_ms":%s}]' \
+  "$(((now - 400) * 1000))" "$((now * 1000))" > "${hub}/demand.body"
+check_ephemeral
+expect "queued local_only=false test still uses spot slots" 1 \
+  "UNHEALTHY: 1 actions are queued, the oldest for 4" "while 16 slots are free"
+
 # 5. Strict validation of unapproved, tier-mismatched, unknown, and duplicate registrations.
 for case_spec in \
   "unapproved-prefix-spot|unapproved spot worker connected: az-spot-3" \
-  "spot-missing-tier|ephemeral worker az-spot-1 reported worker_tier=None" \
-  "spot-local-tier|ephemeral worker az-spot-1 reported worker_tier='local'" \
-  "static-mislabelled-spot|static worker empiricist reported worker_tier='spot'" \
+  "spot-missing-tier|invalid worker_tier None" \
+  "spot-local-tier|invalid worker_tier 'local'" \
+  "static-mislabelled-spot|Static worker empiricist has mismatched worker_tier 'spot'" \
   "unknown-legacy-worker|unexpected worker connected: mystery-host" \
-  "duplicate-spot|duplicate ephemeral worker registration for az-spot-1" \
-  "mismatched-spot-id|worker az-spot-1 has mismatched worker id"
+  "duplicate-spot|Duplicate ephemeral worker registration: az-spot-1" \
+  "mismatched-spot-id|mismatched worker id"
 do
   fixture_mode="${case_spec%%|*}"
   want_msg="${case_spec#*|}"
@@ -664,8 +697,30 @@ reset_hub
 write_fleet_fixture legacy-static
 check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS="empiricist"
 expect "overlapping static and ephemeral config fails closed" 2 "overlap"
+check_ephemeral NL_HEALTH_STATIC_WORKERS="" NL_HEALTH_EXPECTED_WORKERS=""
+expect "ephemeral list without static list fails closed" 2 "requires a non-empty NL_HEALTH_STATIC_WORKERS"
 check_ephemeral NL_HEALTH_EPHEMERAL_WORKERS_ENABLED="maybe"
 expect "invalid rollback switch fails closed" 2 "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED must be 0 or 1"
+
+# Wrong OSFamily / slot drift with hosts.json specs (same fixtures as fleet_ready).
+eph_hosts="${tmp}/hosts-ephemeral.json"
+python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["ephemeral_hosts"] = [
+    {"name": "az-spot-1", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
+    {"name": "az-spot-2", "platform": "linux-x86_64", "tier": "spot", "slots": 16},
+]
+json.dump(doc, open(sys.argv[2], "w"))
+' "$hosts_json" "$eph_hosts"
+reset_hub
+write_fleet_fixture spot-wrong-os
+check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
+expect "wrong OSFamily spot worker fails closed" 1 "mismatched OSFamily"
+reset_hub
+write_fleet_fixture spot-slot-drift
+check_ephemeral NL_FLEET_HOSTS_JSON="$eph_hosts"
+expect "slot-drift spot worker fails closed" 1 "Slot drift on ephemeral worker az-spot-1"
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} assertion(s) failed" >&2

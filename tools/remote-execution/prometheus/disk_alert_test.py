@@ -306,8 +306,10 @@ class DiskAlertTests(unittest.TestCase):
                 "is_draining": False,
             }
 
+        scrape_labels = labels(job="nativelink-pool", instance="127.0.0.1:9108")
+
         def parse_scrape_to_series(rendered, start_time_val="0", drop_unexpected=False):
-            series = [dict(series="nativelink_hub_start_time_seconds", values=start_time_val)]
+            series = [dict(series="nativelink_hub_start_time_seconds" + scrape_labels, values=start_time_val)]
             for raw in rendered.splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#"):
@@ -315,7 +317,12 @@ class DiskAlertTests(unittest.TestCase):
                 metric_part, value_part = line.rsplit(" ", 1)
                 if drop_unexpected and metric_part.startswith("nativelink_hub_unexpected_workers"):
                     continue
-                series.append(dict(series=metric_part, values=value_part))
+                if "{" in metric_part:
+                    name, rest = metric_part.split("{", 1)
+                    labeled = f'{name}{{{rest[:-1]},job="nativelink-pool",instance="127.0.0.1:9108"}}'
+                else:
+                    labeled = metric_part + scrape_labels
+                series.append(dict(series=labeled, values=value_part))
             return series
 
         full_static = [
@@ -409,7 +416,7 @@ class DiskAlertTests(unittest.TestCase):
                 for s in series:
                     s["values"] = f"{s['values']}x21"
                 alert_samples = (
-                    [] if want_alert is None else [dict(labels="{}", value=want_alert)]
+                    [] if want_alert is None else [dict(labels=scrape_labels, value=want_alert)]
                 )
                 prom_tests.append(
                     dict(
@@ -420,7 +427,7 @@ class DiskAlertTests(unittest.TestCase):
                             dict(
                                 expr=f"round({ratio_expr}, 0.0001)",
                                 eval_time="10m",
-                                exp_samples=[dict(labels="{}", value=round(want_ratio, 4))],
+                                exp_samples=[dict(labels=scrape_labels, value=round(want_ratio, 4))],
                             ),
                         ],
                     )

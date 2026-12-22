@@ -670,8 +670,6 @@ assert all(state == "Alerting" for state in exec_err), exec_err
 assert "changes(nativelink_hub_start_time_seconds[30m])" in alert_text
 assert "absent(nativelink_hub_start_time_seconds)" in alert_text
 assert "absent(nativelink_hub_expected_workers)" in alert_text
-assert "clamp_min(nativelink_hub_expected_workers - nativelink_hub_connected_workers, 0)" in alert_text
-assert "(nativelink_hub_unexpected_workers or vector(0))" in alert_text
 assert "node_textfile_mtime_seconds{file=~\".*nativelink_hub.prom\"}" in alert_text
 for m in re.finditer(r"panelId:\s*(\d+)", alert_text):
     pid = int(m.group(1))

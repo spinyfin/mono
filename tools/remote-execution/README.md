@@ -15,6 +15,7 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 | `nativelink/hub-textfile-metrics.sh`                                                                                                     | `~/nativelink-macos-hub/hub-textfile-metrics.sh`                  | Hub restart state and cgroup memory for node_exporter's textfile collector.                                                                                                                                                                                          |
 | `nativelink/nativelink-hub-textfile.{service,timer}`                                                                                     | `/etc/systemd/system/` on the hub (root)                          | Runs the restart exporter every 30 s.                                                                                                                                                                                                                                |
 | `nativelink/worker-slots-exporter.py`                                                                                                    | `~/nativelink-macos-hub/worker-slots-exporter.py`                 | Per-worker slots, connected worker count, loopback `/status` probe, hub journal fault counters, and CAS eviction figures, on 127.0.0.1:9108.                                                                                                                         |
+| `nativelink/worker_identity.py`                                                                                                          | `~/nativelink-macos-hub/worker_identity.py`                       | Shared worker-id parser and per-worker static/ephemeral classifier used by the exporter, hub-health, and hub install.                                                                                                                                                |
 | `nativelink/nativelink-worker-slots-exporter.service`                                                                                    | `~/.config/systemd/user/` on the hub                              | Starts the slots, health and CAS exporter.                                                                                                                                                                                                                           |
 | `grafana/dashboards/nativelink-overview.json`                                                                                            | `/etc/grafana/nativelink-dashboards/` (Buildkite)                 | NativeLink Overview Grafana dashboard. Published by Buildkite; see [grafana/README.md](grafana/README.md).                                                                                                                                                           |
 | `grafana/dashboards/nativelink-workers.json`                                                                                             | `/etc/grafana/nativelink-dashboards/` (Buildkite)                 | NativeLink Workers dashboard. Published by Buildkite; see [grafana/README.md](grafana/README.md).                                                                                                                                                                    |
@@ -637,6 +638,7 @@ fi
 if [[ "$hub_has_zstd" == 1 ]]; then
   copy_if_changed "$REPO/hub.json5" "$NL/hub.json5" 644
 fi
+copy_if_changed "$REPO/worker_identity.py" "$NL/worker_identity.py" 644
 copy_if_changed "$REPO/hub-health.sh" "$NL/hub-health.sh" 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" "$NL/hub-textfile-metrics.sh" 755
 copy_if_changed "$REPO/nativelink-macos-hub-health.service" "$USER_UNIT/nativelink-macos-hub-health.service" 644
@@ -646,10 +648,11 @@ sudo_copy_if_changed "$REPO/nativelink-macos-hub.service" /etc/systemd/system/na
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.service" /etc/systemd/system/nativelink-hub-textfile.service 644
 sudo_copy_if_changed "$REPO/nativelink-hub-textfile.timer" /etc/systemd/system/nativelink-hub-textfile.timer 644
 
-if [[ "$hub_has_zstd" != 1 ]] || { [[ -e "$NL/worker-slots-exporter.py" ]] && cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"; }; then
+if [[ "$hub_has_zstd" != 1 ]] || { [[ -e "$NL/worker-slots-exporter.py" ]] && cmp -s "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py" && [[ -e "$NL/worker_identity.py" ]] && cmp -s "$REPO/worker_identity.py" "$NL/worker_identity.py"; }; then
   :
 else
   install -m 755 "$REPO/worker-slots-exporter.py" "$NL/worker-slots-exporter.py"
+  install -m 644 "$REPO/worker_identity.py" "$NL/worker_identity.py"
   systemctl --user restart nativelink-worker-slots-exporter.service
 fi
 
@@ -780,9 +783,11 @@ if printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
   { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }; then
   copy_if_changed "$REPO/hub.json5" hub.json5 644
   copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
+  copy_if_changed "$REPO/worker_identity.py" worker_identity.py 644
 else
   echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
 fi
+copy_if_changed "$REPO/worker_identity.py" worker_identity.py 644
 copy_if_changed "$REPO/hub-health.sh" hub-health.sh 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" hub-textfile-metrics.sh 755
 copy_if_changed "$REPO/nativelink-macos-hub-health.service" ~/.config/systemd/user/nativelink-macos-hub-health.service 644

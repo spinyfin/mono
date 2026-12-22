@@ -34,6 +34,7 @@ sh_test(
         ":promtool",
         "//tools/remote-execution:nativelink/release/hosts.json",
         "//tools/remote-execution:nativelink/worker-slots-exporter.py",
+        "//tools/remote-execution:nativelink/worker_identity.py",
         "//tools/remote-execution/grafana:alert_preview.py",
         "//tools/remote-execution/grafana:alerting/nativelink-hub.yaml",
         "//tools/remote-execution/grafana:alerting/nativelink-volumes.yaml",

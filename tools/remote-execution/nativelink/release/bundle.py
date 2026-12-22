@@ -90,7 +90,7 @@ def pack(repo, binaries, output, version, platform):
             )
             (root / "hub").mkdir()
             shutil.copy2(binaries / "hub/nativelink", root / "hub/nativelink")
-            for name in ("hub.json5", "worker-slots-exporter.py"):
+            for name in ("hub.json5", "worker-slots-exporter.py", "worker_identity.py"):
                 shutil.copy2(source / name, root / "hub" / name)
             (root / "hub/hub.env").write_bytes(
                 render_hub_env(hub_cfg, hub_json5_text=hub_json5_text, fleet=fleet)

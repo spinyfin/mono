@@ -154,6 +154,9 @@ overlap = sorted(set(static_list) & set(eph_list))
 if overlap:
     sys.stderr.write(f"NL_HEALTH_STATIC_WORKERS and NL_HEALTH_EPHEMERAL_WORKERS overlap: {overlap}\n")
     sys.exit(1)
+if eph_list and not static_list:
+    sys.stderr.write("NL_HEALTH_EPHEMERAL_WORKERS requires a non-empty NL_HEALTH_STATIC_WORKERS list\n")
+    sys.exit(1)
 if static_list:
     if exp_raw and int(exp_raw) != len(static_list):
         sys.stderr.write(
@@ -225,8 +228,14 @@ if [[ "$answers" == 1 ]]; then
     # that against the oldest queued action's cpu_count so 1-3 leftover CPUs
     # next to a 4-CPU wait are "waiting for CPUs", not a stuck scheduler.
     # python3 -c, not a here-document: macOS bash writes those outside TMPDIR.
-    if ! python3 -c '
-import json, re, sys
+    if ! PYTHONPATH="$(dirname "${BASH_SOURCE[0]}"):${PYTHONPATH:-}" python3 -c '
+import json, os, sys
+from worker_identity import (
+    KIND_EPHEMERAL,
+    KIND_STATIC,
+    classify_worker,
+    fleet_worker_config,
+)
 
 def as_int(value, default):
     try:
@@ -234,32 +243,12 @@ def as_int(value, default):
     except (TypeError, ValueError):
         return default
 
-HOST_RE = re.compile(r"[a-z][a-z0-9-]*")
-UUID_ID_RE = re.compile(
-    r"^([a-z][a-z0-9-]*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
-NAMED_ID_RE = re.compile(r"^([a-z][a-z0-9-]*)-worker-[A-Za-z0-9_]+$")
-TOKEN_ID_RE = re.compile(r"^([a-z][a-z0-9-]*)-[0-9a-f]+$")
-
-def parse_id_host(wid):
-    if not isinstance(wid, str) or not wid:
-        return None, False
-    for pat in (UUID_ID_RE, NAMED_ID_RE):
-        m = pat.match(wid)
-        if m:
-            return m.group(1), True
-    m = TOKEN_ID_RE.match(wid)
-    if m:
-        return m.group(1), False
-    return None, False
-
 workers = json.load(open(sys.argv[1]))
 demand = json.load(open(sys.argv[2]))
 ephemeral_enabled = sys.argv[3] == "1"
-expected_static = {x for x in sys.argv[4].split(",") if x} if ephemeral_enabled else set()
-approved_ephemeral = {x for x in sys.argv[5].split(",") if x} if ephemeral_enabled else set()
 expected_count = as_int(sys.argv[6], 0) if sys.argv[6] else None
 problems_out = open(sys.argv[7], "w")
+ids_path = sys.argv[8] if len(sys.argv) > 8 else ""
 
 queued = len(demand)
 oldest_ms = 0
@@ -270,29 +259,6 @@ if demand:
     oldest_ms = as_int(oldest.get("queued_since_ms"), 0)
     oldest_props = oldest.get("platform_properties") or {}
     oldest_need = max(1, as_int(oldest_props.get("cpu_count"), 1))
-
-if not ephemeral_enabled:
-    n = busy = total = free = 0
-    caps = []
-    for worker in workers:
-        running = as_int(worker.get("running_actions"), 0)
-        max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
-        n += 1
-        busy += running
-        total += max_tasks
-        slot_free = max(0, max_tasks - running)
-        available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
-        cap = min(slot_free, max(0, available))
-        if worker.get("is_paused") is False and worker.get("is_draining") is False:
-            free += cap
-            caps.append(cap)
-    schedulable = sum(1 for cap in caps if cap >= oldest_need) if demand else 0
-    if n == 0:
-        problems_out.write("no worker is connected\n")
-    elif expected_count is not None and n < expected_count:
-        problems_out.write(f"{n} of {expected_count} workers are connected\n")
-    print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, free, 0, 0, 0)
-    sys.exit(0)
 
 oldest_os = oldest_props.get("OSFamily") if isinstance(oldest_props.get("OSFamily"), str) else ""
 oldest_local_only = (
@@ -308,7 +274,7 @@ def can_schedule_oldest(props, host, is_spot):
     w_os = props.get("OSFamily") if isinstance(props.get("OSFamily"), str) else ""
     if oldest_os and w_os and oldest_os != w_os:
         return False
-    if oldest_local_only:
+    if oldest_local_only == "1":
         if is_spot:
             return False
         if "local_only" in props and props.get("local_only") != oldest_local_only:
@@ -317,113 +283,93 @@ def can_schedule_oldest(props, host, is_spot):
         return False
     return True
 
-known_hosts = expected_static | approved_ephemeral
-n = busy = total = free = schedulable = schedulable_free = 0
-spot_n = spot_busy = spot_total = 0
-seen_static = set()
-seen_ephemeral = set()
-worker_problems = []
-
-for worker in workers:
+def capacity_of(worker):
     running = as_int(worker.get("running_actions"), 0)
     max_tasks = as_int(worker.get("max_inflight_tasks"), 0)
     slot_free = max(0, max_tasks - running)
     available = as_int((worker.get("available_platform_properties") or {}).get("cpu_count"), slot_free)
     cap = min(slot_free, max(0, available))
     active = worker.get("is_paused") is False and worker.get("is_draining") is False
+    return running, max_tasks, cap, active
 
+if not ephemeral_enabled:
+    n = busy = total = free = 0
+    caps = []
+    for worker in workers:
+        running, max_tasks, cap, active = capacity_of(worker)
+        n += 1
+        busy += running
+        total += max_tasks
+        if active:
+            free += cap
+            caps.append(cap)
+    schedulable = sum(1 for cap in caps if cap >= oldest_need) if demand else 0
+    if n == 0:
+        problems_out.write("no worker is connected\n")
+    elif expected_count is not None and n < expected_count:
+        problems_out.write(f"{n} of {expected_count} workers are connected\n")
+    print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, free, 0, 0, 0)
+    sys.exit(0)
+
+static_specs, ephemeral_specs, config_ok = fleet_worker_config()
+n = busy = total = free = schedulable = schedulable_free = 0
+spot_n = spot_busy = spot_total = 0
+seen_static = set()
+seen_ephemeral = set()
+worker_problems = []
+validated_ids = []
+
+if not config_ok:
+    worker_problems.append("invalid static/ephemeral worker configuration")
+
+for worker in workers:
+    running, max_tasks, cap, active = capacity_of(worker)
     props = worker.get("platform_properties") or {}
-    wid = worker.get("id") if isinstance(worker.get("id"), str) else ""
-    id_host, id_structured = parse_id_host(wid)
-    has_prop_host = "worker-host" in props
-    raw_prop_host = props.get("worker-host")
-    if has_prop_host:
-        if not isinstance(raw_prop_host, str) or not HOST_RE.fullmatch(raw_prop_host):
-            worker_problems.append(
-                f"worker {wid or '\''unknown'\''} has invalid worker-host {raw_prop_host!r}"
-            )
-            continue
-        prop_host = raw_prop_host
-        host = prop_host
-    else:
-        prop_host = ""
-        host = id_host or ""
-
-    if (
-        prop_host
-        and id_host
-        and (id_structured or id_host in known_hosts)
-        and id_host != prop_host
-    ):
-        worker_problems.append(f"worker {prop_host} has mismatched worker id {wid}")
-        continue
-
-    has_tier = "worker_tier" in props
-    raw_tier = props.get("worker_tier")
-
-    if host and host in approved_ephemeral:
-        if prop_host != host or id_host != host:
-            worker_problems.append(
-                f"ephemeral worker {host} must declare matching worker-host and worker id ({wid or '\''missing'\''})"
-            )
-            continue
-        if raw_tier != "spot":
-            worker_problems.append(
-                f"ephemeral worker {host} reported worker_tier={raw_tier!r} (expected '\''spot'\'')"
-            )
-            continue
-        if host in seen_ephemeral:
-            worker_problems.append(f"duplicate ephemeral worker registration for {host}")
-            continue
-        seen_ephemeral.add(host)
+    result = classify_worker(
+        worker, static_specs, ephemeral_specs, seen_static, seen_ephemeral, enabled=True
+    )
+    if result.kind == KIND_EPHEMERAL:
+        if result.worker_id:
+            validated_ids.append(result.worker_id)
         spot_n += 1
         spot_busy += running
         spot_total += max_tasks
-        if active and can_schedule_oldest(props, host, is_spot=True):
+        if active and can_schedule_oldest(props, result.host, is_spot=True):
             schedulable_free += cap
             if cap >= oldest_need:
                 schedulable += 1
         continue
-
-    if has_tier and raw_tier != "local":
-        label = host or wid or "unknown"
-        if raw_tier == "spot":
-            if host in expected_static:
-                worker_problems.append(f"static worker {host} reported worker_tier='\''spot'\''")
-            else:
-                worker_problems.append(f"unapproved spot worker connected: {label}")
-        else:
-            worker_problems.append(f"worker {label} reported invalid worker_tier={raw_tier!r}")
+    if result.kind != KIND_STATIC:
+        worker_problems.append(result.reason)
         continue
-
-    if expected_static and (not host or host not in expected_static):
-        worker_problems.append(f"unexpected worker connected: {host or wid or '\''unknown'\''}")
-        continue
-
-    if host and host in seen_static:
-        worker_problems.append(f"duplicate worker registration for {host}")
-        continue
-    if host:
-        seen_static.add(host)
-
     n += 1
     busy += running
     total += max_tasks
     if active:
         free += cap
-        if can_schedule_oldest(props, host, is_spot=False):
+        if can_schedule_oldest(props, result.host, is_spot=False):
             schedulable_free += cap
             if cap >= oldest_need:
                 schedulable += 1
+
+if ids_path:
+    previous = []
+    if os.path.isfile(ids_path):
+        with open(ids_path, encoding="utf-8") as handle:
+            previous = [line.strip() for line in handle if line.strip()]
+    current = set(validated_ids)
+    merged = list(dict.fromkeys(validated_ids + [item for item in previous if item not in current]))[:512]
+    with open(ids_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(merged) + ("\n" if merged else ""))
 
 if n == 0:
     if spot_n > 0:
         problems_out.write("no static worker is connected\n")
     else:
         problems_out.write("no worker is connected\n")
-elif expected_static and seen_static != expected_static:
-    missing = ", ".join(sorted(expected_static - seen_static))
-    problems_out.write(f"{n} of {len(expected_static)} workers are connected (missing: {missing})\n")
+elif static_specs and set(seen_static) != set(static_specs):
+    missing = ", ".join(sorted(set(static_specs) - set(seen_static)))
+    problems_out.write(f"{n} of {len(static_specs)} workers are connected (missing: {missing})\n")
 elif expected_count is not None and n < expected_count:
     problems_out.write(f"{n} of {expected_count} workers are connected\n")
 
@@ -431,7 +377,7 @@ for item in worker_problems:
     problems_out.write(item + "\n")
 
 print(n, busy, total, free, queued, oldest_ms, oldest_need, schedulable, schedulable_free, spot_n, spot_busy, spot_total)
-' "$scratch/workers" "$scratch/demand" "$ephemeral_enabled" "$static_workers_csv" "$ephemeral_workers_csv" "$expected_workers" "$scratch/worker-problems" > "$scratch/capacity"
+' "$scratch/workers" "$scratch/demand" "$ephemeral_enabled" "$static_workers_csv" "$ephemeral_workers_csv" "$expected_workers" "$scratch/worker-problems" "${state_file}.ephemeral-ids" > "$scratch/capacity"
     then
       die "could not parse the hub's worker and queue listings"
     fi
@@ -471,29 +417,23 @@ since="$(date -u -d "@${since_s}" '+%Y-%m-%dT%H:%M:%S' 2> /dev/null || date -u -
 # Read through a process substitution, as the listings above are: a here-string
 # needs a temporary file outside TMPDIR on the bash macOS ships, which the
 # sandbox the tests run in does not allow.
+validated_eph_ids=""
+if [[ "$ephemeral_enabled" == "1" && -s "${state_file}.ephemeral-ids" ]]; then
+  validated_eph_ids="$(tr '\n' ',' < "${state_file}.ephemeral-ids" | sed 's/,$//')"
+fi
 read -r raw_lines log_events log_lines forced_evictions spot_evictions operation_timeouts lost_results < <(
-  read_log 2> "$scratch/log-error" | awk -v since="$since" -v eph_enabled="$ephemeral_enabled" -v eph_csv="$ephemeral_workers_csv" '
+  read_log 2> "$scratch/log-error" | awk -v since="$since" -v eph_enabled="$ephemeral_enabled" -v eph_ids="$validated_eph_ids" '
     BEGIN {
-      if (eph_enabled == "1" && eph_csv != "") {
-        n_eph = split(eph_csv, eph_items, ",")
+      if (eph_enabled == "1" && eph_ids != "") {
+        n_eph = split(eph_ids, eph_items, ",")
         for (i = 1; i <= n_eph; i++) {
-          if (eph_items[i] != "") approved_eph[eph_items[i]] = 1
+          if (eph_items[i] != "") approved_eph_ids[eph_items[i]] = 1
         }
       }
     }
-    function worker_id_host(line,    wid, segs, n_seg, tail) {
-      if (!match(line, /"worker_id":"[a-z][a-z0-9-]*-[^"]+"/)) return ""
-      wid = substr(line, RSTART + 13, RLENGTH - 14)
-      if (match(wid, /-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/) && RLENGTH == 37) {
-        tail = substr(wid, RSTART + 1)
-        n_seg = split(tail, segs, "-")
-        if (n_seg == 5 && length(segs[1]) == 8 && length(segs[2]) == 4 && length(segs[3]) == 4 && length(segs[4]) == 4 && length(segs[5]) == 12) {
-          return substr(wid, 1, RSTART - 1)
-        }
-      }
-      if (match(wid, /-worker-[A-Za-z0-9_]+$/)) return substr(wid, 1, RSTART - 1)
-      if (match(wid, /-[0-9a-f]+$/)) return substr(wid, 1, RSTART - 1)
-      return ""
+    function journal_worker_id(line,    wid) {
+      if (!match(line, /"worker_id":"[^"]+"/)) return ""
+      return substr(line, RSTART + 13, RLENGTH - 14)
     }
     # {"timestamp":"2026-11-18T22:27:36.123456Z","level":"WARN","fields":{"message":"..."
     # journalctl without --quiet prints "-- No entries --" for an empty
@@ -508,8 +448,8 @@ read -r raw_lines log_events log_lines forced_evictions spot_evictions operation
     }
     # These three message strings are pinned to worker-slots-exporter.py by config_test.sh.
     /"message":"Worker timed out, removing from pool"/ {
-      wh = (eph_enabled == "1") ? worker_id_host($0) : ""
-      if (wh != "" && (wh in approved_eph)) spot_evicted++
+      wid = (eph_enabled == "1") ? journal_worker_id($0) : ""
+      if (wid != "" && (wid in approved_eph_ids)) spot_evicted++
       else evicted++
     }
     /"message":"Worker did not acknowledge a kill in time, removing from pool"/ { evicted++ }

@@ -198,7 +198,7 @@ groups:
               expr: >-
                 (
                   clamp_min(nativelink_hub_expected_workers - nativelink_hub_connected_workers, 0)
-                  + (nativelink_hub_unexpected_workers or vector(0))
+                  + (nativelink_hub_unexpected_workers or (0 * nativelink_hub_expected_workers))
                 )
                 and on() (nativelink_hub_expected_workers > 0)
                 and on() (nativelink_pool_admin_up == 1)

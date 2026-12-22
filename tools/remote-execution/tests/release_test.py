@@ -170,6 +170,7 @@ class ReleaseTests(LogReleaseMixin, unittest.TestCase):
         self.assertEqual((release / "hub/hub.json5").read_bytes(),
                          (SOURCE / "hub.json5").read_bytes())
         self.assertIn("hub/worker-slots-exporter.py", manifest["files"])
+        self.assertIn("hub/worker_identity.py", manifest["files"])
         (release / "hub/nativelink").write_text("tampered")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             bundle.verify(release)

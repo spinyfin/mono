@@ -23,8 +23,23 @@ them on 127.0.0.1:9108/metrics:
 Started by the user unit nativelink-worker-slots-exporter.service (the hub it
 watches is a system unit). It only reads; it never changes anything on the hub.
 """
-import hashlib, json, os, re, socket, subprocess, threading, time, urllib.error, urllib.request
+import hashlib, json, os, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from worker_identity import (
+    EXPECTED_WORKERS_HELP,
+    KIND_EPHEMERAL,
+    KIND_STATIC,
+    classify_worker,
+    ephemeral_workers_state,
+    expected_os_family,
+    extract_host_label,
+    extract_journal_worker_id,
+    fleet_worker_config,
+)
 
 ADMIN = os.environ.get("NL_HUB_ADMIN_LISTEN", "127.0.0.1:50071")
 URL = f"http://{ADMIN}/admin/scheduler/MAIN_SCHEDULER/workers"
@@ -34,103 +49,9 @@ HUB_HOME = os.environ.get("NL_HUB_HOME") or os.path.dirname(os.path.abspath(__fi
 STATUS_PROBE_INTERVAL_S = max(1, int(os.environ.get("NL_STATUS_PROBE_INTERVAL_S", "15") or 15))
 STATUS_PROBE_TIMEOUT_S = max(1, int(os.environ.get("NL_STATUS_PROBE_TIMEOUT_S", "10") or 10))
 
-_HOST_NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
-_WORKER_UUID_ID = re.compile(
-    r"^([a-z][a-z0-9-]*)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
-_WORKER_NAMED_ID = re.compile(r"^([a-z][a-z0-9-]*)-worker-[A-Za-z0-9_]+$")
-_WORKER_TOKEN_ID = re.compile(r"^([a-z][a-z0-9-]*)-[0-9a-f]+$")
-_WORKER_FALLBACK_ID = re.compile(r"^([a-z][a-z0-9-]*)-[^-]+$")
-_JOURNAL_WORKER_ID_RE = re.compile(r'"worker_id"\s*:\s*"([^"]+)"')
-
-
-def parse_worker_id_host(worker_id):
-    if not isinstance(worker_id, str) or not worker_id:
-        return None, False
-    for pat in (_WORKER_UUID_ID, _WORKER_NAMED_ID):
-        m = pat.match(worker_id)
-        if m:
-            return m.group(1), True
-    m = _WORKER_TOKEN_ID.match(worker_id)
-    if m:
-        return m.group(1), False
-    return None, False
-
-
-def _parse_csv_hosts(raw):
-    raw = (raw or "").strip()
-    if not raw:
-        return frozenset(), True
-    seen = set()
-    for token in raw.split(","):
-        if not _HOST_NAME_RE.fullmatch(token) or token in seen:
-            return frozenset(), False
-        seen.add(token)
-    return frozenset(seen), True
-
-
-def ephemeral_workers_state():
-    """Return (enabled, config_ok) for NL_HEALTH_EPHEMERAL_WORKERS_ENABLED."""
-    raw = os.environ.get("NL_HEALTH_EPHEMERAL_WORKERS_ENABLED", "1").strip()
-    if raw == "0":
-        return False, True
-    if raw in ("", "1"):
-        return True, True
-    return True, False
-
-
-def fleet_worker_config():
-    """Load configured static and approved ephemeral worker identities without hardcoding counts."""
-    enabled, switch_ok = ephemeral_workers_state()
-    if not enabled:
-        return frozenset(), frozenset(), True
-    if not switch_ok:
-        return frozenset(), frozenset(), False
-
-    static_set, static_ok = _parse_csv_hosts(os.environ.get("NL_HEALTH_STATIC_WORKERS", ""))
-    ephemeral_set, eph_ok = _parse_csv_hosts(os.environ.get("NL_HEALTH_EPHEMERAL_WORKERS", ""))
-    if not static_ok or not eph_ok:
-        return frozenset(), frozenset(), False
-
-    hosts_json_path = os.environ.get("NL_FLEET_HOSTS_JSON", "").strip()
-    if hosts_json_path:
-        try:
-            with open(hosts_json_path, encoding="utf-8") as stream:
-                fleet = json.load(stream)
-            file_static = set()
-            for host in fleet["hosts"]:
-                name = host["name"]
-                if not isinstance(name, str) or not _HOST_NAME_RE.fullmatch(name) or name in file_static:
-                    return frozenset(), frozenset(), False
-                file_static.add(name)
-            file_ephemeral = set()
-            for host in fleet.get("ephemeral_hosts", []):
-                name = host.get("name")
-                if (
-                    not isinstance(name, str)
-                    or not _HOST_NAME_RE.fullmatch(name)
-                    or name in file_static
-                    or name in file_ephemeral
-                    or host.get("tier") != "spot"
-                ):
-                    return frozenset(), frozenset(), False
-                file_ephemeral.add(name)
-            if static_set and static_set != file_static:
-                return frozenset(), frozenset(), False
-            if ephemeral_set and ephemeral_set != file_ephemeral:
-                return frozenset(), frozenset(), False
-            static_set = frozenset(file_static)
-            ephemeral_set = frozenset(file_ephemeral)
-        except (OSError, ValueError, KeyError, TypeError):
-            return frozenset(), frozenset(), False
-
-    if static_set & ephemeral_set:
-        return frozenset(), frozenset(), False
-    raw_exp = os.environ.get("NL_HEALTH_EXPECTED_WORKERS", "").strip()
-    if raw_exp and static_set:
-        if not raw_exp.isdigit() or int(raw_exp) != len(static_set):
-            return static_set, frozenset(), False
-    return static_set, ephemeral_set, True
+# Worker IDs that were classified as validated ephemeral while connected.
+# Silence-eviction exemption uses this exact-ID set, never a host-prefix match.
+_validated_ephemeral_ids = set()
 
 
 def expected_workers():
@@ -139,23 +60,17 @@ def expected_workers():
         return int(raw)
     enabled, _ = ephemeral_workers_state()
     if enabled:
-        static_set, _, ok = fleet_worker_config()
-        if ok and static_set:
-            return len(static_set)
+        static_specs, _, ok = fleet_worker_config()
+        if ok and static_specs:
+            return len(static_specs)
     return None
 
 
-def _extract_host_label(props, wid):
-    if "worker-host" in props:
-        raw_host = props.get("worker-host")
-        if isinstance(raw_host, str) and _HOST_NAME_RE.fullmatch(raw_host):
-            return raw_host, raw_host, True
-        return "unknown", None, False
-    id_host, _ = parse_worker_id_host(wid)
-    if id_host:
-        return id_host, None, True
-    m = _WORKER_FALLBACK_ID.match(wid)
-    return (m.group(1) if m else "unknown"), None, True
+def note_validated_ephemeral_ids(worker_ids):
+    """Retain exact worker IDs observed as validated Spot registrations."""
+    for worker_id in worker_ids:
+        if worker_id:
+            _validated_ephemeral_ids.add(worker_id)
 
 
 def render_workers(workers):
@@ -165,8 +80,8 @@ def render_workers(workers):
         "nativelink_pool_admin_up 1",
     ]
     enabled, _ = ephemeral_workers_state()
-    static_set, ephemeral_set, config_ok = fleet_worker_config()
-    known_hosts = static_set | ephemeral_set
+    static_specs, ephemeral_specs, config_ok = fleet_worker_config()
+    ephemeral_set = frozenset(ephemeral_specs)
 
     rows = {"slots": [], "running": [], "paused": [], "draining": []}
     by_os = {}
@@ -178,11 +93,12 @@ def render_workers(workers):
     unexpected_workers = 0 if config_ok else 1
     seen_static = set()
     seen_ephemeral = set()
+    validated_ids = []
 
     for w in workers:
         props = w.get("platform_properties") or {}
         wid = w.get("id") if isinstance(w.get("id"), str) else ""
-        host, prop_host, prop_host_ok = _extract_host_label(props, wid)
+        host, _, _ = extract_host_label(props, wid)
         # The operating system the worker declares (OSFamily). The one hub
         # serves macOS and Linux workers and routes on it, so the two are
         # separate pools as far as capacity goes.
@@ -201,51 +117,26 @@ def render_workers(workers):
             static_connected += 1
             continue
 
-        id_host, id_structured = parse_worker_id_host(wid)
-        id_mismatch = bool(
-            prop_host
-            and id_host
-            and (id_structured or id_host in known_hosts)
-            and id_host != prop_host
+        result = classify_worker(
+            w, static_specs, ephemeral_specs, seen_static, seen_ephemeral, enabled=True
         )
-        has_tier = "worker_tier" in props
-        raw_tier = props.get("worker_tier")
-
-        if not config_ok or not prop_host_ok or id_mismatch:
+        if not config_ok or result.kind not in (KIND_STATIC, KIND_EPHEMERAL):
             unexpected_workers += 1
             continue
-
-        if host in ephemeral_set:
-            if (
-                prop_host != host
-                or id_host != host
-                or raw_tier != "spot"
-                or host in seen_ephemeral
-            ):
-                unexpected_workers += 1
-                continue
-            seen_ephemeral.add(host)
+        if result.kind == KIND_EPHEMERAL:
             ephemeral_connected += 1
             by_tier["spot"] += 1
             tier_slots[(osf, "spot")] = tier_slots.get((osf, "spot"), 0) + slots_val
             tier_running[(osf, "spot")] = tier_running.get((osf, "spot"), 0) + running_val
+            if result.worker_id:
+                validated_ids.append(result.worker_id)
             continue
-
-        if has_tier and raw_tier != "local":
-            unexpected_workers += 1
-            continue
-        if static_set and (host == "unknown" or host not in static_set):
-            unexpected_workers += 1
-            continue
-        if host != "unknown" and host in seen_static:
-            unexpected_workers += 1
-            continue
-        if host != "unknown":
-            seen_static.add(host)
         static_connected += 1
         by_tier["local"] += 1
         tier_slots[(osf, "local")] = tier_slots.get((osf, "local"), 0) + slots_val
         tier_running[(osf, "local")] = tier_running.get((osf, "local"), 0) + running_val
+
+    note_validated_ephemeral_ids(validated_ids)
 
     out += [
         "# HELP nativelink_hub_connected_workers Required static workers connected to the hub scheduler.",
@@ -274,7 +165,7 @@ def render_workers(workers):
     exp = expected_workers()
     if exp is not None:
         out += [
-            "# HELP nativelink_hub_expected_workers Expected required static workers (NL_HEALTH_EXPECTED_WORKERS from hub.env).",
+            f"# HELP nativelink_hub_expected_workers {EXPECTED_WORKERS_HELP}",
             "# TYPE nativelink_hub_expected_workers gauge",
             f"nativelink_hub_expected_workers {exp}",
         ]
@@ -290,9 +181,15 @@ def render_workers(workers):
             totals[key] = totals.get(key, 0) + v
         out += [f'{metric}{{host="{h}",os="{o}"}} {v}' for (h, o), v in sorted(totals.items())]
     if enabled and (tier_slots or ephemeral_set):
-        if ephemeral_set and ("linux", "spot") not in tier_slots:
-            tier_slots[("linux", "spot")] = 0
-            tier_running[("linux", "spot")] = 0
+        seeded_os = {
+            expected_os_family(spec.get("platform"))
+            for spec in ephemeral_specs.values()
+            if spec.get("platform")
+        }
+        for osf in sorted(os_name for os_name in seeded_os if os_name):
+            if (osf, "spot") not in tier_slots:
+                tier_slots[(osf, "spot")] = 0
+                tier_running[(osf, "spot")] = 0
         out += [
             "# HELP nativelink_pool_worker_slots_by_tier Validated slots offered, by OSFamily and worker_tier.",
             "# TYPE nativelink_pool_worker_slots_by_tier gauge",
@@ -324,7 +221,7 @@ def render():
         exp = expected_workers()
         if exp is not None:
             out += [
-                "# HELP nativelink_hub_expected_workers Expected total workers (NL_HEALTH_EXPECTED_WORKERS from hub.env).",
+                f"# HELP nativelink_hub_expected_workers {EXPECTED_WORKERS_HELP}",
                 "# TYPE nativelink_hub_expected_workers gauge",
                 f"nativelink_hub_expected_workers {exp}",
             ]
@@ -520,24 +417,11 @@ def _is_approved_ephemeral_eviction(line):
     enabled, switch_ok = ephemeral_workers_state()
     if not enabled or not switch_ok:
         return False
-    _, ephemeral_set, config_ok = fleet_worker_config()
-    if not config_ok or not ephemeral_set:
+    _, ephemeral_specs, config_ok = fleet_worker_config()
+    if not config_ok or not ephemeral_specs:
         return False
-    wid = None
-    try:
-        parsed = json.loads(line)
-        if isinstance(parsed, dict):
-            fields = parsed.get("fields")
-            if isinstance(fields, dict) and isinstance(fields.get("worker_id"), str):
-                wid = fields["worker_id"]
-    except (ValueError, TypeError):
-        pass
-    if wid is None:
-        m = _JOURNAL_WORKER_ID_RE.search(line)
-        if m:
-            wid = m.group(1)
-    id_host, _ = parse_worker_id_host(wid)
-    return bool(id_host and id_host in ephemeral_set)
+    wid = extract_journal_worker_id(line)
+    return bool(wid and wid in _validated_ephemeral_ids)
 
 
 def classify_journal_line(line):

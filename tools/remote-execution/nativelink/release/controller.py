@@ -16,7 +16,7 @@ import tempfile
 import uuid
 
 from bundle import digest, unpack, verify
-from config import capacity, hub_config, inventory
+from config import capacity, ephemeral_workers_enabled, hub_config, inventory
 from health import Scheduler, partition_fleet_workers, registration_slots
 from hub_install import ALERTS_SYNC_EXIT_CODE
 from developer_tools import FIX as DEVELOPER_TOOLS_FIX
@@ -234,7 +234,9 @@ def annotate_installed_slots(hosts, transport):
             host["installed_slots"] = transport.installed_slots(host)
 
 
-def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None):
+def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None, hub=None):
+    if allow_ephemeral is None and hub is not None:
+        allow_ephemeral = ephemeral_workers_enabled(hub=hub)
     workers = scheduler.workers()
     partition_fleet_workers(
         workers, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral
@@ -245,10 +247,13 @@ def fleet_ready(scheduler, hosts, ephemeral_hosts=(), allow_ephemeral=None):
             raise RuntimeError(f"Fleet already missing capacity: {host['name']}")
 
 
-def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_hosts=()):
+def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_hosts=(),
+            allow_ephemeral=None, hub=None):
     if state_path.exists():
         raise RuntimeError(f"Interrupted rollout recorded in {state_path}; roll back that host first")
-    fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
+    fleet_ready(
+        scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral, hub=hub
+    )
     failures = []
     for host in hosts:
         release = releases[host["name"]]
@@ -268,7 +273,10 @@ def rollout(hosts, releases, transport, scheduler, team, state_path, ephemeral_h
         # with this rollout to remove two hosts' capacity. A host that still
         # runs the last deployed slot count is not drift; one that matches
         # neither that count nor the newly declared count is.
-        fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
+        fleet_ready(
+            scheduler, hosts, ephemeral_hosts=ephemeral_hosts,
+            allow_ephemeral=allow_ephemeral, hub=hub,
+        )
         release = releases[host["name"]]
         save(state_path, {"host": host["name"], "release": str(release)})
         print(f"--- Deploying {host['name']} from {release}", flush=True)
@@ -647,8 +655,12 @@ def main(argv=None):
                     hub_bin_sha = digest(root / "hub/nativelink")
             hosts = copy.deepcopy(fleet["hosts"])
             ephemeral_hosts = copy.deepcopy(fleet.get("ephemeral_hosts", []))
+            hub_cfg = _load_hub_cfg(fleet=fleet)
+            allow_ephemeral = ephemeral_workers_enabled(hub=hub_cfg)
             annotate_installed_slots(hosts, transport)
-            fleet_ready(scheduler, hosts, ephemeral_hosts=ephemeral_hosts)
+            fleet_ready(
+                scheduler, hosts, ephemeral_hosts=ephemeral_hosts, allow_ephemeral=allow_ephemeral
+            )
             _record_latest_best_effort(
                 transport,
                 version,
@@ -669,6 +681,7 @@ def main(argv=None):
                 args.team,
                 state_path,
                 ephemeral_hosts=ephemeral_hosts,
+                allow_ephemeral=allow_ephemeral,
             )
 
 

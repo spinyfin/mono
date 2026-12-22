@@ -391,6 +391,10 @@ def hub_config(path, hub_json5_text=None, fleet=None):
             raise ValueError(f"Hub host {value['host']!r} cannot be an ephemeral worker")
         if static_workers is not None and (set(static_workers) & set(ephemeral_workers)):
             raise ValueError("hub static_workers and ephemeral_workers must be disjoint")
+        if ephemeral_workers and not static_workers:
+            raise ValueError(
+                "hub ephemeral_workers requires a non-empty static_workers list"
+            )
 
     if fleet is not None:
         fleet_static = [h["name"] for h in fleet["hosts"]]
@@ -518,6 +522,8 @@ def render_hub_env(hub, hub_json5_text=None, fleet=None):
             )
     if set(static_names) & set(ephemeral_names):
         raise ValueError("Static and ephemeral worker names must be disjoint")
+    if ephemeral_names and not static_names:
+        raise ValueError("ephemeral workers require a non-empty static worker list")
     if hub.get("host") in ephemeral_names:
         raise ValueError(f"Hub host {hub.get('host')!r} cannot be an ephemeral worker")
 

@@ -227,6 +227,15 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         config.hub_config(rollback_hub, hub_json5_text=self.hub_json5_text, fleet=validated)
         self.assertFalse(config.ephemeral_workers_enabled(env={}, hub=rollback_hub))
 
+        # Ephemeral workers without a static list fail closed (unknown legacy
+        # workers must not be counted as required static capacity).
+        eph_only = copy.deepcopy(self.prod_hub)
+        eph_only["ephemeral_workers"] = ["az-spot-1"]
+        with self.assertRaisesRegex(ValueError, "non-empty static"):
+            config.hub_config(eph_only, hub_json5_text=self.hub_json5_text)
+        with self.assertRaisesRegex(ValueError, "non-empty static"):
+            config.render_hub_env(eph_only, hub_json5_text=self.hub_json5_text)
+
     def test_fleet_ready_across_static_optional_scale_in_and_static_loss(self):
         hosts = copy.deepcopy(self.prod_fleet["hosts"])
         ephemeral = copy.deepcopy(self.ephemeral_specs)
@@ -277,7 +286,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         spot1 = self._spot_row("az-spot-1", slots=16, idx=101)
 
         # Inert default (ephemeral_hosts empty): even az-spot-1 with worker_tier='spot' is rejected.
-        with self.assertRaisesRegex(RuntimeError, "Fleet inventory mismatch"):
+        with self.assertRaisesRegex(RuntimeError, "unapproved spot worker connected: az-spot-1"):
             controller.fleet_ready(self._scheduler(static_rows + [spot1]), hosts)
 
         # Runtime rollback switch NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0 restores static-only check.
@@ -288,16 +297,34 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
                     self._scheduler(static_rows + [spot1]), hosts, ephemeral_hosts=ephemeral
                 )
 
+        # Controller resolves the same switch from loaded hub.json health_env
+        # without requiring the env var in the controller process.
+        rollback_hub = copy.deepcopy(self.prod_hub)
+        rollback_hub["health_env"] = {"NL_HEALTH_EPHEMERAL_WORKERS_ENABLED": 0}
+        controller.fleet_ready(
+            self._scheduler(static_rows),
+            hosts,
+            ephemeral_hosts=ephemeral,
+            hub=rollback_hub,
+        )
+        with self.assertRaisesRegex(RuntimeError, "Fleet inventory mismatch"):
+            controller.fleet_ready(
+                self._scheduler(static_rows + [spot1]),
+                hosts,
+                ephemeral_hosts=ephemeral,
+                hub=rollback_hub,
+            )
+
         rejections = [
             (
                 "prefix-only unapproved spot worker",
                 static_rows + [self._spot_row("az-spot-3", slots=16, idx=201, tier="spot")],
-                "Fleet inventory mismatch",
+                "unapproved spot worker connected: az-spot-3",
             ),
             (
                 "unknown older-payload worker without worker_tier",
                 static_rows + [self._spot_row("rogue-linux", slots=16, idx=202, tier=None)],
-                "Fleet inventory mismatch",
+                "unexpected worker connected: rogue-linux",
             ),
             (
                 "approved spot identity missing worker_tier (older static payload shape)",
@@ -329,7 +356,7 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
                 "approved spot identity missing worker-host property",
                 static_rows
                 + [self._spot_row("az-spot-1", slots=16, idx=208, include_worker_host=False)],
-                "Fleet inventory mismatch",
+                "unapproved spot worker connected: az-spot-1",
             ),
             (
                 "duplicate approved spot registration",
@@ -343,12 +370,12 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
             (
                 "duplicate static worker registration",
                 static_rows + [self._static_row(hosts[0], idx=211)],
-                "Fleet inventory mismatch",
+                f"duplicate worker registration for {hosts[0]['name']}",
             ),
             (
                 "duplicate static worker masking missing static worker",
                 static_rows[1:] + [self._static_row(hosts[1], idx=212)],
-                "Fleet inventory mismatch",
+                f"duplicate worker registration for {hosts[1]['name']}",
             ),
             (
                 "static worker claiming worker_tier=spot",
@@ -467,6 +494,9 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
             (SOURCE / "worker-slots-exporter.py").read_bytes()
         )
         (install_dir / "worker-slots-exporter.py").chmod(0o755)
+        (install_dir / "worker_identity.py").write_bytes(
+            (SOURCE / "worker_identity.py").read_bytes()
+        )
 
         # Put az-spot-1 FIRST in workers list before non-headcrash static Linux worker
         # to prove _run_health_probes skips az-spot-1 and picks a static Linux worker,
@@ -522,7 +552,8 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         self.assertNotIn("az-spot-1", probed_hosts)
 
         # Now retire ephemeral_hosts back to inert production fleet and confirm preflight
-        # allows dropping NL_HEALTH_STATIC_WORKERS and NL_HEALTH_EPHEMERAL_WORKERS from hub.env.
+        # allows dropping NL_HEALTH_STATIC_WORKERS, NL_HEALTH_EPHEMERAL_WORKERS, and
+        # NL_HEALTH_EPHEMERAL_WORKERS_ENABLED from hub.env.
         inert_fleet = copy.deepcopy(self.prod_fleet)
         (release / "hosts.json").write_text(json.dumps(inert_fleet, indent=2) + "\n")
         (release / "hub/hub.env").write_bytes(
@@ -530,6 +561,9 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         )
         manifest["files"] = {name: bundle.digest(release / name) for name in manifest["files"]}
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (install_dir / "hub.env").write_bytes(
+            (install_dir / "hub.env").read_bytes() + b"NL_HEALTH_EPHEMERAL_WORKERS_ENABLED=0\n"
+        )
         retire_inst = hub_install.HubInstallation(
             release,
             hub_cfg,
@@ -547,3 +581,78 @@ class EphemeralWorkerFleetTests(unittest.TestCase):
         )
         with contextlib.redirect_stdout(io.StringIO()):
             retire_inst.preflight()
+
+    def test_recover_excludes_invalid_spot_workers_and_keeps_static_wait(self):
+        fleet = copy.deepcopy(self.prod_fleet)
+        fleet["ephemeral_hosts"] = copy.deepcopy(self.ephemeral_specs)
+
+        version = "39002-" + "f" * 40
+        binaries = self.root / "bins-recover"
+        binaries.mkdir()
+        for name in ("nativelink", "release-probe", "LICENSE"):
+            (binaries / name).write_text("worker-bin")
+        (binaries / "hub").mkdir()
+        (binaries / "hub/nativelink").write_text("hub-bin-v2")
+        output = self.root / "out-recover"
+        bundle.pack(REPO, binaries, output, version, "linux-x86_64")
+        archive = output / "linux-x86_64.tar.gz"
+        release = self.root / "releases" / version
+        bundle.unpack(archive, bundle.digest(archive), release)
+
+        install_dir = self.root / "installed-hub-recover"
+        install_dir.mkdir()
+        data_dir = self.root / "hub-data-recover"
+        data_dir.mkdir()
+        (data_dir / "ac-content").mkdir()
+        hub_cfg = copy.deepcopy(self.prod_hub)
+        hub_cfg["install_dir"] = str(install_dir)
+        hub_cfg["data_dir"] = str(data_dir)
+        hub_cfg["watch_window_seconds"] = 0
+        (install_dir / "nativelink").write_text("hub-bin-v1")
+        (install_dir / "nativelink").chmod(0o755)
+        (install_dir / "hub.json5").write_bytes((SOURCE / "hub.json5").read_bytes())
+        (install_dir / "hub.env").write_bytes(
+            config.render_hub_env(hub_cfg, hub_json5_text=self.hub_json5_text)
+        )
+        (install_dir / "worker-slots-exporter.py").write_bytes(
+            (SOURCE / "worker-slots-exporter.py").read_bytes()
+        )
+        (install_dir / "worker-slots-exporter.py").chmod(0o755)
+        (install_dir / "worker_identity.py").write_bytes(
+            (SOURCE / "worker_identity.py").read_bytes()
+        )
+
+        empiricist = next(h for h in fleet["hosts"] if h["name"] == "empiricist")
+        anaplian = next(h for h in fleet["hosts"] if h["name"] == "anaplian")
+        static_subset = [self._static_row(empiricist, idx=1), self._static_row(anaplian, idx=2)]
+        invalid_spot = self._spot_row("az-spot-1", slots=16, idx=501, tier=None)
+        duplicate_spot = [
+            self._spot_row("az-spot-2", slots=16, idx=502),
+            self._spot_row("az-spot-2", slots=16, idx=503),
+        ]
+        runtime = FakeHubRuntime(install_dir)
+        inst = hub_install.HubInstallation(
+            release,
+            hub_cfg,
+            fleet,
+            runtime,
+            scheduler=self._scheduler(static_subset + [invalid_spot] + duplicate_spot),
+            watch_seconds=0,
+            run_probe=False,
+            status_get_fn=lambda _url, timeout=10: (200, "ok"),
+            statvfs_fn=lambda _: _fake_statvfs(5_000_000_000_000, 10_000_000_000),
+            du_fn=lambda _: 0,
+            st_dev_fn=lambda p: 1 if Path(p) == data_dir else 2,
+            version_fn=lambda _: "nativelink 1.8.6+zstd",
+            sleep_fn=lambda _: None,
+        )
+        snapshot = inst.snapshot()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            inst.recover(
+                snapshot, expected_hosts={empiricist["name"], anaplian["name"]}
+            )
+        logged = stdout.getvalue()
+        self.assertIn("WARNING: ignoring optional/invalid worker", logged)
+        self.assertIn("invalid worker_tier None", logged)
+        self.assertIn("Duplicate ephemeral worker registration: az-spot-2", logged)

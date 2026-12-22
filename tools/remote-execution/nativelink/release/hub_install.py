@@ -33,8 +33,17 @@ from config import (
     render_hub_env,
     validate_retirement_path,
 )
-from health import Scheduler, parse_worker_id_host
+from health import Scheduler
 from install import RESTORED_EXIT_CODE, RestoredAfterFailure, atomic, run, save
+
+_IDENTITY_DIR = str(Path(__file__).resolve().parent.parent)
+if _IDENTITY_DIR not in sys.path:
+    sys.path.insert(0, _IDENTITY_DIR)
+from worker_identity import (  # noqa: E402
+    KIND_EPHEMERAL,
+    KIND_STATIC,
+    classify_worker,
+)
 
 # The hub deploy committed and is healthy, but post-commit Grafana alert sync
 # failed. Distinct from RESTORED_EXIT_CODE: nothing is rolled back, and the
@@ -47,6 +56,9 @@ class AlertsSyncFailed(RuntimeError):
 
 
 HUB_MANAGED_FILES = ("nativelink", "hub.json5", "hub.env", "worker-slots-exporter.py")
+# Introduced after existing hubs; required in new bundles, optional in old snapshots.
+HUB_EXPORTER_LIBS = ("worker_identity.py",)
+HUB_INSTALL_FILES = HUB_MANAGED_FILES + HUB_EXPORTER_LIBS
 HUB_CORE_FILES = ("nativelink", "hub.json5", "hub.env")
 HUB_EXECUTABLE_FILES = frozenset(("nativelink", "worker-slots-exporter.py"))
 _UNIT_OWNED_NL_ENV_VARS = frozenset(("NL_LOG",))
@@ -55,6 +67,7 @@ _RETIRED_HUB_ENV_KEYS = frozenset((
     "NL_HUB_CAS_MAX_BYTES",
     "NL_HEALTH_STATIC_WORKERS",
     "NL_HEALTH_EPHEMERAL_WORKERS",
+    "NL_HEALTH_EPHEMERAL_WORKERS_ENABLED",
 ))
 
 # How long to wait for a started hub to answer /status with HTTP 200 (deploy and the
@@ -889,7 +902,7 @@ class HubInstallation:
         if manifest["platform"] != "linux-x86_64":
             raise RuntimeError(f"Hub requires linux-x86_64 bundle, got {manifest['platform']}")
         cand_dir = self._candidate_dir()
-        for name in HUB_MANAGED_FILES:
+        for name in HUB_INSTALL_FILES:
             path = cand_dir / name
             if not path.is_file() or path.is_symlink():
                 raise RuntimeError(f"Missing hub release artifact: hub/{name}")
@@ -931,7 +944,7 @@ class HubInstallation:
             print(f"-installed: {inst_ver} (sha256={inst_sha})", flush=True)
             print(f"+candidate: {cand_ver} (sha256={cand_sha})", flush=True)
 
-        for name in ("hub.json5", "hub.env", "worker-slots-exporter.py"):
+        for name in ("hub.json5", "hub.env", "worker-slots-exporter.py", "worker_identity.py"):
             installed = self.root / name
             old_text = installed.read_text() if installed.is_file() else None
             self._print_file_diff(name, old_text, (cand_dir / name).read_text(), f"installed:{installed}")
@@ -1017,6 +1030,12 @@ class HubInstallation:
             dst = directory / name
             shutil.copy2(src, dst)
             files[name] = digest(dst)
+        for name in HUB_EXPORTER_LIBS:
+            src = self.root / name
+            if src.is_file() and not src.is_symlink():
+                dst = directory / name
+                shutil.copy2(src, dst)
+                files[name] = digest(dst)
         return {
             "directory": str(directory),
             "version": self.state.get("version", "imported"),
@@ -1032,8 +1051,11 @@ class HubInstallation:
             or not directory.is_dir()
         ):
             raise RuntimeError("Invalid hub rollback snapshot directory")
-        expected = set(HUB_MANAGED_FILES)
-        if set(record["files"]) != expected or {p.name for p in directory.iterdir()} != expected:
+        expected_core = set(HUB_MANAGED_FILES)
+        allowed = expected_core | set(HUB_EXPORTER_LIBS)
+        recorded = set(record["files"])
+        on_disk = {p.name for p in directory.iterdir()}
+        if not expected_core <= recorded or recorded != on_disk or not recorded <= allowed:
             raise RuntimeError("Incomplete or unexpected hub rollback snapshot files")
         for name, checksum in record["files"].items():
             path = directory / name
@@ -1042,9 +1064,11 @@ class HubInstallation:
         return directory
 
     def write_installation(self, directory):
-        for name in HUB_MANAGED_FILES:
+        for name in HUB_INSTALL_FILES:
             src = Path(directory) / name
             if not src.is_file() or src.is_symlink():
+                if name in HUB_EXPORTER_LIBS:
+                    continue
                 raise RuntimeError(f"Missing hub file to install: {name}")
             mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
             dst = self.root / name
@@ -1079,50 +1103,42 @@ class HubInstallation:
             return {}
         return {h["name"]: h for h in (self.fleet or {}).get("ephemeral_hosts", [])}
 
-    def _is_valid_ephemeral_worker(self, worker, ephemeral_specs, seen_ephemeral=None):
-        if not ephemeral_specs:
-            return False
-        props = worker.get("platform_properties") or {}
-        host = props.get("worker-host")
-        if not isinstance(host, str) or host not in ephemeral_specs:
-            return False
-        spec = ephemeral_specs[host]
-        wid = worker.get("id")
-        id_host, _ = parse_worker_id_host(wid)
-        if not isinstance(wid, str) or id_host != host:
-            raise RuntimeError(f"Ephemeral worker {host} has mismatched worker id {wid!r}")
-        if props.get("worker_tier") != "spot":
-            raise RuntimeError(
-                f"Ephemeral worker {host} has invalid worker_tier {props.get('worker_tier')!r}; "
-                "expected 'spot'"
+    def _static_specs(self):
+        return {h["name"]: h for h in (self.fleet or {}).get("hosts", [])}
+
+    def _classify_connected_workers(self, workers):
+        """Partition scheduler workers; optional-worker anomalies are logged and excluded."""
+        enabled = ephemeral_workers_enabled(hub=self.hub)
+        static_specs = self._static_specs()
+        ephemeral_specs = self._approved_ephemeral_specs()
+        seen_static = set()
+        seen_ephemeral = set()
+        static_workers = []
+        for worker in workers:
+            result = classify_worker(
+                worker,
+                static_specs,
+                ephemeral_specs,
+                seen_static,
+                seen_ephemeral,
+                enabled=enabled,
             )
-        want_os = "macos" if spec["platform"].startswith("darwin") else "linux"
-        if props.get("OSFamily") != want_os:
-            raise RuntimeError(
-                f"Ephemeral worker {host} has mismatched OSFamily {props.get('OSFamily')!r}; "
-                f"expected {want_os!r}"
+            if result.kind == KIND_EPHEMERAL:
+                continue
+            if result.kind == KIND_STATIC:
+                static_workers.append(worker)
+                continue
+            print(
+                f"WARNING: ignoring optional/invalid worker during hub worker wait: {result.reason}",
+                flush=True,
             )
-        if seen_ephemeral is not None:
-            if host in seen_ephemeral:
-                raise RuntimeError(f"Duplicate ephemeral worker registration: {host}")
-            seen_ephemeral.add(host)
-        return True
+        return static_workers
 
     def _connected_host_names(self):
         workers = self.scheduler.workers()
-        enabled = ephemeral_workers_enabled(hub=self.hub)
-        ephemeral_specs = self._approved_ephemeral_specs()
-        seen_ephemeral = set()
         names = set()
-        for worker in workers:
-            if self._is_valid_ephemeral_worker(worker, ephemeral_specs, seen_ephemeral):
-                continue
-            props = worker.get("platform_properties") or {}
-            host = props.get("worker-host")
-            if enabled and "worker_tier" in props and props.get("worker_tier") != "local":
-                raise RuntimeError(
-                    f"Worker {host!r} has unexpected worker_tier {props.get('worker_tier')!r}"
-                )
+        for worker in self._classify_connected_workers(workers):
+            host = (worker.get("platform_properties") or {}).get("worker-host")
             if host:
                 names.add(host)
         return names
@@ -1205,17 +1221,9 @@ class HubInstallation:
                 w for w in workers
                 if not w.get("is_paused") and not w.get("is_draining")
             ]
-            ephemeral_enabled = ephemeral_workers_enabled(hub=self.hub)
-            ephemeral_specs = self._approved_ephemeral_specs()
-            seen_ephemeral = set()
-            static_active = []
-            for w in active_workers:
-                if self._is_valid_ephemeral_worker(w, ephemeral_specs, seen_ephemeral):
-                    continue
-                props = w.get("platform_properties") or {}
-                if ephemeral_enabled and "worker_tier" in props and props.get("worker_tier") != "local":
-                    continue
-                static_active.append(w)
+            static_active = [
+                w for w in self._classify_connected_workers(active_workers)
+            ]
             connected = {
                 (w.get("platform_properties") or {}).get("worker-host")
                 for w in static_active
@@ -1420,30 +1428,40 @@ class HubInstallation:
         cand_dir = self._candidate_dir()
 
         if self._core_already_running_candidate(cand_dir, retirements):
-            exporter_src = cand_dir / "worker-slots-exporter.py"
-            exporter_dst = self.root / "worker-slots-exporter.py"
-            exporter_changed = (
-                not exporter_dst.is_file()
-                or exporter_dst.is_symlink()
-                or digest(exporter_dst) != digest(exporter_src)
-            )
-            if exporter_changed:
-                old_exporter = exporter_dst.read_bytes() if exporter_dst.is_file() else None
-                try:
-                    atomic(exporter_dst, exporter_src.read_bytes(), 0o755)
-                    if digest(exporter_dst) != digest(exporter_src):
-                        raise RuntimeError("Installed hub exporter checksum mismatch")
+            exporter_changed = False
+            previous = {}
+            try:
+                for name in ("worker-slots-exporter.py",) + HUB_EXPORTER_LIBS:
+                    src = cand_dir / name
+                    dst = self.root / name
+                    mode = 0o755 if name in HUB_EXECUTABLE_FILES else 0o644
+                    if (
+                        not dst.is_file()
+                        or dst.is_symlink()
+                        or digest(dst) != digest(src)
+                    ):
+                        exporter_changed = True
+                    if dst.is_file() and not dst.is_symlink():
+                        previous[name] = (dst.read_bytes(), stat.S_IMODE(dst.stat().st_mode))
+                    atomic(dst, src.read_bytes(), mode)
+                    if digest(dst) != digest(src):
+                        raise RuntimeError(f"Installed hub file checksum mismatch: {name}")
+                if exporter_changed:
                     self.runtime.restart_exporter()
-                except BaseException:
-                    if old_exporter is not None:
-                        atomic(exporter_dst, old_exporter, 0o755)
-                        try:
-                            self.runtime.restart_exporter()
-                        except Exception:
-                            pass
-                    raise
-            elif not self.runtime.exporter_active():
-                self.runtime.restart_exporter()
+                elif not self.runtime.exporter_active():
+                    self.runtime.restart_exporter()
+            except BaseException:
+                for name, (payload, mode) in previous.items():
+                    try:
+                        atomic(self.root / name, payload, mode)
+                    except Exception:
+                        pass
+                if previous:
+                    try:
+                        self.runtime.restart_exporter()
+                    except Exception:
+                        pass
+                raise
             pid = self.runtime.main_pid()
             self._verify_hub_up_and_workers(expected_hosts, pid)
             build_number, commit = _parse_build_number(manifest["version"])
