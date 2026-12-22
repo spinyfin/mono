@@ -534,6 +534,9 @@ pub use boss_execution_contracts::{
 #[derive(bon::Builder)]
 #[builder(on(String, into), finish_fn(name = build_inner, vis = ""))]
 pub struct ExecutionCoordinator {
+    /// Runtime policy: keep detached workers' run rows open until terminalization.
+    #[builder(default = Arc::new(|| true))]
+    worker_run_lifetime: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) work_db: Arc<WorkDb>,
     worker_pool: WorkerPool,
     /// Dedicated pool for automation triage and automation-produced task

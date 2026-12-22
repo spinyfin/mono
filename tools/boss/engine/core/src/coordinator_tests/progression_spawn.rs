@@ -415,3 +415,80 @@ async fn a_progression_credential_failure_holds_the_driver_without_charging_retr
         f.db.get_execution(&run.id).unwrap()
     );
 }
+
+#[tokio::test]
+async fn progression_run_lifetime_follows_the_live_flag_and_terminal_outcome() {
+    for enabled in [true, false] {
+        for terminal in ["completed", "failed", "orphaned"] {
+            let f = fixture();
+            let (_item_id, execution) = f.stuck_item_with_progression_run();
+            let (mut coordinator, cube, _runner) = f.coordinator(FakeExecutionRunner::default());
+            Arc::get_mut(&mut coordinator)
+                .unwrap()
+                .set_worker_run_lifetime(Arc::new(move || enabled));
+            coordinator.drain_ready_queue_for_test().await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while if enabled {
+                    !f.db.prompt_acceptance_recorded(&execution.id).unwrap()
+                } else {
+                    !f.db
+                        .list_runs(&execution.id)
+                        .unwrap()
+                        .iter()
+                        .any(|run| run.finished_at.is_some())
+                } {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("progression spawn records its outcome");
+            let spawned = f.db.list_runs(&execution.id).unwrap().pop().unwrap();
+            assert_eq!(spawned.status, if enabled { "active" } else { "completed" });
+            assert_eq!(spawned.finished_at.is_none(), enabled);
+            assert_eq!(spawned.result_summary.is_none(), enabled);
+            assert_no_cube_call(&cube).await;
+
+            // Give the worker a measurable lifetime without a wall-clock delay.
+            if enabled {
+                f.db.connect()
+                    .unwrap()
+                    .execute(
+                        "UPDATE work_runs SET started_at = CAST(strftime('%s', 'now') AS INTEGER) - 480 WHERE id = ?1",
+                        [&spawned.id],
+                    )
+                    .unwrap();
+            }
+            match terminal {
+                "completed" => {
+                    f.db.connect()
+                        .unwrap()
+                        .execute(
+                            "UPDATE work_executions SET progression_disposition = 'progressed' WHERE id = ?1",
+                            [&execution.id],
+                        )
+                        .unwrap();
+                    f.db.finish_progression_declared(&execution.id).unwrap().unwrap();
+                }
+                "failed" => {
+                    f.db.fail_progression_execution(&execution.id, "driver exited")
+                        .unwrap()
+                        .unwrap();
+                }
+                "orphaned" => {
+                    f.db.mark_execution_orphaned(&execution.id, "pane disappeared").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let closed = f.db.list_runs(&execution.id).unwrap().pop().unwrap();
+            assert_eq!(closed.id, spawned.id);
+            assert!(closed.finished_at.is_some());
+            if enabled {
+                assert_eq!(closed.status, terminal);
+                let elapsed = closed.finished_at.as_ref().unwrap().parse::<i64>().unwrap()
+                    - closed.started_at.as_ref().unwrap().parse::<i64>().unwrap();
+                assert!(elapsed >= 480, "progression lifetime was truncated: {elapsed}");
+            }
+            let _ = boss_execution_contracts::progression_scratch::remove_scratch_dir(&execution.id);
+        }
+    }
+}

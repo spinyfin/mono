@@ -551,8 +551,7 @@ impl WorkDb {
 
         // Update the most-recent run for this execution: if a summary is
         // provided and the run's existing summary is empty, capture it.
-        // The run is typically already `completed` because the
-        // PaneSpawnRunner records completion immediately on spawn.
+        // Open runs are closed by stage_execution_terminal in this transaction.
         if let Some(summary) = result_summary {
             let trimmed = summary.trim();
             if !trimmed.is_empty() {

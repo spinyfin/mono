@@ -1215,10 +1215,11 @@ async fn a_spawn_that_resolved_alive_is_not_driven_again_by_the_sweep() {
         let count = |peer: &Peer, f: fn(&Command) -> bool| peer.commands().iter().filter(|c| f(c)).count();
         let spawns = count(&peer, |c| matches!(c.body, Some(command::Body::Spawn(_))));
         let adopts = count(&peer, |c| matches!(c.body, Some(command::Body::Adopt(_))));
-        until("the launch run to finish", || {
-            fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+        until("the launch to be confirmed", || {
+            fx.db.prompt_acceptance_recorded(&execution.id).unwrap()
         })
         .await;
+        assert!(!fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty());
         let assignment = fx.db.spoke_assignment_for_execution(&execution.id).unwrap().unwrap();
         let strand_flag = || {
             fx.db
@@ -1321,11 +1322,12 @@ async fn an_unanswered_spawn_still_in_pre_attention_retries_is_reconciled_after_
             "the resumed driver to reconcile the late spawn result",
             || {
                 fx.db.open_spoke_assignment_for_pane_pid(HOST, 4242).unwrap().is_some()
-                    && fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty()
+                    && fx.db.prompt_acceptance_recorded(&execution.id).unwrap()
             },
             || command_idle(&fx),
         )
         .await;
+        assert!(!fx.db.active_run_ids_for_execution(&execution.id).unwrap().is_empty());
         assert_never_failed(&fx, &execution.id);
     })
     .await;

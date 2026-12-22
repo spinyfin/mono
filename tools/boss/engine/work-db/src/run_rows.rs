@@ -1206,17 +1206,9 @@ impl WorkDb {
     /// over SSH and reaps the ones that are provably gone.
     ///
     /// **Liveness is judged on the EXECUTION, never on `work_runs.status`.**
-    /// This query used to require `r.status = 'active'`, which made it
-    /// return nothing in production and silently disabled both consumers:
-    /// `coordinator::record_run_completion` sets `run_status = 'completed'`
-    /// within milliseconds of a successful spawn for *every* wait state,
-    /// including `WorkerPaneAlive` — the `work_runs` row tracks the
-    /// engine's dispatch/spawn ACTION (a ~5-8s lifetime), not the worker's
-    /// (see the note at that call site). A live remote worker therefore
-    /// spends its entire life on a `completed` run row. The bug was
-    /// invisible to the existing unit tests because their fixtures call
-    /// `start_execution_run_on_host` and never `finish_execution_run`, so
-    /// the run stayed `active` in a way it never does in production.
+    /// Detached workers keep their run open until they end. Execution liveness
+    /// also covers legacy runs closed at spawn and launches made with the
+    /// worker-run-lifetime kill switch off.
     ///
     /// Local runs are excluded (`host_id != 'local'`): a local worker is a
     /// child of the previous engine and is already gone, and the local

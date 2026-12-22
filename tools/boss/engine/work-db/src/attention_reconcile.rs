@@ -103,7 +103,8 @@ const REAL_RUN_START: &str = "(r.started_at IS NOT NULL AND NOT (r.status = 'fai
 /// never advances — reproducing the exact defect this pass exists to fix.
 fn work_resumed_evidence() -> String {
     // Run insertion precedes spawn. A pane-spawn failure therefore needs a
-    // completed spawn run, not merely another attempt (active or failed).
+    // confirmed launch, not merely another attempt (active or failed).
+    // Completed rows remain evidence for legacy launches closed at spawn.
     // Other WorkResumed signals retain their run-start clearing contract,
     // including the generic self-exclusion: a later run of the *same*
     // execution does not clear those kinds. The retired
@@ -118,7 +119,7 @@ fn work_resumed_evidence() -> String {
              WHERE e.work_item_id = {ATTENTION_WORK_ITEM}
                AND e.kind <> 'progression'
                AND {REAL_RUN_START}
-               AND (work_attention_items.kind != 'pane_spawn_failed' OR r.status = 'completed')
+               AND (work_attention_items.kind != 'pane_spawn_failed' OR r.status = 'completed' OR r.prompt_confirmed = 1)
                AND CAST(r.started_at AS INTEGER) >= CAST({ATTENTION_RAISED_AT} AS INTEGER)
                AND (
                     work_attention_items.kind = 'question_resume_dispatch_failed'

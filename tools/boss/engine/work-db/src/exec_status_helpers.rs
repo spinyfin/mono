@@ -124,6 +124,20 @@ pub(crate) fn stage_execution_terminal(
     task_id: &str,
 ) -> Result<()> {
     if let Some(execution) = query_execution(conn, execution_id)? {
+        // Every terminal path must settle detached worker runs, including PR
+        // delivery, no-op completion and cancellation. Preserve already closed
+        // attempts and any more specific outcome written by the terminalizer.
+        if execution.status.is_terminal() {
+            conn.execute(
+                "UPDATE work_runs SET status = ?2, finished_at = ?3
+                 WHERE execution_id = ?1 AND finished_at IS NULL",
+                params![
+                    execution_id,
+                    execution.status.as_str(),
+                    execution.finished_at.as_deref().unwrap_or(&now_string())
+                ],
+            )?;
+        }
         crate::ci_repair_outcomes::record_terminal_execution(conn, &execution)?;
         crate::execution_guardrails::settle_active_waits_for_terminal_execution(conn, &execution)?;
         if execution.kind == ExecutionKind::PrReview {
