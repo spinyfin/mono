@@ -850,20 +850,7 @@ async fn send_input_fails_visibly_when_the_long_tool_call_does_not_stop() {
 /// Put a parked worker back mid-turn, the way a long tool call does: a
 /// `PreToolUse` with no balancing `Stop`.
 pub(super) fn resume_into_long_tool_call(server_state: &ServerState, slot_id: u8) {
-    use boss_protocol::{WorkerActivity, WorkerEvent};
-    server_state.live_worker_states.apply_event(
-        slot_id,
-        &WorkerEvent::PreToolUse {
-            session_id: "test-sess".into(),
-            tool_name: "Bash".into(),
-            tool_input: serde_json::json!({}),
-        },
-    );
-    assert_eq!(
-        server_state.live_worker_states.get(slot_id).unwrap().activity,
-        WorkerActivity::Working,
-        "precondition: the slot must be mid-turn",
-    );
+    super::super::test_api::fixtures::resume_into_long_tool_call_state(server_state, slot_id);
 }
 
 /// Park `slot_id` (as the driver's turn-boundary signal would) once at least

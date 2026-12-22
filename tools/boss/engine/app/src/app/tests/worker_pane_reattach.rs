@@ -105,36 +105,7 @@ pub(super) async fn answer_list_hosted_panes(
     sink: &SessionSink,
     hosted: Vec<(String, u8)>,
 ) {
-    let envelope = tokio::time::timeout(Duration::from_secs(10), sink.next())
-        .await
-        .expect("ListHostedPanes request timed out")
-        .expect("ListHostedPanes request");
-    let request_id = match &envelope.payload {
-        FrontendEvent::EngineRequest {
-            request_id,
-            request: EngineToAppRequest::ListHostedPanes(_),
-        } => request_id.clone(),
-        other => panic!("expected ListHostedPanes EngineRequest, got {other:?}"),
-    };
-    server_state
-        .deliver_app_response(
-            "session-app",
-            &request_id,
-            EngineToAppResponse::ListHostedPanes {
-                result: Ok(boss_protocol::ListHostedPanesResult {
-                    panes: hosted
-                        .into_iter()
-                        .map(|(run_id, slot_id)| boss_protocol::HostedPaneEntry {
-                            run_id,
-                            slot_id,
-                            summary: None,
-                            task_title: None,
-                        })
-                        .collect(),
-                }),
-            },
-        )
-        .await;
+    super::super::test_api::fixtures::answer_list_hosted_panes_state(server_state, sink, hosted).await;
 }
 
 /// The core fix: a live, tmux-hosted run with no app viewer gets

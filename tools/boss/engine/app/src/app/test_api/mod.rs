@@ -5,7 +5,7 @@
 //! signatures never mention `ServerState`. Compiled into the app fixture rlib
 //! (`feature = "test-support"`) and into remaining in-crate `app_test`.
 
-mod fixtures;
+pub(crate) mod fixtures;
 mod handlers;
 
 use std::sync::Arc;
@@ -739,17 +739,43 @@ pub fn test_server_state_with_flag_registries(
     })
 }
 
-pub fn test_server_state_with_source_collector(
+pub(crate) fn source_collector_overrides(
     collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
     branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
-) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(ServerStateOverrides {
+) -> ServerStateOverrides {
+    ServerStateOverrides {
         cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
         execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
         source_packet_collector: Some(collector),
         branch_verifier: Some(branch_verifier),
         ..Default::default()
-    })
+    }
+}
+
+pub fn test_server_state_with_source_collector(
+    collector: boss_engine_completion::review_guide_capture::SourcePacketCollector,
+    branch_verifier: Arc<dyn boss_engine_completion::BranchVerifier>,
+) -> (TestServer, tempfile::TempDir) {
+    TestServer::with_overrides(source_collector_overrides(collector, branch_verifier))
+}
+
+pub(crate) fn fakes_pr_detector_overrides(
+    pr_detector: Arc<dyn boss_engine_completion::PrDetector>,
+    workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
+    branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
+) -> ServerStateOverrides {
+    ServerStateOverrides {
+        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
+        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
+        pr_detector: Some(pr_detector),
+        branch_verifier,
+        pr_state_checker: Some(Arc::new(
+            boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
+                .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
+        )),
+        workspace_diff_verifier,
+        ..Default::default()
+    }
 }
 
 pub fn test_server_state_with_fakes_and_pr_detector(
@@ -764,18 +790,11 @@ pub fn test_server_state_with_fakes_pr_detector_and_verifier(
     workspace_diff_verifier: Option<Arc<dyn boss_engine_completion::WorkspaceDiffVerifier>>,
     branch_verifier: Option<Arc<dyn boss_engine_completion::BranchVerifier>>,
 ) -> (TestServer, tempfile::TempDir) {
-    TestServer::with_overrides(ServerStateOverrides {
-        cube_client: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube)),
-        execution_runner: Some(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsRunner)),
-        pr_detector: Some(pr_detector),
-        branch_verifier,
-        pr_state_checker: Some(Arc::new(
-            boss_work_db::FakePrStateChecker::always(boss_work_db::PrOpenState::Open)
-                .with_base(boss_work_db::PrBaseVerdict::DefaultBranch),
-        )),
+    TestServer::with_overrides(fakes_pr_detector_overrides(
+        pr_detector,
         workspace_diff_verifier,
-        ..Default::default()
-    })
+        branch_verifier,
+    ))
 }
 
 pub fn make_session_sink() -> Arc<SessionSink> {

@@ -4,7 +4,7 @@ mod blocking_dialog;
 mod credentials;
 mod frontend_metrics;
 mod guardrail_events;
-pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink, response_envelope, topic_envelope};
 
 /// Build a `ServerState` backed by a throwaway on-disk DB. The returned
 /// `TempDir` must be kept alive for as long as the `ServerState` is used —
@@ -21,7 +21,6 @@ pub(super) fn test_server_state_with_flag_registries(
     let (state, dir) = super::test_api::proposal_server::test_server_state_with_flag_registries(flags, experiments);
     (state.inner.clone(), dir)
 }
-
 
 pub(super) fn test_server_state_with_overrides(
     overrides: ServerStateOverrides,
@@ -286,7 +285,11 @@ pub(super) fn execution_id_with_driver(server_state: &ServerState, driver: Optio
 }
 
 mod answer_agent_lifecycle;
+mod approval_prompt;
+mod attachments;
+mod automation_payloads;
 mod awaiting_input_status;
+mod context;
 mod coordinator_chat;
 mod coordinator_chat_stream;
 mod coordinator_guidance;
@@ -297,6 +300,11 @@ mod coordinator_thread_followup;
 mod coordinator_threads;
 mod driver_start_signal;
 mod driver_traffic_levels;
+mod driver_traffic_split;
+mod engine_health_report;
+mod engine_pool_config;
+mod experiment_eligibility;
+mod feature_flags;
 mod wait_resume;
 mod finding_decision_loop {
     use super::*;
@@ -449,9 +457,11 @@ mod finding_decision_loop {
     }
 }
 mod interleaved_frames;
+mod metadata_persistence;
 mod open_document;
 mod parked_delivery;
 mod pause_bypass_recheck;
+mod pr_status;
 mod probe_delivery;
 mod probe_delivery_deadline;
 mod probe_interrupt;
@@ -465,10 +475,19 @@ mod review_guide_viewer;
 mod selected_product;
 mod semantic_progress_ingress;
 mod shutdown_workers;
-pub(super) use super::tmux_stub;
+mod t02;
+mod t03;
+mod t04;
+mod t05;
+mod t06;
+mod t07;
+mod task_flag_audit;
+mod task_update_notice;
+mod tmux_stub;
 mod tmux_teardown;
 mod tmux_worker_statuses;
 mod transient_recovery_slot_release;
+mod trust_authorization;
 mod unpark_reconcile;
 mod viewer_reconcile;
 mod worker_pane_interaction;

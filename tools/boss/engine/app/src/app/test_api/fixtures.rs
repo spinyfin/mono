@@ -1,39 +1,61 @@
 //! Shared worker/tmux fixture helpers for independent app suites.
+//!
+//! State-taking `*_state` helpers are `pub(crate)` so both the retained
+//! in-crate `app::tests` modules and the public `TestServer` wrappers below
+//! share one implementation without exposing `ServerState` outside the crate.
 
+use super::super::ServerState;
 use super::TestServer;
 use super::handlers::tmux_stub;
 use boss_engine_runtime::test_support::request_manual_execution;
-use boss_protocol::{WorkerActivity, WorkerEvent};
+use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendEvent, WorkerActivity, WorkerEvent};
+use boss_rpc_session_queue::session_queue::SessionSink;
 use std::sync::Arc;
 use std::time::Duration;
 
-use boss_protocol::{EngineToAppRequest, EngineToAppResponse, FrontendEvent};
-use boss_rpc_session_queue::session_queue::SessionSink;
-
-/// Register `run_id` → `slot_id` and seed live state at Idle.
-pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
-    server.worker_registry.register_run_slot(run_id, slot_id);
-    server
+/// Register `run_id` → `slot_id` and seed live state at
+/// [`boss_protocol::WorkerActivity::Idle`] so typed-input helpers accept text.
+pub(crate) fn register_idle_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
+    server_state.worker_registry.register_run_slot(run_id, slot_id);
+    server_state
         .live_worker_states
         .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server
+    server_state
         .live_worker_states
         .set_activity_for_test(slot_id, WorkerActivity::Idle);
     assert_eq!(
-        server.live_worker_states.get(slot_id).unwrap().activity,
+        server_state.live_worker_states.get(slot_id).unwrap().activity,
         WorkerActivity::Idle,
         "register_idle_worker precondition: slot must be Idle",
     );
 }
 
-pub fn register_idle_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
-    let execution_id = execution_id_with_driver(server, driver);
-    register_idle_worker(server, &execution_id, slot_id);
+/// Register `run_id` → `slot_id` and seed live state at Idle.
+pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
+    register_idle_worker_state(&server.inner, run_id, slot_id);
+}
+
+pub(crate) fn register_idle_worker_with_driver_state(
+    server_state: &ServerState,
+    slot_id: u8,
+    driver: Option<&str>,
+) -> String {
+    let execution_id = execution_id_with_driver_state(server_state, driver);
+    register_idle_worker_state(server_state, &execution_id, slot_id);
     execution_id
 }
 
-pub fn register_tmux_identity_for_test(server: &TestServer, execution_id: &str, session_name: &str, spawn_token: &str) {
-    let db = server.work_db.as_ref();
+pub fn register_idle_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
+    register_idle_worker_with_driver_state(&server.inner, slot_id, driver)
+}
+
+pub(crate) fn register_tmux_identity_for_state(
+    server_state: &ServerState,
+    execution_id: &str,
+    session_name: &str,
+    spawn_token: &str,
+) {
+    let db = server_state.work_db.as_ref();
     if db.list_runs(execution_id).unwrap().is_empty() {
         db.start_execution_run(execution_id, "worker-1", "repo-1", "lease-1", "ws-1", "/tmp/ws")
             .expect("start_execution_run for tmux identity fixture");
@@ -48,27 +70,40 @@ pub fn register_tmux_identity_for_test(server: &TestServer, execution_id: &str, 
     );
 }
 
+pub fn register_tmux_identity_for_test(server: &TestServer, execution_id: &str, session_name: &str, spawn_token: &str) {
+    register_tmux_identity_for_state(&server.inner, execution_id, session_name, spawn_token);
+}
+
+pub(crate) fn install_live_tmux_delivery_for_state(
+    server_state: &ServerState,
+    run_id: &str,
+    slot_id: u8,
+    session_name: &str,
+) -> Arc<tmux_stub::RecordingPaneRunner> {
+    server_state
+        .worker_registry
+        .register_tmux_run_slot(run_id, slot_id, session_name);
+    register_tmux_identity_for_state(server_state, run_id, session_name, tmux_stub::TEST_SPAWN_TOKEN);
+    let runner = Arc::new(tmux_stub::RecordingPaneRunner::new(session_name));
+    *server_state.pane.delivery_tmux_override.write().unwrap() = Some(tmux_stub::tmux_with_runner(runner.clone()));
+    runner
+}
+
 pub fn install_live_tmux_delivery(
     server: &TestServer,
     run_id: &str,
     slot_id: u8,
     session_name: &str,
 ) -> Arc<tmux_stub::RecordingPaneRunner> {
-    server
-        .worker_registry
-        .register_tmux_run_slot(run_id, slot_id, session_name);
-    register_tmux_identity_for_test(server, run_id, session_name, tmux_stub::TEST_SPAWN_TOKEN);
-    let runner = Arc::new(tmux_stub::RecordingPaneRunner::new(session_name));
-    *server.pane.delivery_tmux_override.write().unwrap() = Some(tmux_stub::tmux_with_runner(runner.clone()));
-    runner
+    install_live_tmux_delivery_for_state(&server.inner, run_id, slot_id, session_name)
 }
 
-pub fn register_working_worker(server: &TestServer, run_id: &str, slot_id: u8) {
-    server.worker_registry.register_run_slot(run_id, slot_id);
-    server
+pub(crate) fn register_working_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
+    server_state.worker_registry.register_run_slot(run_id, slot_id);
+    server_state
         .live_worker_states
         .register_spawn(slot_id, run_id.to_owned(), "claude-opus-4-7", 0, None);
-    server.live_worker_states.apply_event(
+    server_state.live_worker_states.apply_event(
         slot_id,
         &WorkerEvent::PreToolUse {
             session_id: "test-sess".into(),
@@ -77,41 +112,62 @@ pub fn register_working_worker(server: &TestServer, run_id: &str, slot_id: u8) {
         },
     );
     assert_eq!(
-        server.live_worker_states.get(slot_id).unwrap().activity,
+        server_state.live_worker_states.get(slot_id).unwrap().activity,
         WorkerActivity::Working,
         "register_working_worker precondition: slot must be Working",
     );
 }
 
-pub fn register_working_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
-    let execution_id = execution_id_with_driver(server, driver);
-    register_working_worker(server, &execution_id, slot_id);
+pub fn register_working_worker(server: &TestServer, run_id: &str, slot_id: u8) {
+    register_working_worker_state(&server.inner, run_id, slot_id);
+}
+
+pub(crate) fn register_working_worker_with_driver_state(
+    server_state: &ServerState,
+    slot_id: u8,
+    driver: Option<&str>,
+) -> String {
+    let execution_id = execution_id_with_driver_state(server_state, driver);
+    register_working_worker_state(server_state, &execution_id, slot_id);
     execution_id
 }
 
-pub fn register_spawning_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
-    let execution_id = execution_id_with_driver(server, driver);
-    server.worker_registry.register_run_slot(&execution_id, slot_id);
-    server
+pub fn register_working_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
+    register_working_worker_with_driver_state(&server.inner, slot_id, driver)
+}
+
+pub(crate) fn register_spawning_worker_with_driver_state(
+    server_state: &ServerState,
+    slot_id: u8,
+    driver: Option<&str>,
+) -> String {
+    let execution_id = execution_id_with_driver_state(server_state, driver);
+    server_state.worker_registry.register_run_slot(&execution_id, slot_id);
+    server_state
         .live_worker_states
         .register_spawn(slot_id, execution_id.clone(), "claude-opus-4-7", 0, None);
     assert_eq!(
-        server.live_worker_states.get(slot_id).unwrap().activity,
+        server_state.live_worker_states.get(slot_id).unwrap().activity,
         WorkerActivity::Spawning,
         "register_spawning_worker_with_driver precondition: slot must be Spawning",
     );
     execution_id
 }
 
-pub fn execution_id_with_driver(server: &TestServer, driver: Option<&str>) -> String {
+pub fn register_spawning_worker_with_driver(server: &TestServer, slot_id: u8, driver: Option<&str>) -> String {
+    register_spawning_worker_with_driver_state(&server.inner, slot_id, driver)
+}
+
+pub(crate) fn execution_id_with_driver_state(server_state: &ServerState, driver: Option<&str>) -> String {
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(
-        &server.work_db,
+        &server_state.work_db,
         "probe-posture-product",
         Some("git@example.com:p.git"),
     );
-    let chore = boss_engine_runtime::test_support::create_test_chore_manual(&server.work_db, product.id.clone(), "c");
+    let chore =
+        boss_engine_runtime::test_support::create_test_chore_manual(&server_state.work_db, product.id.clone(), "c");
     if let Some(driver) = driver {
-        server
+        server_state
             .work_db
             .connect()
             .unwrap()
@@ -121,8 +177,8 @@ pub fn execution_id_with_driver(server: &TestServer, driver: Option<&str>) -> St
             )
             .unwrap();
     }
-    let execution = request_manual_execution(&server.work_db, chore.id.clone());
-    server
+    let execution = request_manual_execution(&server_state.work_db, chore.id.clone());
+    server_state
         .work_db
         .record_execution_launch_config(
             &execution.id,
@@ -134,8 +190,12 @@ pub fn execution_id_with_driver(server: &TestServer, driver: Option<&str>) -> St
     execution.id
 }
 
-pub fn resume_into_long_tool_call(server: &TestServer, slot_id: u8) {
-    server.live_worker_states.apply_event(
+pub fn execution_id_with_driver(server: &TestServer, driver: Option<&str>) -> String {
+    execution_id_with_driver_state(&server.inner, driver)
+}
+
+pub(crate) fn resume_into_long_tool_call_state(server_state: &ServerState, slot_id: u8) {
+    server_state.live_worker_states.apply_event(
         slot_id,
         &WorkerEvent::PreToolUse {
             session_id: "test-sess".into(),
@@ -144,18 +204,22 @@ pub fn resume_into_long_tool_call(server: &TestServer, slot_id: u8) {
         },
     );
     assert_eq!(
-        server.live_worker_states.get(slot_id).unwrap().activity,
+        server_state.live_worker_states.get(slot_id).unwrap().activity,
         WorkerActivity::Working,
         "precondition: the slot must be mid-turn",
     );
 }
 
-pub fn park_once_interrupted(
-    server: &TestServer,
+pub fn resume_into_long_tool_call(server: &TestServer, slot_id: u8) {
+    resume_into_long_tool_call_state(&server.inner, slot_id);
+}
+
+pub(crate) fn park_once_interrupted_state(
+    server_state: &ServerState,
     runner: &Arc<tmux_stub::RecordingPaneRunner>,
     slot_id: u8,
 ) -> tokio::task::JoinHandle<()> {
-    let live = server.live_worker_states.clone();
+    let live = server_state.live_worker_states.clone();
     let runner = runner.clone();
     tokio::spawn(async move {
         for _ in 0..2000 {
@@ -176,7 +240,19 @@ pub fn park_once_interrupted(
     })
 }
 
-pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, hosted: Vec<(String, u8)>) {
+pub fn park_once_interrupted(
+    server: &TestServer,
+    runner: &Arc<tmux_stub::RecordingPaneRunner>,
+    slot_id: u8,
+) -> tokio::task::JoinHandle<()> {
+    park_once_interrupted_state(&server.inner, runner, slot_id)
+}
+
+pub(crate) async fn answer_list_hosted_panes_state(
+    server_state: &ServerState,
+    sink: &SessionSink,
+    hosted: Vec<(String, u8)>,
+) {
     let envelope = tokio::time::timeout(Duration::from_secs(10), sink.next())
         .await
         .expect("ListHostedPanes request timed out")
@@ -188,7 +264,7 @@ pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, h
         } => request_id.clone(),
         other => panic!("expected ListHostedPanes EngineRequest, got {other:?}"),
     };
-    server
+    server_state
         .deliver_app_response(
             "session-app",
             &request_id,
@@ -207,6 +283,10 @@ pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, h
             },
         )
         .await;
+}
+
+pub async fn answer_list_hosted_panes(server: &TestServer, sink: &SessionSink, hosted: Vec<(String, u8)>) {
+    answer_list_hosted_panes_state(&server.inner, sink, hosted).await;
 }
 
 /// [`boss_engine_completion::PrDetector`] stub returning one canned status.
@@ -274,27 +354,43 @@ impl boss_engine_completion::WorkspaceDiffVerifier for EmptyProposalWorkspace {
     }
 }
 
-pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) {
-    new_execution_with_repo(
-        server,
+pub(crate) fn new_execution_state(server_state: &ServerState, chore_name: &str) -> (String, String) {
+    new_execution_with_repo_state(
+        server_state,
         chore_name,
         boss_engine_runtime::test_support::TEST_REPO_REMOTE_URL,
     )
 }
 
-pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str) -> (String, String) {
-    let db = &server.work_db;
+pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) {
+    new_execution_state(&server.inner, chore_name)
+}
+
+pub(crate) fn new_execution_with_repo_state(
+    server_state: &ServerState,
+    chore_name: &str,
+    repo: &str,
+) -> (String, String) {
+    let db = &server_state.work_db;
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(db, "Boss", Some(repo));
     let chore = boss_engine_runtime::test_support::create_test_chore(db, product.id, chore_name);
     let execution = boss_engine_runtime::test_support::create_ready_chore_execution(db, chore.id.clone());
     (execution.id, chore.id)
 }
 
-pub fn task_status(server: &TestServer, work_item_id: &str) -> boss_protocol::TaskStatus {
-    match server.work_db.get_work_item(work_item_id).unwrap() {
+pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str) -> (String, String) {
+    new_execution_with_repo_state(&server.inner, chore_name, repo)
+}
+
+pub(crate) fn task_status_state(server_state: &ServerState, work_item_id: &str) -> boss_protocol::TaskStatus {
+    match server_state.work_db.get_work_item(work_item_id).unwrap() {
         boss_work_db::WorkItem::Task(task) | boss_work_db::WorkItem::Chore(task) => task.status,
         other => panic!("expected a task/chore, got {other:?}"),
     }
+}
+
+pub fn task_status(server: &TestServer, work_item_id: &str) -> boss_protocol::TaskStatus {
+    task_status_state(&server.inner, work_item_id)
 }
 
 pub fn review_classification() -> boss_protocol::ReviewClassification {
