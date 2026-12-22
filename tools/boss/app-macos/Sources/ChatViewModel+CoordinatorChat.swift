@@ -28,6 +28,9 @@ extension ChatViewModel {
                 attachments: attachments
             )
         }
+        coordinatorChat.withdrawMessage = { [weak self] generation, id in
+            self?.engine.sendCoordinatorChatWithdrawMessage(generation: generation, clientMessageId: id)
+        }
         coordinatorChat.cancelTurn = { [weak self] in
             self?.engine.sendCoordinatorChatCancel()
         }

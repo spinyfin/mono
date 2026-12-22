@@ -45,6 +45,8 @@ pub enum WithdrawReason {
     StaleOnRestart,
     /// Explicitly withdrawn by the caller before dispatch.
     CallerWithdrawn,
+    /// An operator withdrew this exact message; its client id stays consumed.
+    OperatorCancelled,
     /// Stored image data could not be read or validated at dispatch.
     ImageUnavailable,
     #[serde(other)]

@@ -29,6 +29,8 @@ struct CoordinatorChatOutgoingMessage: Identifiable, Equatable, Sendable {
     let text: String
     var status: CoordinatorChatSendStatus
     /// Conversation generation this send targeted, when known.
+    var withdrawal: CoordinatorChatWithdrawalState? = nil
+    var cancellationAllowed = false
     var generation: String? = nil
     var attachments: [CoordinatorChatDraftAttachment] = []
 

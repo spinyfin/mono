@@ -137,6 +137,7 @@ fn result_backend_not_running_wire_shape_is_pinned() {
 fn result_fetch_and_sent_round_trip() {
     let fetch = FrontendEvent::CoordinatorChatResult {
         outcome: CoordinatorChatOutcome::Fetch(Box::new(CoordinatorChatFetchOutcome {
+            message_queue: None,
             threads: Vec::new(),
             item_threads: Vec::new(),
             generation: "gen_1".into(),

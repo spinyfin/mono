@@ -21,7 +21,7 @@ fn chat(operation: CoordinatorChatOperation) -> FrontendRequest {
     FrontendRequest::CoordinatorChat { operation }
 }
 
-fn operations() -> [CoordinatorChatOperation; 4] {
+fn operations() -> [CoordinatorChatOperation; 5] {
     [
         CoordinatorChatOperation::Send {
             active_thread_id: None,
@@ -31,6 +31,10 @@ fn operations() -> [CoordinatorChatOperation; 4] {
             attachments: vec![],
         },
         CoordinatorChatOperation::Cancel,
+        CoordinatorChatOperation::WithdrawMessage {
+            generation: "gen-1".into(),
+            client_message_id: "c1".into(),
+        },
         CoordinatorChatOperation::AnswerPermission {
             request_id: "0".into(),
             option_id: "allow-once".into(),
@@ -158,6 +162,7 @@ impl ChatBackend for FakeBackend {
 
 fn fetch_outcome() -> CoordinatorChatOutcome {
     CoordinatorChatOutcome::Fetch(Box::new(CoordinatorChatFetchOutcome {
+        message_queue: None,
         threads: Vec::new(),
         item_threads: Vec::new(),
         generation: "gen-1".to_owned(),
@@ -197,6 +202,14 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
+            CoordinatorChatOperation::WithdrawMessage {
+                generation,
+                client_message_id,
+            } => CoordinatorChatOutcome::MessageWithdrawal {
+                generation: generation.clone(),
+                client_message_id: client_message_id.clone(),
+                status: boss_protocol::CoordinatorChatWithdrawalStatus::Withdrawn,
+            },
             CoordinatorChatOperation::FetchHistory { .. }
             | CoordinatorChatOperation::ListThreads { .. }
             | CoordinatorChatOperation::CloseThread { .. }
@@ -220,6 +233,14 @@ async fn an_installed_chat_service_answers_each_operation() {
                 }
             }
             CoordinatorChatOperation::Fetch { .. } => fetch_outcome(),
+            CoordinatorChatOperation::WithdrawMessage {
+                generation,
+                client_message_id,
+            } => CoordinatorChatOutcome::MessageWithdrawal {
+                generation: generation.clone(),
+                client_message_id: client_message_id.clone(),
+                status: boss_protocol::CoordinatorChatWithdrawalStatus::Withdrawn,
+            },
             CoordinatorChatOperation::FetchHistory { .. }
             | CoordinatorChatOperation::ListThreads { .. }
             | CoordinatorChatOperation::CloseThread { .. }

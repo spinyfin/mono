@@ -290,6 +290,7 @@ struct CoordinatorChatOutgoingRow: View {
     let onRetry: () -> Void
     let onEdit: () -> Void
     let onDismiss: () -> Void
+    var onCancel: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -341,12 +342,7 @@ struct CoordinatorChatOutgoingRow: View {
             }
             .accessibilityIdentifier("coordinator-chat-outgoing-pending")
         case .queued:
-            Label(queuedLabel, systemImage: "clock")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .accessibilityIdentifier("coordinator-chat-outgoing-queued")
+            CoordinatorChatWithdrawalFooter(message: message, queuedLabel: queuedLabel, onCancel: onCancel)
         case let .failed(reason):
             VStack(alignment: .leading, spacing: 6) {
                 Label(reason, systemImage: "exclamationmark.triangle.fill")

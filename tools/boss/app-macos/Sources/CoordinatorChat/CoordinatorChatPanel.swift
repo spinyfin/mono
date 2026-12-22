@@ -219,6 +219,7 @@ struct CoordinatorChatPanel: View {
             onAnswerPermission: { requestId, optionId in
                 model.answerPermission(requestId: requestId, optionId: optionId)
             },
+            onCancelQueuedMessage: { model.cancelQueuedMessage(clientMessageId: $0) },
             onRetrySend: { clientMessageId in
                 model.retrySend(clientMessageId: clientMessageId)
             },

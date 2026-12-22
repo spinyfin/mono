@@ -14,6 +14,8 @@
 //! reduced live and the same conversation reduced after a restart are the same
 //! conversation.
 
+mod withdrawal;
+
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::time::Instant;
@@ -45,6 +47,11 @@ use crate::turns::{ActiveThreadFilter, AttributionSnapshot, ThreadBindings};
 /// What a handle asks the task to do. Each carries the channel the answer
 /// goes back on.
 pub(super) enum Command {
+    WithdrawMessage {
+        generation: String,
+        client_message_id: String,
+        reply: oneshot::Sender<Result<boss_protocol::CoordinatorChatWithdrawalStatus, ChatError>>,
+    },
     CancelEngine {
         intent_id: u64,
         reply: oneshot::Sender<Result<bool, ChatError>>,
@@ -174,6 +181,7 @@ struct Conversation {
     /// Every client message id the intent log holds for this generation, so a
     /// retried send is answered, not queued twice.
     client_message_ids: HashSet<String>,
+    cancelled_client_message_ids: HashSet<String>,
     /// Permission requests this service has already written an answer for
     /// whose echo has not yet cleared them from the reducer, tagged with the
     /// connection epoch that wrote the answer.
@@ -275,6 +283,7 @@ pub(super) struct ActorInit {
     pub(super) reducer: ConversationReducer,
     pub(super) intent: IntentLog,
     pub(super) client_message_ids: HashSet<String>,
+    pub(super) cancelled_client_message_ids: HashSet<String>,
     pub(super) commands: mpsc::Receiver<Command>,
     pub(super) pushes: broadcast::Sender<ChatPush>,
     pub(super) status: watch::Sender<ConnectionStatus>,
@@ -297,6 +306,7 @@ impl Actor {
                 .reducer(init.reducer)
                 .intent(init.intent)
                 .client_message_ids(init.client_message_ids)
+                .cancelled_client_message_ids(init.cancelled_client_message_ids)
                 .build(),
             publish: Publishing {
                 pushes: init.pushes,
@@ -377,6 +387,13 @@ impl Actor {
 
     async fn handle(&mut self, command: Command) -> Flow {
         match command {
+            Command::WithdrawMessage {
+                generation,
+                client_message_id,
+                reply,
+            } => {
+                let _ = reply.send(self.withdraw_message(&generation, &client_message_id));
+            }
             Command::CancelEngine { intent_id, reply } => {
                 let queue = self.convo.reducer.queue();
                 let active = queue.in_flight().is_some_and(|p| p.prompt.intent_id == intent_id)
@@ -944,6 +961,23 @@ impl Actor {
             state.supports_native_subagent_launch_mode = false;
         }
         CoordinatorChatFetchOutcome {
+            message_queue: Some(boss_protocol::CoordinatorChatMessageQueue {
+                withdrawal_enabled: self.wiring.tuning.withdrawal_gate.enabled(),
+                queued_client_message_ids: self
+                    .convo
+                    .reducer
+                    .queue()
+                    .queued()
+                    .iter()
+                    .filter(|prompt| prompt.origin == PromptOrigin::Operator)
+                    .filter_map(|prompt| prompt.client_message_id.clone())
+                    .collect(),
+                withdrawn_client_message_ids: {
+                    let mut ids: Vec<_> = self.convo.cancelled_client_message_ids.iter().cloned().collect();
+                    ids.sort();
+                    ids
+                },
+            }),
             threads: Vec::new(),
             item_threads: Vec::new(),
             generation: self.wiring.generation.id().to_owned(),

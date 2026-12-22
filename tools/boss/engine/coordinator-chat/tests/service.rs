@@ -53,6 +53,8 @@ mod attribution;
 mod steering;
 #[path = "service/turn_boundary.rs"]
 mod turn_boundary;
+#[path = "service/withdrawal.rs"]
+mod withdrawal;
 
 fn helper(var: &str) -> PathBuf {
     PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set; run this under bazel test")))

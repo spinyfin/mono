@@ -1719,8 +1719,16 @@ extension EngineClient {
         return sendLine(payload, queueIfDisconnected: false, reportIfDisconnected: false)
     }
 
-    /// Cancel the coordinator's in-flight turn. The engine returns operator
-    /// messages still queued behind it for the composer.
+    /// Withdraw this generation's queued message without stopping its active turn.
+    @discardableResult
+    func sendCoordinatorChatWithdrawMessage(generation: String, clientMessageId: String) -> String? {
+        sendLine([
+            "type": "coordinator_chat", "op": "withdraw_message",
+            "generation": generation, "client_message_id": clientMessageId,
+        ], queueIfDisconnected: false, reportIfDisconnected: false)
+    }
+
+    /// Stop the active turn and return queued operator messages to the composer.
     @discardableResult
     func sendCoordinatorChatCancel() -> String? {
         sendLine([
