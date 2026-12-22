@@ -990,8 +990,63 @@ extension EngineClient {
                   let state = parseCoordinatorChatConnectionState(statePayload)
             else { return nil }
             return .state(state)
+        case "threads":
+            return .threads(
+                upserted: parseCoordinatorThreadSummaries(payload["upserted"]),
+                removedIds: (payload["removed_ids"] as? [Any] ?? []).compactMap { $0 as? String },
+                itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"]),
+                threadsEnabled: payload["threads_enabled"] as? Bool ?? true
+            )
         default:
             return nil
+        }
+    }
+
+    func parseCoordinatorThreadSummaries(_ value: Any?) -> [CoordinatorThreadSummary] {
+        (value as? [[String: Any]] ?? []).compactMap(parseCoordinatorThreadSummary)
+    }
+
+    func parseCoordinatorThreadSummary(_ payload: [String: Any]) -> CoordinatorThreadSummary? {
+        guard let id = payload["id"] as? String, !id.isEmpty,
+              let primaryProductId = payload["primary_product_id"] as? String,
+              let title = payload["title"] as? String,
+              let status = payload["status"] as? String
+        else { return nil }
+        let links = (payload["links"] as? [[String: Any]] ?? []).compactMap { entry -> CoordinatorThreadLink? in
+            guard let kind = entry["target_kind"] as? String,
+                  let targetId = entry["target_id"] as? String, !targetId.isEmpty
+            else { return nil }
+            return CoordinatorThreadLink(
+                kind: CoordinatorThreadLinkKind(wire: kind),
+                targetId: targetId,
+                productId: (entry["product_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            )
+        }
+        return CoordinatorThreadSummary(
+            id: id,
+            primaryProductId: primaryProductId,
+            title: title,
+            statusLine: payload["status_line"] as? String ?? "",
+            status: CoordinatorThreadStatus(wire: status),
+            creationTrigger: CoordinatorThreadCreationTrigger(wire: payload["creation_trigger"] as? String ?? ""),
+            primaryProjectId: (payload["primary_project_id"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            createdAtMs: parseCoordinatorUInt64(payload["created_at"]) ?? 0,
+            updatedAtMs: parseCoordinatorUInt64(payload["updated_at"]) ?? 0,
+            lastActivityAtMs: parseCoordinatorUInt64(payload["last_activity_at"]) ?? 0,
+            reportedAtMs: parseCoordinatorUInt64(payload["reported_at"]),
+            lastSeenAtMs: parseCoordinatorUInt64(payload["last_seen_at"]),
+            closedAtMs: parseCoordinatorUInt64(payload["closed_at"]),
+            closeReason: payload["close_reason"] as? String,
+            productIds: (payload["product_ids"] as? [Any] ?? []).compactMap { $0 as? String },
+            links: links
+        )
+    }
+
+    func parseCoordinatorChatItemThreadTags(_ value: Any?) -> [CoordinatorChatItemThreadTags] {
+        (value as? [[String: Any]] ?? []).compactMap { entry in
+            guard let itemUid = entry["item_uid"] as? String, !itemUid.isEmpty else { return nil }
+            let threadIds = (entry["thread_ids"] as? [Any] ?? []).compactMap { $0 as? String }
+            return CoordinatorChatItemThreadTags(itemUid: itemUid, threadIds: threadIds)
         }
     }
 
@@ -1037,10 +1092,17 @@ extension EngineClient {
                 items: items,
                 lastSeq: lastSeq,
                 state: state,
-                inProgress: inProgress
+                inProgress: inProgress,
+                threads: parseCoordinatorThreadSummaries(payload["threads"]),
+                itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"])
             ))
         case "history":
             return .history(parseCoordinatorChatHistoryPage(payload))
+        case "threads":
+            return .threads(
+                threads: parseCoordinatorThreadSummaries(payload["threads"]),
+                threadsEnabled: payload["threads_enabled"] as? Bool ?? true
+            )
         default:
             return nil
         }
@@ -1056,7 +1118,8 @@ extension EngineClient {
         return CoordinatorChatHistoryPage(
             items: items,
             sessionDividers: dividers,
-            nextCursor: nextCursor
+            nextCursor: nextCursor,
+            itemThreads: parseCoordinatorChatItemThreadTags(payload["item_threads"])
         )
     }
 

@@ -20,6 +20,7 @@ extension ChatViewModel {
                 limit: limit
             )
         }
+        bindCoordinatorThreads()
         coordinatorChat.sendMessage = { [weak self] text, clientMessageId, attachments in
             self?.engine.sendCoordinatorChatSend(
                 text: text,
@@ -48,6 +49,49 @@ extension ChatViewModel {
         coordinatorChat.reportDraftState = { [weak self] hasDraft in
             guard let self, self.isAppSessionRegistered else { return }
             self.engine.sendReportCoordinatorDraftState(hasDraft: hasDraft)
+        }
+    }
+
+    /// Wire the Threads pane's requests and reveal-chip labels.
+    private func bindCoordinatorThreads() {
+        let threads = coordinatorChat.threads
+        threads.listThreads = { [weak self] productId, includeClosed, search in
+            self?.engine.sendCoordinatorChatListThreads(
+                productId: productId,
+                includeClosed: includeClosed,
+                search: search
+            )
+        }
+        threads.closeThread = { [weak self] threadId in
+            self?.engine.sendCoordinatorChatCloseThread(threadId: threadId)
+        }
+        threads.reopenThread = { [weak self] threadId in
+            self?.engine.sendCoordinatorChatReopenThread(threadId: threadId)
+        }
+        threads.markThreadSeen = { [weak self] threadId, seenTsMs in
+            self?.engine.sendCoordinatorChatMarkThreadSeen(threadId: threadId, seenTsMs: seenTsMs)
+        }
+        threads.revealLabel = { [weak self] link in
+            self?.coordinatorThreadRevealLabel(for: link)
+        }
+        refreshCoordinatorThreadRevealLabels()
+    }
+
+    /// Push work-tree short ids into the threads pane so chips update when
+    /// projects, tasks, or chores load after the thread list.
+    func refreshCoordinatorThreadRevealLabels() {
+        coordinatorChat.threads.refreshRevealLabels()
+    }
+
+    /// `P<n>` or `T<n>` for a linked project or work item the board knows.
+    private func coordinatorThreadRevealLabel(for link: CoordinatorThreadLink) -> String? {
+        switch link.kind {
+        case .project:
+            return project(withID: link.targetId)?.shortID.map { ShortIDLabel.project($0) }
+        case .workItem:
+            return task(withID: link.targetId)?.shortID.map { ShortIDLabel.task($0) }
+        case .subagent, .unknown:
+            return nil
         }
     }
 

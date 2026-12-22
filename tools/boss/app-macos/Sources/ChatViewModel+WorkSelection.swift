@@ -323,6 +323,31 @@ extension ChatViewModel {
         }
     }
 
+    /// Engine `RevealWorkItem` for a canonical task, chore, or project id.
+    /// Projects have no kanban card; they focus the project's board instead.
+    func handleEngineRevealWorkItem(
+        _ workItemId: String,
+        productID: String,
+        completion: ((EngineRevealResult) -> Void)? = nil
+    ) {
+        if isProjectRevealID(workItemId) {
+            finishReveal(.failure(.internalFailure("reveal superseded by a newer request")))
+            doneHistoryReveal = WorkDoneHistoryState()
+            revealGeneration = UUID()
+            revealHighlightID = nil
+            clearWorkFiltersForReveal()
+            focusProjectBoard(workItemId, productID: productID)
+            completion?(.success)
+            return
+        }
+        _ = revealWorkCard(workItemId, productID: productID, completion: completion)
+    }
+
+    /// Canonical project ids (`proj_…`) plus any already-loaded project row.
+    func isProjectRevealID(_ id: String) -> Bool {
+        id.hasPrefix("proj_") || project(withID: id) != nil
+    }
+
     /// Navigate the kanban to `taskID` and play a 1.5 s highlight.
     /// Switches to the Work tab, selects the task's product, clears the
     /// search / blocked-only / chores-only / hidden-chores filters,

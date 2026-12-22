@@ -28,6 +28,11 @@ struct CoordinatorChatPanel: View {
         let _ = AppIdleMeasurement.active?.work["chat_body", default: 0] += 1
         let _ = renderProbe.map { $0.panelEvaluations += 1 }
         VStack(spacing: 0) {
+            CoordinatorThreadsPane(
+                threads: model.threads,
+                onReveal: { model.requestRevealWorkItem($0) }
+            )
+
             if model.revealErrorMessage != nil || !model.revealChoices.isEmpty {
                 revealErrorBanner
                 Divider()

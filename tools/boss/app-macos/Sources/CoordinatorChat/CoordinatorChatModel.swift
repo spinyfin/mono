@@ -382,6 +382,15 @@ final class CoordinatorChatModel: ObservableObject {
     /// Reports composer draft presence to the engine for idle auto-upgrade gating.
     var reportDraftState: (Bool) -> Void = { _ in }
 
+    /// Product-scoped threads behind the pane at the top of the panel. A
+    /// separate observable so thread churn re-renders only the pane.
+    let threads = CoordinatorThreadsModel()
+
+    /// Scopes the Threads pane to the product the chooser is on.
+    func setSelectedProduct(id: String?) {
+        threads.setSelectedProduct(id)
+    }
+
     /// Resizes images that would otherwise be refused (limits overridable in tests).
     var attachmentPreparer = CoordinatorChatImagePreparer()
     /// The message whose images are being resized; shown as pending and not yet
@@ -529,6 +538,7 @@ final class CoordinatorChatModel: ObservableObject {
         isAppRegistered = true
         reportDraftStateIfChanged(force: true)
         ensureSubscribed()
+        threads.sessionRegistered()
         // Fetch once after registration so a startup failure recorded before
         // Subscribe arrived (or an already-running chat generation) is observed
         // immediately without waiting for the next push. Automatic resend of
@@ -587,6 +597,7 @@ final class CoordinatorChatModel: ObservableObject {
         isConnected = false
         isAppRegistered = false
         isSubscribed = false
+        threads.connectionLost()
         lastReportedDraftState = nil
         isSwitchingToTerminal = false
         isRecoveringDriverFailure = false
@@ -622,6 +633,10 @@ final class CoordinatorChatModel: ObservableObject {
 
     /// Called when the engine reports outbound-queue eviction (`resync_required`).
     func handleResyncRequired() {
+        // Thread state is independent of the chat-backend guard: a kill-switch
+        // flip, close, or product-scoped change missed during the gap must
+        // still refetch even when chat itself is inactive.
+        threads.refresh()
         guard isAppRegistered, isBackendActive || failureReason != nil else { return }
         ensureSubscribed()
         requestFetch(afterSeq: hasCompletedInitialFetch ? lastFetchedSeq : 0)
@@ -1313,6 +1328,9 @@ final class CoordinatorChatModel: ObservableObject {
     /// Claims errors belonging to this model's own reveal or chat fetch requests.
     @discardableResult
     func handleRequestError(_ message: String, requestId: String?) -> Bool {
+        if threads.handleRequestError(message, requestId: requestId) {
+            return true
+        }
         if let requestId, sendLedger.markFailed(requestId: requestId, reason: Self.cleanSendError(message)) {
             publishOutgoing()
             return true
@@ -1376,11 +1394,23 @@ final class CoordinatorChatModel: ObservableObject {
     // MARK: - Applying Engine Events
 
     func apply(_ event: CoordinatorChatTopicEvent) {
+        // Thread pushes describe the overlay, not the live generation, so they
+        // never take part in generation rollover or gap handling.
+        if case let .threads(upserted, removedIds, itemThreads, threadsEnabled) = event.update {
+            threads.applyUpdate(
+                upserted: upserted,
+                removedIds: removedIds,
+                itemThreads: itemThreads,
+                threadsEnabled: threadsEnabled
+            )
+            return
+        }
         if CoordinatorChatFollowState.traceEnabled {
             switch event.update {
             case let .item(item): print("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
             case let .delta(delta): print("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")
             case .state: print("CHAT_MODEL state scrollVersion=\(scrollVersion)")
+            case .threads: break
             }
         }
         if !event.generation.isEmpty,
@@ -1417,6 +1447,8 @@ final class CoordinatorChatModel: ObservableObject {
             applyDelta(delta)
         case let .state(state):
             applyState(state, generation: event.generation)
+        case .threads:
+            break // handled before generation bookkeeping above
         }
     }
 
@@ -1438,7 +1470,11 @@ final class CoordinatorChatModel: ObservableObject {
             notePermissionAnswerAccepted(engineRequestId: requestId)
             return
         case let .history(page):
+            threads.applyItemThreads(page.itemThreads)
             applyHistoryPage(page, requestId: requestId)
+            return
+        case let .threads(listed, threadsEnabled):
+            threads.applyList(threads: listed, threadsEnabled: threadsEnabled, requestId: requestId)
             return
         case let .backendNotRunning(reason):
             if let requestId, failPermissionAnswer(engineRequestId: requestId, reason: reason) {
@@ -1477,13 +1513,14 @@ final class CoordinatorChatModel: ObservableObject {
         switch outcome {
         case let .fetch(snapshot):
             isLoadingBacklog = false
+            threads.applyFetch(threads: snapshot.threads, itemThreads: snapshot.itemThreads)
             applyFetchSnapshot(snapshot, requestedAfterSeq: requestedAfterSeq)
         case let .backendNotRunning(reason):
             isLoadingBacklog = false
             needsFollowUpFetch = false
             awaitingPostReconnectFetch = false
             noteBackendNotRunning(reason: reason)
-        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history:
+        case .sent, .attachmentsRejected, .cancelled, .permissionAnswered, .history, .threads:
             break
         }
     }

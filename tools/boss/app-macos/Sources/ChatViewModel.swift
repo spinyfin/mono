@@ -27,7 +27,12 @@ final class ChatViewModel: ObservableObject {
     /// another session; surfaces that let the user *select* a product
     /// should read [[activeProducts]] instead.
     @Published var products: [WorkProduct] = [] {
-        didSet { notePublishedWorkInputChanged() }
+        didSet {
+            notePublishedWorkInputChanged()
+            coordinatorChat.threads.setProductSlugs(
+                Dictionary(products.map { ($0.id, $0.slug) }, uniquingKeysWith: { first, _ in first })
+            )
+        }
     }
 
     /// Non-archived subset of [[products]], in the same sort order.
@@ -46,6 +51,7 @@ final class ChatViewModel: ObservableObject {
         didSet {
             cachedProjectsByID = nil
             notePublishedWorkInputChanged()
+            refreshCoordinatorThreadRevealLabels()
         }
     }
     @Published var tasksByProjectID: [String: [WorkTask]] = [:] {
@@ -367,6 +373,7 @@ final class ChatViewModel: ObservableObject {
             if oldValue != selectedWorkProductID {
                 if !isRestoringWorkSelection, let id = selectedWorkProductID { selectionHistory.useProduct(id) }
                 reportSelectedProductToEngine()
+                coordinatorChat.setSelectedProduct(id: selectedWorkProductID)
             }
         }
     }
@@ -1647,6 +1654,9 @@ final class ChatViewModel: ObservableObject {
             cachedOpenRevisionsByChainRootID = nil
             cachedInReviewRevisionsByParentID = nil
             cachedDoneRevisionsByParentID = nil
+        }
+        if keys.contains(.taskIndex) {
+            refreshCoordinatorThreadRevealLabels()
         }
     }
 
