@@ -222,8 +222,7 @@ impl ExecutionCoordinator {
                         .teardown_driver_workspace(&execution.id, Some(scratch.as_path()), TeardownReason::RunCompleted)
                         .await;
                 }
-                let worker_alive =
-                    outcome.wait_state == RunWaitState::WorkerPaneAlive && (self.worker_run_lifetime)();
+                let worker_alive = outcome.wait_state == RunWaitState::WorkerPaneAlive && (self.worker_run_lifetime)();
                 let execution_status = outcome.wait_state.execution_status();
                 let completion_source = (execution_status == ExecutionStatus::Completed)
                     .then_some(boss_protocol::execution_completion_source::RUNNER_TERMINAL);
