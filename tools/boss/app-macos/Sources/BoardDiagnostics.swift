@@ -21,6 +21,12 @@ final class BoardDiagnostics {
     private let probes = NSMapTable<NSString, NSView>.strongToWeakObjects()
     private(set) var presented: [String: [[String: String]]] = [:]
 
+    /// Test-only lifecycle hooks; nil in production.
+    static var onViewportRegistered: ((NSView, String, String) -> Void)?
+    static var onViewportUnregistered: ((NSView, String, String) -> Void)?
+    static var onColumnPresented: ((String, [[String: String]]) -> Void)?
+    static var onColumnDisappeared: ((String) -> Void)?
+
     init(capacity: Int = 256) { self.capacity = max(1, capacity) }
 
     // Session-local tokens preserve relationships without exporting identifiers.
@@ -82,11 +88,13 @@ final class BoardDiagnostics {
         presented[column] = sections
         record("column-presented", ["column": column,
             "cards": sections.compactMap { $0["cards"] }.joined(separator: ",")])
+        Self.onColumnPresented?(column, sections)
     }
 
     func disappear(column: String) {
         presented.removeValue(forKey: column)
         record("column-disappeared", ["column": column])
+        Self.onColumnDisappeared?(column)
     }
 
     func register(_ view: NSView, id: String) {
@@ -94,6 +102,7 @@ final class BoardDiagnostics {
         guard probes.object(forKey: key as NSString) !== view else { return }
         probes.setObject(view, forKey: key as NSString)
         record("card-viewport-mounted", ["id": key])
+        Self.onViewportRegistered?(view, id, key)
     }
 
     func viewport(for id: String) -> NSView? {
@@ -105,6 +114,7 @@ final class BoardDiagnostics {
         if probes.object(forKey: key) === view {
             probes.removeObject(forKey: key)
             record("card-viewport-unmounted", ["id": key as String])
+            Self.onViewportUnregistered?(view, id, key as String)
         }
     }
 

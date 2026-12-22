@@ -35,6 +35,34 @@ final class BoardGestureOrderingTests: BoardGestureDiagnosticTestCase {
         XCTAssertTrue(journal.contains("deallocated \(gestureID)"), journal)
     }
 
+    func testBoardCardAndSectionCorrelationInLifecycleJournal() {
+        let diagnostics = BoardDiagnostics()
+        let token = diagnostics.token("card-42")
+        var ownerBaseID = ""
+        var gestureBaseID = ""
+        autoreleasepool {
+            let owner = NSView()
+            let gesture = PhaseProbe()
+            ownerBaseID = BoardGestureHooks.identity(owner)
+            gestureBaseID = BoardGestureHooks.identity(gesture)
+            diagnostics.register(owner, id: "card-42")
+            diagnostics.present(column: "backlog", sections: [["section": "sec-abc", "count": "1"]])
+            owner.addGestureRecognizer(gesture)
+            gesture.fail()
+            diagnostics.unregister(owner, id: "card-42")
+            diagnostics.disappear(column: "backlog")
+        }
+        let lifecycle = BoardGestureJournal.shared.lifecycleSnapshot().joined(separator: "\n")
+        XCTAssertTrue(lifecycle.contains("card-mounted card=card-42 token=\(token) owner=\(ownerBaseID)"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("column-presented column=backlog sections=[sec-abc(1)]"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("attach gesture=\(gestureBaseID) card=card-42 token=\(token)"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("phase gesture=\(gestureBaseID) card=card-42 token=\(token)"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("card-unmounted card=card-42 token=\(token) owner=\(ownerBaseID)"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("column-disappeared column=backlog"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("deallocated \(ownerBaseID) card=card-42 token=\(token)"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("deallocated \(gestureBaseID) card=card-42 token=\(token)"), lifecycle)
+    }
+
     func testSaveGestureBoardTracePreservesEventsWhenTraceCleared() {
         BoardGestureJournal.shared.saveBoardEvents(["100.0 snapshot-apply [\"count\": \"2\"]"])
         gestureBoardTrace = nil

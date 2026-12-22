@@ -117,8 +117,35 @@ final class BoardGestureJournal: @unchecked Sendable {
 
 private final class GestureLifetime {
     let identity: String
-    init(_ identity: String) { self.identity = identity }
-    deinit { BoardGestureJournal.shared.recordLifecycle("deallocated \(identity)") }
+    private let lock = NSLock()
+    private var ownerLabel: String?
+
+    init(_ identity: String, label: String? = nil) {
+        self.identity = identity
+        self.ownerLabel = label
+    }
+
+    var label: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return ownerLabel
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            ownerLabel = newValue
+        }
+    }
+
+    func formattedIdentity() -> String {
+        if let label { return "\(identity) \(label)" }
+        return identity
+    }
+
+    deinit {
+        BoardGestureJournal.shared.recordLifecycle("deallocated \(formattedIdentity())")
+    }
 }
 
 @MainActor
@@ -127,12 +154,47 @@ enum BoardGestureHooks {
     private static var installed = false
 
     static func install() {
+        registerBoardCallbacks()
         guard !installed else { return }
         installed = true
         exchange(NSView.self, #selector(NSView.addGestureRecognizer(_:)), #selector(NSView.boardAddGesture(_:)))
         exchange(NSView.self, #selector(NSView.didAddSubview(_:)), #selector(NSView.boardDidAddSubview(_:)))
         exchange(NSView.self, #selector(NSView.willRemoveSubview(_:)), #selector(NSView.boardWillRemoveSubview(_:)))
         exchange(NSGestureRecognizer.self, NSSelectorFromString("setState:"), #selector(NSGestureRecognizer.boardSetState(_:)))
+    }
+
+    static func registerBoardCallbacks() {
+        BoardDiagnostics.onViewportRegistered = { view, cardID, token in
+            let label = "card=\(cardID) token=\(token)"
+            BoardGestureHooks.setLabel(view, label: label)
+            BoardGestureJournal.shared.recordLifecycle(
+                "card-mounted \(label) owner=\(BoardGestureHooks.baseIdentity(view))"
+            )
+        }
+        BoardDiagnostics.onViewportUnregistered = { view, cardID, token in
+            let label = "card=\(cardID) token=\(token)"
+            BoardGestureJournal.shared.recordLifecycle(
+                "card-unmounted \(label) owner=\(BoardGestureHooks.baseIdentity(view))"
+            )
+        }
+        BoardDiagnostics.onColumnPresented = { column, sections in
+            let summary = sections.map {
+                "\($0["section"] ?? "?")(\($0["count"] ?? "0"))"
+            }.joined(separator: ",")
+            BoardGestureJournal.shared.recordLifecycle(
+                "column-presented column=\(column) sections=[\(summary)]"
+            )
+        }
+        BoardDiagnostics.onColumnDisappeared = { column in
+            BoardGestureJournal.shared.recordLifecycle("column-disappeared column=\(column)")
+        }
+    }
+
+    static func clearBoardCallbacks() {
+        BoardDiagnostics.onViewportRegistered = nil
+        BoardDiagnostics.onViewportUnregistered = nil
+        BoardDiagnostics.onColumnPresented = nil
+        BoardDiagnostics.onColumnDisappeared = nil
     }
 
     private static func exchange(_ type: AnyClass, _ original: Selector, _ replacement: Selector) {
@@ -144,13 +206,45 @@ enum BoardGestureHooks {
         method_exchangeImplementations(first, second)
     }
 
-    static func identity(_ object: NSObject) -> String {
+    private static func baseIdentity(_ object: NSObject) -> String {
         "\(type(of: object))@\(Unmanaged.passUnretained(object).toOpaque())"
     }
 
-    static func track(_ object: NSObject) {
-        guard objc_getAssociatedObject(object, &lifetimeKey) == nil else { return }
-        objc_setAssociatedObject(object, &lifetimeKey, GestureLifetime(identity(object)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    static func identity(_ object: NSObject) -> String {
+        if let lifetime = objc_getAssociatedObject(object, &lifetimeKey) as? GestureLifetime {
+            return lifetime.formattedIdentity()
+        }
+        return baseIdentity(object)
+    }
+
+    static func label(_ object: NSObject) -> String? {
+        (objc_getAssociatedObject(object, &lifetimeKey) as? GestureLifetime)?.label
+    }
+
+    static func setLabel(_ object: NSObject, label: String) {
+        if let existing = objc_getAssociatedObject(object, &lifetimeKey) as? GestureLifetime {
+            existing.label = label
+        } else {
+            objc_setAssociatedObject(
+                object,
+                &lifetimeKey,
+                GestureLifetime(baseIdentity(object), label: label),
+                .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+            )
+        }
+    }
+
+    static func track(_ object: NSObject, label: String? = nil) {
+        if let existing = objc_getAssociatedObject(object, &lifetimeKey) as? GestureLifetime {
+            if let label { existing.label = label }
+            return
+        }
+        objc_setAssociatedObject(
+            object,
+            &lifetimeKey,
+            GestureLifetime(baseIdentity(object), label: label),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
     }
 }
 
@@ -168,8 +262,9 @@ extension NSView {
     }
 
     @objc fileprivate func boardAddGesture(_ recognizer: NSGestureRecognizer) {
+        let ownerLabel = BoardGestureHooks.label(self)
         BoardGestureHooks.track(self)
-        BoardGestureHooks.track(recognizer)
+        BoardGestureHooks.track(recognizer, label: ownerLabel)
         BoardGestureJournal.shared.recordLifecycle("attach gesture=\(BoardGestureHooks.identity(recognizer)) owner=\(BoardGestureHooks.identity(self)) phase=\(recognizer.state.rawValue)")
         boardAddGesture(recognizer)
     }
@@ -205,6 +300,7 @@ class BoardGestureDiagnosticTestCase: XCTestCase {
 
     override func tearDown() async throws {
         try await super.tearDown()
+        BoardGestureHooks.clearBoardCallbacks()
         gestureBoardTrace = nil
         BoardGestureJournal.shared.end()
     }
@@ -214,7 +310,7 @@ class BoardGestureDiagnosticTestCase: XCTestCase {
         if BoardGestureJournal.matches(issue) {
             print("BOARD_GESTURE_INVALID_TRANSITION \(text)")
             print("BOARD_GESTURE_ERROR \(String(reflecting: issue.associatedError))")
-            print("BOARD_GESTURE_PHASES AppKit raw states: possible=0 began=1 changed=2 ended=3 cancelled=4 failed=5; private Gestures phases are not exposed by AppKit")
+            print("BOARD_GESTURE_PHASES AppKit raw states: possible=0 began=1 changed=2 ended=3 cancelled=4 failed=5; card/section ownership is correlated via BoardDiagnostics hooks; private Gestures.GesturePhaseQueue phases are not exposed by public API")
             BoardGestureJournal.shared.lifecycleSnapshot().forEach { print("BOARD_GESTURE_LIFECYCLE \($0)") }
             BoardGestureJournal.shared.preTeardownSnapshot().forEach { print("BOARD_GESTURE_PRE_TEARDOWN \($0)") }
             BoardGestureJournal.shared.snapshot().forEach { print("BOARD_GESTURE_EVENT \($0)") }
