@@ -1906,13 +1906,8 @@ mod test_support {
         }
 
         #[doc(hidden)]
-        /// Test-only helper: force `transcript_path` back to NULL on an
-        /// existing row. Used by the dispatcher regression test to model
-        /// the production race where a SessionStart's payload-driven
-        /// persist fired against a work_runs row that did not exist
-        /// yet, leaving the column NULL after the row was later
-        /// inserted. The cache fallback (this PR) is what allows a
-        /// subsequent hook to finally win.
+        /// Set a task's `updated_at` to the supplied epoch seconds for
+        /// deterministic test timing.
         pub fn force_updated_at_for_test(&self, work_item_id: &str, epoch_secs: i64) -> Result<()> {
             let conn = self.connect()?;
             conn.execute(
