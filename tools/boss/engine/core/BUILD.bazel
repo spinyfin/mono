@@ -575,7 +575,6 @@ twin_test(
     shard_count = 4,
 )
 
-
 # Opt-in live CLI flag-acceptance and lean-environment check against the host
 # Claude Code binary (zero extra compilation; reuses :engine_lib_test). Tagged
 # manual because Linux CI runners do not install host `claude`.
