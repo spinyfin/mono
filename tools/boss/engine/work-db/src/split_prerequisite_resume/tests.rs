@@ -475,14 +475,17 @@ fn parent_close_successor_without_a_copied_edge_still_resumes() {
         .unwrap();
     {
         let conn = db.connect().unwrap();
-        archive_revision_task(
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
             &conn,
+            &mut pending,
             &revision.id,
             &now_string(),
             ArchiveProvenance::new(
                 ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
                 &parent_close_superseded_reason(&chore.id),
             ),
+            "engine",
         )
         .unwrap();
     }
@@ -548,14 +551,17 @@ fn legacy_tombstone_without_copied_edge(db: &WorkDb) -> (String, String, Task) {
         .unwrap();
     {
         let conn = db.connect().unwrap();
-        archive_revision_task(
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
             &conn,
+            &mut pending,
             &revision.id,
             &now_string(),
             ArchiveProvenance::new(
                 ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
                 &parent_close_superseded_reason(&chore.id),
             ),
+            "engine",
         )
         .unwrap();
     }
@@ -842,14 +848,17 @@ fn inline_resume_does_not_leave_a_request_on_a_still_gated_successor() {
         .unwrap();
     {
         let conn = db.connect().unwrap();
-        archive_revision_task(
+        let mut pending = crate::event_publish::PendingEvents::new();
+        archive_revision_task_as_actor(
             &conn,
+            &mut pending,
             &revision.id,
             &now_string(),
             ArchiveProvenance::new(
                 ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
                 &parent_close_superseded_reason(&chore.id),
             ),
+            "engine",
         )
         .unwrap();
     }
