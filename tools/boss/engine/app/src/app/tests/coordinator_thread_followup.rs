@@ -293,17 +293,11 @@ fn pending(product: &str, turn: &SeedTurn) -> PendingTurn {
 }
 
 fn work_for(product: &str, turn: &SeedTurn) -> Work {
-    Work {
-        turns: vec![pending(product, turn)],
-        titles: Vec::new(),
-    }
+    Work::from_turns(vec![pending(product, turn)])
 }
 
 fn titles(ids: &[&str]) -> Work {
-    Work {
-        turns: Vec::new(),
-        titles: ids.iter().map(|id| (*id).to_owned()).collect(),
-    }
+    Work::from_titles(ids.iter().map(|id| (*id).to_owned()).collect())
 }
 
 fn thread_ids_for(state: &ServerState, turn: &SeedTurn) -> Vec<String> {
@@ -509,10 +503,7 @@ async fn keyless_provider_degrades_without_changing_anything() {
 
     run(
         &state,
-        Work {
-            turns: vec![pending(&product, &current)],
-            titles: vec!["thr_agent".to_owned()],
-        },
+        Work::from_turns_and_titles(vec![pending(&product, &current)], vec!["thr_agent".to_owned()]),
     )
     .await;
 
@@ -648,9 +639,9 @@ async fn tracker_selects_each_fresh_unthreaded_completed_owner_turn_once() {
     ];
     let attribution = AttributionSnapshot {
         turns: vec![
+            span(&turns[2], TurnKind::Operator, true, None), // too old (oldest)
             span(&turns[0], TurnKind::Operator, true, None),
             span(&turns[1], TurnKind::Operator, true, None), // already threaded
-            span(&turns[2], TurnKind::Operator, true, None), // too old
             span(&turns[3], TurnKind::Operator, false, None), // still running
             span(&turns[4], TurnKind::Autonomous, true, None), // not a human turn
             span(&turns[5], TurnKind::Operator, true, Some("thr_open")), // filtered send
@@ -681,4 +672,87 @@ async fn tracker_selects_each_fresh_unthreaded_completed_owner_turn_once() {
         .unwrap();
     let off = Tracker::default().collect(&state, &attribution, &history, &upserted, now);
     assert!(off.is_empty(), "the kill switch stops selection");
+}
+
+#[tokio::test]
+async fn seed_title_polish_waits_for_exchanges_before_locking_the_title() {
+    let server = replying(r#"{"title":"Remote cache CAS migration."}"#).await;
+    let (state, _dir) = state_for(&server);
+    let product = product(&state);
+    let launch = SeedTurn::new(
+        1,
+        "Look into moving the remote cache to two CAS backends",
+        "Starting an agent.",
+    );
+    seed_history(&state, &product, std::slice::from_ref(&launch));
+    let seed = save_thread(&state, &product, "thr_seed", "Explore", Trigger::Subagent);
+    let upserted = vec![seed];
+    let now = BASE_MS + 60_000;
+    let mut tracker = Tracker::default();
+
+    let work = tracker.collect(&state, &AttributionSnapshot::default(), &[], &upserted, now);
+    assert_eq!(work.titles, vec!["thr_seed".to_owned()]);
+    run(&state, work).await;
+    assert_eq!(server.calls(), 0, "no model call without thread exchanges");
+    let thread = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
+    assert_eq!(
+        (thread.title.as_str(), thread.title_source.as_str()),
+        ("Explore", "seed")
+    );
+
+    let retry = tracker.collect(&state, &AttributionSnapshot::default(), &[], &upserted, now);
+    assert_eq!(
+        retry.titles,
+        vec!["thr_seed".to_owned()],
+        "empty excerpts do not consume polish"
+    );
+
+    state
+        .work_db
+        .tag_coordinator_thread_turn("thr_seed", &turn_uid(1), "engine_subagent", BASE_MS)
+        .unwrap();
+    run(&state, retry).await;
+    let thread = state.work_db.get_coordinator_thread("thr_seed").unwrap().unwrap();
+    assert_eq!(
+        (thread.title.as_str(), thread.title_source.as_str()),
+        ("Remote cache CAS migration", "utility_refined")
+    );
+    assert_eq!(server.calls(), 1);
+    let settled = tracker.collect(&state, &AttributionSnapshot::default(), &[], &upserted, now);
+    assert!(settled.titles.is_empty(), "applied polish is not offered again");
+}
+
+#[tokio::test]
+async fn tracker_stops_at_stale_spans_and_prunes_classified_ids() {
+    let (state, _dir) = state_with(Arc::new(KeylessModel));
+    let product = product(&state);
+    let fresh_turn = SeedTurn::new(2, "Owner message", "Coordinator reply");
+    let stale_turn = SeedTurn::new(1, "Old owner message", "Old reply");
+    seed_history(&state, &product, &[stale_turn.clone(), fresh_turn.clone()]);
+    let now = BASE_MS + 10 * 60_000;
+    let fresh = imported(&fresh_turn, now - 60_000, now - 55_000);
+    let stale = imported(&stale_turn, now - 3_600_000, now - 3_595_000);
+    let attribution = AttributionSnapshot {
+        turns: vec![
+            span(&stale_turn, TurnKind::Operator, true, None),
+            span(&fresh_turn, TurnKind::Operator, true, None),
+        ],
+        ..Default::default()
+    };
+    let mut tracker = Tracker::default();
+    let work = tracker.collect(&state, &attribution, &[stale.clone(), fresh.clone()], &[], now);
+    assert_eq!(
+        work.turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>(),
+        vec![turn_uid(2)]
+    );
+
+    let empty = tracker.collect(&state, &AttributionSnapshot::default(), &[], &[], now);
+    assert!(empty.turns.is_empty());
+
+    let again = tracker.collect(&state, &attribution, &[stale, fresh], &[], now);
+    assert_eq!(
+        again.turns.iter().map(|turn| turn.turn_uid.clone()).collect::<Vec<_>>(),
+        vec![turn_uid(2)],
+        "dropping a turn from the snapshot prunes its classified id"
+    );
 }

@@ -14,13 +14,14 @@ use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryTurn, Tur
 use boss_engine_coordinator_thread_classifier::{
     self as classifier, FollowupDecision, FollowupInput, ThreadCandidate, TurnExcerpt,
 };
-use boss_engine_utility_model::UtilityTask;
+use boss_engine_utility_model::{UtilityAttribution, UtilityTask};
 use boss_protocol::{
     CoordinatorChatItemThreadTags, CoordinatorThreadCreationTrigger, CoordinatorThreadLink, CoordinatorThreadLinkKind,
     CoordinatorThreadStatus, CoordinatorThreadSummary,
 };
 use boss_work_db::CoordinatorTurnExcerpt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex as TitleMutex};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// How far back an unthreaded turn can still be promoted by a follow-up.
@@ -69,12 +70,60 @@ pub(super) struct Work {
     pub(super) turns: Vec<PendingTurn>,
     /// Subagent threads that still carry a generic seed title.
     pub(super) titles: Vec<String>,
+    titles_memory: Option<Arc<TitleMutex<TitleMemory>>>,
 }
 
 impl Work {
     pub(super) fn is_empty(&self) -> bool {
         self.turns.is_empty() && self.titles.is_empty()
     }
+
+    #[cfg(test)]
+    pub(super) fn from_turns(turns: Vec<PendingTurn>) -> Self {
+        Self {
+            turns,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_titles(titles: Vec<String>) -> Self {
+        Self {
+            titles,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_turns_and_titles(turns: Vec<PendingTurn>, titles: Vec<String>) -> Self {
+        Self {
+            turns,
+            titles,
+            ..Self::default()
+        }
+    }
+
+    fn settle_title(&self, id: &str) {
+        if let Some(memory) = &self.titles_memory {
+            let mut titles = memory.lock().unwrap();
+            titles.inflight.remove(id);
+            titles.done.insert(id.to_owned());
+        }
+    }
+
+    fn defer_title(&self, id: &str) {
+        if let Some(memory) = &self.titles_memory {
+            memory.lock().unwrap().inflight.remove(id);
+        }
+    }
+}
+
+/// One-time seed-title polish: `done` is applied or settled, `inflight` is
+/// queued or currently calling the model.
+#[derive(Debug, Default)]
+struct TitleMemory {
+    done: BTreeSet<String>,
+    inflight: BTreeSet<String>,
 }
 
 /// Remembers what was already sent to the model in this process, so a turn or
@@ -82,7 +131,15 @@ impl Work {
 #[derive(Debug, Default)]
 pub(super) struct Tracker {
     classified: BTreeSet<String>,
-    titled: BTreeSet<String>,
+    titles: Arc<TitleMutex<TitleMemory>>,
+}
+
+/// Whether a seed-title polish consumed the one-time attempt.
+enum TitlePolish {
+    /// Applied, already settled, or the model attempt is not worth repeating.
+    Consumed,
+    /// No credential yet, or the thread has no exchanges to name from.
+    Deferred,
 }
 
 impl Tracker {
@@ -95,16 +152,31 @@ impl Tracker {
         upserted: &[CoordinatorThreadSummary],
         now: i64,
     ) -> Work {
-        let mut work = Work::default();
         if !enabled(state) {
-            return work;
+            return Work::default();
         }
-        for thread in upserted {
-            if thread.creation_trigger == CoordinatorThreadCreationTrigger::Subagent
-                && thread.title_source == "seed"
-                && self.titled.insert(thread.id.clone())
-            {
-                work.titles.push(thread.id.clone());
+        let mut work = Work {
+            titles_memory: Some(self.titles.clone()),
+            ..Work::default()
+        };
+        let live_uids: BTreeSet<&str> = turns.iter().map(|turn| turn.turn_uid.as_str()).collect();
+        self.classified.retain(|id| live_uids.contains(id.as_str()));
+        {
+            let mut titles = self.titles.lock().unwrap();
+            for thread in upserted {
+                if thread.creation_trigger == CoordinatorThreadCreationTrigger::Subagent
+                    && thread.title_source == "seed"
+                    && !titles.done.contains(&thread.id)
+                    && titles.inflight.insert(thread.id.clone())
+                {
+                    work.titles.push(thread.id.clone());
+                }
+            }
+        }
+        let mut turn_by_item = HashMap::new();
+        for turn in turns {
+            for item in &turn.items {
+                turn_by_item.entry(item.item_id.as_str()).or_insert(turn);
             }
         }
         for span in attribution.turns.iter().rev() {
@@ -114,17 +186,19 @@ impl Tracker {
             if span.kind != TurnKind::Operator || !span.completed || span.active_thread_id.is_some() {
                 continue;
             }
-            let Some(turn) = turns
+            let Some(turn) = span
+                .item_ids
                 .iter()
-                .find(|turn| turn.items.iter().any(|item| span.item_ids.contains(&item.item_id)))
+                .find_map(|id| turn_by_item.get(id.as_str()).copied())
             else {
                 continue;
             };
             let ended_at = i64::try_from(turn.ended_at_ms).unwrap_or(i64::MAX);
-            if turn.owner_excerpt.trim().is_empty()
-                || now.saturating_sub(ended_at) > FRESH_TURN_WINDOW_MS
-                || self.classified.contains(&turn.turn_uid)
-            {
+            if now.saturating_sub(ended_at) > FRESH_TURN_WINDOW_MS {
+                // Spans are in time order; older ones cannot be fresh.
+                break;
+            }
+            if turn.owner_excerpt.trim().is_empty() || self.classified.contains(&turn.turn_uid) {
                 continue;
             }
             let db = &state.work_db;
@@ -169,7 +243,10 @@ pub(super) async fn run(state: &Arc<ServerState>, work: Work) {
         classify_turn(state, turn).await;
     }
     for thread_id in &work.titles {
-        refine_title(state, thread_id).await;
+        match refine_title(state, thread_id).await {
+            TitlePolish::Consumed => work.settle_title(thread_id),
+            TitlePolish::Deferred => work.defer_title(thread_id),
+        }
     }
 }
 
@@ -261,7 +338,8 @@ async fn classify_turn(state: &Arc<ServerState>, turn: &PendingTurn) {
             return;
         }
     };
-    let decision = match classifier::classify_followup(&call, &context.input).await {
+    let decision = match classifier::classify_followup(&call, &UtilityAttribution::unattributed(), &context.input).await
+    {
         Ok(decision) => decision,
         Err(err) => {
             tracing::warn!(%err, turn = %turn.turn_uid, "coordinator follow-up classification failed");
@@ -378,12 +456,12 @@ fn apply(
     Ok((saved, db.coordinator_chat_item_thread_tags(&item_ids)?))
 }
 
-async fn refine_title(state: &Arc<ServerState>, thread_id: &str) {
+async fn refine_title(state: &Arc<ServerState>, thread_id: &str) -> TitlePolish {
     let call = match state.utility_model.resolve(UtilityTask::CoordinatorThread) {
         Ok(call) => call,
         Err(err) => {
             tracing::debug!(%err, thread = %thread_id, "coordinator title polish: no utility-model credential; keeping seed title");
-            return;
+            return TitlePolish::Deferred;
         }
     };
     let db = state.work_db.clone();
@@ -404,17 +482,20 @@ async fn refine_title(state: &Arc<ServerState>, thread_id: &str) {
     })
     .await;
     let Ok(Ok(Some((title, excerpts)))) = seed else {
-        return;
+        return TitlePolish::Consumed;
     };
-    let refined = match classifier::refine_title(&call, &title, &excerpts).await {
+    if excerpts.is_empty() {
+        return TitlePolish::Deferred;
+    }
+    let refined = match classifier::refine_title(&call, &UtilityAttribution::unattributed(), &title, &excerpts).await {
         Ok(refined) => refined,
         Err(err) => {
             tracing::warn!(%err, thread = %thread_id, "coordinator title polish failed; keeping seed title");
-            return;
+            return TitlePolish::Consumed;
         }
     };
     if !enabled(state) {
-        return;
+        return TitlePolish::Deferred;
     }
     let db = state.work_db.clone();
     let id = thread_id.to_owned();
@@ -423,8 +504,14 @@ async fn refine_title(state: &Arc<ServerState>, thread_id: &str) {
     })
     .await
     {
-        Ok(Ok(Some(thread))) => coordinator_threads::publish(state, vec![thread], Vec::new()).await,
-        Ok(Ok(None)) => {}
-        result => tracing::warn!(?result, thread = %thread_id, "could not store refined thread title"),
+        Ok(Ok(Some(thread))) => {
+            coordinator_threads::publish(state, vec![thread], Vec::new()).await;
+            TitlePolish::Consumed
+        }
+        Ok(Ok(None)) => TitlePolish::Consumed,
+        result => {
+            tracing::warn!(?result, thread = %thread_id, "could not store refined thread title");
+            TitlePolish::Deferred
+        }
     }
 }

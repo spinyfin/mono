@@ -213,28 +213,6 @@ async fn call_classifier(
     parse_classifier_reply(text)
 }
 
-/// Best-effort extraction of a bare JSON object from a classifier reply.
-/// The prompt asks for an unfenced object, but smaller models (this call
-/// uses Haiku) sometimes wrap the reply in a ```` ```json ```` fence anyway —
-/// defense in depth alongside the prompt instruction, not a replacement for
-/// it. Strips a leading/trailing markdown code fence if present, then hands
-/// off to the shared [`boss_engine_utils::json_extract::find_first_balanced_object`]
-/// (string/escape-aware, so a `}` inside a string value or trailing prose
-/// doesn't mis-bound the slice — the same helper `pr_review.rs` uses).
-/// Falls back to the trimmed input unchanged when no balanced object is
-/// found, so the original text still reaches `serde_json` and produces its
-/// own error.
-fn strip_to_json_object(text: &str) -> &str {
-    let fenced = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .map(str::trim_start)
-        .and_then(|rest| rest.strip_suffix("```"))
-        .map(str::trim);
-    let candidate = fenced.unwrap_or(text);
-    boss_engine_utils::json_extract::find_first_balanced_object(candidate).unwrap_or(candidate)
-}
-
 /// The pure parse+validate step of a classifier call: turn the model's raw
 /// reply text into a validated [`Classification`], independent of transport.
 /// Kept as a standalone helper so its decision behavior (empty-reply,
@@ -242,14 +220,15 @@ fn strip_to_json_object(text: &str) -> &str {
 /// without a network call. [`call_classifier`] invokes it on the response
 /// text — its observable behavior must match what lived inline before,
 /// except that a fenced/prose-wrapped reply is now tolerated rather than
-/// treated as malformed JSON (see [`strip_to_json_object`]).
+/// treated as malformed JSON (see
+/// [`boss_engine_utils::json_extract::extract_json_object`]).
 fn parse_classifier_reply(text: &str) -> Result<Classification, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("Anthropic returned an empty response".to_owned());
     }
 
-    let candidate = strip_to_json_object(text);
+    let candidate = boss_engine_utils::json_extract::extract_json_object(text);
     let reply: ClassifyReply = serde_json::from_str(candidate)
         .map_err(|e| format!("failed to parse classifier JSON reply: {e} (raw: {text})"))?;
 

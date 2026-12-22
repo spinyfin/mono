@@ -4,10 +4,12 @@
 //! The bulk is string/escape-aware balanced-JSON-object extraction, used by
 //! any call site that has to pull a `{...}` object out of an LLM reply that
 //! may be wrapped in prose or a markdown fence. Originally lived only in
-//! `pr_review.rs`; lifted here so `comment_classifier.rs` (and any future
-//! caller) shares the same brace-narrowing pass instead of a second, weaker
+//! `pr_review.rs`; lifted here so classifiers (and any future caller) share
+//! the same brace-narrowing pass instead of a second, weaker
 //! `find('{')`/`rfind('}')` implementation that mis-bounds on a `}` inside a
-//! string value or trailing prose.
+//! string value or trailing prose. [`extract_json_object`] is the fence-strip
+//! plus that scan, so comment-classifier and coordinator-thread-classifier
+//! do not each copy the ` ```json ` prefix/suffix walk.
 //!
 //! It also hosts [`strip_wrapping_quotes`], the tiny prelude both worker
 //! summarizers (`pane_summary` and `live_status` in `boss_engine`) run over
@@ -84,6 +86,26 @@ pub fn find_first_balanced_object(s: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+/// Strip an optional leading/trailing markdown fence from a model reply, then
+/// return the first balanced `{…}` object (or the remaining text if none is
+/// found).
+///
+/// The prompt asks for a bare object, but smaller models sometimes wrap the
+/// reply in a ` ```json ` / ` ``` ` fence anyway, or sandwich it in prose.
+/// Callers that need to reject an empty reply should check that before calling
+/// this; an empty input yields an empty slice.
+pub fn extract_json_object(text: &str) -> &str {
+    let text = text.trim();
+    let fenced = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .map(str::trim_start)
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(str::trim);
+    let candidate = fenced.unwrap_or(text);
+    find_first_balanced_object(candidate).unwrap_or(candidate)
 }
 
 #[cfg(test)]
@@ -183,5 +205,23 @@ mod tests {
         // returned slice must stop there, dropping trailing prose.
         let s = r#"{"outer": {"a": "{{", "b": "}}"}} trailing"#;
         assert_eq!(extract_balanced_object(s), Some(r#"{"outer": {"a": "{{", "b": "}}"}}"#));
+    }
+
+    #[test]
+    fn extract_json_object_strips_json_and_bare_fences_and_prose() {
+        assert_eq!(
+            extract_json_object("```json\n{\"action\":\"none\"}\n```"),
+            r#"{"action":"none"}"#
+        );
+        assert_eq!(
+            extract_json_object("```\n{\"action\":\"none\"}\n```"),
+            r#"{"action":"none"}"#
+        );
+        assert_eq!(
+            extract_json_object("Here you go: {\"action\":\"none\"} Hope that helps!"),
+            r#"{"action":"none"}"#
+        );
+        assert_eq!(extract_json_object("not json"), "not json");
+        assert_eq!(extract_json_object("   "), "");
     }
 }
