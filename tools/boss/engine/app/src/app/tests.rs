@@ -535,28 +535,6 @@ impl ServerState {
 
 mod codex_handoff_transport;
 
-#[async_trait::async_trait]
-impl boss_engine_app_test_support::worker_fixture::WorkerFixture for ServerState {
-    fn work_db(&self) -> &Arc<WorkDb> {
-        &self.work_db
-    }
-    fn worker_registry(&self) -> &WorkerRegistry {
-        &self.worker_registry
-    }
-    fn live_worker_states(&self) -> &Arc<LiveWorkerStateRegistry> {
-        &self.live_worker_states
-    }
-    fn set_tmux_override_for_test(&self, tmux: boss_tmux::Tmux) {
-        self.set_tmux_override_for_test(tmux);
-    }
-    fn set_delivery_tmux(&self, tmux: boss_tmux::Tmux) {
-        *self.pane.delivery_tmux_override.write().unwrap() = Some(tmux);
-    }
-    async fn deliver_app_response(&self, session: &str, request: &str, response: EngineToAppResponse) {
-        self.deliver_app_response(session, request, response).await;
-    }
-}
-
 use boss_engine_app_test_support::worker_shared as worker_probe_dispatch;
 
 mod tmux_teardown_private;
