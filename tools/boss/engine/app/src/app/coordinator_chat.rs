@@ -228,6 +228,10 @@ impl ServerState {
             flags.is_enabled(boss_feature_flags::COORDINATOR_CODEX_STEERING_FLAG)
         });
         let flags = self.feature_flags.clone();
+        ctx.service_tuning.cancellation_gate = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+            flags.is_enabled(boss_feature_flags::COORDINATOR_TURN_CANCELLATION_FLAG)
+        });
+        let flags = self.feature_flags.clone();
         ctx.service_tuning.thread_filter_gate = boss_engine_coordinator_chat::ThreadFilterGate::new(move || {
             flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
                 && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)

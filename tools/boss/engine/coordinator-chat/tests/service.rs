@@ -49,6 +49,8 @@ const SESSION: &str = "sess-1";
 
 #[path = "service/attribution.rs"]
 mod attribution;
+#[path = "service/cancellation.rs"]
+mod cancellation;
 #[path = "service/steering.rs"]
 mod steering;
 #[path = "service/turn_boundary.rs"]

@@ -250,6 +250,11 @@ impl TurnQueue {
         self.in_flight.as_ref()
     }
 
+    /// Prompt requests recovered from the wire without a matching intent.
+    pub(crate) fn unbound_prompt_ids(&self) -> &[RequestId] {
+        &self.unqueued_turns.unbound_prompts
+    }
+
     /// Prompts recorded as `Sent` in the intent log that have not yet appeared
     /// in the wire journal.
     pub fn dispatched_awaiting_wire(&self) -> &[InFlightPrompt] {

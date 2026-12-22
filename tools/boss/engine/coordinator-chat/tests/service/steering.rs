@@ -181,7 +181,16 @@ async fn stop_returns_only_input_whose_insertion_was_rejected() {
         let service = harness.start_service().await;
         wait_live(&service).await;
         send(&service, "work", "work").await;
-        wait_fetch(&service, "work", |f| f.items.len() >= 2).await;
+        // Session notices and the prompt echo can satisfy an item count before
+        // the native turn identity arrives. Stop must race a dispatched steer,
+        // not an input still queued behind an engine prompt.
+        wait_fetch(&service, "native turn and waiting tool", |f| {
+            f.items.iter().any(|item| {
+                matches!(&item.kind,
+                CoordinatorChatItemKind::ToolCall(tool) if tool.tool_call_id == "work")
+            })
+        })
+        .await;
         send(&service, "question", "question").await;
         service.queue_engine_prompt("engine followup".into()).await.unwrap();
         let stopped = tokio::time::timeout(STEP_TIMEOUT, service.cancel())

@@ -485,7 +485,7 @@ async fn live_codex_round_trip_handoff_reconnect_and_close() {
     configure(&mut app, "codex").await;
     let initial = app.attach().await;
     let ready = wait_turn(&mut app, 0).await;
-    assert_eq!(ready.state.agent_version.as_deref(), Some("2.14.1-boss.1"));
+    assert_eq!(ready.state.agent_version.as_deref(), Some("2.14.1-boss.3"));
     let generation = fixture.generation(&ready);
     assert!(generation.join("codex-home/auth.json").is_file());
     let fact = "The reservation pilot is paused until the accessibility audit. Acceptance marker LIBRARY-CONTINUITY.";

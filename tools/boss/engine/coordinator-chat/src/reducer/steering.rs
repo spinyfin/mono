@@ -12,6 +12,10 @@ pub(crate) struct SteeringState {
 }
 
 impl ConversationReducer {
+    pub(crate) fn native_turn_id(&self) -> Option<&str> {
+        self.wire.steering.active_turn_id.as_deref()
+    }
+
     #[cfg(test)]
     pub(crate) fn has_uncertain_steering(&self) -> bool {
         self.queue_state.queue.has_uncertain_steering()
