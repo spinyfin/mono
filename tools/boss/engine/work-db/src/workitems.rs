@@ -144,6 +144,14 @@ pub(crate) fn upsert_refreshing_work_item_attention_with_execution_in_tx(
 ) -> Result<()> {
     require_registered_attention_kind(kind)?;
     let _ = product_id_for_work_item(tx, work_item_id)?;
+    let source_execution_id = match source_execution_id {
+        Some(exec_id) => tx
+            .query_row("SELECT id FROM work_executions WHERE id = ?1", [exec_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?,
+        None => None,
+    };
     if reraise_open_work_item_attention(tx, work_item_id, kind)?.is_none() {
         let id = next_id("attn");
         let now = now_string();
