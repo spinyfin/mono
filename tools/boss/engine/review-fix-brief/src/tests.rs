@@ -877,3 +877,360 @@ fn local_git_object_store_fallback_provides_hunks_without_source_packet_or_netwo
     let rendered = render_review_fix_evidence(&evidence);
     assert!(rendered.contains("    2 | +    x - 1"), "{rendered}");
 }
+
+#[test]
+fn unicode_punctuation_and_non_ascii_locations_do_not_panic() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+
+    let findings = vec![
+        ConsolidatedFinding::builder()
+            .id("C1")
+            .severity(ReviewFindingSeverity::High)
+            .category(ReviewFindingCategory::Correctness)
+            .confidence(ReviewFindingConfidence::High)
+            .file("src/cache.rs")
+            .location("—— fn café_lookup (line 2–3)")
+            .title("Unicode location punctuation")
+            .detail("Em dashes and accented identifier must not slice mid-codepoint.")
+            .sources(vec!["codex-1".into()])
+            .build(),
+        ConsolidatedFinding::builder()
+            .id("C2")
+            .severity(ReviewFindingSeverity::Medium)
+            .category(ReviewFindingCategory::EdgeCase)
+            .confidence(ReviewFindingConfidence::High)
+            .file("src/cache.rs")
+            .location("日本語シンボル")
+            .title("Non-ASCII identifier location")
+            .detail("Multi-byte identifier with no ASCII prefix.")
+            .sources(vec!["codex-1".into()])
+            .build(),
+    ];
+    let verdict = build_verdict(REVIEWED_SHA, findings);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+    persist_packet(
+        &db,
+        &root_id,
+        REVIEWED_SHA,
+        1,
+        vec![
+            SourceFile::builder()
+                .path("src/cache.rs")
+                .change_kind(ChangeKind::Modified)
+                .additions(1)
+                .deletions(1)
+                .patch("@@ -1,3 +1,3 @@\n pub fn café_lookup() {\n-    old()\n+    new()\n }\n")
+                .build(),
+        ],
+    );
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("unicode location must not panic or fail gathering");
+    assert_eq!(evidence.findings.len(), 2);
+    let rendered = render_review_fix_evidence(&evidence);
+    assert!(rendered.contains("—— fn café_lookup (line 2–3)"), "{rendered}");
+    assert!(rendered.contains("日本語シンボル"), "{rendered}");
+}
+
+#[test]
+fn stale_pr_head_ci_is_unavailable_when_ci_observed_head_sha_is_null() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Medium)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Check CI attribution")
+        .detail("Must not attribute stale CI when ci_observed_head_sha is NULL.")
+        .sources(vec!["agy-1".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    // Head-moving writer advanced `pr_head_sha` to REVIEWED_SHA leaving
+    // `ci_required_state = 'fail'` and `ci_observed_head_sha = NULL`.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET pr_head_sha = ?2,
+                    ci_observed_head_sha = NULL,
+                    ci_required_state = 'fail',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[{"name":"ci/old","conclusion":"FAILURE","state":"failed"}]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    assert!(
+        matches!(evidence.test_outcomes, TestOutcomeEvidence::Unavailable { .. }),
+        "expected Unavailable when ci_observed_head_sha is NULL, got {:?}",
+        evidence.test_outcomes
+    );
+}
+
+#[test]
+fn merge_queue_failure_does_not_mark_green_reviewed_head_as_failed() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Medium)
+        .category(ReviewFindingCategory::Correctness)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Queue isolation")
+        .detail("Merge-queue failure must not be presented as a reviewed-head failure.")
+        .sources(vec!["codex-2".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    // Seed a failing merge-queue remediation row (`mq:<reviewed_sha>@<queue_sha>`).
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: revision.product_id.clone(),
+            work_item_id: root_id.clone(),
+            pr_url: PR_URL.into(),
+            pr_number: 42,
+            head_branch: "boss/test".into(),
+            head_sha_at_trigger: format!("mq:{REVIEWED_SHA}@4444444444444444444444444444444444444444"),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: r#"[{"name":"merge-queue-build","conclusion":"FAILURE"}]"#.into(),
+            failure_kind: "merge_queue_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let mq_detail_json = FailureDetail {
+        ok: true,
+        reason: None,
+        jobs: vec![JobDetail {
+            name: "queue-job".into(),
+            conclusion: "FAILURE".into(),
+            url: "https://buildkite.com/acme/widgets/builds/123".into(),
+            job_id: Some("job-123".into()),
+            provider: "buildkite".into(),
+            agent: None,
+            os: None,
+            targets: vec![TargetDetail {
+                label: "//queue/only:test".into(),
+                status: "FAIL".into(),
+                error: Some("queue-only failure".into()),
+            }],
+            log_tail: None,
+            context: Default::default(),
+        }],
+        recent_same_target: Vec::new(),
+        target_history: None,
+    }
+    .to_json();
+    db.set_ci_remediation_failure_detail(&attempt.id, &mq_detail_json)
+        .unwrap();
+
+    // Poll row has `ci_required_state = 'fail'` (queue-overridden), while raw
+    // PR-head check and `pr_head_ci_state` are green.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET ci_observed_head_sha = ?2,
+                    ci_required_state = 'fail',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[
+                    {"name":"ci/pr-head","conclusion":"SUCCESS","state":"passed"},
+                    {"name":"merge-queue-build","conclusion":"FAILURE","surface":"merge_queue","pr_head_ci_state":"success"}
+                ]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision.clone()))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    match &evidence.test_outcomes {
+        TestOutcomeEvidence::Recorded {
+            overall_state,
+            failing_checks,
+            passed_check_count,
+            failing_targets,
+            ..
+        } => {
+            assert_eq!(overall_state, "success");
+            assert_eq!(*passed_check_count, 1);
+            assert!(failing_checks.is_empty(), "{failing_checks:?}");
+            assert!(failing_targets.is_empty(), "{failing_targets:?}");
+        }
+        other => panic!("expected green PR-head outcome, got {other:?}"),
+    }
+
+    // Queue override without `pr_head_ci_state` -> Unavailable (do not trust
+    // overridden `ci_required_state = 'fail'`).
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET ci_required_detail = ?2 WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                r#"[{"name":"merge-queue-build","conclusion":"FAILURE","surface":"merge_queue"}]"#
+            ],
+        )
+        .unwrap();
+
+    let unavailable = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+    assert!(
+        matches!(unavailable.test_outcomes, TestOutcomeEvidence::Unavailable { .. }),
+        "expected Unavailable when queue override lacks pr_head_ci_state, got {:?}",
+        unavailable.test_outcomes
+    );
+}
+
+#[test]
+fn newer_green_poll_overrides_earlier_remediation_failure_at_same_sha() {
+    let (_dir, db) = open_db();
+    let workspace = tempfile::tempdir().unwrap();
+    let finding = ConsolidatedFinding::builder()
+        .id("C1")
+        .severity(ReviewFindingSeverity::Low)
+        .category(ReviewFindingCategory::EdgeCase)
+        .confidence(ReviewFindingConfidence::High)
+        .file("src/cache.rs")
+        .location("L1")
+        .title("Rerun green precedence")
+        .detail("Newer green poll at same SHA should win over earlier remediation fail.")
+        .sources(vec!["agy-3".into()])
+        .build();
+    let verdict = build_verdict(REVIEWED_SHA, vec![finding]);
+    let (root_id, revision, rev_exec) = seed_review_fix_fixture(&db, &verdict, Some(REVIEWED_SHA));
+
+    // Earlier non-queue remediation recorded a failure at REVIEWED_SHA.
+    let attempt = db
+        .insert_ci_remediation(CiRemediationInsertInput {
+            product_id: revision.product_id.clone(),
+            work_item_id: root_id.clone(),
+            pr_url: PR_URL.into(),
+            pr_number: 42,
+            head_branch: "boss/test".into(),
+            head_sha_at_trigger: REVIEWED_SHA.into(),
+            attempt_kind: "fix".into(),
+            consumes_budget: 1,
+            failed_checks: r#"[{"name":"ci/test","conclusion":"FAILURE"}]"#.into(),
+            failure_kind: "pr_branch_ci".into(),
+            before_commit_sha: None,
+        })
+        .unwrap()
+        .unwrap();
+    let detail_json = FailureDetail {
+        ok: true,
+        reason: None,
+        jobs: vec![JobDetail {
+            name: "test".into(),
+            conclusion: "FAILURE".into(),
+            url: "https://buildkite.com/acme/widgets/builds/77".into(),
+            job_id: Some("job-77".into()),
+            provider: "buildkite".into(),
+            agent: None,
+            os: None,
+            targets: vec![TargetDetail {
+                label: "//src:cache_test".into(),
+                status: "FAIL".into(),
+                error: Some("earlier failure".into()),
+            }],
+            log_tail: None,
+            context: Default::default(),
+        }],
+        recent_same_target: Vec::new(),
+        target_history: None,
+    }
+    .to_json();
+    db.set_ci_remediation_failure_detail(&attempt.id, &detail_json).unwrap();
+
+    // Newer poll at REVIEWED_SHA is green.
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks
+                SET ci_observed_head_sha = ?2,
+                    ci_required_state = 'success',
+                    ci_required_detail = ?3
+              WHERE id = ?1",
+            rusqlite::params![
+                root_id,
+                REVIEWED_SHA,
+                r#"[{"name":"ci/test","conclusion":"SUCCESS","state":"passed"}]"#
+            ],
+        )
+        .unwrap();
+
+    let evidence = gather_review_fix_evidence(
+        GatherReviewFixInput::builder()
+            .work_db(&db)
+            .execution(&rev_exec)
+            .work_item(&WorkItem::Task(revision))
+            .workspace_path(workspace.path())
+            .build(),
+    )
+    .expect("gather succeeds");
+
+    match &evidence.test_outcomes {
+        TestOutcomeEvidence::Recorded {
+            overall_state,
+            failing_checks,
+            passed_check_count,
+            failing_targets,
+            ..
+        } => {
+            assert_eq!(overall_state, "success");
+            assert_eq!(*passed_check_count, 1);
+            assert!(failing_checks.is_empty(), "{failing_checks:?}");
+            assert!(failing_targets.is_empty(), "{failing_targets:?}");
+        }
+        other => panic!("expected newer green poll to win, got {other:?}"),
+    }
+}

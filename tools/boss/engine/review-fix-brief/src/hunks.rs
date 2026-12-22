@@ -69,10 +69,10 @@ fn parse_location_anchors(location: Option<&str>) -> LocationAnchors {
                 Some(i + 1)
             }
         } else {
-            let lower = &raw[i..];
-            let word = if lower.len() >= 5 && lower[..5].eq_ignore_ascii_case("lines") {
+            let tail = &bytes[i..];
+            let word = if tail.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"lines")) {
                 Some(5)
-            } else if lower.len() >= 4 && lower[..4].eq_ignore_ascii_case("line") {
+            } else if tail.get(..4).is_some_and(|s| s.eq_ignore_ascii_case(b"line")) {
                 Some(4)
             } else {
                 None

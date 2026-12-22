@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use boss_ci_log_reader::FailureDetail;
-use boss_pr_review::{ConsolidatedFinding, SupervisorVerdict};
+use boss_pr_review::{ConsolidatedFinding, SupervisorVerdict, parse_revision_finding_sections};
 use boss_pr_review_sources::{ChangeKind, MAX_PINNED_SOURCE_BYTES, SourcePacket};
 use boss_protocol::{
     CREATED_VIA_PR_REVIEW_POST_MERGE_PREFIX, CREATED_VIA_PR_REVIEW_PREFIX, ExecutionKind, ReviewVerdictProposalPayload,
@@ -15,7 +15,7 @@ use boss_protocol::{
 };
 use boss_work_db::{
     CREATED_VIA_FOLLOWUP_PREFIX, CREATED_VIA_PREFIX, CiRepairCiResult, RevisionReviewVerdictRecord, TaskHeadSnapshot,
-    WorkDb, WorkExecution, merge_queue_rebounce_pr_head,
+    WorkDb, WorkExecution,
 };
 
 use crate::hunks::{is_trusted_repo_path, is_valid_commit_sha, select_affected_file_hunks};
@@ -249,87 +249,15 @@ fn determine_head_freshness(
 /// when available so no prose bodies are duplicated and scope-held or silenced
 /// findings omitted from the revision stay excluded.
 fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdict>) -> Vec<PinnedFindingRef> {
-    #[derive(Default)]
-    struct RawSection {
-        severity: Option<String>,
-        title: String,
-        id: Option<String>,
-        target: Option<(String, Option<String>)>,
-        category: String,
-    }
-
     let structured_by_id: HashMap<&str, &ConsolidatedFinding> = verdict
         .map(|v| v.findings.iter().filter_map(|f| Some((f.id.as_deref()?, f))).collect())
         .unwrap_or_default();
 
-    let mut sections: Vec<RawSection> = Vec::new();
-    let mut current: Option<RawSection> = None;
-    let mut in_header = false;
-
-    for raw_line in description.lines() {
-        let line = raw_line.trim_end();
-        if let Some(rest) = line.strip_prefix("### [") {
-            if let Some(done) = current.take()
-                && done.severity.is_some()
-                && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
-            {
-                sections.push(done);
-            }
-            if let Some(end) = rest.find(']') {
-                let sev = &rest[..end];
-                if matches!(sev, "critical" | "high" | "medium" | "low") {
-                    current = Some(RawSection {
-                        severity: Some(sev.to_owned()),
-                        title: rest[end + 1..].trim().to_owned(),
-                        ..RawSection::default()
-                    });
-                    in_header = true;
-                    continue;
-                }
-            }
-            in_header = false;
-            continue;
-        }
-        if line.starts_with("**Review summary:**") {
-            if let Some(done) = current.take()
-                && done.severity.is_some()
-                && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
-            {
-                sections.push(done);
-            }
-            in_header = false;
-            continue;
-        }
-        if !in_header {
-            continue;
-        }
-        if line.is_empty() {
-            in_header = false;
-            continue;
-        }
-        let Some(active) = current.as_mut() else {
-            continue;
-        };
-        if let Some(rest) = line.strip_prefix("**Finding id:**") {
-            active.id = parse_backticked_value(rest);
-        } else if let Some(rest) = line.strip_prefix("**Category:**") {
-            active.category = rest.trim().to_owned();
-        } else if let Some(rest) = line.strip_prefix("**File:**") {
-            active.target = Some(parse_file_and_location(rest));
-        }
-    }
-    if let Some(done) = current
-        && done.severity.is_some()
-        && done.target.as_ref().is_some_and(|(f, _)| !f.is_empty())
-    {
-        sections.push(done);
-    }
-
-    sections
+    parse_revision_finding_sections(description)
         .into_iter()
+        .filter(|sec| !sec.file.is_empty())
         .enumerate()
         .map(|(idx, sec)| {
-            let (file, location) = sec.target.unwrap_or_default();
             let structured = sec
                 .id
                 .as_deref()
@@ -338,7 +266,7 @@ fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdi
                     verdict.and_then(|v| {
                         v.findings
                             .iter()
-                            .find(|f| f.id.is_none() && f.file == file && f.title == sec.title)
+                            .find(|f| f.id.is_none() && f.file == sec.file && f.title == sec.title)
                     })
                 });
 
@@ -355,47 +283,15 @@ fn extract_assigned_findings(description: &str, verdict: Option<&SupervisorVerdi
             } else {
                 PinnedFindingRef {
                     label,
-                    severity: sec.severity.unwrap_or_else(|| "medium".to_owned()),
-                    category: if sec.category.is_empty() {
-                        "other".to_owned()
-                    } else {
-                        sec.category
-                    },
-                    file,
-                    location,
+                    severity: sec.severity.as_str().to_owned(),
+                    category: sec.category.unwrap_or_else(|| "other".to_owned()),
+                    file: sec.file,
+                    location: sec.location,
                     title: sec.title,
                 }
             }
         })
         .collect()
-}
-
-fn parse_backticked_value(rest: &str) -> Option<String> {
-    rest.trim()
-        .strip_prefix('`')
-        .and_then(|s| s.strip_suffix('`'))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn parse_file_and_location(rest: &str) -> (String, Option<String>) {
-    let trimmed = rest.trim();
-    let Some(after_tick) = trimmed.strip_prefix('`') else {
-        return (String::new(), None);
-    };
-    let Some(end_tick) = after_tick.find('`') else {
-        return (String::new(), None);
-    };
-    let file = after_tick[..end_tick].trim().to_owned();
-    let tail = after_tick[end_tick + 1..].trim();
-    let location = tail
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    (file, location)
 }
 
 struct LocalGitDiffContext {
@@ -630,18 +526,76 @@ fn gather_test_outcomes(
     let mut untrusted_notes: Vec<&'static str> = Vec::new();
     let mut observed_state: Option<String> = None;
 
-    // 1. Check any CI remediation attempt triggered specifically at `reviewed_sha`.
-    if let Ok(attempts) = work_db.list_ci_remediations(None, &[], Some(cycle_root_id), None) {
+    // 1. Check PR poll state on the chain root iff `ci_observed_head_sha` is
+    //    explicitly recorded and matches `reviewed_sha`. Never fall back to
+    //    `pr_head_sha`: head-moving writers update `pr_head_sha` without
+    //    polling CI, leaving `ci_required_state` / `ci_required_detail` stale.
+    let mut other_head_polled: Option<String> = None;
+    let polled_head_opt = root_heads
+        .ci_observed_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut polled_state: Option<String> = None;
+    if let (Some(root), Some(polled_head)) = (root_task, polled_head_opt) {
+        if polled_head.eq_ignore_ascii_case(reviewed_sha) {
+            let mut has_queue_override = false;
+            let mut raw_pr_head_ci_state: Option<String> = None;
+            if let Some(detail_json) = root
+                .ci_required_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (queue_override, raw_state) = parse_polled_ci_detail(
+                    detail_json,
+                    &mut failing_checks,
+                    &mut pending_checks,
+                    &mut passed_check_count,
+                    &mut untrusted_notes,
+                );
+                has_queue_override = queue_override;
+                raw_pr_head_ci_state = raw_state;
+            }
+            if has_queue_override {
+                // `ci_required_state` is forced to `"fail"` while a merge-queue
+                // failure is active; use only the raw PR-head CI state carried
+                // alongside the queue item, never the queue-overridden rollup.
+                polled_state = raw_pr_head_ci_state;
+            } else {
+                polled_state = root
+                    .ci_required_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+        } else if is_valid_commit_sha(polled_head) {
+            other_head_polled = Some(polled_head.to_owned());
+        }
+    }
+
+    // 2. Check non-queue, non-trunk CI remediation attempts triggered
+    //    specifically at `reviewed_sha`. Merge-queue (`mq:...`) rows describe CI
+    //    on a synthetic queue commit rather than the PR head, so exclude them.
+    //    When a newer poll at `reviewed_sha` already reports a non-failing
+    //    state (e.g. a later green rerun), prefer the poll and do not pin the
+    //    outcome back to `fail` from an earlier remediation row.
+    let poll_is_failing = polled_state
+        .as_deref()
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "fail" | "failing" | "failure"));
+    let include_remediation = polled_state.is_none() || poll_is_failing;
+    let mut remediation_failed = false;
+    if include_remediation && let Ok(attempts) = work_db.list_ci_remediations(None, &[], Some(cycle_root_id), None) {
         for attempt in attempts {
             let trigger_raw = attempt.head_sha_at_trigger.trim();
-            if trigger_raw.starts_with("trunk:") {
+            if trigger_raw.starts_with("trunk:") || trigger_raw.starts_with("mq:") {
                 continue;
             }
-            let trigger_sha = merge_queue_rebounce_pr_head(trigger_raw).trim();
-            if !trigger_sha.eq_ignore_ascii_case(reviewed_sha) {
+            if !trigger_raw.eq_ignore_ascii_case(reviewed_sha) {
                 continue;
             }
-            observed_state = Some("fail".to_owned());
+            remediation_failed = true;
             parse_remediation_failed_checks(&attempt.failed_checks, &mut failing_checks, &mut untrusted_notes);
             if let Some(detail_raw) = attempt.failure_detail.as_deref() {
                 match FailureDetail::from_json(detail_raw) {
@@ -667,42 +621,10 @@ fn gather_test_outcomes(
         }
     }
 
-    // 2. Check PR poll state on the chain root iff its CI-observed head is `reviewed_sha`.
-    let mut other_head_polled: Option<String> = None;
-    let polled_head_opt = root_heads
-        .ci_observed_head_sha
-        .as_deref()
-        .or(root_heads.pr_head_sha.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(root), Some(polled_head)) = (root_task, polled_head_opt) {
-        if polled_head.eq_ignore_ascii_case(reviewed_sha) {
-            if let Some(state) = root
-                .ci_required_state
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && observed_state.is_none()
-            {
-                observed_state = Some(state.to_owned());
-            }
-            if let Some(detail_json) = root
-                .ci_required_detail
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parse_polled_ci_detail(
-                    detail_json,
-                    &mut failing_checks,
-                    &mut pending_checks,
-                    &mut passed_check_count,
-                    &mut untrusted_notes,
-                );
-            }
-        } else if is_valid_commit_sha(polled_head) {
-            other_head_polled = Some(polled_head.to_owned());
-        }
+    if let Some(state) = polled_state {
+        observed_state = Some(state);
+    } else if remediation_failed {
+        observed_state = Some("fail".to_owned());
     }
 
     // 3. Check durable `(cycle_root_id, reviewed_sha)` first-CI observation table.
@@ -788,21 +710,32 @@ fn parse_polled_ci_detail(
     pending_checks: &mut Vec<CheckOutcomeSummary>,
     passed_check_count: &mut usize,
     untrusted_notes: &mut Vec<&'static str>,
-) {
+) -> (bool, Option<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         if !untrusted_notes.contains(&"stored ci_required_detail JSON failed validation") {
             untrusted_notes.push("stored ci_required_detail JSON failed validation");
         }
-        return;
+        return (false, None);
     };
     let Some(items) = value.as_array() else {
         if !untrusted_notes.contains(&"stored ci_required_detail JSON is not an array") {
             untrusted_notes.push("stored ci_required_detail JSON is not an array");
         }
-        return;
+        return (false, None);
     };
+    let mut has_queue_override = false;
+    let mut raw_pr_head_ci_state: Option<String> = None;
     for item in items {
         if item.get("surface").and_then(|v| v.as_str()) == Some("merge_queue") {
+            has_queue_override = true;
+            if raw_pr_head_ci_state.is_none() {
+                raw_pr_head_ci_state = item
+                    .get("pr_head_ci_state")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
             continue;
         }
         let Some(name) = item
@@ -848,4 +781,5 @@ fn parse_polled_ci_detail(
             });
         }
     }
+    (has_queue_override, raw_pr_head_ci_state)
 }

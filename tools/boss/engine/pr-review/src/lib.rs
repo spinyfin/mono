@@ -46,6 +46,7 @@ mod post_merge_render;
 mod pr_metadata_finding;
 mod render;
 mod review_yield;
+mod revision_findings_parse;
 mod scope_gate_prompt;
 mod supervisor_render;
 mod supervisor_types;
@@ -79,14 +80,17 @@ pub use pr_metadata_finding::{
     metadata_finding_texts_from_result, quoted_spans, render_post_merge_followup_brief, verify_pr_metadata_edit,
 };
 pub use render::{
-    ParsedRevisionFinding, REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin,
-    ReviewerReportDestination, parse_revision_findings, render_batch_reviewer_initial_prompt, render_below_bar_comment,
-    render_post_merge_followup_provenance, render_post_merge_followup_title, render_reviewer_claude_md,
-    render_reviewer_initial_prompt, render_revision_instructions, render_revision_title,
+    REVISION_CLOSE_SENTENCE, REVISION_HARD_RULE_HEADING, ReviewOrigin, ReviewerReportDestination,
+    render_batch_reviewer_initial_prompt, render_below_bar_comment, render_post_merge_followup_provenance,
+    render_post_merge_followup_title, render_reviewer_claude_md, render_reviewer_initial_prompt,
+    render_revision_instructions, render_revision_title,
 };
 pub use review_yield::{
     RemediationKind, YieldBatch, YieldFinding, YieldMember, YieldRemediation, YieldVerdict, build_review_yield_report,
     findings_from_report_payload, findings_from_verdict_payload,
+};
+pub use revision_findings_parse::{
+    ParsedRevisionFinding, ParsedRevisionSection, parse_revision_finding_sections, parse_revision_findings,
 };
 pub use supervisor_render::{SupervisorReportInput, render_supervisor_claude_md, render_supervisor_initial_prompt};
 pub use supervisor_types::{
