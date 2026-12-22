@@ -762,10 +762,14 @@ impl WorkerCompletionHandler {
                 self.conflict_delivery_decision_guarded(
                     &execution,
                     Some(&pr_url),
-                    accepted_contribution.as_ref(),
-                    recovery_source,
-                    eligible,
-                    at_stop,
+                    super::conflict_delivery_gate::ConflictDeliveryMode {
+                        is_no_op: false,
+                        contribution: accepted_contribution.as_ref(),
+                        source: recovery_source,
+                        eligible,
+                        at_stop,
+                        recheck_authority: true,
+                    },
                 )
             })
             .await
