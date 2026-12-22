@@ -124,6 +124,37 @@ fn refresh_remote_tracking_ref(root: &Path, branch: &str) {
         .output();
 }
 
+/// Fetch a specific commit from origin so a native Buildkite merge_group can
+/// use it as the batch base.
+///
+/// Git and colocated jj operate on the git object store. Non-colocated jj
+/// workspaces already have full history in the shared store; if the SHA is
+/// missing there, a git fetch from this workspace cannot recover it.
+///
+/// Returns `Ok(true)` when the fetch succeeded, `Ok(false)` when origin did
+/// not have the commit or this workspace cannot fetch. Spawn failures and
+/// other git/jj errors remain `Err`.
+pub(crate) fn fetch_origin_commit(root: &Path, kind: VcsKind, sha: &str) -> Result<bool> {
+    if kind == VcsKind::Jujutsu && !root.join(".git").exists() {
+        info!("secondary jj workspace (no colocated .git) — skipping git fetch of merge_group base");
+        return Ok(false);
+    }
+    let git_root = resolve_git_root(root, kind)?;
+    let output = Command::new("git")
+        .args(["fetch", "--no-tags", "origin", sha])
+        .current_dir(&git_root)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        info!(sha, stderr = %stderr.trim(), "git fetch of merge_group base failed");
+        return Ok(false);
+    }
+    if kind == VcsKind::Jujutsu {
+        import_jj_git(&git_root)?;
+    }
+    Ok(true)
+}
+
 /// Resolve the git working directory to run shallow operations in.
 ///
 /// - `Git` repos: returns `root` as-is.
