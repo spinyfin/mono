@@ -872,6 +872,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
             }
+            if name == boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG && enabled {
+                server_state.reconcile_zero_share_pre_start_streaks().await;
+            }
             push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREADS_FLAG {
                 super::coordinator_threads::publish(&server_state, Vec::new(), Vec::new()).await;
@@ -1390,6 +1393,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
             if name == boss_feature_flags::AGY_CREDIT_AWARE_FLAG {
                 server_state.execution_coordinator.kick();
                 server_state.publish_driver_availability_if_changed().await;
+            }
+            if name == boss_feature_flags::ZERO_SHARE_SPAWN_FAILURE_STREAK_RESET_FLAG && enabled {
+                server_state.reconcile_zero_share_pre_start_streaks().await;
             }
             push_app_consumed_flag(&server_state, &name).await;
             if name == boss_feature_flags::COORDINATOR_THREAD_HIDE_UNTIL_NAMED_FLAG {
@@ -2286,7 +2292,7 @@ pub(super) async fn handle_set_driver_traffic_split(ctx: Dispatch, req: Frontend
     let result = ctx
         .work_db
         .set_driver_traffic_split_with_streak_reset(split, reset_streaks);
-    reply_driver_traffic_split(ctx, split, result, before, caller_class).await;
+    reply_driver_traffic_split(ctx, split, result, before, None, caller_class).await;
 }
 
 fn driver_traffic_levels_flag_off_error(ctx: &Dispatch) -> bool {
@@ -2324,7 +2330,8 @@ pub(super) async fn handle_set_driver_traffic_level(ctx: Dispatch, req: Frontend
         .work_db
         .set_driver_traffic_level_with_streak_reset(&driver, level, reset_streaks);
     let proposed = result.as_ref().copied().unwrap_or_else(|_| before.unwrap_or_default());
-    reply_driver_traffic_split(ctx, proposed, result, before, caller_class).await;
+    let explicit_off = (level == boss_protocol::DriverTrafficLevel::Off).then_some(driver);
+    reply_driver_traffic_split(ctx, proposed, result, before, explicit_off.as_deref(), caller_class).await;
 }
 
 pub(super) async fn handle_preview_driver_traffic_level(ctx: Dispatch, req: FrontendRequest) {
@@ -2397,6 +2404,7 @@ async fn reply_driver_traffic_split(
     proposed: DriverTrafficSplit,
     result: anyhow::Result<DriverTrafficSplit>,
     before: Option<DriverTrafficSplit>,
+    explicit_off_driver: Option<&str>,
     caller_class: &'static str,
 ) {
     let Dispatch {
@@ -2419,7 +2427,11 @@ async fn reply_driver_traffic_split(
                     "request_id": request_id,
                 }),
             );
-            let event = server_state.publish_and_traffic_split_event().await;
+            let streak_withdrawn =
+                server_state.withdraw_disabled_traffic_pre_start_streaks(before, applied, explicit_off_driver);
+            let event = server_state
+                .publish_and_traffic_split_event_with_health(streak_withdrawn)
+                .await;
             send_response(&sink, &request_id, event);
         }
         Err(err) => {

@@ -110,6 +110,7 @@ enum ComponentCaptureRegistry {
         ParkUntilComponentScene.scene,
         FindingDecisionComponentScene.scene,
         ConditionsComponentScene.scene,
+        EngineHealthBannerComponentScene.scene,
         DriverQuotaComponentScene.scene,
         TokenUsageWasteComponentScene.scene,
         TokenUsageByStageComponentScene.scene,

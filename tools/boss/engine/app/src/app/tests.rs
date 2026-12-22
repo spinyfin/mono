@@ -94,6 +94,7 @@ mod coordinator_threads;
 
 mod driver_traffic_levels;
 mod wait_resume;
+mod zero_share_spawn_streak;
 mod finding_decision_loop {
     use super::*;
     use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};

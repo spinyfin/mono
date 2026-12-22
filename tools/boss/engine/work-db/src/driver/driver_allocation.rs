@@ -722,6 +722,152 @@ impl WorkDb {
         let conn = self.connect()?;
         get_execution_driver_decision_conn(&conn, execution_id)
     }
+
+    /// Whether [`boss_engine_storage_values::worker_kind::WorkerKind::Standard`]
+    /// dispatch on `driver` remains independently enabled when `driver` holds a
+    /// 0% share in `split` — via a non-archived product `default_driver` pin, a
+    /// runnable task/execution explicit pin, an explicit/pool routing decision
+    /// on `latest_execution_id`, or a still-active zero-share capability
+    /// fallback on `latest_execution_id`. Route trials are checked separately
+    /// against live runtime feature flags.
+    pub fn standard_path_independently_enabled_at_zero_share(
+        &self,
+        driver: &str,
+        split: DriverTrafficSplit,
+        latest_execution_id: &str,
+    ) -> Result<bool> {
+        let driver = driver.trim();
+        if driver.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        standard_path_independently_enabled_at_zero_share_conn(&tx, driver, split, latest_execution_id)
+    }
+}
+
+fn standard_path_independently_enabled_at_zero_share_conn(
+    conn: &Connection,
+    driver: &str,
+    split: DriverTrafficSplit,
+    latest_execution_id: &str,
+) -> Result<bool> {
+    use boss_engine_storage_values::worker_kind::{WorkerKind, worker_kind_for_execution};
+
+    let has_product_pin: bool = conn
+        .query_row(
+            "SELECT 1 FROM products
+              WHERE status != 'archived'
+                AND trim(COALESCE(default_driver, '')) = ?1
+              LIMIT 1",
+            params![driver],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_product_pin {
+        return Ok(true);
+    }
+
+    let has_runnable_pinned_task: bool = conn
+        .query_row(
+            "SELECT 1 FROM tasks
+              WHERE deleted_at IS NULL
+                AND trim(COALESCE(driver, '')) = ?1
+                AND (
+                    status = 'active'
+                    OR (status = 'todo' AND autostart = 1 AND deferred = 0 AND human_driven = 0)
+                )
+              LIMIT 1",
+            params![driver],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_runnable_pinned_task {
+        return Ok(true);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT we.kind
+           FROM work_executions we
+           JOIN execution_driver_decisions edd ON edd.execution_id = we.id
+          WHERE we.status IN ('ready', 'running')
+            AND edd.driver = ?1
+            AND edd.reason = ?2",
+    )?;
+    let mut rows = stmt.query(params![driver, REASON_EXPLICIT])?;
+    while let Some(row) = rows.next()? {
+        let kind_raw: String = row.get(0)?;
+        if kind_raw
+            .parse::<ExecutionKind>()
+            .is_ok_and(|kind| worker_kind_for_execution(&kind) == WorkerKind::Standard)
+        {
+            return Ok(true);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    if !latest_execution_id.is_empty()
+        && let Some(decision) = get_execution_driver_decision_conn(conn, latest_execution_id)?
+    {
+        match decision.reason {
+            REASON_EXPLICIT | REASON_POOL => return Ok(true),
+            REASON_CAPABILITY
+                if capability_fallback_still_targets_driver_conn(conn, driver, split, latest_execution_id)? =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(false)
+}
+
+fn capability_fallback_still_targets_driver_conn(
+    conn: &Connection,
+    driver: &str,
+    split: DriverTrafficSplit,
+    execution_id: &str,
+) -> Result<bool> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT we.kind, t.kind
+               FROM work_executions we
+               LEFT JOIN tasks t ON t.id = we.work_item_id
+              WHERE we.id = ?1",
+            params![execution_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((exec_kind_raw, Some(task_kind_raw))) = row else {
+        return Ok(false);
+    };
+    let (Ok(exec_kind), Ok(task_kind)) = (
+        exec_kind_raw.parse::<ExecutionKind>(),
+        task_kind_raw.parse::<TaskKind>(),
+    ) else {
+        return Ok(false);
+    };
+    let capable = boss_engine_driver::DriverRegistry::shared().eligible_drivers_for_kind(
+        &task_kind,
+        Some(&exec_kind),
+        &DriverTrafficSplit::DRIVERS_IN_BUCKET_ORDER,
+    );
+    let mut launchable_capable = eligible_drivers_for(&task_kind, &exec_kind, None, false);
+    if !bedrock_traffic_allocation_enabled(conn)? {
+        launchable_capable.retain(|slug| *slug != DRIVER_SLUG_BEDROCK);
+    }
+    if zero_share_capability_fallback_enabled(conn)? {
+        if launchable_capable.as_slice() == [driver] {
+            return Ok(true);
+        }
+        return Ok(capable.iter().all(|slug| split.share_for(slug) == Some(0))
+            && launchable_capable.first().copied() == Some(driver));
+    }
+    Ok(capable.as_slice() == [driver])
 }
 
 /// Map `driver, reason, split_at_decision, model` columns starting at
