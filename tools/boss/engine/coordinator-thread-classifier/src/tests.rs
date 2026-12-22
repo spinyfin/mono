@@ -1,4 +1,5 @@
 use super::*;
+use boss_engine_utility_model::{CallMeter, UtilityTask};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -189,6 +190,7 @@ fn call_for(server: &MockServer) -> UtilityCall {
         endpoint: format!("{}/v1/messages", server.uri()),
         model: "claude-haiku-4-5-20251001".to_owned(),
         api_key: "test-key".to_owned(),
+        meter: CallMeter::unmetered(UtilityTask::CoordinatorThread),
     }
 }
 
