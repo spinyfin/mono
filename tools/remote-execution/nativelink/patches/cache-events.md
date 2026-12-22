@@ -1,5 +1,7 @@
 # Native hub eviction accounting
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 The `cache-events` patch series applies after the existing NativeLink 1.8.6 hub patches. It extends the existing eviction map and `cache_metrics` wrappers, publishing through the existing OTLP collector. The wrappers sit below zstd and label the three stores `cache_type="cas_small|cas_large|ac"`. No event log, digest label, second inventory or recurring filesystem walk is added.
 
 An `unref` rename does not identify an eviction: replacement, explicit removal and a losing concurrent upload take the same path. NativeLink's internal `evicted_items` also includes explicit removals. The new observations classify the actual mutation instead. The old exporter `nativelink_hub_cas_evicted_*`, `cas_oldest_*`, `cas_inserted_*`, `cas_content_*`, `cas_entries` and `cas_scan_*` estimates are replaced by the native metrics below. They are not aliases. No alert consumes the old eviction estimates; the disk-full alert continues to use whole-volume allocation.

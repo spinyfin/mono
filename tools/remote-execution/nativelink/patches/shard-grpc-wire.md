@@ -1,5 +1,7 @@
 # Shard and gRPC wire passthrough
 
+> Historical implementation note: the patch files and per-role version markers described here are retired. Current builds use the unified [spinyfin/nativelink fork](https://github.com/spinyfin/nativelink/blob/v1.8.6-spinyfin/SPINYFIN_PATCHES.md); no local patches are applied. The behavior and metric definitions below remain reference material.
+
 `shard-wire.patch` and `grpc-wire.patch` are checked-in local extensions pinned to NativeLink 1.8.6 commit `37f3b206a8e6d55613abae2b18a0665fff24e096`. The hub recipe applies them after the [zstd series](zstd-at-rest.md) and [size-partitioning forwarding](size-partitioning-wire.md), and appends `.shard-wire.grpc-wire-retry` to its version. No floating patch is downloaded. Retire these patches when a pinned upstream release provides equivalent behavior and regression coverage.
 
 ShardStore exposes `WireCompressionStore` only when every child exposes it. Each operation uses the existing weighted digest selector, exactly as identity reads and writes do. Compressed byte length does not affect placement. A mixed-capability shard retains the servers' decode/encode fallback.
