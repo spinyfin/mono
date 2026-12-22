@@ -60,6 +60,43 @@ impl WorkDb {
         Ok(())
     }
 
+    /// True when a work invalidation can change a thread or the notice outbox
+    /// still has undelivered rows. Runtime-only updates of unlinked items skip
+    /// the Immediate archive transaction.
+    pub fn coordinator_work_reconciliation_needed(&self, ids: &[String]) -> Result<bool> {
+        let conn = self.connect()?;
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_notices WHERE item_uid IS NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if pending || ids.is_empty() {
+            return Ok(pending);
+        }
+        let mut targets = ids.to_vec();
+        for id in ids {
+            if let Ok(root) = crate::chain_helpers::chain_root(&conn, id) {
+                targets.push(root);
+            }
+            if let Ok(Some(task)) = query_task(&conn, id)
+                && let Some(project) = task.project_id
+            {
+                targets.push(project);
+            }
+        }
+        let targets = serde_json::to_string(&targets)?;
+        // A latent filing has no link yet; an open human question promotes it.
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_links WHERE target_id IN (SELECT value FROM json_each(?1)))
+                OR (EXISTS(SELECT 1 FROM operator_questions WHERE status='open' AND work_item_id IN (SELECT value FROM json_each(?1)))
+                    AND EXISTS(SELECT 1 FROM coordinator_history_turns t, json_each(t.latent_work_items_json) j
+                               WHERE j.value IN (SELECT value FROM json_each(?1))))",
+            [targets],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     pub fn coordinator_thread_rpcs(&self, generation: &str) -> Result<Vec<CoordinatorThreadRpc>> {
         let conn = self.connect()?;
         conn.prepare(
@@ -248,6 +285,19 @@ impl WorkDb {
         ids.iter()
             .map(|id| read_thread(&conn, id)?.context("tagged thread missing"))
             .collect()
+    }
+
+    /// Threads a turn's own work kickoffs tagged. A replay must not mistake
+    /// them for threads that existed before those kickoffs.
+    pub fn coordinator_turn_kickoff_thread_ids(&self, turn: &str) -> Result<Vec<String>> {
+        let conn = self.connect()?;
+        conn.prepare(
+            "SELECT DISTINCT thread_id FROM coordinator_thread_items
+             WHERE turn_uid=?1 AND tag_source='engine_work_item' ORDER BY thread_id",
+        )?
+        .query_map([turn], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
     }
 
     pub fn coordinator_turn_item_ids(&self, turns: &[String]) -> Result<Vec<String>> {

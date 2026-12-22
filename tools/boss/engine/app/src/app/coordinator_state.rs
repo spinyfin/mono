@@ -3,6 +3,7 @@
 //! Held as one field on [`super::ServerState`] so coordinator features edit this
 //! file instead of growing the shared server-state struct.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -142,6 +143,12 @@ pub(super) struct CoordinatorState {
     pub(super) chat: StdMutex<CoordinatorChatSlot>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     pub(super) acp_adapter_cmd: Option<Vec<String>>,
+    /// Work-item ids waiting for a coalesced coordinator-thread pass.
+    #[builder(default)]
+    pub(super) work_change_ids: Arc<StdMutex<BTreeSet<String>>>,
+    /// True while a coalesced work-change task is scheduled or running.
+    #[builder(default)]
+    pub(super) work_change_scheduled: Arc<AtomicBool>,
 }
 
 impl Default for CoordinatorState {

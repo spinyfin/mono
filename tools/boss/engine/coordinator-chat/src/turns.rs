@@ -174,6 +174,10 @@ pub struct RootExecution {
     pub tool_name: Option<String>,
     pub input: Option<String>,
     pub output: Option<String>,
+    /// The item's `updated_seq`: changes whenever the call's payload does, so
+    /// change detection need not read `input` / `output`.
+    #[builder(default)]
+    pub updated_seq: u64,
 }
 
 /// Point-in-time attribution view of one generation.
@@ -334,6 +338,7 @@ pub(crate) fn project(inputs: ProjectionInputs<'_>) -> AttributionSnapshot {
                             .maybe_tool_name(tool.tool_name.clone())
                             .maybe_input(tool.input.clone())
                             .maybe_output(tool.output.clone())
+                            .updated_seq(item.updated_seq)
                             .build(),
                     );
                 }

@@ -28,7 +28,11 @@ impl WorkDb {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if old.as_ref().is_some_and(|(previous, _)| previous == state) {
+        // Before the collapse to `terminal`, a finished item stored its status.
+        let legacy_terminal = state == "terminal";
+        if old.as_ref().is_some_and(|(previous, _)| {
+            previous == state || (legacy_terminal && matches!(previous.as_str(), "done" | "archived"))
+        }) {
             return Ok(());
         }
         let finished_before_tracking = match completion {
@@ -85,6 +89,19 @@ impl WorkDb {
     /// Match stable service notice ids after the history archiver has persisted
     /// them. Tagging and acknowledging the outbox entry commit together.
     pub fn archive_coordinator_thread_notices(&self) -> Result<Vec<CoordinatorChatItemThreadTags>> {
+        let conn = self.connect()?;
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM coordinator_thread_notices n
+                JOIN coordinator_history_items i ON i.item_id='intent-notice-key-' || n.id
+                WHERE n.item_uid IS NULL AND i.item_kind='notice')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !pending {
+            return Ok(Vec::new());
+        }
+        drop(conn);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows = tx
@@ -153,12 +170,22 @@ impl WorkDb {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut thread = read_thread(&tx, id)?.context("unknown thread")?;
         if let Some(line) = subagent_line {
-            thread.status_line = line.chars().take(80).collect();
-            tx.execute(
-                "INSERT INTO coordinator_thread_agent_activity VALUES (?1,?2)
-                 ON CONFLICT(thread_id) DO UPDATE SET status_line=excluded.status_line",
-                params![id, if reported { "" } else { &thread.status_line }],
-            )?;
+            let line: String = line.chars().take(80).collect();
+            if reported || line.is_empty() {
+                let removed = tx.execute("DELETE FROM coordinator_thread_agent_activity WHERE thread_id=?1", [id])?;
+                // An empty line only retires a running caption; any other
+                // caption (such as a reported result) is left as it was.
+                if !line.is_empty() || removed > 0 {
+                    thread.status_line = line;
+                }
+            } else {
+                thread.status_line = line;
+                tx.execute(
+                    "INSERT INTO coordinator_thread_agent_activity VALUES (?1,?2)
+                     ON CONFLICT(thread_id) DO UPDATE SET status_line=excluded.status_line",
+                    params![id, &thread.status_line],
+                )?;
+            }
         }
         let line = status::project(&tx, &thread)?;
         let open_work: bool = tx.query_row("SELECT EXISTS(
@@ -173,5 +200,77 @@ impl WorkDb {
         let result = read_thread(&tx, id)?.context("updated thread missing")?;
         tx.commit()?;
         Ok(result)
+    }
+
+    /// True when the stored running-agent caption is still non-empty.
+    pub fn coordinator_thread_has_live_agents(&self, thread_id: &str) -> Result<bool> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordinator_thread_agent_activity WHERE thread_id=?1 AND status_line!='')",
+            [thread_id],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Drop running-agent captions for threads whose subagent links belong to
+    /// `generation`, then recompute each thread's work-derived status line.
+    pub fn clear_coordinator_thread_agent_activity_for_generation(
+        &self,
+        generation: &str,
+        now: i64,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        self.clear_agent_activity_matching(
+            // Only threads still showing a running caption, and not already
+            // carrying an agent of another generation whose caption this is.
+            "SELECT DISTINCT l.thread_id FROM coordinator_thread_links l
+             JOIN coordinator_thread_agent_activity a ON a.thread_id=l.thread_id
+             WHERE l.target_kind='subagent' AND substr(l.target_id,1,length(?1)+1)=?1||':'
+               AND NOT EXISTS(
+                SELECT 1 FROM coordinator_thread_links o
+                WHERE o.thread_id=l.thread_id AND o.target_kind='subagent'
+                  AND substr(o.target_id,1,length(?1)+1)!=?1||':')",
+            generation,
+            now,
+        )
+    }
+
+    /// Drop running-agent captions that do not belong to the live generation,
+    /// including leftovers after a crash skipped generation-end cleanup.
+    pub fn clear_stale_coordinator_thread_agent_activity(
+        &self,
+        live_generation: &str,
+        now: i64,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        self.clear_agent_activity_matching(
+            "SELECT a.thread_id FROM coordinator_thread_agent_activity a
+             WHERE NOT EXISTS(
+                SELECT 1 FROM coordinator_thread_links l
+                WHERE l.thread_id=a.thread_id AND l.target_kind='subagent'
+                  AND substr(l.target_id,1,length(?1)+1)=?1||':')",
+            live_generation,
+            now,
+        )
+    }
+
+    fn clear_agent_activity_matching(
+        &self,
+        select_sql: &str,
+        generation: &str,
+        now: i64,
+    ) -> Result<Vec<CoordinatorThreadSummary>> {
+        let conn = self.connect()?;
+        let ids = conn
+            .prepare(select_sql)?
+            .query_map([generation], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        drop(conn);
+        // Each refresh retires the running caption and recomputes the line.
+        ids.iter()
+            .map(|id| self.refresh_coordinator_thread_activity(id, Some(""), false, now))
+            .collect()
     }
 }

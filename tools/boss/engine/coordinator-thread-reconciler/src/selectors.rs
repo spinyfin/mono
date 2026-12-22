@@ -33,42 +33,68 @@ pub(super) fn contains_token(text: &str, token: &str) -> bool {
         .any(|part| part == token)
 }
 
+fn from_task(task: boss_protocol::Task) -> Entity {
+    Entity {
+        link: Link {
+            target_kind: LinkKind::WorkItem,
+            target_id: task.id,
+            product_id: Some(task.product_id.clone()),
+        },
+        name: task.name,
+        project: task.project_id,
+        short_id: task.short_id.map(|id| format!("T{id}")),
+        product: task.product_id,
+    }
+}
+
 pub(super) fn entity(db: &WorkDb, selector: &str) -> Result<Option<Entity>> {
-    let Some(item) = db.get_work_item_resolving_short_id(selector)? else {
+    if let Some(item) = db.get_work_item_resolving_short_id(selector)? {
+        return Ok(match item {
+            WorkItem::Task(task) | WorkItem::Chore(task) => {
+                let root = db.try_owning_work_item_id(&task.id)?;
+                let task = match db.get_work_item(&root)? {
+                    WorkItem::Task(task) | WorkItem::Chore(task) => task,
+                    _ => return Ok(None),
+                };
+                Some(from_task(task))
+            }
+            WorkItem::Project(project) => Some(Entity {
+                link: Link {
+                    target_kind: LinkKind::Project,
+                    target_id: project.id.clone(),
+                    product_id: Some(project.product_id.clone()),
+                },
+                name: project.name,
+                project: Some(project.id),
+                short_id: project.short_id.map(|id| format!("P{id}")),
+                product: project.product_id,
+            }),
+            _ => None,
+        });
+    }
+    // Soft-deleted, non-archived tasks are hidden from get_work_item. Thread
+    // links still point at the tombstone and must emit a terminal notice.
+    let Some(mut task) = db
+        .get_task_including_deleted(selector)?
+        .filter(|task| task.deleted_at.is_some())
+    else {
         return Ok(None);
     };
-    Ok(match item {
-        WorkItem::Task(task) | WorkItem::Chore(task) => {
-            let root = db.try_owning_work_item_id(&task.id)?;
-            let task = match db.get_work_item(&root)? {
-                WorkItem::Task(task) | WorkItem::Chore(task) => task,
-                _ => return Ok(None),
-            };
-            Some(Entity {
-                link: Link {
-                    target_kind: LinkKind::WorkItem,
-                    target_id: task.id,
-                    product_id: Some(task.product_id.clone()),
-                },
-                name: task.name,
-                project: task.project_id,
-                short_id: task.short_id.map(|id| format!("T{id}")),
-                product: task.product_id,
-            })
+    // A deleted revision belongs to its chain root, as a live one does.
+    for _ in 0..32 {
+        let Some(parent) = task
+            .parent_task_id
+            .clone()
+            .filter(|_| task.kind == boss_protocol::TaskKind::Revision)
+        else {
+            break;
+        };
+        match db.get_task_including_deleted(&parent)? {
+            Some(next) => task = next,
+            None => break,
         }
-        WorkItem::Project(project) => Some(Entity {
-            link: Link {
-                target_kind: LinkKind::Project,
-                target_id: project.id.clone(),
-                product_id: Some(project.product_id.clone()),
-            },
-            name: project.name,
-            project: Some(project.id),
-            short_id: project.short_id.map(|id| format!("P{id}")),
-            product: project.product_id,
-        }),
-        _ => None,
-    })
+    }
+    Ok(Some(from_task(task)))
 }
 
 pub(super) fn owner_mentions(db: &WorkDb, turn: &ImportedHistoryTurn) -> Result<Vec<Entity>> {
