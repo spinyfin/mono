@@ -102,12 +102,22 @@ final class CoordinatorChatAgentTests: XCTestCase {
         let nestedTool = tool("nested-tool", owner: "nested", seq: 3)
         let siblingTool = tool("sibling-tool", owner: "parent", seq: 4)
         let model = CoordinatorChatModel()
-        model.loadFixture(items: [parent, nested, nestedTool, siblingTool])
+        model.loadFixture(generation: "agents", items: [parent, nested, nestedTool, siblingTool])
         XCTAssertEqual(model.transcriptItems, [parent])
         XCTAssertEqual(model.runningAgentCount, 2)
         XCTAssertEqual(model.statusSummary.runningAgentsLabel, "2 agents running (launch mode unavailable)")
         XCTAssertEqual(model.agentDescendants(of: parent), [nested, nestedTool, siblingTool])
         XCTAssertEqual(CoordinatorChatAgentItem.descendants(of: nested, in: model.items), [nestedTool])
+        let parentBox = model.liveAgentBox(for: parent)
+        let nestedBox = model.liveAgentBox(for: nested)
+        let unrelated = agent("unrelated", parent: nil, seq: 5)
+        let unrelatedBox = model.liveAgentBox(for: unrelated)
+        let appended = tool("appended", owner: "nested", seq: 6)
+        model.apply(CoordinatorChatTopicEvent(generation: "agents", update: .item(unrelated)))
+        model.apply(CoordinatorChatTopicEvent(generation: "agents", update: .item(appended)))
+        XCTAssertEqual(parentBox?.descendants, [nested, nestedTool, siblingTool, appended])
+        XCTAssertEqual(nestedBox?.descendants, [nestedTool, appended])
+        XCTAssertEqual(unrelatedBox?.descendants, [])
     }
 
     @MainActor

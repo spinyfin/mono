@@ -10,6 +10,8 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     @State private var pendingEdgeCatchUp = false
     @State private var catchUpAtMeasuredEdge = false
     @State private var alternateBottomAnchor = false
+    @State private var latestContentVersion: UInt64 = 0
+    @State private var latestSendVersion: UInt64 = 0
 
     let follow: CoordinatorChatFollowState
     let bottomTarget: String
@@ -30,6 +32,8 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 if let geometry { follow.geometryChanged(geometry) }
             }
             .onAppear {
+                latestContentVersion = contentVersion
+                latestSendVersion = sendVersion
                 follow.onNearTop = onNearTop
                 follow.layoutChanged = {
                     if catchUpAtMeasuredEdge {
@@ -59,6 +63,10 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 follow.trace("phase=\(phase) clearAnchor=\(beginsUserScroll)")
                 if beginsUserScroll {
                     follow.clearPrependAnchor?()
+                    pendingMessageTarget = nil
+                    pendingEdgeCatchUp = false
+                    followsMeasuredEdge = false
+                    catchUpAtMeasuredEdge = false
                     position = ScrollPosition(idType: String.self)
                 }
                 let wasUserScrolling = follow.isUserScrolling
@@ -70,11 +78,13 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                     requestTarget(trigger: "idle")
                 }
             }
-            .onChange(of: contentVersion, initial: true) { _, _ in
+            .onChange(of: contentVersion, initial: true) { _, next in
+                latestContentVersion = next
                 pendingMessageTarget = appendedMessageTarget
                 requestTarget(trigger: "content", resetToTarget: true)
             }
-            .onChange(of: sendVersion) { _, _ in
+            .onChange(of: sendVersion) { _, next in
+                latestSendVersion = next
                 // Sending is an append, not an explicit jump out of history.
                 requestTarget(trigger: "send", resetToTarget: true)
             }
@@ -82,29 +92,35 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
                 pendingEdgeCatchUp = follow.repinnedFromUnpinned
                 requestTarget(trigger: "pin", resetToTarget: true)
             }
+            .onChange(of: position) { _, next in
+                follow.trace("positionChanged viewID=\(next.viewID(type: String.self) ?? "nil") edge=\(String(describing: next.edge)) byUser=\(next.isPositionedByUser)")
+            }
     }
 
     private func requestTarget(trigger: String, resetToTarget: Bool = false) {
-        follow.trace("request caller=ScrollFollowing trigger=\(trigger) version=\(contentVersion) send=\(sendVersion)")
+        follow.trace("request caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) send=\(latestSendVersion)")
         if resetToTarget {
             followsMeasuredEdge = false
             catchUpAtMeasuredEdge = false
         }
         follow.scheduleCatchUpIfNeeded {
-            follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(contentVersion) anchor=\(followsMeasuredEdge ? "edge" : "marker")")
             renderProbe?.scrollCommands += 1
             if let messageTarget = pendingMessageTarget {
                 // Realize a completed reply before following the marker outside
                 // its lazy run. Reaching that marker alone can leave the viewport
                 // empty while the run still uses estimated row heights.
                 pendingMessageTarget = nil
+                follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=message:\(messageTarget)")
                 position.scrollTo(id: messageTarget, anchor: .bottom)
             } else if followsMeasuredEdge {
+                follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=edge")
                 position.scrollTo(edge: .bottom)
             } else {
                 // ScrollPosition dedups equal targets; alternate the anchor so
                 // every catch-up request is a distinct value and is not lost.
                 alternateBottomAnchor.toggle()
+                let anchorName = alternateBottomAnchor ? "bottom" : "bottomLeading"
+                follow.trace("scroll caller=ScrollFollowing trigger=\(trigger) version=\(latestContentVersion) anchor=marker:\(bottomTarget):\(anchorName)")
                 position.scrollTo(
                     id: bottomTarget,
                     anchor: alternateBottomAnchor ? .bottom : .bottomLeading

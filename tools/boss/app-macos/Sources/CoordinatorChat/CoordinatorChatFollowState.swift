@@ -42,10 +42,18 @@ final class CoordinatorChatFollowState {
 
     func trace(_ event: @autoclosure () -> String) {
         guard Self.traceEnabled else { return }
-        print("CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)")
+        let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
+        Self.emitTrace(line)
     }
 
     static let traceEnabled = ProcessInfo.processInfo.environment["BOSS_CHAT_SCROLL_TRACE"] == "1"
+    static func emitTrace(_ line: @autoclosure () -> String) {
+        guard traceEnabled else { return }
+        print(line())
+    }
+
+    /// AppKit can move the clip view before SwiftUI reports a wheel phase.
+    var hasPendingPrePhaseScroll: Bool { sawPrePhaseClipJump }
 
     func pinToBottom() {
         trace("pinToBottom")
@@ -88,6 +96,7 @@ final class CoordinatorChatFollowState {
     /// inside the transcript (such as expanding a collapsed message) so layout
     /// growth does not jump the viewport past the revealed text.
     func pauseFollowing() {
+        trace("pauseFollowing")
         setFollowing(false)
     }
 
@@ -222,6 +231,7 @@ final class CoordinatorChatFollowState {
               sample.bottomOffset > 0,
               sample.offsetY <= Self.topLoadThreshold
         else { return }
+        trace("nearTop offset=\(sample.offsetY) bottom=\(sample.bottomOffset)")
         onNearTop?()
     }
 

@@ -41,8 +41,11 @@ struct CoordinatorChatPanel: View {
             if model.timelineEntries.isEmpty && model.streamingDisplay == nil && model.outgoing.isEmpty {
                 if let failureReason = model.failureReason {
                     ScrollView {
-                        failureStateCard(reason: failureReason)
-                            .padding(14)
+                        CoordinatorChatFailureCardView(
+                            state: failureCardState(reason: failureReason),
+                            actions: segmentActions
+                        )
+                        .padding(14)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -92,6 +95,8 @@ struct CoordinatorChatPanel: View {
         } else {
             nil
         }
+        let tailState = currentLiveTailState
+        let actions = segmentActions
         return ZStack(alignment: .bottomTrailing) {
             ScrollView {
                 // Oversized messages must keep their measured height; the
@@ -103,23 +108,26 @@ struct CoordinatorChatPanel: View {
                         ForEach(segments) { segment in
                             switch segment {
                             case let .mounted(entry):
-                                timelineRow(entry, waitingAgentIds: waitingAgentIds)
-                            case let .lazy(entries, _):
-                                LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
-                                    ForEach(entries) { entry in
-                                        timelineRow(entry, waitingAgentIds: waitingAgentIds)
-                                    }
-                                    if segment.id == lazyTailID {
-                                        liveTail
-                                    }
-                                }
-                                .scrollTargetLayout()
-                                .modifier(CoordinatorChatRowFrameProbe(id: segment.id))
+                                CoordinatorChatTimelineRowView(
+                                    row: renderedRow(for: entry, waitingAgentIds: waitingAgentIds),
+                                    onAnswerPermission: actions.onAnswerPermission
+                                )
+                                .equatable()
+                            case let .lazy(entries, anchorAtEnd):
+                                CoordinatorChatLazySegmentView(
+                                    segmentID: segment.id,
+                                    anchorAtEnd: anchorAtEnd,
+                                    rowSpacing: Self.rowSpacing,
+                                    rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
+                                    liveTail: segment.id == lazyTailID ? tailState : nil,
+                                    actions: actions
+                                )
+                                .equatable()
                             }
                         }
 
-                        if lazyTailID == nil {
-                            liveTail
+                        if lazyTailID == nil, let tailState {
+                            CoordinatorChatLiveTailView(state: tailState, actions: actions)
                         }
                     }
                     .scrollTargetLayout()
@@ -184,31 +192,52 @@ struct CoordinatorChatPanel: View {
     /// SwiftUI places them after its realized rows. As siblings of the run,
     /// they were positioned using its estimated height and could overlap a
     /// completed markdown reply that grew after its initial layout.
-    @ViewBuilder
-    private var liveTail: some View {
-        if let streaming = model.streamingDisplay {
-            CoordinatorChatStreamingRow(display: streaming)
-                .equatable()
-                .modifier(CoordinatorChatRowFrameProbe(id: "streaming-\(streaming.itemId)"))
-                .id("streaming-\(streaming.itemId)")
-        }
+    private var currentLiveTailState: CoordinatorChatLiveTailState? {
+        let state = CoordinatorChatLiveTailState(
+            streamingDisplay: model.streamingDisplay,
+            outgoing: model.outgoing,
+            queuedMessageLabel: model.queuedMessageLabel,
+            failureCard: model.failureReason.map(failureCardState(reason:))
+        )
+        return state.isEmpty ? nil : state
+    }
 
-        ForEach(model.outgoing) { message in
-            CoordinatorChatOutgoingRow(
-                message: message,
-                queuedLabel: model.queuedMessageLabel,
-                onRetry: { model.retrySend(clientMessageId: message.clientMessageId) },
-                onEdit: { model.editFailedSend(clientMessageId: message.clientMessageId) },
-                onDismiss: { model.dismissFailedSend(clientMessageId: message.clientMessageId) }
-            )
-            .modifier(CoordinatorChatRowFrameProbe(id: "outgoing-\(message.clientMessageId)"))
-            .id("outgoing-\(message.clientMessageId)")
-        }
+    private func failureCardState(reason: String) -> CoordinatorChatFailureCardState {
+        CoordinatorChatFailureCardState(
+            reason: reason,
+            isTimelineEmpty: model.timelineEntries.isEmpty,
+            isUnauthenticated: model.connectionState.authState == .unauthenticated,
+            isCodexTarget: model.isCodexTarget,
+            isRecoveringDriverFailure: model.isRecoveringDriverFailure,
+            isSwitchingToTerminal: model.isSwitchingToTerminal,
+            isConnected: model.isConnected
+        )
+    }
 
-        if let failureReason = model.failureReason {
-            failureStateCard(reason: failureReason)
-                .id("coordinator-chat-failure")
-        }
+    private var segmentActions: CoordinatorChatSegmentActions {
+        CoordinatorChatSegmentActions(
+            onAnswerPermission: { requestId, optionId in
+                model.answerPermission(requestId: requestId, optionId: optionId)
+            },
+            onRetrySend: { clientMessageId in
+                model.retrySend(clientMessageId: clientMessageId)
+            },
+            onEditFailedSend: { clientMessageId in
+                model.editFailedSend(clientMessageId: clientMessageId)
+            },
+            onDismissFailedSend: { clientMessageId in
+                model.dismissFailedSend(clientMessageId: clientMessageId)
+            },
+            onRetryCoordinatorStart: {
+                model.requestRetryCoordinatorStart()
+            },
+            onReturnToClaudeCoordinator: {
+                model.requestReturnToClaudeCoordinator()
+            },
+            onSwitchToTerminalCoordinator: {
+                model.requestSwitchToTerminalCoordinator()
+            }
+        )
     }
 
     /// Keep the scroll target outside the lazy run so its bottom edge tracks
@@ -278,36 +307,34 @@ struct CoordinatorChatPanel: View {
         }
     }
 
-    @ViewBuilder
-    private func timelineRow(_ entry: CoordinatorChatTimelineEntry, waitingAgentIds: Set<String>) -> some View {
-        switch entry {
-        case let .sessionDivider(divider):
-            CoordinatorChatSessionDividerView(divider: divider)
-                .equatable()
-                .modifier(CoordinatorChatRowFrameProbe(id: entry.id))
-                .id(entry.id)
-        case let .compactionDivider(id, _):
-            CoordinatorChatCompactionDividerView(id: id)
-                .equatable()
-                .id(entry.id)
-        case let .item(timelineItem):
-            CoordinatorChatItemRow(
-                item: timelineItem.item,
-                agentItems: model.agentDescendants(of: timelineItem),
-                peerAgent: model.peerAgent(for: timelineItem),
-                coordinatorIsWaiting: timelineItem.isLive
-                    && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
-                generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
-                permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
-                canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item),
-                onAnswerPermission: { requestId, optionId in
-                    model.answerPermission(requestId: requestId, optionId: optionId)
-                }
+    private func renderedRow(
+        for entry: CoordinatorChatTimelineEntry,
+        waitingAgentIds: Set<String>
+    ) -> CoordinatorChatRenderedTimelineRow {
+        guard case let .item(timelineItem) = entry else {
+            return CoordinatorChatRenderedTimelineRow(
+                entry: entry,
+                liveAgentBox: nil,
+                agentItems: [],
+                peerAgent: nil,
+                coordinatorIsWaiting: false,
+                generation: nil,
+                permissionAnswer: nil,
+                canAnswerPermission: false
             )
-            .equatable()
-            .modifier(CoordinatorChatRowFrameProbe(id: entry.id))
-            .id(entry.id)
         }
+        let liveAgentBox = timelineItem.isLive ? model.liveAgentBox(for: timelineItem.item) : nil
+        return CoordinatorChatRenderedTimelineRow(
+            entry: entry,
+            liveAgentBox: liveAgentBox,
+            agentItems: liveAgentBox == nil ? model.agentDescendants(of: timelineItem) : [],
+            peerAgent: model.peerAgent(for: timelineItem),
+            coordinatorIsWaiting: timelineItem.isLive
+                && (timelineItem.item.agent.map { waitingAgentIds.contains($0.sessionId) } ?? false),
+            generation: timelineItem.generationId ?? (timelineItem.isLive ? model.generation : nil),
+            permissionAnswer: timelineItem.isLive ? permissionAnswer(for: timelineItem.item) : nil,
+            canAnswerPermission: timelineItem.isLive && canAnswerPermission(for: timelineItem.item)
+        )
     }
 
     private func permissionAnswer(for item: CoordinatorChatItem) -> CoordinatorChatPermissionAnswerState? {
@@ -321,119 +348,6 @@ struct CoordinatorChatPanel: View {
     private func canAnswerPermission(for item: CoordinatorChatItem) -> Bool {
         guard case .permissionRequest = item.kind else { return false }
         return model.canAnswerPermission
-    }
-
-    // MARK: - Failure State
-
-    private func failureStateCard(reason: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.callout)
-                Text(model.timelineEntries.isEmpty ? "Coordinator chat could not start" : "Coordinator chat stopped")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.primary)
-            }
-
-            Text(reason)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-
-            if model.connectionState.authState == .unauthenticated {
-                Group {
-                    if model.isCodexTarget {
-                        Text("Run `codex login` in a terminal to sign in, then retry or return to Claude.")
-                    } else {
-                        Text("Run `claude login` in a terminal to sign in, or switch back to the terminal coordinator.")
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if model.isCodexTarget {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Button {
-                            model.requestRetryCoordinatorStart()
-                        } label: {
-                            if model.isRecoveringDriverFailure {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Retrying…")
-                                }
-                            } else {
-                                Label("Retry", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(model.isRecoveringDriverFailure || model.isSwitchingToTerminal || !model.isConnected)
-                        .accessibilityIdentifier("coordinator-chat-retry-start")
-
-                        Button {
-                            model.requestReturnToClaudeCoordinator()
-                        } label: {
-                            Label("Return to Claude", systemImage: "arrow.uturn.backward")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(model.isRecoveringDriverFailure || model.isSwitchingToTerminal || !model.isConnected)
-                        .accessibilityIdentifier("coordinator-chat-return-to-claude")
-                    }
-
-                    Button {
-                        model.requestSwitchToTerminalCoordinator()
-                    } label: {
-                        if model.isSwitchingToTerminal {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Switching to terminal coordinator…")
-                            }
-                        } else {
-                            Label("Switch to terminal coordinator", systemImage: "terminal")
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(model.isSwitchingToTerminal || model.isRecoveringDriverFailure || !model.isConnected)
-                    .accessibilityIdentifier("coordinator-chat-switch-to-terminal")
-                }
-            } else {
-                Button {
-                    model.requestSwitchToTerminalCoordinator()
-                } label: {
-                    if model.isSwitchingToTerminal {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Switching to terminal coordinator…")
-                        }
-                    } else {
-                        Label("Switch to terminal coordinator", systemImage: "terminal")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.isSwitchingToTerminal || model.isRecoveringDriverFailure || !model.isConnected)
-                .accessibilityIdentifier("coordinator-chat-switch-to-terminal")
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.orange.opacity(0.10))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-        )
-        .accessibilityIdentifier("coordinator-chat-failure-card")
-        .textSelection(.enabled)
     }
 
     // MARK: - Empty / Starting State
