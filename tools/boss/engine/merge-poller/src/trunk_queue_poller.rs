@@ -577,10 +577,9 @@ impl TrunkQueueProbe {
         Self::default()
     }
 
-    /// A probe whose eviction evidence is supplied by the caller. Tests only:
-    /// production always wants [`CliEvictionEvidence`].
-    #[cfg(test)]
-    fn with_evidence(evidence: Arc<dyn TrunkEvictionEvidence>) -> Self {
+    /// A probe whose GitHub and CI reads are supplied by the caller. This is
+    /// the test seam: production always wants [`CliEvictionEvidence`].
+    pub fn with_evidence(evidence: Arc<dyn TrunkEvictionEvidence>) -> Self {
         Self {
             queues: HashMap::new(),
             evidence,
@@ -796,7 +795,7 @@ impl TrunkQueueProbe {
                 // Resubmit; a success clears the sentinel so the arm above
                 // picks the entry back up on the next `getQueue` response.
                 None if is_awaiting_resubmit(member) => {
-                    resubmit_intent(ctx, member, &repo_ref, &key.target_branch, outcome).await;
+                    resubmit_intent(ctx, evidence.as_ref(), member, &repo_ref, &key.target_branch, outcome).await;
                     None
                 }
                 // Already resolved on an earlier pass and deliberately
@@ -1429,6 +1428,92 @@ async fn resolve_missing_entry(
     }
 }
 
+/// Whether the design-plan signoff gate lets `member` go back into the queue.
+///
+/// Trunk's submit request names no head, so a PR carrying a Merge approval is
+/// compared against its live GitHub head rather than the stored snapshot. A
+/// refusal retires the intent; a failed read leaves the resubmit sentinel in
+/// place for a later sweep.
+async fn design_plan_allows_resubmit(
+    ctx: &TrunkSweepContext<'_>,
+    evidence: &dyn TrunkEvictionEvidence,
+    member: &ActiveTrunkMergeIntent,
+) -> bool {
+    let work_item_id = &member.intent.work_item_id;
+    let holds_approval = match ctx.work_db.project_plan_for_design_task(work_item_id).and_then(|plan| {
+        let approved = plan.is_some_and(|plan| plan.review.merge_approval.is_some());
+        Ok(approved && ctx.work_db.project_plan_merge_approval_enabled()?)
+    }) {
+        Ok(holds_approval) => holds_approval,
+        Err(err) => {
+            tracing::warn!(
+                intent_id = %member.intent.id,
+                %work_item_id,
+                ?err,
+                "trunk queue poller: could not read the design plan approval; leaving resubmit sentinel"
+            );
+            return false;
+        }
+    };
+    let current_head = if holds_approval {
+        let live_head = evidence
+            .pr_snapshot(&member.intent.pr_url)
+            .await
+            .and_then(|probe| probe.head_ref_oid);
+        if live_head.is_none() {
+            tracing::warn!(
+                intent_id = %member.intent.id,
+                %work_item_id,
+                "trunk queue poller: could not read the approved PR's live head; leaving resubmit sentinel"
+            );
+            return false;
+        }
+        live_head
+    } else {
+        ctx.work_db
+            .get_pr_status_snapshot(work_item_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.head_sha)
+    };
+    match ctx.work_db.design_plan_merge_signoff_allows_continuation(
+        work_item_id,
+        &member.intent.pr_url,
+        current_head.as_deref().filter(|sha| !sha.is_empty()),
+        ctx.publisher.feature_flag_enabled("background_coordinator"),
+    ) {
+        Ok(true) => true,
+        Ok(false) => {
+            ctx.work_db
+                .clear_design_plan_merge_approval_logged(work_item_id, "trunk resubmit continuation refused");
+            if let Err(err) = ctx.work_db.retire_trunk_merge_intent(&member.intent.id, "cancelled") {
+                tracing::warn!(
+                    intent_id = %member.intent.id,
+                    %work_item_id,
+                    ?err,
+                    "trunk queue poller: could not retire the unapproved intent"
+                );
+            }
+            if let Err(err) = ctx.work_db.set_task_merge_queue_state(work_item_id, None, None) {
+                tracing::warn!(%work_item_id, ?err, "trunk queue poller: could not clear the merge queue state");
+            }
+            ctx.publisher
+                .publish_work_item_changed(&member.product_id, work_item_id, "trunk_merge_signoff_review_required")
+                .await;
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                intent_id = %member.intent.id,
+                %work_item_id,
+                ?err,
+                "trunk queue poller: design plan signoff continuation check failed; leaving resubmit sentinel"
+            );
+            false
+        }
+    }
+}
+
 /// Auto-resubmit an intent whose eviction/conflict fix has landed
 /// ([`is_awaiting_resubmit`]). On success, bumps `submit_count`, clears the
 /// sentinel (so the live-tracking arm in [`TrunkQueueProbe::probe_queue`]
@@ -1441,6 +1526,7 @@ async fn resolve_missing_entry(
 /// that an acceptable retry cadence rather than a backoff ladder of its own.
 async fn resubmit_intent(
     ctx: &TrunkSweepContext<'_>,
+    evidence: &dyn TrunkEvictionEvidence,
     member: &ActiveTrunkMergeIntent,
     repo: &TrunkRepoRef,
     target_branch: &str,
@@ -1449,36 +1535,9 @@ async fn resubmit_intent(
     if ended_since_snapshot(ctx, member) {
         return;
     }
-    let current_head = ctx
-        .work_db
-        .get_pr_status_snapshot(&member.intent.work_item_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.head_sha)
-        .filter(|sha| !sha.is_empty());
-    if !ctx
-        .work_db
-        .design_plan_merge_signoff_allows_continuation(
-            &member.intent.work_item_id,
-            &member.intent.pr_url,
-            current_head.as_deref(),
-        )
-        .unwrap_or(true)
-    {
-        let _ = ctx
-            .work_db
-            .clear_design_plan_merge_approval(&member.intent.work_item_id);
-        let _ = ctx.work_db.retire_trunk_merge_intent(&member.intent.id, "cancelled");
-        let _ = ctx
-            .work_db
-            .set_task_merge_queue_state(&member.intent.work_item_id, None, None);
-        ctx.publisher
-            .publish_work_item_changed(
-                &member.product_id,
-                &member.intent.work_item_id,
-                "trunk_merge_signoff_review_required",
-            )
-            .await;
+    if !design_plan_allows_resubmit(ctx, evidence, member).await {
+        return;
+    }
         return;
     }
     let request = SubmitPullRequestRequest::builder()

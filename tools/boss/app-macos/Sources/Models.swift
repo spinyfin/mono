@@ -1201,6 +1201,8 @@ struct WorkDesignPlanSignoff: Hashable {
     }
 
     var state: State
+    var proposalId: String = ""
+    var reviewedPrUrl: String = ""
     var reviewedPrHeadSha: String
     var currentPrHeadSha: String? = nil
     var inScopeEntryCount: Int
@@ -1259,6 +1261,8 @@ struct WorkDesignPlanSignoff: Hashable {
         }
         return WorkDesignPlanSignoff(
             state: state,
+            proposalId: object["proposal_id"] as? String ?? "",
+            reviewedPrUrl: object["reviewed_pr_url"] as? String ?? "",
             reviewedPrHeadSha: reviewedPrHeadSha,
             currentPrHeadSha: object["current_pr_head_sha"] as? String,
             inScopeEntryCount: inScope,

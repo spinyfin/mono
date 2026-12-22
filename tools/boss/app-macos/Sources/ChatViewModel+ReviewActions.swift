@@ -31,6 +31,7 @@ extension ChatViewModel {
         let revisions: [OpenMergeRevision]
         let origin: MergeRevisionConfirmationOrigin
         var requestID: String? = nil
+        var designPlanConsent: WorkDesignPlanSignoff? = nil
 
         var alertMessage: String {
             revisions.map(\.confirmationLine).joined(separator: "\n")
@@ -79,7 +80,7 @@ extension ChatViewModel {
                 // payload or sending an RPC. Old window callbacks stay invalid.
                 pendingMergeRevisionConfirmation = nil
                 queuedMergeRevisionConfirmations.insert(MergeRevisionConfirmation(
-                    workItemID: pending.workItemID, revisions: pending.revisions, origin: pending.origin, requestID: pending.requestID
+                    workItemID: pending.workItemID, revisions: pending.revisions, origin: pending.origin, requestID: pending.requestID, designPlanConsent: pending.designPlanConsent
                 ), at: 0)
                 presentNextQueuedMergeRevisionConfirmationIfNeeded()
             }
@@ -98,7 +99,7 @@ extension ChatViewModel {
         beginMergeRequestFeedback(for: task.id)
         // A send dropped while disconnected never gets a reply; release the
         // in-flight state now so the control isn't stuck.
-        if let requestID = engine.sendMergeWhenReady(workItemID: task.id) {
+        if let requestID = engine.sendMergeWhenReady(workItemID: task.id, designPlanConsent: task.designPlanSignoff) {
             mergeRequestIDsByTaskID[task.id] = requestID
             mergeRequestBaselines[task.id]?.requestID = requestID
         } else {
@@ -129,7 +130,8 @@ extension ChatViewModel {
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         let origin = mergeRevisionConfirmationOrigins[workItemID] ?? .board
         let confirmation = MergeRevisionConfirmation(
-            workItemID: workItemID, revisions: revisions, origin: origin, requestID: requestID
+            workItemID: workItemID, revisions: revisions, origin: origin, requestID: requestID,
+            designPlanConsent: mergeRequestBaselines[workItemID]?.designPlanConsent
         )
         if pendingMergeRevisionConfirmation == nil {
             pendingMergeRevisionConfirmation = confirmation
@@ -170,7 +172,11 @@ extension ChatViewModel {
         mergeErrorNoticesByTaskID.removeValue(forKey: workItemID)
         mergeRevisionConfirmationOrigins[workItemID] = confirmation.origin
         beginMergeRequestFeedback(for: workItemID)
-        if let requestID = engine.sendMergeWhenReady(workItemID: confirmation.workItemID, confirmedRevisions: confirmation.revisions) {
+        if let requestID = engine.sendMergeWhenReady(
+            workItemID: confirmation.workItemID,
+            confirmedRevisions: confirmation.revisions,
+            designPlanConsent: confirmation.designPlanConsent
+        ) {
             mergeRequestIDsByTaskID[workItemID] = requestID
             mergeRequestBaselines[workItemID]?.requestID = requestID
         } else {

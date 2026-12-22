@@ -629,8 +629,9 @@ pub async fn resume_after_conflict(
             &candidate.work_item_id,
             &candidate.pr_url,
             current_head.as_deref(),
+            publisher.feature_flag_enabled("background_coordinator"),
         )? {
-            let _ = db.clear_design_plan_merge_approval(&candidate.work_item_id);
+            db.clear_design_plan_merge_approval_logged(&candidate.work_item_id, "conflict continuation refused");
             return db.stop_merge_conflict_resolution(
                 &candidate.work_item_id,
                 "This design PR changed; review and approve the plan disclosures in Review before merging",

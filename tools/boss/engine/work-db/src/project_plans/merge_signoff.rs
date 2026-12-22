@@ -52,7 +52,7 @@ pub(crate) fn migrate_merge_signoff(conn: &Connection) -> Result<()> {
 /// Item-scoped `board_changes` triggers for `project_plan_proposals`, plus the
 /// SQLite triggers that atomically invalidate stale merge approvals whenever
 /// `tasks.pr_head_sha` / `tasks.pr_url` moves or a standing `merge_intents`
-/// request ends without merging.
+/// or `trunk_merge_intents` request ends without merging.
 pub(crate) fn install_journal_triggers(conn: &Connection) -> Result<()> {
     install_invalidation_triggers(conn)?;
     if table_exists(conn, "project_plan_proposals")? && table_exists(conn, "board_changes")? {
@@ -121,6 +121,25 @@ fn install_invalidation_triggers(conn: &Connection) -> Result<()> {
                AND NEW.status NOT IN ('active', 'merged', 'superseded')
                AND NOT EXISTS (
                    SELECT 1 FROM merge_intents other
+                   WHERE other.work_item_id = NEW.work_item_id AND other.status = 'active'
+               )
+             BEGIN
+                 UPDATE project_plan_proposals
+                 SET merge_approval_json = NULL
+                 WHERE design_task_id = NEW.work_item_id
+                   AND review_status = 'awaiting_merge_approval'
+                   AND merge_approval_json IS NOT NULL;
+             END;",
+        )?;
+    }
+    if table_exists(conn, "trunk_merge_intents")? {
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS project_plan_merge_approval_clear_on_trunk_intent_end
+             AFTER UPDATE OF status ON trunk_merge_intents
+             WHEN OLD.status = 'active'
+               AND NEW.status NOT IN ('active', 'merged')
+               AND NOT EXISTS (
+                   SELECT 1 FROM trunk_merge_intents other
                    WHERE other.work_item_id = NEW.work_item_id AND other.status = 'active'
                )
              BEGIN
@@ -697,6 +716,8 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
             Some(
                 DesignPlanMergeSignoff::builder()
                     .state(DesignPlanMergeSignoffState::Approved)
+                    .proposal_id(&row.proposal_id)
+                    .reviewed_pr_url(&disc.reviewed_pr_url)
                     .reviewed_pr_head_sha(&disc.reviewed_pr_head_sha)
                     .maybe_current_pr_head_sha(row.task_pr_head_sha.clone())
                     .in_scope_entry_count(disc.in_scope_entry_count)
@@ -720,6 +741,8 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                 return Some(
                     DesignPlanMergeSignoff::builder()
                         .state(DesignPlanMergeSignoffState::StaleHead)
+                        .proposal_id(&row.proposal_id)
+                        .reviewed_pr_url(&disc.reviewed_pr_url)
                         .reviewed_pr_head_sha(&disc.reviewed_pr_head_sha)
                         .maybe_current_pr_head_sha(row.task_pr_head_sha.clone())
                         .in_scope_entry_count(disc.in_scope_entry_count)
@@ -765,6 +788,8 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
                 return Some(
                     DesignPlanMergeSignoff::builder()
                         .state(DesignPlanMergeSignoffState::StaleHead)
+                        .proposal_id(&row.proposal_id)
+                        .reviewed_pr_url(&disc.reviewed_pr_url)
                         .reviewed_pr_head_sha(&disc.reviewed_pr_head_sha)
                         .maybe_current_pr_head_sha(row.task_pr_head_sha.clone())
                         .in_scope_entry_count(disc.in_scope_entry_count)
@@ -805,6 +830,8 @@ fn build_task_signoff(task: &Task, row: &SignoffRow) -> Option<DesignPlanMergeSi
             Some(
                 DesignPlanMergeSignoff::builder()
                     .state(state)
+                    .proposal_id(&row.proposal_id)
+                    .reviewed_pr_url(&disc.reviewed_pr_url)
                     .reviewed_pr_head_sha(&disc.reviewed_pr_head_sha)
                     .maybe_current_pr_head_sha(row.task_pr_head_sha.clone())
                     .in_scope_entry_count(disc.in_scope_entry_count)
@@ -938,10 +965,12 @@ impl WorkDb {
                         .is_none_or(|h| h == disclosures.reviewed_pr_head_sha)
                     && stored.pr_head_sha.as_deref().map(str::trim) == Some(disclosures.reviewed_pr_head_sha.as_str());
                 if !url_ok || !head_ok {
-                    let _ = conn.execute(
+                    if let Err(err) = conn.execute(
                         "UPDATE project_plan_proposals SET merge_approval_json = NULL WHERE design_task_id = ?1",
                         [work_item_id],
-                    );
+                    ) {
+                        tracing::warn!(%work_item_id, ?err, "could not clear a stale design plan merge approval");
+                    }
                     return Ok(DesignPlanMergePreflight::Refused(
                         "This design PR changed since its plan disclosures were reviewed; wait for plan review on the current commit before merging."
                             .to_owned(),
@@ -1051,6 +1080,19 @@ impl WorkDb {
         Ok(changed > 0)
     }
 
+    /// Best-effort clear of a recorded Merge authorization. Logs a warning on
+    /// failure without changing the caller's control flow.
+    pub fn clear_design_plan_merge_approval_logged(&self, design_task_id: &str, reason: &str) {
+        if let Err(err) = self.clear_design_plan_merge_approval(design_task_id) {
+            tracing::warn!(
+                design_task_id,
+                reason,
+                ?err,
+                "failed to clear design plan merge approval"
+            );
+        }
+    }
+
     /// Whether automatic merge continuation (`merge_intent`, `merge_waiting`,
     /// conflict continuation, or Trunk queue auto-resubmit) may submit a merge
     /// for `work_item_id` at `head_sha`.
@@ -1063,6 +1105,7 @@ impl WorkDb {
         work_item_id: &str,
         pr_url: &str,
         head_sha: Option<&str>,
+        background_coordinator_enabled: bool,
     ) -> Result<bool> {
         let conn = self.connect()?;
         let Some(stored) = load_project_plan_in_tx(&conn, work_item_id)? else {
@@ -1085,7 +1128,9 @@ impl WorkDb {
                 // Pre-existing / flag-off designs that never entered review do
                 // not gate continuation; active or reviewed pending rows do.
                 Ok(!super::project_plan_requires_editorial_approval_in_tx(
-                    &conn, &stored, true,
+                    &conn,
+                    &stored,
+                    background_coordinator_enabled,
                 )?)
             }
             ProjectPlanReviewStatus::ChangesRequested | ProjectPlanReviewStatus::Escalated => Ok(false),

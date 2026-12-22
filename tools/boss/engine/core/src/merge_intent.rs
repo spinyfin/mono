@@ -647,7 +647,17 @@ pub async fn settle_after_clean_probe_with_remediation_review(
             Err(err) => tracing::warn!(?err, "merge intent: could not retire clean-head signals"),
         }
     }
-    match settle_with_remediation_options(db, candidate, executor, review, delta_review, options).await {
+    match settle_with_remediation_options(
+        db,
+        candidate,
+        executor,
+        review,
+        delta_review,
+        options,
+        publisher.feature_flag_enabled("background_coordinator"),
+    )
+    .await
+    {
         Ok(Some(Settled::Ended(end))) => {
             // Logged where every ending is, at once, so one made here and one
             // a trigger made read the same in the engine log.
@@ -840,6 +850,7 @@ async fn settle_with_remediation_options(
     review: &dyn boss_engine_merge_intent_review::RepairReview,
     delta_review: Option<&dyn DeltaReviewDispatcher>,
     full_options: RemediationSettleOptions,
+    background_coordinator_enabled: bool,
 ) -> anyhow::Result<Option<Settled>> {
     let options = full_options.settle;
     let remediation_diff_review = full_options.remediation_diff_review;
@@ -1020,8 +1031,9 @@ async fn settle_with_remediation_options(
         &candidate.work_item_id,
         &candidate.pr_url,
         current_head.as_deref(),
+        background_coordinator_enabled,
     )? {
-        let _ = db.clear_design_plan_merge_approval(&candidate.work_item_id);
+        db.clear_design_plan_merge_approval_logged(&candidate.work_item_id, "merge_intent continuation refused");
         let end = MergeIntentEnd {
             status: MERGE_INTENT_NEEDS_REVIEW,
             reason: MERGE_INTENT_REASON_CHANGED_OUTSIDE_REMEDIATION,
@@ -1365,11 +1377,12 @@ async fn settle_with_remediation_options(
                             &head,
                             review,
                             delta_ai_review.then_some(delta_review).flatten(),
-                            RemediationSettleOptions {
-                                settle: options,
-                                remediation_diff_review,
-                            },
-                        )
+        RemediationSettleOptions {
+            settle: options,
+            remediation_diff_review: true,
+        },
+        false,
+    )
                         .await?
                     }
                 };

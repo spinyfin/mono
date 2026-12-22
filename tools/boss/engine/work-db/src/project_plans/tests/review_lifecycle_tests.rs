@@ -1720,7 +1720,7 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
     );
     let intent = db.record_merge_intent(&design, pr_url, Some("head-1")).unwrap();
     assert!(
-        db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"))
+        db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"), true)
             .unwrap()
     );
 
@@ -1742,8 +1742,37 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
         "ending merge_intents out of active must clear merge_approval_json"
     );
     assert!(
-        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"))
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-1"), true)
             .unwrap()
+    );
+
+    // Re-record human Merge approval, then cancel a Trunk intent: the
+    // trunk_merge_intents trigger must clear merge_approval_json.
+    assert!(
+        db.record_design_plan_merge_approval(&design, &prop1.id, pr_url, "head-1", "review_merge")
+            .unwrap()
+    );
+    let trunk = db
+        .insert_trunk_merge_intent(
+            crate::TrunkMergeIntentInsertInput::builder()
+                .work_item_id(&design)
+                .pr_url(pr_url)
+                .pr_number(7)
+                .repo("o/r")
+                .target_branch("main")
+                .build(),
+        )
+        .unwrap()
+        .expect("first trunk insert is not a duplicate");
+    assert!(db.retire_trunk_merge_intent(&trunk.id, "cancelled").unwrap());
+    assert!(
+        db.project_plan_for_design_task(&design)
+            .unwrap()
+            .unwrap()
+            .review
+            .merge_approval
+            .is_none(),
+        "retiring trunk_merge_intents as cancelled must clear merge_approval_json"
     );
 
     // Re-record human Merge approval on head-1, then advance PR head to head-2:
@@ -1778,7 +1807,7 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
         "Merge preflight must refuse a stale PR head"
     );
     assert!(
-        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"))
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), true)
             .unwrap()
     );
 
@@ -1791,6 +1820,16 @@ fn stale_merge_approval_invalidates_on_head_or_intent_changes_and_unsigned_exter
     assert_eq!(
         db.project_plan_for_design_task(&design).unwrap().unwrap().review.status,
         ProjectPlanReviewStatus::Pending
+    );
+    assert!(
+        db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), false)
+            .unwrap(),
+        "background_coordinator off must allow continuation for a Pending plan"
+    );
+    assert!(
+        !db.design_plan_merge_signoff_allows_continuation(&design, pr_url, Some("head-2"), true)
+            .unwrap(),
+        "background_coordinator on must block continuation for a Pending plan that needs review"
     );
 
     // Unsigned external merge recovery (including head mismatch against an approved older head):

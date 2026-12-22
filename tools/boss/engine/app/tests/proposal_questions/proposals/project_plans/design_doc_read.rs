@@ -5,10 +5,10 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use boss_engine_runtime::merge_when_ready::DirectMergeExecutor;
 use boss_engine_pr_diff::{
     CanonicalPrId, PrDiffApiError, PrDiffApiErrorKind, PrDiffService, PrDiffSource, PrFileSource,
 };
+use boss_engine_runtime::merge_when_ready::DirectMergeExecutor;
 use boss_github::pr_files::{PrComparisonRevision, PrFileInventoryEntry};
 use boss_protocol::{
     GatekeeperOutcome, GatekeeperPrFilePage, GatekeeperRefusal, GatekeeperResolution, OperatorAnswerType,
@@ -112,6 +112,15 @@ pub(super) fn fixture_with_pr_and_merge_executor(
     pr: &Arc<DesignPr>,
     direct_merge_executor: Option<Arc<dyn DirectMergeExecutor>>,
 ) -> WorkerFixture {
+    fixture_with_pr_merge_executor_and_probe(pr, direct_merge_executor, None, None)
+}
+
+pub(super) fn fixture_with_pr_merge_executor_and_probe(
+    pr: &Arc<DesignPr>,
+    direct_merge_executor: Option<Arc<dyn DirectMergeExecutor>>,
+    merge_probe: Option<Arc<dyn boss_engine_runtime::merge_poller::MergeProbe>>,
+    trunk_client: Option<boss_trunk_client::TrunkClient>,
+) -> WorkerFixture {
     let fx = WorkerFixture::with_state(test_server_state_with_overrides(
         ServerStateOverrides::builder()
             .cube_client(Arc::new(boss_engine_runtime::test_support::AlwaysSucceedsCube))
@@ -122,6 +131,8 @@ pub(super) fn fixture_with_pr_and_merge_executor(
             .pr_diff(Arc::new(PrDiffService::with_source(pr.clone())))
             .pr_file_source(pr.clone())
             .maybe_direct_merge_executor(direct_merge_executor)
+            .maybe_merge_probe(merge_probe)
+            .maybe_trunk_client(trunk_client)
             .build(),
     ));
     fx.server_state

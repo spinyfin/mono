@@ -244,6 +244,7 @@ _PROPOSAL_QUESTIONS_DEPS = _PROPOSAL_COMMON_DEPS + [
     "//tools/boss/engine/pr-diff",
     "//tools/boss/engine/recovery",
     "//tools/boss/github",
+    "//tools/boss/trunk_client",
 ]
 
 rust_test(
