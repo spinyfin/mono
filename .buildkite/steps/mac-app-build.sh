@@ -67,7 +67,9 @@ fi
 # wildcard picks up both //tools/boss/app-macos:BossTests and
 # //tools/boss/app-macos/Tests/UpdateCore:UpdateTests.
 echo "--- :test_tube: [mac-app-build] testing macOS app"
-bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //lib/swift/... //tools/capture-service/macos/...
+# The pinned OpenCode runtime is macOS-only. Exercise fresh local dispatch,
+# including ingress validation and the real worker, against a loopback Bedrock peer.
+bazel_verify_only test --build_tests_only --test_output=errors //tools/boss/app-macos/... //lib/swift/... //tools/capture-service/macos/... //tools/boss/engine/core:opencode_dispatch_test
 
 # Gate the bundled-engine layout: boss_pkg_payload_contains_engine_binary_test
 # asserts the packaged .pkg payload actually contains the engine binary at the

@@ -1545,6 +1545,54 @@ rust_library(
     deps = [":runtime"],
 )
 
+# Production dispatch with real OpenCode and a hermetic Bedrock peer on macOS.
+rust_test(
+    name = "opencode_dispatch_test",
+    size = "large",
+    timeout = "long",
+    srcs = [
+        "tests/opencode_dispatch.rs",
+        "tests/opencode_dispatch/assertions.rs",
+        "tests/opencode_dispatch/cube.rs",
+    ],
+    crate_root = "tests/opencode_dispatch.rs",
+    data = [
+        "//tools/boss/agent-host:boss-agent-host",
+        "//tools/boss/event-shim:boss-event",
+        "//tools/boss/opencode-acp:mock_bedrock_converse",
+        "//tools/boss/opencode-acp:runtime",
+        "@host_tmux//:tmux",
+        "@jj_test_tools//:jj",
+        "@worker_zsh//:zsh",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_AGENT_HOST_BIN": "$(rootpath //tools/boss/agent-host:boss-agent-host)",
+        "BOSS_EVENT_BIN": "$(rootpath //tools/boss/event-shim:boss-event)",
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "BOSS_MOCK_BEDROCK_BIN": "$(rootpath //tools/boss/opencode-acp:mock_bedrock_converse)",
+        "BOSS_OPENCODE_BIN": "$(rootpath //tools/boss/opencode-acp:runtime)",
+    },
+    target_compatible_with = ["@platforms//os:osx"],
+    deps = [
+        ":engine_lib",
+        ":tmux_fixture",
+        "//tools/boss/client",
+        "//tools/boss/credential-store",
+        "//tools/boss/engine/app",
+        "//tools/boss/engine/driver",
+        "//tools/boss/engine/execution-contracts",
+        "//tools/boss/engine/host-execution",
+        "//tools/boss/engine/recovery",
+        "//tools/boss/protocol",
+        "//tools/boss/tmux",
+    ] + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 # Isolated-engine 5% Bedrock OpenCode route-trial acceptance. Routing,
 # overflow, rollback, credential holds, and USD pricing run on every host.
 # Packaged `boss-agent-host` + opencode 1.19.6 against the mock ConverseStream

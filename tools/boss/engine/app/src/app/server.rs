@@ -355,6 +355,8 @@ pub struct BgCoordinatorOverrides {
 /// Optional `serve` collaborators tests inject instead of production ones.
 #[derive(Default, bon::Builder)]
 pub struct ServeOverrides {
+    /// Isolated workspace provider; worker dispatch and launch remain production code.
+    pub cube_client: Option<Arc<dyn boss_execution_contracts::CubeClient>>,
     /// Reports whether the shared hub handle exists after startup recovery and binding.
     pub hub_listener_ready: Option<tokio::sync::oneshot::Sender<bool>>,
     /// Fake live-CI probe for RPC validation. `None` uses `CommandMergeProbe`.
@@ -639,6 +641,7 @@ async fn serve_scoped(
         app_pid,
         control_token.clone(),
         ServerStateOverrides {
+            cube_client: overrides.cube_client,
             merge_probe: overrides.merge_probe,
             worker_registry: overrides.worker_registry,
             tmux: overrides.tmux,

@@ -372,6 +372,9 @@ pub(super) async fn handle_set_feature_flag(ctx: Dispatch, req: FrontendRequest)
     let before = server_state.feature_flags.get(&name);
     match server_state.feature_flags.set(&name, enabled) {
         Ok(()) => {
+            if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
+                boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
+            }
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
                     send_work_error(&sink, &request_id, &err);
@@ -821,6 +824,9 @@ pub(super) async fn handle_unset_feature_flag(ctx: Dispatch, req: FrontendReques
     match server_state.feature_flags.unset(&name) {
         Ok(was_overridden) => {
             let enabled = server_state.feature_flags.get(&name).unwrap_or(false);
+            if name == boss_feature_flags::OPENCODE_DURABLE_PROGRESS_ROOT_FLAG {
+                boss_engine_driver::opencode::set_durable_progress_root_enabled(enabled);
+            }
             if name == boss_feature_flags::BEDROCK_OPENCODE_ACP_FLAG {
                 if let Err(err) = server_state.work_db.set_metadata(&name, &enabled.to_string()) {
                     send_work_error(&sink, &request_id, &err);
