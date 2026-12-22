@@ -41,7 +41,7 @@ What decides whether a build executes remotely is elsewhere: [`.buildkite/README
 | `nativelink/com.brianduff.nativelink.plist`                                                                                              | `~/Library/LaunchAgents/` on each Mac                             | Starts the worker and sets what differs per Mac.                                                                                                                                                                                                                     |
 | `nativelink/action-env.sh`                                                                                                               | `~/nativelink/action-env.sh` on each Mac                          | Wraps every action: picks the Xcode and SDK the action asks for.                                                                                                                                                                                                     |
 | `nativelink/headcrash-worker/`                                                                                                           | `~/nativelink/` and `~/.config/systemd/user/` on `headcrash`      | The Linux worker on the hub's host: `worker.json5`, its user unit and the `memory.conf` and `60-v1.8.conf` drop-ins. Other Linux workers differ (see the Linux runbook).                                                                                             |
-| `nativelink/build-worker.sh` and `nativelink/patches/`                                                                                   | run on one Mac, and on the Linux hosts that need a binary         | Builds the worker binary, or with `--role hub` the hub's: the pinned release plus the patches.                                                                                                                                                                       |
+| `nativelink/build-worker.sh`                                                                                                             | run on one Mac, and on the Linux hosts that need a binary         | Builds the worker binary, or with `--role hub` runs the hub test suite and fixture copy, from the pinned `spinyfin/nativelink` fork commit.                                                                                                                          |
 | `nativelink/verify-launchdaemon-network.py`                                                                                              | run on one Mac via `--print-ssh-command <mac>` (interactive sudo) | throwaway three-way Local Network probe; touches no production job.                                                                                                                                                                                                  |
 | `nativelink/sandbox-sync.py`, `nativelink/sandbox-status.py`                                                                             | `~/nativelink/` on each Linux worker                              | [Automatic sandbox sync and live drift reporting](../../.buildkite/linux-agents-runbook.md#automatic-linux-sandbox-sync-and-drift-reporting).                                                                                                                        |
 | `nativelink/nativelink-sandbox-sync.service`, `nativelink/nativelink-sandbox-sync.timer`, `nativelink/nativelink-sandbox-status.service` | `~/.config/systemd/user/` on each Linux worker                    | [Sandbox sync timer and status service installation](../../.buildkite/linux-agents-runbook.md#automatic-linux-sandbox-sync-and-drift-reporting).                                                                                                                     |
@@ -189,18 +189,22 @@ Like the `OSFamily` default, this rewrite happens in the hub after the client ha
 
 ## Version and patches
 
-Every host runs NativeLink **1.8.6** (`37f3b206a8e6d55613abae2b18a0665fff24e096`), and the hub and the workers are upgraded together: an older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on.
+Every host builds from the same pinned [`spinyfin/nativelink`](https://github.com/spinyfin/nativelink) fork commit on `v1.8.6-spinyfin` (`c64e4bb75ff38473caa4fcf2467885e123a1d6a7`, based on upstream NativeLink **1.8.6** `37f3b206a8e6d55613abae2b18a0665fff24e096`). One source tree serves all three roles (the hub, Linux workers, and macOS workers); Darwin-only code (`clonefile(2)`, local-network probe specifics) is `cfg`-gated on Linux. There are no per-role patch subsets or feature switches, and `tools/remote-execution/nativelink/patches/` is **frozen** against new patch PRs as historical reference until the post-cutover cleanup removes it.
 
-- **The hub** release carries `compressed-upload-restart.patch`, `duration-histogram-buckets.patch`, the [zstd at-rest patch series](nativelink/patches/zstd-at-rest.md), [size partitioning passthrough](nativelink/patches/size-partitioning-wire.md), [compressed upload flow control](nativelink/patches/compressed-upload-flow-control.md), [shard and gRPC passthrough](nativelink/patches/shard-grpc-wire.md), [workload metrics](nativelink/workload-metrics.md), [eviction accounting](nativelink/patches/cache-events.md), [per-store lookup counts](nativelink/patches/store-lookups.md), and [fast filesystem store startup](nativelink/patches/fast-filesystem-startup.md). The Linux release job builds it with `build-worker.sh --role hub`; it reports `nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup`. The worker patches are not applied to it. Installation requires the separate [hub maintenance procedure](nativelink/release/README.md#hub-cache-events-update). The metrics update keeps existing CAS namespaces; the original zstd migration required new ones. Roll back the saved binary and config together; an older binary cannot read the zstd namespace.
-- **The workers** run that release with the patches in [`nativelink/patches/`](nativelink/patches/), built from source by `build-worker.sh` on a host of the worker's platform. The script's `PATCHES` list says which patch goes into which platform's binary, and stamps the version from it: a macOS worker reports `nativelink 1.8.6+macos-clonefile.stale-entry.local-network` and a Linux worker `nativelink 1.8.6+stale-entry`, so a worker that was given an upstream binary by mistake, or one that is a patch behind, can be told apart. Every worker of a platform runs the same file: compare its sha256 after copying it.
+- **Binary version string.** `build-worker.sh` stamps `BUILD.bazel` with `1.8.6+spinyfin.c64e4bb75ff3` (upstream version plus the 12-character pinned fork commit SHA) so every hub, Linux worker, and macOS worker binary reports `nativelink 1.8.6+spinyfin.c64e4bb75ff3` instead of `0.0.0`.
+- **Two-repo change workflow.** Make NativeLink changes as real commits/PRs in `spinyfin/nativelink` targeting `v1.8.6-spinyfin` (fork CI runs `rustfmt`, `clippy`, and integration tests on Linux and macOS). After the fork PR merges, bump `NATIVELINK_COMMIT` in `build-worker.sh` and `@nativelink_hub_source` in `MODULE.bazel` in a `spinyfin/mono` PR, update the version string here, and run the [cross-host side-by-side canary](nativelink/release/README.md#validate-the-candidate-before-review) before review.
+- **Hub and workers move together on upgrades.** An older binary rejects fields these configs use, and an older worker does not acknowledge a dispatch, which `dispatch_ack_timeout_s` relies on. Installation of the hub remains behind the separate [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout). The metrics and fork-cutover updates keep existing CAS namespaces; roll back the saved binary and config together if needed.
+- **macOS signing stays in `build-worker.sh`.** `macos_metadata.py embed-build` still embeds `__TEXT,__info_plist` with the Local Network usage description, and `stamp_developer_id` still links `__DATA,__nlsign` so the Developer ID build carries a distinct `LC_UUID` (the fork omits both).
 
-| Patch                                                                                       | Workers         | Why                                                                                                                                       |
-| ------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| [`rules-rust-objcopy.patch`](nativelink/patches/rules-rust-objcopy.patch)                   | all builds      | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.         |
-| [`macos-clonefile-executables.patch`](nativelink/patches/macos-clonefile-executables.patch) | macOS           | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
-| [`stale-entry-recovery.patch`](nativelink/patches/stale-entry-recovery.patch)               | macOS and Linux | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
-| [`compressed-upload-restart.patch`](nativelink/patches/compressed-upload-restart.patch)     | the hub         | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
-| [`duration-histogram-buckets.patch`](nativelink/patches/duration-histogram-buckets.patch)   | the hub         | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
+The table below summarizes the key changes carried on `v1.8.6-spinyfin` above upstream 1.8.6 (the fork's `SPINYFIN_PATCHES.md` is the authoritative ledger):
+
+| Change                                                                                      | Role (before fork unification) | Why                                                                                                                                       |
+| ------------------------------------------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| [`rules-rust-objcopy.patch`](nativelink/patches/rules-rust-objcopy.patch)                   | all builds                     | Pinned `rules_rust` omits `rust_objcopy` on its non-bootstrap `rust_toolchain`, breaking remote macOS `-Cstrip=debuginfo` builds.         |
+| [`macos-clonefile-executables.patch`](nativelink/patches/macos-clonefile-executables.patch) | macOS (`cfg`-gated)            | Upstream stages an executable as a hardlink out of the worker's store, and `rustc` then cannot load its own library.                      |
+| [`stale-entry-recovery.patch`](nativelink/patches/stale-entry-recovery.patch)               | macOS and Linux                | A store entry whose file is gone is never fetched again, and every action that needs the blob fails on that worker until it is restarted. |
+| [`compressed-upload-restart.patch`](nativelink/patches/compressed-upload-restart.patch)     | the hub                        | A compressed upload that is cut off fails the client's build instead of restarting.                                                       |
+| [`duration-histogram-buckets.patch`](nativelink/patches/duration-histogram-buckets.patch)   | the hub                        | Queue, total and stage duration histograms need finer boundaries between one and five minutes.                                            |
 
 **The `rules_rust` `rust-objcopy` patch.** Pinned NativeLink 1.8.6 overrides `rules_rust` to `hermeticbuild/rules_rust` commit `d11dcf615d6eddeb48d524d464563ca06c3b2a98`, whose `_build_file_for_rust_toolchain_template` sets `rust_objcopy` on `{toolchain_name}_bootstrap` only and omits it on the non-bootstrap `{toolchain_name}`. As a result `rust-objcopy` is omitted from the generated sysroot and declared `Rustc` action inputs; local macOS `darwin-sandbox` builds find it anyway through the `rustc` symlink into the local external repo, whereas macOS remote workers stage only declared inputs and fail `-Cstrip=debuginfo` compiles (including build scripts and `cargo_build_script_runner`) with `unable to run rust-objcopy: No such file or directory`. The patch adds a `rules_rust` diff setting `rust_objcopy = {rust_objcopy_label}` on the non-bootstrap `rust_toolchain` and carries no binary version marker because it changes only Bazel action inputs.
 
@@ -226,7 +230,7 @@ Why 1.8.6 and not the 1.6.6 it replaces: on 2026-11-18 the 1.6.6 scheduler timed
 
 The "Worker ids do not match" error that ended each round of the loop is gone as well: evicting a worker now skips an action that has already moved to another.
 
-To move to a later release: change the pins at the top of `build-worker.sh`, refresh each patch against the new tag (or delete one, and its line in `PATCHES`, once a release does what it does), run `build-worker.sh` on a Mac, on a Linux worker host and, with `--role hub`, on the hub's host, which runs the tests that cover the patches, and update the version in this file and in the two configs. `config_test` fails until they agree.
+To move to a later fork commit or upstream release: merge the change into `spinyfin/nativelink` first, update `NATIVELINK_VERSION` / `NATIVELINK_COMMIT` in `build-worker.sh` and `@nativelink_hub_source` in `MODULE.bazel`, run `build-worker.sh` on a Mac, on a Linux worker host, and with `--role hub` on the hub's host (which runs each role's tests), run the cross-host side-by-side canary, and update the version in this file and in the two configs. `config_test` fails until they agree.
 
 ## Timeouts
 
@@ -588,7 +592,7 @@ A hub that needed a restart to schedule again has a bug. With the saved log, ope
 
 The files in `nativelink/` are copied onto the hub by hand. `install` always writes, which changes mtime and can make systemd treat a unit as changed; a re-run whose bytes already match the host must leave the host alone. `copy_if_changed` does that: identical content is a no-op.
 
-**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the size-partitioned zstd binary only.** The block below installs them only when the installed `nativelink --version` contains `zstd-at-rest.size-partitioning`; under any other binary it skips them, because older builds either cannot parse zstd or cannot forward compressed frames through the partitions. The large cap remains 3.4 TB from the rendered environment; NativeLink already accounts for block rounding. Install the `cache-events` binary, configuration and exporter together through the gated hub rollout. The zstd release installs them together with its binary (`nativelink/release/README.md`).
+**Warning: the repo's `hub.json5` and `worker-slots-exporter.py` are for the size-partitioned zstd binary only.** The block below installs them only when the installed `nativelink --version` matches the fork version format (`+spinyfin.<12-char-sha>`) or, during transition, the legacy `zstd-at-rest.size-partitioning` and `cache-events` markers; under any other binary it skips them, because older builds either cannot parse zstd or cannot forward compressed frames through the partitions. The large cap remains 3.4 TB from the rendered environment; NativeLink already accounts for block rounding. Install the `cache-events` binary, configuration and exporter together through the gated hub rollout. The zstd release installs them together with its binary (`nativelink/release/README.md`).
 
 Do not restart the hub as part of a copy. A changed `hub.json5` is picked up only at the next hub start, which is a person following "Recovery". Restarting the slots exporter (not the hub) is needed only when that script's bytes changed.
 
@@ -614,17 +618,20 @@ USER_UNIT=~/.config/systemd/user
 REPO=<checkout>/tools/remote-execution/nativelink
 
 # hub.json5 and worker-slots-exporter.py in the repo describe the zstd at-rest
-# CAS (cas-zstd-* directories). Only a binary whose --version contains
-# zstd-at-rest.size-partitioning can serve that hub.json5, and with Restart=always any later
-# restart needs the matching binary and large-cap environment. Install both only
-# with a binary that carries it: the release bundle does so in its own
-# procedure (nativelink/release/README.md). Never copy them from a checkout
-# under the raw-store binary.
-if "$NL/nativelink" --version 2>&1 | grep -q 'zstd-at-rest.size-partitioning' && "$NL/nativelink" --version 2>&1 | grep -q 'cache-events'; then
+# CAS (cas-zstd-* directories). Only a fork build (+spinyfin.<12-char-sha>)
+# or, during transition, a legacy patched binary whose --version contains
+# zstd-at-rest.size-partitioning and cache-events can serve that hub.json5, and
+# with Restart=always any later restart needs the matching binary and large-cap
+# environment. Install both only with a compatible binary: the release bundle
+# does so in its own procedure (nativelink/release/README.md). Never copy them
+# from a checkout under the raw-store binary.
+hub_version="$("$NL/nativelink" --version 2>&1 || true)"
+if printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
+  { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }; then
   hub_has_zstd=1
 else
   hub_has_zstd=0
-  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks zstd-at-rest.size-partitioning or cache-events" >&2
+  echo "SKIPPING hub.json5 and worker-slots-exporter.py: installed binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
 fi
 
 if [[ "$hub_has_zstd" == 1 ]]; then
@@ -674,7 +681,7 @@ On a Mac worker the same helper applies to files that are installed unmodified (
 
 ### Updating the hub's binary
 
-The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
+The Linux gated release includes a separately built and tested hub binary (`nativelink 1.8.6+spinyfin.c64e4bb75ff3`), `hub.json5`, rendered `hub.env` (from `nativelink/release/hub.json`), `worker-slots-exporter.py`, and `grafana/alerting/nativelink-hub.yaml`. Approve **"Roll out NativeLink hub `<version>`?"** on a main release build to deploy them automatically through the [gated hub rollout](nativelink/release/README.md#hub-zstd-cas-rollout) (preflight diffs and disk budget, snapshot, declared one-time data-directory retirement, health/worker/probe verification, ByteStream watch window, and automatic rollback on failure; restarting the hub interrupts in-flight actions). The worker rollout gate stays independent and does not restart the hub.
 
 ### The hub unit and the host's memory
 
@@ -763,15 +770,18 @@ copy_if_changed() {
   fi
   install -m "$mode" "$src" "$dest"
 }
-# The repo's hub.json5 and worker-slots-exporter.py need the zstd at-rest
-# binary; the upstream tarball above cannot parse that hub.json5. Install them
-# only once ./nativelink --version contains zstd-at-rest.size-partitioning (the release bundle's
-# hub/ files, per nativelink/release/README.md).
-if ./nativelink --version 2>&1 | grep -q 'zstd-at-rest.size-partitioning' && ./nativelink --version 2>&1 | grep -q 'cache-events'; then
+# The repo's hub.json5 and worker-slots-exporter.py need a fork build
+# (+spinyfin.<12-char-sha>) or, during transition, the legacy patched binary
+# with zstd-at-rest.size-partitioning and cache-events; the upstream tarball
+# above cannot parse that hub.json5. Install them only with a compatible
+# binary (the release bundle's hub/ files, per nativelink/release/README.md).
+hub_version="$(./nativelink --version 2>&1 || true)"
+if printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
+  { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }; then
   copy_if_changed "$REPO/hub.json5" hub.json5 644
   copy_if_changed "$REPO/worker-slots-exporter.py" worker-slots-exporter.py 755
 else
-  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks zstd-at-rest.size-partitioning or cache-events" >&2
+  echo "hub.json5 and worker-slots-exporter.py NOT installed: binary lacks +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events" >&2
 fi
 copy_if_changed "$REPO/hub-health.sh" hub-health.sh 755
 copy_if_changed "$REPO/hub-textfile-metrics.sh" hub-textfile-metrics.sh 755
@@ -831,7 +841,7 @@ REPO=<checkout>/tools/remote-execution/nativelink
 export BOSS_DEVELOPER_TEAM_ID=<the same ten-character team as Boss>
 bash "$REPO/install-macos-worker.sh" "$HOME/nativelink/nativelink-1.8.6"
 cd ~/nativelink
-./nativelink --version                                    # nativelink 1.8.6+macos-clonefile.stale-entry.local-network
+./nativelink --version                                    # nativelink 1.8.6+spinyfin.c64e4bb75ff3
 copy_if_changed() {
   src=$1 dest=$2 mode=$3
   if [[ -e "$dest" ]] && cmp -s "$src" "$dest"; then

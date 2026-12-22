@@ -357,7 +357,7 @@ import hashlib
 with tempfile.TemporaryDirectory() as vtmp:
     vroot = Path(vtmp)
     fake_bin = vroot / "nativelink"
-    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+zstd-at-rest.size-partitioning\n")
+    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+spinyfin.c64e4bb75ff3\n")
     fake_bin.chmod(0o755)
     bin_sha = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
     (vroot / "hub-release-state.json").write_text(json.dumps({
@@ -369,7 +369,7 @@ with tempfile.TemporaryDirectory() as vtmp:
     (vroot / "release-latest-built.json").write_text(json.dumps({
         "version": "36700-" + "b" * 40,
         "build_number": 36700,
-        "binary_version": "1.8.6+zstd-at-rest.size-partitioning",
+        "binary_version": "1.8.6+spinyfin.c64e4bb75ff3",
         "recorded_at": 1797090000,
         "history": [
             {"build_number": 36603, "recorded_at": 1797000000},
@@ -381,7 +381,7 @@ with tempfile.TemporaryDirectory() as vtmp:
     (vroot / "release-latest-approved.json").write_text(json.dumps({
         "version": "36603-" + "a" * 40,
         "build_number": 36603,
-        "binary_version": "1.8.6+zstd-at-rest.size-partitioning",
+        "binary_version": "1.8.6+spinyfin.c64e4bb75ff3",
         "recorded_at": 1797000000,
         "history": [
             {"build_number": 36603, "recorded_at": 1797000000},
@@ -392,7 +392,7 @@ with tempfile.TemporaryDirectory() as vtmp:
          patch.object(mod, "_hub_process_identity", return_value=(0, "")):
         vtext = "\n".join(mod.version_metrics())
     for expected in (
-        "nativelink_hub_version_info{binary_version=\"1.8.6+zstd-at-rest.size-partitioning\",release_version=\"36603-" + "a" * 40 + "\"} 1",
+        "nativelink_hub_version_info{binary_version=\"1.8.6+spinyfin.c64e4bb75ff3\",release_version=\"36603-" + "a" * 40 + "\"} 1",
         "nativelink_hub_running_release_build_number 36603",
         "nativelink_hub_running_release_timestamp_seconds 1797000000",
         "nativelink_hub_latest_built_release_build_number 36700",
@@ -410,7 +410,7 @@ with tempfile.TemporaryDirectory() as vtmp:
     (vroot / "release-latest-built.json").write_text(json.dumps({
         "version": "36720-" + "c" * 40,
         "build_number": 36720,
-        "binary_version": "1.8.6+zstd-at-rest.size-partitioning",
+        "binary_version": "1.8.6+spinyfin.c64e4bb75ff3",
         "recorded_at": 1797120000,
         "history": [
             {"build_number": 36603, "recorded_at": 1797000000},
@@ -449,17 +449,18 @@ with tempfile.TemporaryDirectory() as vtmp:
     with patch.object(mod, "HUB_HOME", str(vroot)), \
          patch.object(mod, "_hub_process_identity", return_value=(0, "")):
         ver_ok, sha_ok = mod._running_hub_binary_info()
-    assert ver_ok == "1.8.6+zstd-at-rest.size-partitioning" and sha_ok == bin_sha, (ver_ok, sha_ok)
+    assert ver_ok == "1.8.6+spinyfin.c64e4bb75ff3" and sha_ok == bin_sha, (ver_ok, sha_ok)
     assert mod._version_cache["key"] is not None
 
-    # When running binary SHA differs from hub-release-state.json, report unmanaged (build 0).
-    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+compressed-restart\n")
+    # When running binary SHA differs from hub-release-state.json (e.g. a legacy
+    # patched binary during transition), report unmanaged (build 0).
+    fake_bin.write_text("#!/bin/sh\necho nativelink 1.8.6+zstd-at-rest.size-partitioning\n")
     mod._version_cache["key"] = None
     with patch.object(mod, "HUB_HOME", str(vroot)), \
          patch.object(mod, "_hub_process_identity", return_value=(0, "")):
         utext = "\n".join(mod.version_metrics())
     for expected in (
-        "nativelink_hub_version_info{binary_version=\"1.8.6+compressed-restart\",release_version=\"unmanaged\"} 1",
+        "nativelink_hub_version_info{binary_version=\"1.8.6+zstd-at-rest.size-partitioning\",release_version=\"unmanaged\"} 1",
         "nativelink_hub_running_release_build_number 0",
         "nativelink_hub_version_behind_approved 1",
         "nativelink_hub_version_behind_approved_since_timestamp_seconds 1797000000",

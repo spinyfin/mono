@@ -25,7 +25,6 @@ textfile_timer="${dir}/nativelink/nativelink-hub-textfile.timer"
 slots_exporter="${dir}/nativelink/worker-slots-exporter.py"
 slots_unit="${dir}/nativelink/nativelink-worker-slots-exporter.service"
 build="${dir}/nativelink/build-worker.sh"
-patches_dir="${dir}/nativelink/patches"
 readme="${dir}/README.md"
 dev_watchdog="${dir}/dev-remote-workspace-status.sh"
 remote_status="${dir}/remote-status.sh"
@@ -429,11 +428,37 @@ fi
 grep -q -F '/admin/scheduler/MAIN_SCHEDULER/workers' "$slots_exporter" ||
   fail "worker-slots-exporter.py must ask the admin API about MAIN_SCHEDULER"
 # Routine copies must not install the zstd hub.json5 under a binary that
-# cannot parse it (Restart=always would crash-loop the hub).
+# cannot parse it (Restart=always would crash-loop the hub). During the fork
+# transition, accept either the fork version format (+spinyfin.<12-char-sha>)
+# or the legacy patched marker pair.
+# Check the shell gate accepts +spinyfin.<12-char-sha> and legacy
+# zstd-at-rest.size-partitioning + cache-events, and rejects 0.0.0 / bare 1.8.6.
+check_hub_gate() {
+  local hub_version="$1"
+  printf '%s\n' "$hub_version" | grep -qE '\+spinyfin\.[0-9a-f]{12}' ||
+    { printf '%s\n' "$hub_version" | grep -q 'zstd-at-rest.size-partitioning' && printf '%s\n' "$hub_version" | grep -q 'cache-events'; }
+}
+for ok_ver in \
+  "nativelink 1.8.6+spinyfin.c64e4bb75ff3" \
+  "nativelink 1.8.6+compressed-restart.duration-buckets.zstd-at-rest.size-partitioning.compressed-flow.shard-wire.grpc-wire-retry.workload-metrics.cache-events.store-lookups.fast-startup"; do
+  check_hub_gate "$ok_ver" || fail "hub.json5 transition gate rejected valid version: ${ok_ver}"
+done
+for bad_ver in \
+  "nativelink 0.0.0" \
+  "nativelink 1.8.6" \
+  "nativelink 1.8.6+zstd-at-rest.size-partitioning" \
+  "nativelink 1.8.6+spinyfin.short"; do
+  if check_hub_gate "$bad_ver"; then
+    fail "hub.json5 transition gate accepted invalid version: ${bad_ver}"
+  fi
+done
+# Validate that README.md's manual sync checks match this exact rule.
+[[ "$(grep -c -F "grep -qE '\+spinyfin\.[0-9a-f]{12}'" "$readme")" -ge 2 ]] ||
+  fail "README.md's hub-file sync and new-hub setup must each accept the fork version format (+spinyfin.<12-char-sha>) for hub.json5"
 [[ "$(grep -c -F "grep -q 'zstd-at-rest.size-partitioning'" "$readme")" -ge 2 ]] ||
-  fail "README.md's hub-file sync and new-hub setup must each gate hub.json5 on the binary's --version containing zstd-at-rest.size-partitioning"
+  fail "README.md's hub-file sync and new-hub setup must keep accepting legacy zstd-at-rest.size-partitioning binaries during transition"
 grep -q -F 'if [[ "$hub_has_zstd" == 1 ]]; then' "$readme" ||
-  fail "README.md's routine sync must install hub.json5 only when the hub binary carries zstd-at-rest.size-partitioning"
+  fail "README.md's routine sync must install hub.json5 only when the hub binary carries +spinyfin.<12-char-sha> or legacy zstd-at-rest.size-partitioning + cache-events"
 # Metrics come from the native map. The exporter must not stat/walk blobs
 # or classify filesystem renames as LRU removals.
 if grep -q -E 'os.scandir|inotify_add_watch|target=_scan_loop' "$slots_exporter"; then
@@ -468,55 +493,28 @@ grep -q -x '## Installing or updating hub files' "$readme" ||
   fail "README.md must keep its \"Installing or updating hub files\" section"
 
 # ---------------------------------------------------------------------------
-# One NativeLink version: the build script, the patches and the runbook agree.
+# One NativeLink fork commit: the build script, configs, and runbook agree.
 # ---------------------------------------------------------------------------
 
+repo="$(sed -n -E 's/^NATIVELINK_REPOSITORY="([^"]+)"$/\1/p' "$build")"
 version="$(sed -n -E 's/^NATIVELINK_VERSION="([0-9.]+)"$/\1/p' "$build")"
 commit="$(sed -n -E 's/^NATIVELINK_COMMIT="([0-9a-f]{40})"$/\1/p' "$build")"
+if [[ "$repo" != "https://github.com/spinyfin/nativelink" ]]; then
+  fail "build-worker.sh must set NATIVELINK_REPOSITORY to https://github.com/spinyfin/nativelink (found: '${repo}')"
+fi
 if [[ -z "$version" || -z "$commit" ]]; then
   fail "build-worker.sh must pin NATIVELINK_VERSION and NATIVELINK_COMMIT"
 fi
+if grep -q -E '^PATCHES=\(' "$build"; then
+  fail "build-worker.sh must not define a PATCHES array after switching to the spinyfin/nativelink fork"
+fi
+if grep -q -F 'TraceMachina/nativelink' "$build"; then
+  fail "build-worker.sh must not reference TraceMachina/nativelink after switching to the spinyfin/nativelink fork"
+fi
 
-# The lines of build-worker.sh's PATCHES list:
-# "<file> <marker> <platforms> <role>".
-# In a file: the test sandbox does not let bash create the temporary file a
-# here-string needs.
-patch_list="${TEST_TMPDIR:?}/patches.list"
-sed -n -E 's/^  "([a-z0-9-]+\.patch) ([a-z-]+) ((Darwin|Linux)(,(Darwin|Linux))*) (worker|hub)"$/\1 \2 \3 \7/p' "$build" > "$patch_list"
-# reported_version <role> <platform>: what the binary of that role built on
-# that platform reports, which is the release and the marker of every patch it
-# takes.
-reported_version() {
-  local markers
-  markers="$(awk -v r="$1" -v p="$2" '$4 == r && $2 != "-" && ("," $3 ",") ~ ("," p ",") { s = s (s == "" ? "" : ".") $2 } END { print s }' "$patch_list")"
-  [[ -n "$markers" ]] && echo "${version}+${markers}"
-}
-
-[[ -s "$patch_list" ]] || fail "build-worker.sh lists no patches"
-for patch in "$patches_dir"/*.patch; do
-  name="$(basename "$patch")"
-  grep -q "^${name} " "$patch_list" ||
-    fail "${name} is in patches/ but not in build-worker.sh's PATCHES, so no worker is built with it"
-  grep -q -x "Applies to NativeLink v${version} (${commit})." "$patch" ||
-    fail "${name} does not say it applies to v${version} (${commit})"
-  # The version depends on which patches a platform takes, so build-worker.sh
-  # stamps it. A patch that set it would not apply next to another that did.
-  if grep -q '^diff --git a/BUILD.bazel ' "$patch"; then
-    fail "${name} changes BUILD.bazel; the binary's version is stamped by build-worker.sh"
-  fi
-done
-while read -r name _; do
-  [[ -f "${patches_dir}/${name}" ]] ||
-    fail "build-worker.sh lists ${name}, which is not in patches/"
-done < "$patch_list"
-for role_platform in worker:Darwin worker:Linux hub:Linux; do
-  role="${role_platform%%:*}"
-  platform="${role_platform##*:}"
-  reported="$(reported_version "$role" "$platform")" ||
-    fail "no patch in build-worker.sh applies to a ${role} on ${platform}"
-  grep -q -F "nativelink ${reported}" "$readme" ||
-    fail "README.md does not name the version a ${platform} ${role} reports (nativelink ${reported})"
-done
+reported_version="${version}+spinyfin.${commit:0:12}"
+grep -q -F "nativelink ${reported_version}" "$readme" ||
+  fail "README.md does not name the version fork-built binaries report (nativelink ${reported_version})"
 grep -q -F "$commit" "$readme" ||
   fail "README.md does not name the pinned commit ${commit}"
 for file in "$hub" "$worker"; do
