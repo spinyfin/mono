@@ -792,5 +792,6 @@ fn small_followup_shape() -> boss_protocol::FollowupShapeAssessment {
 
 mod followup_shape_tests;
 
+mod answer_provenance_tests;
 mod attention_report_tests;
 mod candidate_tasks_tests;

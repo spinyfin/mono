@@ -288,7 +288,7 @@ pub(super) fn apply_owner_disposition_in_tx(
             let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
                 .context("answer timestamp is outside the supported range")?;
             let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
-            let block = super::super::proposals::choice_block(&record.question, choice, &timestamp);
+            let block = super::super::proposals::choice_block(&record.question, choice, &timestamp, actor);
             // Audited update path: a rejected description guard surfaces as an
             // error instead of silently dropping the recorded answer.
             db.update_task_in_tx(
@@ -395,6 +395,7 @@ pub(super) fn apply_typed_answer_in_tx(
                 {
                     record_file_count_answer(
                         conn,
+                        group,
                         &record.question,
                         record.question.answer_type.no_coherent_split().expect("guarded"),
                         std::slice::from_ref(id),
@@ -491,11 +492,21 @@ pub(super) fn apply_typed_answer_in_tx(
     let Some((question, spec)) = file_count_bypass_no_spec(conn, group, members)? else {
         return Ok(());
     };
-    record_file_count_answer(conn, &question, &spec, produced_ids, &successor, &now_string())
+    record_file_count_answer(conn, group, &question, &spec, produced_ids, &successor, &now_string())
+}
+
+fn answered_by_human_in_group(conn: &Connection, group_id: &str) -> Result<bool> {
+    let any_answered: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attentions WHERE group_id = ?1 AND answer_state = 'answered')",
+        [group_id],
+        |row| row.get(0),
+    )?;
+    Ok(any_answered && super::non_human_answer_in_group(conn, group_id)?.is_none())
 }
 
 fn record_file_count_answer(
     conn: &Connection,
+    group: &AttentionGroup,
     question: &OperatorQuestionView,
     spec: &FileCountBypassSpec,
     produced_ids: &[String],
@@ -505,12 +516,24 @@ fn record_file_count_answer(
     let answered_at = chrono::DateTime::from_timestamp(now.parse::<i64>()?, 0)
         .context("answer timestamp is outside the supported range")?;
     let timestamp = boss_engine_utils::iso8601::format_epoch_iso8601(answered_at.timestamp());
+    let actor = super::question_answer_actor(conn, question)?.unwrap_or_else(|| LAST_STATUS_ACTOR_HUMAN.into());
+    let author = crate::answer_blocks::AnswerAuthor::from_actor(&actor);
     let block = match successor {
         QuestionSuccessor::Revision => {
-            super::super::pr_flow::file_count_bypass_authorization_block(question, spec, &timestamp)
+            anyhow::ensure!(
+                !crate::answer_blocks::human_answer_guards_enabled(conn)?
+                    || answered_by_human_in_group(conn, &group.id)?,
+                "File-count exceptions require the repo owner."
+            );
+            if author.is_human() {
+                super::super::pr_flow::file_count_bypass_authorization_block(question, spec, &timestamp)
+            } else {
+                crate::answer_blocks::authorization_block(question, &timestamp, &actor)
+            }
         }
         QuestionSuccessor::FinishedPr | QuestionSuccessor::NoPr => format!(
-            "\n\n## Recorded answer ({timestamp})\n\nThe operator answered {} to: {}\n\nThis successor does not continue an open PR from the original work. This answer is context only and grants no authorization for a new PR; exceeding the file-count limit requires fresh approval.\n",
+            "\n\n## Recorded answer ({timestamp})\n\n{} (`{actor}`) answered {} to: {}\n\nThis successor does not continue an open PR from the original work. This answer is context only and grants no authorization for a new PR; exceeding the file-count limit requires fresh approval.\n",
+            author.display_actor_capitalized(),
             question.answer_type.option_labels().map_or(
                 if question.answer_type.no_coherent_split().is_some() {
                     "Yes"

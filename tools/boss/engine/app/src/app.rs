@@ -1587,6 +1587,12 @@ impl ServerState {
             feature_flags.is_enabled(boss_feature_flags::LIGHT_REVIEW_AGY_FALLBACK_FLAG),
         )?;
         work_db.set_agy_credit_aware(feature_flags.is_enabled(boss_feature_flags::AGY_CREDIT_AWARE_FLAG))?;
+        work_db.set_metadata(
+            boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::HUMAN_ANSWER_GUARDS_FLAG)
+                .to_string(),
+        )?;
         work_db.set_human_prerequisite_answers(
             feature_flags.is_enabled(boss_feature_flags::HUMAN_PREREQUISITE_ANSWERS_FLAG),
         )?;

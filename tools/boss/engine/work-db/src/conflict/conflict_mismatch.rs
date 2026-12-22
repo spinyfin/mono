@@ -413,6 +413,11 @@ pub(crate) fn answer_in_tx(
     answer: &Answer<'_>,
     attribution: crate::task_status_audit::WriteAttribution<'_>,
 ) -> Result<AnswerEffect> {
+    anyhow::ensure!(
+        !crate::answer_blocks::human_answer_guards_enabled(tx)?
+            || attribution.actor == boss_protocol::LAST_STATUS_ACTOR_HUMAN,
+        "Architectural-mismatch choices require the repo owner."
+    );
     let Answer {
         attempt_id,
         choice,
@@ -435,7 +440,7 @@ pub(crate) fn answer_in_tx(
     };
     match disposition {
         boss_protocol::ChoiceDisposition::ForceMerge => {
-            let block = force_merge_block(question, &timestamp);
+            let block = force_merge_block(question, &timestamp, attribution.actor);
             let minted_execution =
                 crate::pr_flow::restart_after_answer_from(pending, tx, asker, question, &block, restart, attribution)?
                     .minted;
@@ -462,7 +467,10 @@ pub(crate) fn answer_in_tx(
                 now,
                 ArchiveProvenance::new(
                     ARCHIVE_MECHANISM_CONFLICT_REWRITE_ANSWER,
-                    "replaced by a port revision after the repo owner chose to rewrite onto the new base",
+                    &format!(
+                        "replaced by a port revision after {} chose to rewrite onto the new base",
+                        crate::answer_blocks::AnswerAuthor::from_actor(attribution.actor).display_actor()
+                    ),
                 ),
             )?;
             let port = assert_parent_revisable_and_insert_as_actor_with_provenance(
@@ -471,7 +479,7 @@ pub(crate) fn answer_in_tx(
                 CreateRevisionInput::builder()
                     .parent_task_id(parent_id)
                     .name(format!("Port PR #{} onto the new base", attempt.pr_number))
-                    .description(port_brief(&attempt, question, &timestamp))
+                    .description(port_brief(&attempt, question, &timestamp, attribution.actor))
                     // Same provenance as the fix it replaces: the PR is still
                     // conflicting, this revision is what resolves it, and it
                     // queues ahead of the PR's other revisions the same way.
@@ -501,22 +509,24 @@ pub(crate) fn answer_in_tx(
     }
 }
 
-fn force_merge_block(question: &OperatorQuestionView, timestamp: &str) -> String {
+fn force_merge_block(question: &OperatorQuestionView, timestamp: &str, actor: &str) -> String {
+    let author = crate::answer_blocks::AnswerAuthor::from_actor(actor).display_actor_capitalized();
     format!(
         "\n\n---\n\n## Recorded answer ({timestamp})\n\n\
 - **Question the previous worker asked:** {}\n\
-- **The repo owner chose:** {CONFLICT_MISMATCH_CHOICE_FORCE_MERGE}\n\
+- **{author} chose:** {CONFLICT_MISMATCH_CHOICE_FORCE_MERGE}\n\
 - **The worker's explanation:** {}\n\n\
 Resolve the conflicts in place against the refactored code on the base branch: study where the code now lives and apply this PR's change there, preserving the PR's behaviour and every earlier review fix. `architectural_mismatch` is no longer an allowed exit for this attempt, and the engine will refuse it. If the work is bigger than this attempt's sizing, keep going and call `\"$BOSS_BIN\" propose effort-escalation --level <trivial|small|medium|large|max> --reason \"<why>\"`. This decides exactly the question above and nothing broader: it does not authorize bypassing any check.\n",
         question.text, question.explanation
     )
 }
 
-fn port_brief(attempt: &ConflictResolution, question: &OperatorQuestionView, timestamp: &str) -> String {
+fn port_brief(attempt: &ConflictResolution, question: &OperatorQuestionView, timestamp: &str, actor: &str) -> String {
+    let author = crate::answer_blocks::AnswerAuthor::from_actor(actor).display_actor_capitalized();
     format!(
         "Port PR #{pr} onto the current `{base}` branch.\n\n\
 ## Why this revision exists\n\n\
-`{base}` moved under this PR and the conflict cannot be resolved textually. The repo owner chose to rewrite onto the new base ({timestamp}).\n\n\
+`{base}` moved under this PR and the conflict cannot be resolved textually. {author} chose to rewrite onto the new base ({timestamp}).\n\n\
 ## What to do\n\n\
 - Study how `{base}` is laid out now: where the code this PR changes lives, which modules, crates and files moved, were split, renamed or became private, and what replaced anything that was deleted.\n\
 - Port this PR's change onto that layout, or rebuild it there, putting code where it now lives. Rebasing and mapping the moved code commit by commit is a good way to keep the history reviewable. Push the result to the existing PR branch.\n\

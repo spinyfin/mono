@@ -495,14 +495,15 @@ pub(crate) fn resolve_coordinator_in_tx(
         "This unchanged brief was already retried; forward to the owner."
     );
     tx.execute(
-        "UPDATE operator_questions SET status = 'answered', answered_by = 'background_coordinator',
+        "UPDATE operator_questions SET status = 'answered', answered_by = ?4,
         answer_json = ?2, answered_at = ?3 WHERE id = ?1 AND status = 'pending_gatekeeper'",
         params![
             question.id,
             serde_json::to_string(&boss_protocol::OperatorAnswer::MultipleChoice {
                 value: if rerun { "Re-run as is" } else { "Park" }.into(),
             })?,
-            now_string()
+            now_string(),
+            crate::gatekeeper_guard::ACTOR
         ],
     )?;
     if rerun {

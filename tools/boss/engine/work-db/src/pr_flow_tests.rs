@@ -12,9 +12,93 @@ fn approval_text_avoids_internal_vocabulary() {
         .asked_at("2026-10-23")
         .execution_id("exec_example")
         .build();
-    let text = super::authorization_block(&question, "2026-10-23");
+    let text = super::authorization_block(&question, "2026-10-23", boss_protocol::LAST_STATUS_ACTOR_HUMAN);
     crate::prose_vocabulary::assert_no_forbidden_prose("recorded approval", &text);
     assert!(text.contains("## Repo owner approval (2026-10-23)"));
+}
+
+#[test]
+fn non_human_authorization_block_never_claims_repo_owner_approval() {
+    let question = boss_protocol::OperatorQuestionView::builder()
+        .id("question-1")
+        .text("Proceed with the narrower fix?")
+        .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+        .explanation("Keeps the change scoped.")
+        .asked_at("2026-12-22T07:20:27Z")
+        .execution_id("exec_example")
+        .build();
+    for (actor, heading, display) in [
+        (
+            "bg_coordinator",
+            "## Background coordinator answer (2026-12-22T07:20:27Z)",
+            "the background coordinator",
+        ),
+        (
+            boss_protocol::LAST_STATUS_ACTOR_BOSS,
+            "## Interactive coordinator answer (2026-12-22T07:20:27Z)",
+            "the interactive coordinator",
+        ),
+        (
+            boss_protocol::LAST_STATUS_ACTOR_ENGINE,
+            "## Recorded answer (2026-12-22T07:20:27Z)",
+            "the engine",
+        ),
+    ] {
+        let text = super::authorization_block(&question, "2026-12-22T07:20:27Z", actor);
+        assert!(text.contains(heading), "{actor}: {text}");
+        assert!(
+            text.contains(&format!("- **Answered by:** {display} (`{actor}`)")),
+            "{actor}: {text}"
+        );
+        assert!(!text.contains("## Repo owner approval"), "{actor}: {text}");
+        assert!(text.contains("not human-granted approval"), "{actor}: {text}");
+        assert!(!text.contains("explicit, human-granted approval"), "{actor}: {text}");
+        assert!(!text.contains("approved by the repo owner"), "{actor}: {text}");
+        assert!(
+            text.contains("Do not cite repo owner approval in the PR body"),
+            "{actor}: {text}"
+        );
+    }
+}
+
+#[test]
+fn non_human_declined_and_choice_blocks_label_real_actor() {
+    let yes_no = boss_protocol::OperatorQuestionView::builder()
+        .id("question-1")
+        .text("Ship the smaller change?")
+        .answer_type(boss_protocol::OperatorAnswerType::YesNo)
+        .explanation("Context:\nScope question.")
+        .asked_at("2026-12-22T07:20:27Z")
+        .execution_id("exec_example")
+        .build();
+    let declined = super::declined_block(&yes_no, "2026-12-22T07:20:27Z", "bg_coordinator");
+    assert!(declined.contains("## Background coordinator answer (2026-12-22T07:20:27Z)"));
+    assert!(declined.contains("- **Answered by:** the background coordinator (`bg_coordinator`)"));
+    assert!(!declined.contains("The repo owner recorded this decline"));
+    assert!(declined.contains("must not be cited as repo owner approval in the PR body"));
+
+    let mc = boss_protocol::OperatorQuestionView::builder()
+        .id("question-2")
+        .text("Which option?")
+        .answer_type(boss_protocol::OperatorAnswerType::multiple_choice(vec![
+            boss_protocol::OperatorChoiceOption::resume("Option A"),
+            boss_protocol::OperatorChoiceOption::resume("Option B"),
+        ]))
+        .explanation("Context:\nPick one.")
+        .asked_at("2026-12-22T07:20:27Z")
+        .execution_id("exec_example")
+        .build();
+    let chosen = super::choice_block(
+        &mc,
+        "Option A",
+        "2026-12-22T07:20:27Z",
+        boss_protocol::LAST_STATUS_ACTOR_BOSS,
+    );
+    assert!(chosen.contains("## Interactive coordinator answer (2026-12-22T07:20:27Z)"));
+    assert!(chosen.contains("- **Answered by:** the interactive coordinator (`boss`)"));
+    assert!(!chosen.contains("Operator chose"));
+    assert!(!chosen.contains("The operator recorded this choice"));
+    assert!(chosen.contains("Do not cite repo owner approval in the PR body"));
 }
 
 #[test]
@@ -66,7 +150,7 @@ fn declined_answer_names_the_option_that_was_chosen() {
         .asked_at("2026-10-23")
         .execution_id("exec_example")
         .build();
-    let text = super::declined_block(&question, "2026-10-23");
+    let text = super::declined_block(&question, "2026-10-23", boss_protocol::LAST_STATUS_ACTOR_HUMAN);
     assert!(text.contains("- **Answer:** Bypass limit\n"));
     assert!(text.contains("- **The worker's Bypass limit path:** Keep one PR.\n"));
 }
@@ -83,7 +167,7 @@ fn declined_answer_text_grants_no_authorization() {
         .asked_at("2026-10-23")
         .execution_id("exec_example")
         .build();
-    let text = super::declined_block(&question, "2026-10-23");
+    let text = super::declined_block(&question, "2026-10-23", boss_protocol::LAST_STATUS_ACTOR_HUMAN);
     crate::prose_vocabulary::assert_no_forbidden_prose("declined answer", &text);
     assert!(text.contains("## Recorded answer (2026-10-23)"));
     assert!(text.contains("- **Answer:** No\n"));

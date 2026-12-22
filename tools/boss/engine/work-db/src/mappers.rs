@@ -1054,6 +1054,7 @@ pub(crate) fn map_attention(row: &Row<'_>) -> rusqlite::Result<Attention> {
         score: row.get(17)?,
         linked_work_item_id: row.get(18)?,
         source_proposal_id: row.get(19)?,
+        answer_actor: row.get(20)?,
     })
 }
 

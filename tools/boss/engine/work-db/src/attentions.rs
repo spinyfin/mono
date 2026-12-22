@@ -38,7 +38,7 @@ const GROUP_COLS: &str = "id, product_id, short_id, kind, \
 const ATTN_COLS: &str = "id, group_id, ordinal, source_anchor, answer_state, \
      created_at, answered_at, question_type, prompt_text, choice_options, answer, \
      proposed_name, proposed_description, proposed_effort, proposed_work_kind, \
-     rationale, confidence_source, score, linked_work_item_id, source_proposal_id";
+     rationale, confidence_source, score, linked_work_item_id, source_proposal_id, answer_actor";
 
 /// A group in `actioned`/`dismissed` is terminal: members can no longer be
 /// changed and new attentions for the same key form a fresh generation.
@@ -508,13 +508,8 @@ impl WorkDb {
     /// Recovery may exercise owner authority only when every answer came from the owner.
     pub fn attention_submission_actor(&self, id: &str) -> Result<String> {
         let conn = self.connect()?;
-        let non_owner: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attentions WHERE group_id = ?1
-             AND answer_state = 'answered' AND answer_actor != 'human')",
-            [id],
-            |row| row.get(0),
-        )?;
-        Ok(if non_owner {
+        let non_owner = non_human_answer_in_group(&conn, id)?;
+        Ok(if non_owner.is_some() {
             boss_protocol::LAST_STATUS_ACTOR_ENGINE
         } else {
             LAST_STATUS_ACTOR_HUMAN
@@ -933,6 +928,35 @@ fn question_artifact_name(group: &AttentionGroup) -> String {
     }
 }
 
+/// A non-human author prevents treating a group as owner-approved.
+pub(crate) fn non_human_answer_in_group(conn: &Connection, group_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT answer_actor FROM attentions WHERE group_id = ?1
+         AND answer_state = 'answered' AND answer_actor != 'human' ORDER BY ordinal, id LIMIT 1",
+            [group_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Resolve stored provenance for a retained worker question before rendering a note.
+pub(crate) fn question_answer_actor(
+    conn: &Connection,
+    question: &boss_protocol::OperatorQuestionView,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT a.answer_actor FROM attentions a JOIN attention_groups g ON a.group_id = g.id
+         WHERE (g.grouping_key = 'worker_question|' || ?1 || '|' || ?2
+            OR g.grouping_key = 'worker_question|' || ?1)
+         AND a.answer_state = 'answered' ORDER BY a.ordinal, a.id LIMIT 1",
+            params![question.execution_id, question.id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Render the `answered` question/answer pairs into a markdown brief handed
 /// to the revision / design worker. Skipped and dismissed members contribute
 /// nothing (the design: "produces one downstream artifact from the answered
@@ -944,7 +968,7 @@ fn build_qa_brief(group: &AttentionGroup, answered: &[&Attention], file_count_by
         Some(path) => {
             let _ = writeln!(
                 out,
-                "The operator answered open questions about the design doc `{path}`. \
+                "Recorded answers address open questions about the design doc `{path}`. \
                  Incorporate every answer below into the doc."
             );
         }
@@ -956,13 +980,13 @@ fn build_qa_brief(group: &AttentionGroup, answered: &[&Attention], file_count_by
             };
             let _ = writeln!(
                 out,
-                "The operator answered a worker's questions. Apply the recorded decisions to the work below.{disclaimer}"
+                "Answers were recorded for a worker's questions. Apply the recorded decisions to the work below.{disclaimer}"
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "The operator answered open questions about this design. \
+                "Recorded answers address open questions about this design. \
                  Incorporate every answer below into the doc."
             );
         }
@@ -974,6 +998,9 @@ fn build_qa_brief(group: &AttentionGroup, answered: &[&Attention], file_count_by
         if let Some(anchor) = m.source_anchor.as_deref().filter(|s| !s.is_empty()) {
             let _ = writeln!(out, "_Section: {anchor}_");
         }
+        let actor = m.answer_actor.as_deref().unwrap_or(LAST_STATUS_ACTOR_HUMAN);
+        let author = crate::answer_blocks::AnswerAuthor::from_actor(actor);
+        let _ = writeln!(out, "\n**Answered by:** {} (`{actor}`)", author.display_actor());
         let _ = writeln!(out, "\n**Answer:** {}", m.answer.as_deref().unwrap_or(""));
     }
     out
