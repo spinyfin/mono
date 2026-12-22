@@ -187,11 +187,14 @@ pub(super) fn finish_if_all_held(
             params![member.id, now],
         )?;
         if let Some(id) = &member.execution_id {
-            tx.execute(
+            let updated = tx.execute(
                 "UPDATE work_executions SET status='cancelled', finished_at=?2, dispatch_wait_reason=?3,
                 dispatch_not_before=NULL, dispatch_not_before_source=NULL WHERE id=?1 AND status='ready'",
                 params![id, now, summary],
             )?;
+            if updated == 0 {
+                continue;
+            }
             if let Some(exec) = query_execution(tx, id)? {
                 if crate::terminal_run_closure::enabled(tx)? {
                     crate::stage_execution_terminal(pending, tx, id, &exec.work_item_id)?;

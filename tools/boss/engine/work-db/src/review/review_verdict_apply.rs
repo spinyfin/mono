@@ -1602,6 +1602,35 @@ mod scope_tombstone_tests {
     }
 
     #[test]
+    fn terminal_run_closure_disabled_tombstones_remediation_without_closing_prior_run() {
+        let (_dir, db) = open_db();
+        db.set_metadata(boss_feature_flags::TERMINAL_RUN_CLOSURE_FLAG, "false")
+            .unwrap();
+        let product = create_test_product(&db);
+        let task = create_test_chore_manual(&db, product.id, "obsolete remediation");
+        let execution = crate::test_support::create_ready_chore_execution(&db, task.id.clone());
+        db.connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO work_runs(id, execution_id, agent_id, status, created_at, started_at)
+             VALUES ('old-attempt', ?1, 'worker', 'active', '100', '100')",
+                [&execution.id],
+            )
+            .unwrap();
+        let mut conn = db.connect().unwrap();
+        let tx = conn.transaction().unwrap();
+        tombstone_orphaned_remediation_in_tx(&tx, &task.id, "200").unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        let terminal = db.get_execution(&execution.id).unwrap();
+        assert_eq!(terminal.status, ExecutionStatus::Cancelled);
+        assert_eq!(terminal.finished_at.as_deref(), Some("200"));
+        let run = db.list_runs(&execution.id).unwrap().remove(0);
+        assert_eq!(run.status, "active");
+        assert!(run.finished_at.is_none());
+    }
+
+    #[test]
     fn orphaned_scope_decision_removes_metrics_and_suppression() {
         let (_dir, db) = open_db();
         let product = create_test_product(&db);
