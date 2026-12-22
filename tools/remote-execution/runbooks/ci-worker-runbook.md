@@ -727,12 +727,10 @@ Common to every Linux host:
   Not `xcodes` (its formula fails on macOS 27). `bazelisk` provides `bazel`; each repo's `.bazelversion` picks the version (9.3.3 in mono).
 
   ```sh
-  brew install aria2 bazelisk beszel-agent gh git gnupg htop jj node tailscale tmux
+  brew install aria2 bazelisk beszel-agent gh git gnupg htop jj node tailscale
   brew install buildkite/buildkite/buildkite-agent@3
   which bazel; buildkite-agent --version; jj --version; tailscale version | head -1
   ```
-
-  `tmux` is required by the macOS OpenCode dispatch regression. Bazel's `@host_tmux` repository bundles the installed executable and its libraries as declared test inputs; without it, dispatch preflight rejects the repository's exit-127 placeholder before launching a worker.
 
 - [ ] Copy the git and jj identity from a fleet Mac {#d3 who=claude hosts=mac}
 

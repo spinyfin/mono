@@ -76,10 +76,16 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
             std::env::set_var(key, path);
         }
     }
-    let tmux = tmux_fixture::declared_tmux_binary()?;
-    let mut paths = vec![tmux.parent().context("tmux directory")?.to_owned()];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").context("test PATH")?));
-    // SAFETY: single-test setup before the runtime. Preflight probes the declared real tmux.
+    let tmux = binary("TEST_TMUX_BIN")?;
+    let tmux_bin_dir = root.join("tmux-bin");
+    fs::create_dir(&tmux_bin_dir)?;
+    std::os::unix::fs::symlink(&tmux, tmux_bin_dir.join("tmux"))?;
+    let mut paths = vec![tmux_bin_dir];
+    paths.extend(
+        std::env::split_paths(&std::env::var_os("PATH").context("test PATH")?).filter(|dir| !dir.join("tmux").exists()),
+    );
+    // SAFETY: single-test setup before the runtime. Production discovery resolves the
+    // declared Bazel tmux binary from PATH with any ambient host tmux excluded.
     unsafe {
         std::env::set_var("PATH", std::env::join_paths(paths)?);
     }
@@ -113,16 +119,23 @@ fn fresh_opencode_dispatch_reports_progress_and_completes_turn() -> Result<()> {
             let peer: serde_json::Value = serde_json::from_slice(&fs::read(&mock_state)?)?;
             let endpoint = peer["endpoint"].as_str().context("mock endpoint")?;
             let _inputs = bedrock_inputs_override(&token, Some(endpoint));
-            dispatch(root, &workspace, &mock_state).await
+            dispatch(root, &workspace, &mock_state, &tmux).await
         })
 }
 
-async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path) -> Result<()> {
-    let tmux_binary = tmux_fixture::declared_tmux_binary()?;
+async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path, tmux_binary: &Path) -> Result<()> {
     let tmux_socket = root.join("tmux.sock");
     let preflight = boss_engine::tmux_preflight::TmuxPreflight::probe_with_socket(&tmux_socket).await;
-    ensure!(preflight.unavailable_reason().is_none(), "{preflight:?}");
-    let tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_binary.clone(), tmux_socket.clone());
+    ensure!(
+        preflight
+            == boss_engine::tmux_preflight::TmuxPreflight::Ready {
+                program: tmux_binary.to_path_buf(),
+                version: boss_tmux::TmuxVersion { major: 3, minor: 8 },
+            },
+        "expected production preflight to resolve pinned Bazel tmux 3.8 at {}, got {preflight:?}",
+        tmux_binary.display()
+    );
+    let tmux_guard = tmux_fixture::TmuxServerGuard::new(tmux_binary.to_path_buf(), tmux_socket.clone());
     let socket = root.join("engine.sock");
     let db_path = root.join("state.db");
     let cfg = Arc::new(RuntimeConfig::from_parts(
@@ -138,7 +151,6 @@ async fn dispatch(root: &Path, workspace: &Path, mock_state: &Path) -> Result<()
             .cube_client(
                 Arc::new(TemporaryWorkspace(workspace.to_owned())) as Arc<dyn boss_execution_contracts::CubeClient>
             )
-            .tmux(boss_tmux::Tmux::from_path_with_socket(&tmux_binary, &tmux_socket)?)
             .local_capabilities(vec!["drivers-probed=true".into(), "driver=bedrock".into()])
             .build();
     let engine = tokio::spawn(serve_with_overrides(

@@ -850,6 +850,33 @@ filegroup(
 opencode_runtime = use_extension("//tools/boss/opencode-acp:repositories.bzl", "opencode")
 use_repo(opencode_runtime, "opencode_darwin_arm64", "opencode_darwin_x64")
 
+# Hermetic, version-pinned tmux (with static libevent_core and utf8proc) for
+# macOS dispatch integration tests so CI builders never need a host tmux or
+# Homebrew install, while production tmux discovery remains unchanged.
+http_archive(
+    name = "tmux_source",
+    build_file = "//third_party/tmux:tmux.BUILD",
+    sha256 = "e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e",
+    strip_prefix = "tmux-3.8",
+    urls = ["https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz"],
+)
+
+http_archive(
+    name = "tmux_libevent",
+    build_file = "//third_party/tmux:libevent.BUILD",
+    sha256 = "92e6de1be9ec176428fd2367677e61ceffc2ee1cb119035037a27d346b0403bb",
+    strip_prefix = "libevent-2.1.12-stable",
+    urls = ["https://github.com/libevent/libevent/releases/download/release-2.1.12-stable/libevent-2.1.12-stable.tar.gz"],
+)
+
+http_archive(
+    name = "tmux_utf8proc",
+    build_file = "//third_party/tmux:utf8proc.BUILD",
+    sha256 = "a393fbef160835fb315bc3e91ba8d86f7a73a7cec9e6198b6c60b848b498bfeb",
+    strip_prefix = "utf8proc-2.12.0",
+    urls = ["https://github.com/JuliaStrings/utf8proc/releases/download/v2.12.0/utf8proc-2.12.0.tar.gz"],
+)
+
 # Pinned tree-sitter runtime, Swift wrapper, and language grammars for
 # //lib/swift/diff-viewer/Sources/DiffHighlighting (kept outside Boss's SwiftPM
 # manifest so the diff-viewer library stays independent of Boss).

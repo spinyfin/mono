@@ -1,0 +1,47 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+package(default_visibility = ["//visibility:private"])
+
+exports_files(
+    [
+        "libevent.BUILD",
+        "tmux.BUILD",
+        "utf8proc.BUILD",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "libevent_config",
+    testonly = True,
+    hdrs = [
+        "evconfig-private.h",
+        "include/event2/event-config.h",
+    ],
+    includes = [
+        ".",
+        "include",
+    ],
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = ["@tmux_libevent//:__pkg__"],
+)
+
+alias(
+    name = "tmux",
+    testonly = True,
+    actual = "@tmux_source//:tmux",
+    target_compatible_with = ["@platforms//os:osx"],
+    visibility = [
+        "//tools/boss/engine/core:__pkg__",
+    ],
+)
+
+sh_test(
+    name = "tmux_test",
+    size = "small",
+    srcs = ["tmux_test.sh"],
+    args = ["$(rootpath :tmux)"],
+    data = [":tmux"],
+    target_compatible_with = ["@platforms//os:osx"],
+)

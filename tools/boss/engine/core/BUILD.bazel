@@ -1557,11 +1557,11 @@ rust_test(
     ],
     crate_root = "tests/opencode_dispatch.rs",
     data = [
+        "//third_party/tmux",
         "//tools/boss/agent-host:boss-agent-host",
         "//tools/boss/event-shim:boss-event",
         "//tools/boss/opencode-acp:mock_bedrock_converse",
         "//tools/boss/opencode-acp:runtime",
-        "@host_tmux//:tmux",
         "@jj_test_tools//:jj",
         "@worker_zsh//:zsh",
     ],
@@ -1572,6 +1572,7 @@ rust_test(
         "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
         "BOSS_MOCK_BEDROCK_BIN": "$(rootpath //tools/boss/opencode-acp:mock_bedrock_converse)",
         "BOSS_OPENCODE_BIN": "$(rootpath //tools/boss/opencode-acp:runtime)",
+        "TEST_TMUX_BIN": "$(rootpath //third_party/tmux)",
     },
     target_compatible_with = ["@platforms//os:osx"],
     deps = [
