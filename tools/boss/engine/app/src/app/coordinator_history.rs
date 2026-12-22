@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 /// Durable content-addressed media directory name under `<state_root>`.
-pub(super) const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media";
+pub const COORDINATOR_CHAT_MEDIA_DIR_NAME: &str = "coordinator-chat-media";
 
 /// Bound the send-time attribution caches independently of the durable intent log.
 const MAX_TRACKED_SEND_ATTRIBUTIONS: usize = 512;
@@ -50,7 +50,7 @@ const MAX_TRACKED_SEND_ATTRIBUTIONS: usize = 512;
 /// Bounded send-time attribution cache keyed by client message id.
 /// Used for selected products; never an acceptance ledger.
 #[derive(Default)]
-pub(super) struct SendAttributionTracker {
+pub(crate) struct SendAttributionTracker {
     by_client_msg: HashMap<String, String>,
     order: VecDeque<String>,
 }
@@ -82,19 +82,19 @@ impl SendAttributionTracker {
 /// Optional explicit transcript source overrides used by tests so tests never
 /// read from the host user's `$HOME/.claude` or `$HOME/.codex`.
 #[derive(Clone, Default)]
-#[cfg(test)]
-pub(super) struct HistoryImportSourceOverrides {
-    pub(super) claude_projects_dir: Option<PathBuf>,
-    pub(super) codex_homes: Vec<(PathBuf, Option<PathBuf>)>,
+#[cfg(any(test, feature = "test-support"))]
+pub struct HistoryImportSourceOverrides {
+    pub claude_projects_dir: Option<PathBuf>,
+    pub codex_homes: Vec<(PathBuf, Option<PathBuf>)>,
 }
 
 /// Summary of one startup history-import pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct HistoryImportReport {
-    pub(super) sessions_imported: usize,
-    pub(super) turns_upserted: usize,
-    pub(super) items_written: usize,
-    pub(super) skipped_errors: usize,
+pub struct HistoryImportReport {
+    pub sessions_imported: usize,
+    pub turns_upserted: usize,
+    pub items_written: usize,
+    pub skipped_errors: usize,
 }
 
 /// Derive `<state_root>/coordinator-chat-media` beside `coordinator-chat`
@@ -259,7 +259,7 @@ struct ArchiveSnapshot {
 
 /// The forwarder only updates memory and a coalescing watch channel. The worker
 /// owns database/media work and drains the final snapshot when its sender drops.
-pub(super) struct LiveHistoryArchiver {
+pub struct LiveHistoryArchiver {
     snapshot: ArchiveSnapshot,
     sender: tokio::sync::watch::Sender<Option<ArchiveSnapshot>>,
     completion_enabled: bool,
@@ -414,7 +414,7 @@ impl LiveHistoryArchiver {
         }
     }
 
-    pub(super) fn attribution(&mut self, snapshot: boss_engine_coordinator_chat::AttributionSnapshot) {
+    pub fn attribution(&mut self, snapshot: boss_engine_coordinator_chat::AttributionSnapshot) {
         self.thread_bindings(snapshot.bindings.by_prompt_item.clone());
         if self.snapshot.attribution != snapshot {
             self.snapshot.attribution = snapshot;
@@ -422,7 +422,7 @@ impl LiveHistoryArchiver {
         }
     }
 
-    pub(super) fn provider_session_id(&mut self, id: Option<String>) {
+    pub fn provider_session_id(&mut self, id: Option<String>) {
         if self.snapshot.session.provider_session_id != id {
             self.snapshot.session.provider_session_id = id;
             self.publish();
@@ -431,7 +431,7 @@ impl LiveHistoryArchiver {
 
     /// Takes effect with the next published snapshot, or at once when there
     /// are already items that the new bindings may apply to.
-    pub(super) fn thread_bindings(&mut self, bindings: BTreeMap<String, String>) {
+    pub fn thread_bindings(&mut self, bindings: BTreeMap<String, String>) {
         if self.snapshot.thread_bindings != bindings {
             self.snapshot.thread_bindings = bindings;
             if !self.snapshot.items.is_empty() {
@@ -440,14 +440,14 @@ impl LiveHistoryArchiver {
         }
     }
 
-    pub(super) fn replace_items(&mut self, items: Vec<CoordinatorChatItem>) {
+    pub fn replace_items(&mut self, items: Vec<CoordinatorChatItem>) {
         self.snapshot.items = items;
         // Even an empty initial fetch must drain pending notices from an old
         // generation; there may be no item or provider-state event to wake us.
         self.publish();
     }
 
-    pub(super) fn upsert_item(&mut self, item: CoordinatorChatItem) {
+    pub fn upsert_item(&mut self, item: CoordinatorChatItem) {
         if let Some(existing) = self.snapshot.items.iter_mut().find(|i| i.id == item.id) {
             let mut comparable = item.clone();
             comparable.updated_seq = existing.updated_seq;
@@ -687,8 +687,8 @@ fn load_known_secrets_fail_closed(work_db: &WorkDb) -> Result<CredentialRedactor
     }
 }
 
-#[cfg(test)]
-pub(super) fn archive_live_items_blocking(
+#[cfg(any(test, feature = "test-support"))]
+pub fn archive_live_items_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,
     session: &CoordinatorHistorySessionInput,
@@ -780,7 +780,7 @@ pub(super) async fn run_startup_history_import(
         .live_coordinator_chat_service()
         .map(|svc| svc.generation_id().to_owned());
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let test_overrides = server_state
         .coordinator
         .chat
@@ -788,17 +788,17 @@ pub(super) async fn run_startup_history_import(
         .expect("coordinator_chat lock")
         .test_history_import_override
         .clone();
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let test_overrides: Option<()> = None;
 
     let (claude_dir, codex_homes) = {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(overrides) = test_overrides {
             (overrides.claude_projects_dir, overrides.codex_homes)
         } else {
             resolve_default_transcript_sources(server_state, is_test_fixture)
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             let _ = test_overrides;
             resolve_default_transcript_sources(server_state, is_test_fixture)
@@ -877,16 +877,16 @@ fn resolve_default_transcript_sources(
 }
 
 #[derive(Default)]
-pub(super) struct HistoryImportSources<'a> {
-    pub(super) generation_store_root: Option<&'a Path>,
-    pub(super) skip_live_generation_id: Option<&'a str>,
-    pub(super) claude_dir: Option<&'a Path>,
-    pub(super) codex_homes: &'a [(PathBuf, Option<PathBuf>)],
+pub struct HistoryImportSources<'a> {
+    pub generation_store_root: Option<&'a Path>,
+    pub skip_live_generation_id: Option<&'a str>,
+    pub claude_dir: Option<&'a Path>,
+    pub codex_homes: &'a [(PathBuf, Option<PathBuf>)],
     /// Restores active-filter tags for imported generations when it says so.
-    pub(super) threads_enabled: Option<&'a dyn Fn() -> bool>,
+    pub threads_enabled: Option<&'a dyn Fn() -> bool>,
 }
 
-pub(super) fn import_sources_blocking(
+pub fn import_sources_blocking(
     work_db: &WorkDb,
     redactor: &dyn ConversationRedactor,
     sources: HistoryImportSources<'_>,

@@ -90,7 +90,7 @@ pub(super) fn stage_gap_ms(events: &[serde_json::Value], from: &str, to: &str) -
 
 /// A supervisor pass: take the lifecycle lock, resolve the active handle,
 /// and run `restart_if_dead` the way the production child-exit supervisor does.
-async fn supervisor_pass(state: Arc<ServerState>) {
+async fn supervisor_pass(state: TestServer) {
     let tmux = state.tmux_from_program("/nonexistent/tmux".into()).unwrap();
     let legacy = boss_tmux::Tmux::for_legacy_label_server_with_runner(tmux.program().to_path_buf(), tmux.runner()).ok();
     let working_directory = state.coordinator_session_directory().unwrap();
@@ -101,7 +101,7 @@ async fn supervisor_pass(state: Arc<ServerState>) {
             .work_db(state.work_db.as_ref())
             .tmux(active)
             .create_tmux(&tmux)
-            .model(&state.coordinator.model)
+            .model(&state.coordinator_model())
             .working_directory(&working_directory)
             .version_probe(&boss_engine_runtime::coordinator_tmux::RealClaudeVersionProbe)
             .design_docs(&state.design_docs)

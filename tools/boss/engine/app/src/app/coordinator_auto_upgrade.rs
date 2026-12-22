@@ -15,17 +15,17 @@ use boss_protocol::CoordinatorBackend;
 
 /// How long the coordinator must remain continuously idle before an automatic
 /// upgrade is triggered.
-pub(super) const COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD: Duration = Duration::from_secs(15 * 60);
+pub const COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD: Duration = Duration::from_secs(15 * 60);
 
 /// Pending upgrade pair for the currently running coordinator session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct PendingCoordinatorUpgrade {
+pub struct PendingCoordinatorUpgrade {
     /// `(running_claude_version, installed_claude_version)` when a newer
     /// `claude` binary is installed.
-    pub(super) claude: Option<(String, String)>,
+    pub claude: Option<(String, String)>,
     /// `(running_adapter_version, installed_adapter_version)` when a newer
     /// `claude-agent-acp` binary is installed.
-    pub(super) adapter: Option<(String, String)>,
+    pub adapter: Option<(String, String)>,
 }
 
 impl PendingCoordinatorUpgrade {
@@ -293,7 +293,7 @@ pub(super) async fn maybe_trigger_idle_auto_upgrade(
 
 /// Testable synchronous-await entrypoint that evaluates idleness at `now` with
 /// `threshold` and, if due, runs the auto-upgrade reset to completion.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn run_idle_auto_upgrade_if_due(
     server_state: &Arc<ServerState>,
     tmux: &boss_tmux::Tmux,

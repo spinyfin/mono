@@ -58,7 +58,7 @@ impl CoordinatorUsageSource for FakeContextUsageSource {
 
 #[derive(bon::Builder)]
 struct RotationFixture {
-    state: Arc<ServerState>,
+    state: TestServer,
     sink: Arc<SessionSink>,
     runner: Arc<LiveCoordinatorRunner>,
     usage_source: Arc<FakeContextUsageSource>,
@@ -80,7 +80,7 @@ async fn rotation_fixture(enrolled_arms: Option<&str>, initial_context: Option<i
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::new_arc_with_app_pid_and_merge_probe(
         cfg,
         None,
         None,
@@ -151,11 +151,7 @@ async fn wait_for_prompt_count(runner: &LiveCoordinatorRunner, expected: usize) 
 /// `AttachCoordinatorPane` request (which may arrive in either order on the
 /// shared test sink) and acknowledges the attach so the detached reset task
 /// finishes cleanly.
-async fn await_recreate_and_ack_attach(
-    state: &Arc<ServerState>,
-    sink: &SessionSink,
-    expected_reply_id: &str,
-) -> String {
+async fn await_recreate_and_ack_attach(state: &TestServer, sink: &SessionSink, expected_reply_id: &str) -> String {
     let mut completion_seen = false;
     let mut attached_token = None;
     while !completion_seen || attached_token.is_none() {
@@ -186,7 +182,7 @@ async fn await_recreate_and_ack_attach(
     attached_token.unwrap()
 }
 
-fn spawn_ack_attach(state: &Arc<ServerState>, sink: &Arc<SessionSink>) -> tokio::task::JoinHandle<String> {
+fn spawn_ack_attach(state: &TestServer, sink: &Arc<SessionSink>) -> tokio::task::JoinHandle<String> {
     let state = state.clone();
     let sink = sink.clone();
     tokio::spawn(async move { acknowledge_attach(&state, &sink).await })

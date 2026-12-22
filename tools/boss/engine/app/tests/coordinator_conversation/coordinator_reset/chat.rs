@@ -39,7 +39,7 @@ impl ChatPreflightProbe for OkPreflight {
     }
 }
 
-/// Isolated in-process chat-backend reset fixture: a live `ServerState`, mock
+/// Isolated in-process chat-backend reset fixture: a live `TestServer`, mock
 /// agent host, and coordinator tmux runner.
 ///
 /// Constructed via `chat_fixture` rather than the generated builder —
@@ -48,7 +48,7 @@ impl ChatPreflightProbe for OkPreflight {
 #[derive(bon::Builder)]
 #[builder(on(String, into))]
 pub(super) struct ChatFixture {
-    pub(super) state: Arc<ServerState>,
+    pub(super) state: TestServer,
     pub(super) sink: Arc<SessionSink>,
     pub(super) runner: Arc<LiveCoordinatorRunner>,
     pub(super) session_dir: PathBuf,
@@ -94,7 +94,7 @@ pub(super) async fn chat_fixture(
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::new_arc_with_app_pid_and_merge_probe(
         cfg,
         None,
         None,

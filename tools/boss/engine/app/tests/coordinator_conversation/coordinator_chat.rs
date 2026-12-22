@@ -3,18 +3,10 @@ use crate::app::coordinator_chat::handle_coordinator_chat;
 use async_trait::async_trait;
 use boss_engine_coordinator_chat::{ActiveThreadFilter, ChatBackend, ChatError};
 use boss_protocol::{CoordinatorChatFetchOutcome, CoordinatorChatOperation, CoordinatorChatOutcome};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-fn dispatch(state: &Arc<ServerState>, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
-    Dispatch::builder()
-        .server_state(state.clone())
-        .work_db(state.work_db.clone())
-        .sink(sink.clone())
-        .session_id(session_id)
-        .request_id("req-1")
-        .recv_instant(std::time::Instant::now())
-        .decode_ms(0.0)
-        .build()
+fn dispatch(state: &TestServer, sink: &Arc<SessionSink>, session_id: &str) -> Dispatch {
+    state.dispatch_ctx(sink, session_id, "req-1")
 }
 
 fn chat(operation: CoordinatorChatOperation) -> FrontendRequest {
@@ -173,7 +165,7 @@ fn fetch_outcome() -> CoordinatorChatOutcome {
     }))
 }
 
-async fn app_state_with(backend: Option<Arc<FakeBackend>>) -> (Arc<ServerState>, tempfile::TempDir) {
+async fn app_state_with(backend: Option<Arc<FakeBackend>>) -> (TestServer, tempfile::TempDir) {
     let (server_state, dir) = test_server_state();
     server_state
         .register_app_session("session-app".into(), make_session_sink())
@@ -182,7 +174,7 @@ async fn app_state_with(backend: Option<Arc<FakeBackend>>) -> (Arc<ServerState>,
     (server_state, dir)
 }
 
-async fn ask(state: &Arc<ServerState>, session_id: &str, operation: CoordinatorChatOperation) -> FrontendEvent {
+async fn ask(state: &TestServer, session_id: &str, operation: CoordinatorChatOperation) -> FrontendEvent {
     let sink = make_session_sink();
     handle_coordinator_chat(dispatch(state, &sink, session_id), chat(operation)).await;
     sole_response(&sink).await
@@ -437,7 +429,7 @@ async fn image_paths_and_typed_chip_rejections_cross_the_rpc_handler() {
     assert_eq!(backend.asked(), vec![operation]);
 }
 
-pub(super) fn seed_thread(state: &ServerState) -> boss_protocol::CoordinatorThreadSummary {
+pub(super) fn seed_thread(state: &TestServer) -> boss_protocol::CoordinatorThreadSummary {
     let product = state
         .work_db
         .create_product(
@@ -535,7 +527,7 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
         boss_protocol::CoordinatorThreadStatus::Active
     );
     // The live worker is the only writer; sending never fetches or archives.
-    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    let (mut archive, worker) = crate::app::coordinator_history::live_history_archiver(&state, "gen-1");
     archive.thread_bindings([("prompt-1".to_owned(), thread.id.clone())].into());
     archive.replace_items(vec![prompt.clone()]);
     drop(archive);
@@ -548,7 +540,7 @@ async fn coordinator_active_filter_reopens_tags_replies_and_hydrates_fetch() {
     assert_eq!(page.item_threads[0].thread_ids, vec![thread.id.clone()]);
     // With no recovered binding, the durable prompt badge still carries
     // attribution to a later reply.
-    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    let (mut archive, worker) = crate::app::coordinator_history::live_history_archiver(&state, "gen-1");
     archive.replace_items(vec![prompt, threaded_message("reply-1", 2, None)]);
     drop(archive);
     worker.await.unwrap();
@@ -917,7 +909,7 @@ async fn coordinator_filtered_send_cannot_overwrite_newer_live_history() {
         message.text = "completed newer reply".into();
     }
     newer.updated_seq = 3;
-    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    let (mut archive, worker) = crate::app::coordinator_history::live_history_archiver(&state, "gen-1");
     archive.replace_items(vec![prompt, newer]);
     drop(archive);
     worker.await.unwrap();
@@ -1088,7 +1080,7 @@ async fn coordinator_recovered_duplicate_keeps_closed_thread_and_durable_attribu
 async fn coordinator_missing_thread_tag_does_not_abort_other_turns() {
     let (state, _dir) = app_state_with(None).await;
     let thread = seed_thread(&state);
-    let (mut archive, worker) = crate::app::coordinator_history::LiveHistoryArchiver::new(state.clone(), "gen-1");
+    let (mut archive, worker) = crate::app::coordinator_history::live_history_archiver(&state, "gen-1");
     archive.thread_bindings(
         [
             ("prompt-1".to_owned(), "missing-thread".to_owned()),

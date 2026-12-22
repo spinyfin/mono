@@ -517,7 +517,7 @@ for raw in sys.stdin:
 }
 
 async fn wait_for_recreate_and_attach(
-    state: &Arc<ServerState>,
+    state: &TestServer,
     sink: &Arc<SessionSink>,
     expected_driver: &str,
 ) -> boss_protocol::AttachCoordinatorPaneInput {
@@ -568,7 +568,7 @@ async fn setup_switch_fixture(
     auto_reply_source: bool,
     handoff_timeout: Duration,
 ) -> (
-    Arc<ServerState>,
+    TestServer,
     Arc<SessionSink>,
     PathBuf,
     Generation,
@@ -646,7 +646,7 @@ async fn setup_switch_fixture(
             .build(),
         None,
     ));
-    let state = ServerState::new_arc_with_app_pid_and_merge_probe(
+    let state = TestServer::new_arc_with_app_pid_and_merge_probe(
         cfg,
         None,
         None,

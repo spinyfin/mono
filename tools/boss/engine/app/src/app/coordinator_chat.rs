@@ -26,30 +26,30 @@ const NOT_RUNNING: &str = "the chat backend is not running";
 /// [`ServerState`].
 #[derive(Default, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct CoordinatorChatSlot {
+pub struct CoordinatorChatSlot {
     /// Active RPC backend (`Arc<ChatService>` in production, or a test double).
-    pub(super) backend: Option<Arc<dyn ChatBackend>>,
+    pub backend: Option<Arc<dyn ChatBackend>>,
     /// Concrete `ChatService` handle when owned by the coordinator lifecycle.
-    pub(super) live_service: Option<ChatService>,
+    pub live_service: Option<ChatService>,
     /// Background task forwarding `ChatService::subscribe()` and stop events
     /// onto `TOPIC_COORDINATOR_CHAT`.
-    pub(super) forwarder: Option<tokio::task::JoinHandle<()>>,
-    pub(super) history_worker: Option<tokio::task::JoinHandle<()>>,
+    pub forwarder: Option<tokio::task::JoinHandle<()>>,
+    pub history_worker: Option<tokio::task::JoinHandle<()>>,
     /// Latest startup, preflight, ACP initialization, login, or runtime failure
     /// reason. Surfaced on `BackendNotRunning { reason }` while no service is
     /// running and cleared when a healthy service is installed or switched back
     /// to the terminal backend.
-    pub(super) failure_reason: Option<String>,
+    pub failure_reason: Option<String>,
     /// Test-only overrides merged into `coordinator_chat_launch_context`.
-    #[cfg(test)]
-    pub(super) test_launch_overrides: Option<ChatLaunchContext>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_launch_overrides: Option<ChatLaunchContext>,
     /// Product selected in the app at `CoordinatorChatOperation::Send` time,
     /// keyed by `client_message_id`, for live history attribution.
-    #[builder(default)]
-    pub(super) send_products: super::coordinator_history::SendAttributionTracker,
+    #[builder(skip)]
+    pub(crate) send_products: super::coordinator_history::SendAttributionTracker,
     /// Test-only transcript source overrides for startup history import tests.
-    #[cfg(test)]
-    pub(super) test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_history_import_override: Option<super::coordinator_history::HistoryImportSourceOverrides>,
 }
 
 struct AppChatReplacementObserver(std::sync::Weak<ServerState>);
@@ -96,7 +96,7 @@ impl ServerState {
 
     /// The generation store root for the interactive coordinator chat backend.
     pub(super) fn coordinator_chat_store_root(&self) -> Option<PathBuf> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             if let Some(root) = self
                 .coordinator
@@ -125,7 +125,7 @@ impl ServerState {
     }
 
     /// Makes `backend` the chat service the `CoordinatorChat` RPC talks to.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_coordinator_chat(&self, backend: Option<Arc<dyn ChatBackend>>) {
         let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         slot.backend = backend;
@@ -138,7 +138,7 @@ impl ServerState {
 
     /// Installs a live [`ChatService`] directly for reset/handoff tests without
     /// spawning the topic forwarder.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_live_coordinator_chat_service(&self, service: Option<ChatService>) {
         let mut slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
         slot.backend = service
@@ -150,7 +150,7 @@ impl ServerState {
 
     /// Overrides chat launch settings (preflight, host socket, generation store)
     /// for in-process chat lifecycle tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_test_chat_launch_overrides(&self, overrides: Option<ChatLaunchContext>) {
         self.coordinator
             .chat
@@ -179,9 +179,9 @@ impl ServerState {
     ) -> ChatLaunchContext {
         let (live_service, test_overrides) = {
             let slot = self.coordinator.chat.lock().expect("coordinator_chat lock");
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let overrides = slot.test_launch_overrides.clone();
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let overrides: Option<ChatLaunchContext> = None;
             (slot.live_service.clone(), overrides)
         };

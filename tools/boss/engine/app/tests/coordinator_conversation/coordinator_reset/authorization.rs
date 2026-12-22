@@ -1,7 +1,7 @@
 //! Credential proof is scoped to accepted delivery, purpose, and generation.
 use super::*;
 
-pub(super) async fn verify(state: &Arc<ServerState>, id: &str, authorization: bool) -> bool {
+pub(super) async fn verify(state: &TestServer, id: &str, authorization: bool) -> bool {
     let sink = make_session_sink();
     coordinator_handoff::handle_verify_coordinator_reset_request(
         dispatch(state, &sink, "verify-purpose"),

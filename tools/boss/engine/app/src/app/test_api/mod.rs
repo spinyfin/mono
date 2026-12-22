@@ -5,6 +5,8 @@
 //! signatures never mention `ServerState`. Compiled into the app fixture rlib
 //! (`feature = "test-support"`) and into remaining in-crate `app_test`.
 
+mod conversation;
+pub use conversation::*;
 mod board_dispatch;
 mod probe;
 mod worker;
@@ -33,7 +35,7 @@ use boss_engine_dispatch::coordinator::ExecutionCoordinator;
 use boss_engine_live_status_runtime::live_status_loop::{DispatcherStats, TranscriptPathCache};
 use boss_engine_live_worker_state::LiveWorkerStateRegistry;
 use boss_engine_runtime::external_tracker::github_oauth::GitHubAuthController;
-use boss_engine_runtime::worker_registry::WorkerRegistry;
+pub use boss_engine_runtime::worker_registry::WorkerRegistry;
 use boss_event_bus::EventBus;
 use boss_execution_contracts::ExecutionPublisher;
 use boss_observation_contracts::ci_observations::CiObservations;
@@ -59,6 +61,9 @@ pub use crate::metrics_init;
 pub use boss_engine_completion::PaneReleaseOutcome;
 pub use boss_engine_driver::AgentDriver;
 pub use boss_engine_runtime::config::RuntimeConfig;
+pub use boss_engine_runtime::events_socket::peer_pid;
+pub use super::coordinator_chat::CoordinatorChatSlot;
+pub use super::coordinator_handoff::PendingAuthorizationDelivery;
 pub use boss_engine_runtime::external_tracker::github_oauth::{GitHubAuthState, KeychainTokenStore};
 pub use boss_engine_runtime::live_status_loop::TranscriptPathResolver;
 pub use boss_engine_utils::token::constant_time_eq;
@@ -106,6 +111,14 @@ pub struct TestTmux {
 /// Coordinator handles tests already access as `state.coordinator.*`.
 #[derive(Clone)]
 pub struct TestCoordinator {
+    pub tmux_lock: Arc<tokio::sync::Mutex<()>>,
+    pub history_import_lock: Arc<tokio::sync::Mutex<()>>,
+    pub handoff_written: Arc<tokio::sync::Notify>,
+    pub attached_spawn_token: Arc<std::sync::Mutex<Option<String>>>,
+    pub reset_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    pub chat: Arc<std::sync::Mutex<CoordinatorChatSlot>>,
+    pub authorization_delivery_pending:
+        Arc<std::sync::Mutex<Option<super::coordinator_handoff::PendingAuthorizationDelivery>>>,
     pub model: String,
 }
 
@@ -164,6 +177,8 @@ pub struct TestServer {
     pub hold_registry: Arc<boss_engine_completion::hold_registry::HoldRegistry>,
     pub agent_jsonl_progress_manager: Arc<boss_engine_runtime::agent_jsonl_progress::AgentJsonlProgressManager>,
     pub accepted_hook_seq: Arc<AtomicU64>,
+    pub design_docs: Arc<boss_engine_design_docs::DesignDocsService>,
+    pub pr_state_checker: Arc<dyn boss_work_db::PrStateChecker>,
     pub(in crate::app) inner: Arc<ServerState>,
 }
 
@@ -251,6 +266,13 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
             preflight: state.tmux.preflight.clone(),
         },
         coordinator: TestCoordinator {
+            tmux_lock: state.coordinator.tmux_lock.clone(),
+            history_import_lock: state.coordinator.history_import_lock.clone(),
+            handoff_written: state.coordinator.handoff_written.clone(),
+            attached_spawn_token: state.coordinator.attached_spawn_token.clone(),
+            reset_in_flight: state.coordinator.reset_in_flight.clone(),
+            chat: state.coordinator.chat.clone(),
+            authorization_delivery_pending: state.coordinator.authorization_delivery_pending.clone(),
             model: state.coordinator.model.clone(),
         },
         worker_pool_size: state.worker_pool_size,
@@ -277,6 +299,8 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
         hold_registry: state.hold_registry.clone(),
         agent_jsonl_progress_manager: state.agent_jsonl_progress_manager.clone(),
         accepted_hook_seq: state.accepted_hook_seq.clone(),
+        design_docs: state.design_docs.clone(),
+        pr_state_checker: state.pr_state_checker.clone(),
         inner: state,
     }
 }

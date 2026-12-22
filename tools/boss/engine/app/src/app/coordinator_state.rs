@@ -140,7 +140,7 @@ pub(super) struct CoordinatorState {
     pub(super) model_env_override: Option<String>,
     /// Native chat backend slot. See [`super::coordinator_chat`].
     #[builder(default)]
-    pub(super) chat: StdMutex<CoordinatorChatSlot>,
+    pub(super) chat: Arc<StdMutex<CoordinatorChatSlot>>,
     /// Optional `BOSS_COORDINATOR_ACP_ADAPTER_CMD` override.
     pub(super) acp_adapter_cmd: Option<Vec<String>>,
     /// Work-item ids waiting for a coalesced coordinator-thread pass.
