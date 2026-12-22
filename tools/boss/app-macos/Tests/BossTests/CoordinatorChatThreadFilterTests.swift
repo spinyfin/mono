@@ -1,0 +1,380 @@
+import XCTest
+@testable import Boss
+
+@MainActor
+final class CoordinatorChatThreadFilterTests: XCTestCase {
+    private func message(
+        id: String,
+        seq: UInt64,
+        role: CoordinatorChatMessageRole,
+        text: String,
+        tsMs: UInt64 = 1_000,
+        clientMessageId: String? = nil
+    ) -> CoordinatorChatItem {
+        CoordinatorChatItem(
+            id: id,
+            seq: seq,
+            updatedSeq: seq,
+            tsMs: tsMs,
+            kind: .message(CoordinatorChatMessageItem(
+                role: role, text: text, clientMessageId: clientMessageId, messageId: nil, sender: nil
+            ))
+        )
+    }
+
+    private func historical(
+        sessionId: String,
+        item: CoordinatorChatItem,
+        turnSeq: Int = 1
+    ) -> CoordinatorChatHistoricalItem {
+        CoordinatorChatHistoricalItem(
+            itemUid: "\(sessionId):\(item.id)",
+            sessionId: sessionId,
+            turnUid: "\(sessionId):turn:\(turnSeq)",
+            createdAtMs: item.tsMs,
+            item: item,
+            itemSeq: item.seq
+        )
+    }
+
+    private func divider(sessionId: String, startedAtMs: UInt64, generationId: String? = nil) -> CoordinatorChatSessionDivider {
+        CoordinatorChatSessionDivider(
+            sessionId: sessionId,
+            driver: "claude",
+            sourceKind: "chat_generation",
+            startedAtMs: startedAtMs,
+            generationId: generationId
+        )
+    }
+
+    private func thread(
+        _ id: String,
+        title: String? = nil,
+        product: String = "prod_a",
+        products: [String] = [],
+        status: CoordinatorThreadStatus = .active,
+        reportedAt: UInt64? = nil,
+        lastSeenAt: UInt64? = nil
+    ) -> CoordinatorThreadSummary {
+        CoordinatorThreadSummary(
+            id: id,
+            primaryProductId: product,
+            title: title ?? id,
+            status: status,
+            lastActivityAtMs: 100,
+            reportedAtMs: reportedAt,
+            lastSeenAtMs: lastSeenAt,
+            productIds: products.isEmpty ? [product] : products
+        )
+    }
+
+    private func permissionItem(id: String = "perm-1", seq: UInt64 = 9) -> CoordinatorChatItem {
+        CoordinatorChatItem(
+            id: id,
+            seq: seq,
+            updatedSeq: seq,
+            tsMs: 9_000,
+            kind: .permissionRequest(CoordinatorChatPermissionRequestItem(
+                requestId: "req-\(id)",
+                options: [
+                    CoordinatorChatPermissionOption(optionId: "allow-once", optionKind: .allowOnce, name: "Yes"),
+                ],
+                resolution: .pending,
+                title: "touch probe.txt",
+                toolKind: .execute,
+                input: "touch probe.txt",
+                toolCallId: "toolu_1"
+            ))
+        )
+    }
+
+    private func connectedModel() -> (CoordinatorChatModel, HistoryRecorder) {
+        let model = CoordinatorChatModel()
+        let recorder = HistoryRecorder()
+        model.fetch = { _ in "fetch-1" }
+        model.fetchHistory = { cursor, productId, limit in
+            recorder.history.append((cursor, productId, limit, model.historyFetchThreadId))
+            recorder.counter += 1
+            return "hist-\(recorder.counter)"
+        }
+        model.sendMessage = { text, clientId, _ in
+            recorder.sends.append((text, clientId, model.activeFilterThreadID))
+            recorder.counter += 1
+            return "send-\(recorder.counter)"
+        }
+        return (model, recorder)
+    }
+
+    private final class HistoryRecorder {
+        var history: [(cursor: String?, productId: String?, limit: UInt32, threadId: String?)] = []
+        var sends: [(text: String, clientId: String, threadId: String?)] = []
+        var counter = 0
+    }
+
+    private func loadTaggedChat(_ model: CoordinatorChatModel) {
+        let old = message(id: "old", seq: 1, role: .operator, text: "Earlier cache question", tsMs: 100)
+        let mid = message(id: "mid", seq: 2, role: .coordinator, text: "Cache work continues", tsMs: 200)
+        let other = message(id: "other", seq: 3, role: .operator, text: "Unrelated flags question", tsMs: 300)
+        let liveAsk = message(id: "ask", seq: 1, role: .operator, text: "How is the cache migration going?", tsMs: 1_000)
+        let liveReply = message(id: "reply", seq: 2, role: .coordinator, text: "Both CAS backends are provisioned.", tsMs: 1_100)
+        model.loadCrossSessionFixture(
+            historyItems: [
+                historical(sessionId: "gen:gen-1", item: old),
+                historical(sessionId: "gen:gen-1", item: mid),
+                historical(sessionId: "gen:gen-1", item: other),
+            ],
+            sessionDividers: [divider(sessionId: "gen:gen-1", startedAtMs: 90, generationId: "gen-1")],
+            nextCursor: "100:1:gen:gen-1:old",
+            liveGeneration: "gen-2",
+            liveItems: [liveAsk, liveReply]
+        )
+        model.threads.loadFixture(
+            threads: [
+                thread("thr_cache", title: "Cache migration", product: "prod_a"),
+                thread("thr_flags", title: "Flag cleanup", product: "prod_a"),
+            ],
+            selectedProductId: "prod_a",
+            productSlugs: ["prod_a": "cache"]
+        )
+        model.threads.applyItemThreads([
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-1:old", threadIds: ["thr_cache"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-1:mid", threadIds: ["thr_cache"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-1:other", threadIds: ["thr_flags"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:ask", threadIds: ["thr_cache", "thr_flags"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:reply", threadIds: ["thr_cache"]),
+        ])
+        model.invalidateThreadFilterCaches()
+    }
+
+    // MARK: - Wire payloads
+
+    func testFetchHistoryAndSendCarryThreadIds() {
+        let client = EngineClient(socketPath: "/tmp/unused-thread-filter-wire.sock")
+        client.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        client.outboundRecorder = { sent.append($0) }
+
+        XCTAssertNotNil(client.sendCoordinatorChatFetchHistory(threadId: "thr_cache", limit: 25))
+        XCTAssertNotNil(client.sendCoordinatorChatSend(
+            text: "continue",
+            clientMessageId: "c1",
+            activeThreadId: "thr_cache"
+        ))
+
+        XCTAssertEqual(sent[0]["op"] as? String, "fetch_history")
+        XCTAssertEqual(sent[0]["thread_id"] as? String, "thr_cache")
+        XCTAssertEqual(sent[1]["op"] as? String, "send")
+        XCTAssertEqual(sent[1]["active_thread_id"] as? String, "thr_cache")
+        XCTAssertNil(sent[1]["attachments"])
+    }
+
+    func testUnfilteredFetchAndSendOmitThreadFields() {
+        let client = EngineClient(socketPath: "/tmp/unused-thread-filter-omit.sock")
+        client.simulateConnectedForTesting = true
+        var sent: [[String: Any]] = []
+        client.outboundRecorder = { sent.append($0) }
+
+        XCTAssertNotNil(client.sendCoordinatorChatFetchHistory())
+        XCTAssertNotNil(client.sendCoordinatorChatSend(text: "hi", clientMessageId: "c1"))
+        XCTAssertNil(sent[0]["thread_id"])
+        XCTAssertNil(sent[1]["active_thread_id"])
+    }
+
+    // MARK: - Filter selection
+
+    func testSelectingAThreadFetchesFilteredHistoryAndHidesOtherLiveItems() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        XCTAssertEqual(model.timelineEntries.filter { if case .item = $0 { true } else { false } }.count, 5)
+
+        model.selectThreadFilter("thr_cache", unfilteredFollowing: false, unfilteredAnchorEntryID: "gen:gen-1:other")
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+        XCTAssertEqual(recorder.history.last?.threadId, "thr_cache")
+        XCTAssertEqual(model.pendingScrollJump, .pinToBottom)
+
+        let liveIds = model.timelineEntries.compactMap { entry -> String? in
+            if case let .item(item) = entry, item.isLive { return item.id }
+            return nil
+        }
+        XCTAssertEqual(liveIds, ["gen:gen-2:ask", "gen:gen-2:reply"])
+        XCTAssertTrue(model.historyItems.contains(where: { $0.item.id == "other" }))
+
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [
+                    historical(sessionId: "gen:gen-1", item: message(id: "old", seq: 1, role: .operator, text: "Earlier cache question", tsMs: 100)),
+                    historical(sessionId: "gen:gen-1", item: message(id: "mid", seq: 2, role: .coordinator, text: "Cache work continues", tsMs: 200)),
+                ],
+                sessionDividers: [divider(sessionId: "gen:gen-1", startedAtMs: 90, generationId: "gen-1")],
+                nextCursor: nil
+            )),
+            requestId: recorder.history.isEmpty ? nil : "hist-\(recorder.counter)"
+        )
+
+        let itemIds = model.timelineEntries.compactMap { entry -> String? in
+            if case let .item(item) = entry { return item.id }
+            return nil
+        }
+        XCTAssertEqual(itemIds, ["gen:gen-1:old", "gen:gen-1:mid", "gen:gen-2:ask", "gen:gen-2:reply"])
+        XCTAssertFalse(itemIds.contains("gen:gen-1:other"))
+        XCTAssertTrue(model.historyItems.contains(where: { $0.item.id == "other" }), "unfiltered history stays loaded")
+    }
+
+    func testSameThreadClickClearsTheFilterAndRestoresTheAnchor() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache", unfilteredFollowing: false, unfilteredAnchorEntryID: "gen:gen-1:other")
+        model.consumeScrollJump()
+        model.selectThreadFilter("thr_cache")
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-1:other"))
+        XCTAssertTrue(model.timelineEntries.contains { $0.id == "gen:gen-1:other" })
+    }
+
+    func testShowInFullChatClearsTheFilterAnchoredAtTheItem() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        model.consumeScrollJump()
+        model.showInFullChat(itemUid: "gen:gen-2:ask")
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-2:ask"))
+    }
+
+    func testProductSwitchClearsFilterOnlyWhenTheThreadDoesNotBelong() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.threads.loadFixture(
+            threads: [
+                thread("thr_cache", title: "Cache migration", products: ["prod_a", "prod_b"]),
+            ],
+            selectedProductId: "prod_a",
+            productSlugs: ["prod_a": "cache", "prod_b": "rollout"]
+        )
+        model.selectThreadFilter("thr_cache")
+        model.setSelectedProduct(id: "prod_b")
+        XCTAssertEqual(model.activeFilterThreadID, "thr_cache")
+
+        model.setSelectedProduct(id: "prod_c")
+        XCTAssertNil(model.activeFilterThreadID)
+    }
+
+    func testKillSwitchClearsTheFilterAndHidesBadges() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertFalse(model.threadBadges(forItemUid: "gen:gen-2:ask").isEmpty)
+
+        model.apply(
+            CoordinatorChatTopicEvent(
+                generation: "gen-2",
+                update: .threads(upserted: [], removedIds: [], itemThreads: [], threadsEnabled: false)
+            )
+        )
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertTrue(model.threadBadges(forItemUid: "gen:gen-2:ask").isEmpty)
+    }
+
+    // MARK: - Send tagging and MarkThreadSeen
+
+    func testSendUnderFilterRecordsActiveThreadIdAndShowsOutgoing() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        XCTAssertTrue(model.send(text: "Keep going on the cache work"))
+        XCTAssertEqual(recorder.sends.last?.threadId, "thr_cache")
+        XCTAssertEqual(model.visibleOutgoing.first?.threadId, "thr_cache")
+        XCTAssertEqual(model.visibleOutgoing.count, 1)
+    }
+
+    func testSelectingAReportedThreadMarksItSeen() {
+        let (model, _) = connectedModel()
+        var seen: [(String?, UInt64)] = []
+        model.threads.markThreadSeen = { id, ts in
+            seen.append((id, ts))
+            return "seen-1"
+        }
+        model.threads.nowMs = { 9_000 }
+        model.threads.loadFixture(
+            threads: [thread("thr_done", title: "Done", status: .reported, reportedAt: 8_000, lastSeenAt: nil)],
+            selectedProductId: "prod_a",
+            productSlugs: ["prod_a": "cache"]
+        )
+        model.loadFixture(items: [])
+        model.selectThreadFilter("thr_done")
+        XCTAssertEqual(seen.count, 1)
+        XCTAssertEqual(seen.first?.0, "thr_done")
+        XCTAssertFalse(model.threads.thread(id: "thr_done")?.hasUnreadReport ?? true)
+    }
+
+    // MARK: - Scroll isolation and permission banner
+
+    func testOffFilterLiveItemsDoNotBumpScrollVersion() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        let version = model.scrollVersion
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(message(id: "noise", seq: 8, role: .operator, text: "Unrelated", tsMs: 2_000))
+        ))
+        XCTAssertEqual(model.scrollVersion, version)
+        XCTAssertFalse(model.timelineEntries.contains { $0.id == "gen:gen-2:noise" })
+
+        model.threads.applyItemThreads([
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-2:cache-follow", threadIds: ["thr_cache"]),
+        ])
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(message(id: "cache-follow", seq: 9, role: .operator, text: "And the CAS cutover?", tsMs: 2_100))
+        ))
+        XCTAssertGreaterThan(model.scrollVersion, version)
+        XCTAssertTrue(model.timelineEntries.contains { $0.id == "gen:gen-2:cache-follow" })
+    }
+
+    func testOffFilterPendingPermissionSurfacesAJumpBanner() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        model.apply(CoordinatorChatTopicEvent(
+            generation: "gen-2",
+            update: .item(permissionItem())
+        ))
+        model.selectThreadFilter("thr_cache")
+        XCTAssertEqual(model.offFilterPendingPermissionEntryID, "gen:gen-2:perm-1")
+
+        model.showOffFilterPermission()
+        XCTAssertNil(model.activeFilterThreadID)
+        XCTAssertEqual(model.pendingScrollJump, .entry(id: "gen:gen-2:perm-1"))
+    }
+
+    func testMismatchedFilteredHistoryPageIsDropped() {
+        let (model, recorder) = connectedModel()
+        loadTaggedChat(model)
+        model.selectThreadFilter("thr_cache")
+        let firstRequest = "hist-\(recorder.counter)"
+        model.selectThreadFilter("thr_flags")
+        model.apply(
+            .history(CoordinatorChatHistoryPage(
+                items: [historical(sessionId: "gen:gen-1", item: message(id: "old", seq: 1, role: .operator, text: "stale", tsMs: 100))],
+                sessionDividers: [],
+                nextCursor: nil
+            )),
+            requestId: firstRequest
+        )
+        XCTAssertTrue(model.filteredHistoryItems.isEmpty)
+        XCTAssertEqual(model.activeFilterThreadID, "thr_flags")
+    }
+
+    func testBadgesIncludeEveryTaggedThreadAndMarkTheSelection() {
+        let (model, _) = connectedModel()
+        loadTaggedChat(model)
+        let badges = model.threadBadges(forItemUid: "gen:gen-2:ask")
+        XCTAssertEqual(badges.map(\.id), ["thr_cache", "thr_flags"])
+        XCTAssertTrue(badges.allSatisfy { !$0.isSelected })
+
+        model.selectThreadFilter("thr_cache")
+        let selected = model.threadBadges(forItemUid: "gen:gen-2:ask")
+        XCTAssertEqual(selected.first { $0.id == "thr_cache" }?.isSelected, true)
+        XCTAssertEqual(selected.first { $0.id == "thr_flags" }?.isSelected, false)
+    }
+}

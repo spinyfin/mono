@@ -95,6 +95,16 @@ final class CoordinatorThreadsModel: ObservableObject {
         threadIdsByItemUid[itemUid] ?? []
     }
 
+    /// Cached summary for `id`, including closed threads.
+    func thread(id: String) -> CoordinatorThreadSummary? {
+        threadsById[id]
+    }
+
+    /// Summaries tagged on `itemUid`, omitting ids the cache does not yet hold.
+    func summaries(forItemUid itemUid: String) -> [CoordinatorThreadSummary] {
+        threadIds(forItemUid: itemUid).compactMap { threadsById[$0] }
+    }
+
     private func rebuild() {
         guard threadsEnabled, let productId = selectedProductId else {
             setIfChanged(&visibleThreads, [])

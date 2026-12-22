@@ -17,6 +17,7 @@ extension ChatViewModel {
             self?.engine.sendCoordinatorChatFetchHistory(
                 beforeCursor: beforeCursor,
                 productId: productId,
+                threadId: self?.coordinatorChat.historyFetchThreadId,
                 limit: limit
             )
         }
@@ -25,7 +26,8 @@ extension ChatViewModel {
             self?.engine.sendCoordinatorChatSend(
                 text: text,
                 clientMessageId: clientMessageId,
-                attachments: attachments
+                attachments: attachments,
+                activeThreadId: self?.coordinatorChat.activeFilterThreadID
             )
         }
         coordinatorChat.withdrawMessage = { [weak self] generation, id in

@@ -1,0 +1,182 @@
+import SwiftUI
+
+/// Unfiltered badged chat, a multi-session filtered thread, and the
+/// off-filter permission warning — the visual states this change adds.
+@MainActor
+enum CoordinatorChatThreadFilterComponentScene {
+    static let scene = ComponentCaptureScene(
+        name: "coordinator-chat-thread-filter",
+        summary: "Thread badges, filtered multi-session timeline, and off-filter permission banner",
+        defaultSize: CGSize(width: 560, height: 640),
+        states: ["unfiltered-badged", "filtered-multi-session", "off-filter-permission"]
+    ) { context in
+        let state = context.state ?? "unfiltered-badged"
+        let model = makeModel(state: state)
+        return AnyView(HostedCoordinatorChatPanel(model: model))
+    }
+
+    private static let productId = "prod_cache"
+    private static let labels = ["proj_cas": "P7", "task_backend": "T12"]
+
+    private static func makeModel(state: String) -> CoordinatorChatModel {
+        let model = CoordinatorChatModel()
+        let threads = model.threads
+        threads.revealLabel = { link in labels[link.targetId] }
+        threads.loadFixture(
+            threads: fixtureThreads(),
+            selectedProductId: productId,
+            productSlugs: [productId: "cache", "prod_rollout": "rollout"]
+        )
+
+        let olderAsk = message("old-ask", 1, .operator, "Should we split the CAS backends before the cache cutover?", tsMs: 1_700_000_000_000)
+        let olderReply = message("old-reply", 2, .coordinator, "Yes. Keep the old shard up until both new backends pass compare.", tsMs: 1_700_000_100_000)
+        let flagsAsk = message("flags-ask", 3, .operator, "Can we delete the unused rollout flags this week?", tsMs: 1_700_000_200_000)
+        let liveAsk = message("ask", 1, .operator, "How is the cache migration going?")
+        let liveReply = message("reply", 2, .coordinator, "Both CAS backends are provisioned. Compare is waiting on one review.")
+        let notice = CoordinatorChatItem(
+            id: "done", seq: 3, updatedSeq: 3, tsMs: 1_700_000_400_000,
+            kind: .notice(CoordinatorChatNoticeItem(
+                noticeKind: .info,
+                text: "[cache/P7](boss-work-item://reveal/cache/P7) finished · [Pull request](https://github.com/example/cache/pull/42).",
+                postTokens: nil, preTokens: nil, trigger: nil
+            ))
+        )
+        let permission = CoordinatorChatItem(
+            id: "perm", seq: 4, updatedSeq: 4, tsMs: 1_700_000_500_000,
+            kind: .permissionRequest(CoordinatorChatPermissionRequestItem(
+                requestId: "perm-1",
+                options: [
+                    CoordinatorChatPermissionOption(optionId: "allow-once", optionKind: .allowOnce, name: "Allow once"),
+                    CoordinatorChatPermissionOption(optionId: "reject-once", optionKind: .rejectOnce, name: "Reject"),
+                ],
+                resolution: .pending,
+                title: "touch /tmp/cache-probe",
+                toolKind: .execute,
+                input: "touch /tmp/cache-probe",
+                toolCallId: "toolu_perm"
+            ))
+        )
+
+        let liveItems: [CoordinatorChatItem]
+        let phase: CoordinatorChatConnectionPhase
+        switch state {
+        case "off-filter-permission":
+            liveItems = [liveAsk, liveReply, notice, permission]
+            phase = .waitingForPermission
+        default:
+            liveItems = [liveAsk, liveReply, notice]
+            phase = .idle
+        }
+
+        model.loadCrossSessionFixture(
+            historyItems: [
+                historical("gen:gen-older", olderAsk),
+                historical("gen:gen-older", olderReply),
+                historical("gen:gen-older", flagsAsk),
+            ],
+            sessionDividers: [
+                CoordinatorChatSessionDivider(
+                    sessionId: "gen:gen-older",
+                    driver: "claude",
+                    sourceKind: "chat_generation",
+                    startedAtMs: 1_700_000_000_000,
+                    generationId: "gen-older",
+                    startReason: "recreate_context_size_rotation"
+                ),
+            ],
+            liveGeneration: "fixture-gen-1",
+            liveItems: liveItems,
+            state: CoordinatorChatConnectionState(
+                authState: .authenticated, cancelRequested: false, lastSeq: 10, phase: phase,
+                supportsAsyncTasks: true, supportsBackgroundSubagents: true,
+                agentName: "claude-agent-acp", agentVersion: "0.110.0",
+                mode: "auto", model: "claude-opus-4-6",
+                sessionId: "fixture-session", usage: nil
+            )
+        )
+
+        threads.applyItemThreads([
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-ask", threadIds: ["thr_a"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:old-reply", threadIds: ["thr_a"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:gen-older:flags-ask", threadIds: ["thr_b"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:ask", threadIds: ["thr_a", "thr_b"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:reply", threadIds: ["thr_a"]),
+            CoordinatorChatItemThreadTags(itemUid: "gen:fixture-gen-1:done", threadIds: ["thr_a"]),
+        ])
+        model.invalidateThreadFilterCaches()
+
+        if state == "filtered-multi-session" || state == "off-filter-permission" {
+            model.selectThreadFilter("thr_a", unfilteredFollowing: true)
+            model.apply(
+                .history(CoordinatorChatHistoryPage(
+                    items: [
+                        historical("gen:gen-older", olderAsk),
+                        historical("gen:gen-older", olderReply),
+                    ],
+                    sessionDividers: [
+                        CoordinatorChatSessionDivider(
+                            sessionId: "gen:gen-older",
+                            driver: "claude",
+                            sourceKind: "chat_generation",
+                            startedAtMs: 1_700_000_000_000,
+                            generationId: "gen-older",
+                            startReason: "recreate_context_size_rotation"
+                        ),
+                    ],
+                    nextCursor: nil
+                )),
+                requestId: nil
+            )
+            model.consumeScrollJump()
+        }
+        return model
+    }
+
+    private static func message(
+        _ id: String, _ seq: UInt64, _ role: CoordinatorChatMessageRole, _ text: String, tsMs: UInt64 = 1_700_000_300_000
+    ) -> CoordinatorChatItem {
+        CoordinatorChatItem(
+            id: id, seq: seq, updatedSeq: seq, tsMs: tsMs,
+            kind: .message(CoordinatorChatMessageItem(
+                role: role, text: text, clientMessageId: nil, messageId: nil, sender: nil
+            ))
+        )
+    }
+
+    private static func historical(_ sessionId: String, _ item: CoordinatorChatItem) -> CoordinatorChatHistoricalItem {
+        CoordinatorChatHistoricalItem(
+            itemUid: "\(sessionId):\(item.id)",
+            sessionId: sessionId,
+            turnUid: "\(sessionId):turn:1",
+            createdAtMs: item.tsMs,
+            item: item,
+            itemSeq: item.seq
+        )
+    }
+
+    private static func fixtureThreads() -> [CoordinatorThreadSummary] {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1_000)
+        return [
+            CoordinatorThreadSummary(
+                id: "thr_a",
+                primaryProductId: productId,
+                title: "Migrate cache to two CAS backends",
+                statusLine: "Needs attention · T12 question open",
+                status: .active,
+                creationTrigger: .ongoingEffort,
+                lastActivityAtMs: nowMs - 3_600_000,
+                productIds: [productId],
+                links: [CoordinatorThreadLink(kind: .workItem, targetId: "task_backend")]
+            ),
+            CoordinatorThreadSummary(
+                id: "thr_b",
+                primaryProductId: productId,
+                title: "Flag cleanup",
+                statusLine: "Queued",
+                status: .active,
+                lastActivityAtMs: nowMs - 7_200_000,
+                productIds: [productId]
+            ),
+        ]
+    }
+}

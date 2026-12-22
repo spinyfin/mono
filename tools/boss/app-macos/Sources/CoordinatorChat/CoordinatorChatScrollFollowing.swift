@@ -18,6 +18,8 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
     let appendedMessageTarget: String?
     let contentVersion: UInt64
     let sendVersion: UInt64
+    var pendingJump: CoordinatorChatScrollJump?
+    var onJumpConsumed: @MainActor () -> Void = {}
     var onNearTop: @MainActor () -> Void = {}
 
     func body(content: Content) -> some View {
@@ -80,6 +82,7 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             }
             .onChange(of: contentVersion, initial: true) { _, next in
                 latestContentVersion = next
+                if pendingJump != nil { return }
                 pendingMessageTarget = appendedMessageTarget
                 requestTarget(trigger: "content", resetToTarget: true)
             }
@@ -95,6 +98,30 @@ struct CoordinatorChatScrollFollowing: ViewModifier {
             .onChange(of: position) { _, next in
                 follow.trace("positionChanged viewID=\(next.viewID(type: String.self) ?? "nil") edge=\(String(describing: next.edge)) byUser=\(next.isPositionedByUser)")
             }
+            .onChange(of: pendingJump) { _, jump in
+                guard let jump else { return }
+                applyJump(jump)
+                onJumpConsumed()
+            }
+    }
+
+    private func applyJump(_ jump: CoordinatorChatScrollJump) {
+        follow.trace("jump \(String(describing: jump))")
+        switch jump {
+        case .pinToBottom:
+            follow.pinToBottom()
+            pendingMessageTarget = nil
+            requestTarget(trigger: "filter-pin", resetToTarget: true)
+        case let .entry(id):
+            follow.pauseFollowing()
+            pendingMessageTarget = nil
+            followsMeasuredEdge = false
+            catchUpAtMeasuredEdge = false
+            follow.scheduleCatchUpIfNeeded {
+                renderProbe?.scrollCommands += 1
+                position.scrollTo(id: id, anchor: .center)
+            }
+        }
     }
 
     private func requestTarget(trigger: String, resetToTarget: Bool = false) {

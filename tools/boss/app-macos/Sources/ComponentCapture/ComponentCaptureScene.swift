@@ -133,6 +133,7 @@ enum ComponentCaptureRegistry {
         CoordinatorAgentModesComponentScene.scene,
         CoordinatorThreadNoticeComponentScene.scene,
         CoordinatorThreadsPaneComponentScene.scene,
+        CoordinatorChatThreadFilterComponentScene.scene,
     ]
 
     static func scene(named name: String) -> ComponentCaptureScene? {
