@@ -6,7 +6,10 @@ use super::super::ConflictDeliveryDecision;
 use super::*;
 
 fn flags_with_skip_gate(dir: &std::path::Path, enabled: bool) -> Arc<crate::feature_flags::FeatureFlagsStore> {
-    let store = crate::feature_flags::FeatureFlagsStore::new(dir.join("flags.toml"));
+    // Keep TestHarness terminal-protocol seams off. A production-default store
+    // would require an applied pr-created report before the mergeability gate
+    // this helper is meant to isolate.
+    let store = super::harness_feature_flags(dir.join("flags.toml"));
     store
         .set(
             boss_feature_flags::ORDINARY_REVISION_SKIP_MERGEABILITY_GATE_FLAG,

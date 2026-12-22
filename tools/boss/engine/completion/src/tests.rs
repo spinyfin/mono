@@ -867,26 +867,7 @@ impl TestHarness {
         )
         // Historical inference scenarios exercise the rollback contract explicitly.
         // Normal protocol tests replace this store with production defaults.
-        .with_feature_flags(Arc::new(crate::feature_flags::FeatureFlagsStore::with_registries(
-            std::path::PathBuf::new(),
-            crate::feature_flags::REGISTRY
-                .iter()
-                .cloned()
-                .map(|mut spec| {
-                    if matches!(
-                        spec.name,
-                        "worker_terminal_protocol"
-                            | "worker_proposals"
-                            | "run_done_proposals_seam"
-                            | "pr_created_proposals_seam"
-                    ) {
-                        spec.default_enabled = false;
-                    }
-                    spec
-                })
-                .collect(),
-            crate::feature_flags::EXPERIMENT_REGISTRY.clone(),
-        )))
+        .with_feature_flags(Arc::new(harness_feature_flags(std::path::PathBuf::new())))
         // PR-completion terminalization records a fresh head. Keep the shared
         // harness hermetic; tests that exercise branch-specific behaviour
         // replace this with their own verifier.
@@ -952,6 +933,32 @@ pub fn finish_run_worker_pane_alive(db: &WorkDb, execution_id: &str, run_id: &st
         crate::test_support::preserve_test_workspace(db, execution_id);
     }
     crate::test_support::finish_run_worker_pane_alive(db, execution_id, run_id, result_summary);
+}
+
+/// Feature-flag store matching [`TestHarness`]: production defaults except the
+/// worker-terminal protocol seams, which stay off so historical inference
+/// remains the default. Tests that need the live protocol replace this store.
+pub fn harness_feature_flags(path: std::path::PathBuf) -> crate::feature_flags::FeatureFlagsStore {
+    crate::feature_flags::FeatureFlagsStore::with_registries(
+        path,
+        crate::feature_flags::REGISTRY
+            .iter()
+            .cloned()
+            .map(|mut spec| {
+                if matches!(
+                    spec.name,
+                    "worker_terminal_protocol"
+                        | "worker_proposals"
+                        | "run_done_proposals_seam"
+                        | "pr_created_proposals_seam"
+                ) {
+                    spec.default_enabled = false;
+                }
+                spec
+            })
+            .collect(),
+        crate::feature_flags::EXPERIMENT_REGISTRY.clone(),
+    )
 }
 
 pub fn report_pr_created(db: &WorkDb, execution_id: &str, pr_url: &str) {
