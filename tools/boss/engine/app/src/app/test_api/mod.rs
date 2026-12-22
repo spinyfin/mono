@@ -51,19 +51,19 @@ use super::ServerState;
 
 pub use super::app_session::{APP_CHANNEL_UNHEALTHY_STREAK, AppSessionHandle};
 pub use super::broker_publisher::BrokerExecutionPublisher;
+pub use super::coordinator_chat::CoordinatorChatSlot;
 pub use super::pane_ops::RetirePaneError;
 pub use super::process_signals::{current_parent_pid, pid_is_alive};
 pub use super::tmux_teardown::ServerStatePaneReleaser;
 pub use super::{
     AppChannelHealth, AppChannelHealthSnapshot, Credentials, Dispatch, SendToAppError, ServerStateOverrides,
 };
+pub use crate::app::coordinator_handoff::PendingAuthorizationDelivery;
 pub use crate::metrics_init;
 pub use boss_engine_completion::PaneReleaseOutcome;
 pub use boss_engine_driver::AgentDriver;
 pub use boss_engine_runtime::config::RuntimeConfig;
 pub use boss_engine_runtime::events_socket::peer_pid;
-pub use super::coordinator_chat::CoordinatorChatSlot;
-pub use crate::app::coordinator_handoff::PendingAuthorizationDelivery;
 pub use boss_engine_runtime::external_tracker::github_oauth::{GitHubAuthState, KeychainTokenStore};
 pub use boss_engine_runtime::live_status_loop::TranscriptPathResolver;
 pub use boss_engine_utils::token::constant_time_eq;
@@ -110,7 +110,11 @@ pub struct TestTmux {
 
 /// Coordinator handles tests already access as `state.coordinator.*`.
 #[derive(Clone, bon::Builder)]
-#[builder(on(String, into), builder_type(vis = "pub(in crate::app)"), start_fn(vis = "pub(in crate::app)"))]
+#[builder(
+    on(String, into),
+    builder_type(vis = "pub(in crate::app)"),
+    start_fn(vis = "pub(in crate::app)")
+)]
 pub struct TestCoordinator {
     pub tmux_lock: Arc<tokio::sync::Mutex<()>>,
     pub history_import_lock: Arc<tokio::sync::Mutex<()>>,

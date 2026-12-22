@@ -6,26 +6,6 @@ pub type TestCoordinatorHandles = TestCoordinator;
 pub type TestTmuxHandles = TestTmux;
 
 impl TestServer {
-    pub async fn refresh_decisions(&self, force: bool) {
-        use crate::app::decision_notifications::DecisionNotifications;
-        self.topic_broker.refresh_decisions(&self.work_db, force).await;
-    }
-
-    pub fn new_arc_with_credentials(
-        cfg: Arc<RuntimeConfig>,
-        app_pid: Option<libc::pid_t>,
-        control_token: Option<Arc<String>>,
-        overrides: ServerStateOverrides,
-        credentials: Credentials,
-    ) -> Result<Arc<Self>> {
-        let state = ServerState::new_arc_with_credentials(cfg, app_pid, control_token, overrides, credentials)?;
-        Ok(Arc::new(wrap_state(state)))
-    }
-
-    pub fn live_worker_states_snapshot(&self) -> Vec<boss_protocol::LiveWorkerState> {
-        self.inner.live_worker_states_snapshot()
-    }
-
     pub fn from_runtime_config(
         cfg: Arc<RuntimeConfig>,
         app_pid: Option<libc::pid_t>,
@@ -34,15 +14,6 @@ impl TestServer {
     ) -> Result<Self> {
         let state = ServerState::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())?;
         Ok(wrap_state(state))
-    }
-
-    pub fn new_arc_with_app_pid_and_merge_probe(
-        cfg: Arc<RuntimeConfig>,
-        app_pid: Option<libc::pid_t>,
-        control_token: Option<Arc<String>>,
-        overrides: ServerStateOverrides,
-    ) -> Result<Arc<Self>> {
-        Self::new_arc_with_credentials(cfg, app_pid, control_token, overrides, test_credentials())
     }
 
     pub fn dispatch_ctx_with_peer_pid(
@@ -61,20 +32,8 @@ impl TestServer {
         *self.inner.app_session.lock().await = None;
     }
 
-    pub fn classify_peer(&self, peer_pid: Option<libc::pid_t>) -> PeerClass {
-        self.inner.classify_peer(peer_pid)
-    }
-
-    pub fn set_bg_coordinator_pid(&self, pid: Option<libc::pid_t>) {
-        self.inner.set_bg_coordinator_pid(pid);
-    }
-
     pub fn current_bg_coordinator_pid(&self) -> Option<libc::pid_t> {
         self.inner.current_bg_coordinator_pid()
-    }
-
-    pub fn bind_gatekeeper_event(&self, binding: Option<boss_work_db::gatekeeper_guard::GatekeeperBinding>) {
-        self.inner.bind_gatekeeper_event(binding);
     }
 
     pub fn unbind_gatekeeper_event(&self, event_id: &str) {
@@ -197,27 +156,12 @@ impl TestServer {
         self.inner.clear_coordinator_draft_state();
     }
 
-    pub async fn record_selected_product(&self, session_id: &str, product_id: Option<String>) -> bool {
-        self.inner.record_selected_product(session_id, product_id).await
-    }
-
     pub fn conversation_redactor(&self) -> Arc<dyn boss_engine_coordinator_chat::ConversationRedactor> {
         self.inner.conversation_redactor()
     }
 
     pub fn set_conversation_redactor(&self, redactor: Arc<dyn boss_engine_coordinator_chat::ConversationRedactor>) {
         self.inner.set_conversation_redactor(redactor);
-    }
-
-    pub fn dispatch_worker_event_fanout<'a>(
-        server: &'a Arc<TestServer>,
-        event: &'a IncomingHookEvent,
-    ) -> impl std::future::Future<Output = ()> + 'a {
-        crate::app::worker_events::dispatch_worker_event_fanout(&server.inner, event)
-    }
-
-    pub fn dispatch_codex_unobserved_command_on_notification(server: &Arc<TestServer>, event: &IncomingHookEvent) {
-        crate::app::worker_events::dispatch_codex_unobserved_command_on_notification(&server.inner, event);
     }
 }
 
@@ -306,7 +250,6 @@ pub async fn handle_read_ci_job_log(ctx: Dispatch, req: FrontendRequest) {
     crate::app::ci_jobs::handle_read_ci_job_log(ctx, req).await;
 }
 
-
 pub async fn evaluate_idle_auto_upgrade_at(
     server: &TestServer,
     record: &boss_work_db::CoordinatorTmuxRecord,
@@ -314,7 +257,8 @@ pub async fn evaluate_idle_auto_upgrade_at(
     now: Instant,
     threshold: Duration,
 ) -> bool {
-    crate::app::coordinator_auto_upgrade::evaluate_idle_auto_upgrade_at(&server.inner, record, pending, now, threshold).await
+    crate::app::coordinator_auto_upgrade::evaluate_idle_auto_upgrade_at(&server.inner, record, pending, now, threshold)
+        .await
 }
 
 pub async fn run_idle_auto_upgrade_if_due(
@@ -325,8 +269,15 @@ pub async fn run_idle_auto_upgrade_if_due(
     now: Instant,
     threshold: Duration,
 ) -> bool {
-    crate::app::coordinator_auto_upgrade::run_idle_auto_upgrade_if_due(&server.inner, tmux, record, pending, now, threshold)
-        .await
+    crate::app::coordinator_auto_upgrade::run_idle_auto_upgrade_if_due(
+        &server.inner,
+        tmux,
+        record,
+        pending,
+        now,
+        threshold,
+    )
+    .await
 }
 
 pub fn coordinator_chat_media_root(server: &TestServer) -> Option<std::path::PathBuf> {
@@ -367,33 +318,33 @@ pub mod coordinator_guidance {
 }
 
 pub mod coordinator_handoff {
-    pub use crate::app::coordinator_handoff::{
-        PENDING_COALESCE_WINDOW, authorization_prompt, redact_inline_handoff_text, redact_rejected_caller_argv,
-        rejected_caller_details,
-    };
     pub use super::{
         deliver_authorization, handle_get_coordinator_handoff, handle_set_coordinator_handoff,
         handle_verify_coordinator_reset_request,
     };
+    pub use crate::app::coordinator_handoff::{
+        PENDING_COALESCE_WINDOW, authorization_prompt, redact_inline_handoff_text, redact_rejected_caller_argv,
+        rejected_caller_details,
+    };
 }
 
 pub mod coordinator_history {
-    pub use crate::app::coordinator_history::{
-        COORDINATOR_CHAT_MEDIA_DIR_NAME, HistoryImportReport, HistoryImportSourceOverrides, HistoryImportSources,
-        LiveHistoryArchiver, archive_live_items_blocking, import_sources_blocking,
-    };
     pub use super::{
         coordinator_chat_media_root, live_history_archiver, live_session_metadata, run_startup_history_import,
         spawn_startup_history_import,
     };
+    pub use crate::app::coordinator_history::{
+        COORDINATOR_CHAT_MEDIA_DIR_NAME, HistoryImportReport, HistoryImportSourceOverrides, HistoryImportSources,
+        LiveHistoryArchiver, archive_live_items_blocking, import_sources_blocking,
+    };
 }
 
 pub mod coordinator_auto_upgrade {
-    pub use crate::app::coordinator_auto_upgrade::{
-        COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade,
-    };
     pub use super::{
         evaluate_idle_auto_upgrade_at, handle_report_coordinator_draft_state, run_idle_auto_upgrade_if_due,
+    };
+    pub use crate::app::coordinator_auto_upgrade::{
+        COORDINATOR_AUTO_UPGRADE_IDLE_THRESHOLD, PendingCoordinatorUpgrade,
     };
 }
 
@@ -411,8 +362,6 @@ pub mod sessions {
 pub mod subscriptions {
     pub use super::handle_subscribe;
 }
-
-
 
 pub mod ci_jobs {
     pub use super::handle_read_ci_job_log;
