@@ -74,6 +74,41 @@ fn open_bulk_seed_connection(path: &std::path::Path) -> Result<rusqlite::Connect
     Ok(conn)
 }
 
+struct SeedCheckpointTiming {
+    checkpoint_ms: f64,
+    busy: i64,
+    log: i64,
+    checkpointed: i64,
+}
+
+fn commit_seed_transaction(tx: rusqlite::Transaction<'_>) -> Result<f64> {
+    let t_commit = Instant::now();
+    tx.commit()?;
+    Ok(elapsed_ms(t_commit))
+}
+
+/// Best-effort `PRAGMA wal_checkpoint(PASSIVE)` after the seeding commit.
+///
+/// PASSIVE copies WAL pages into the database file only when no readers are
+/// blocking; otherwise it no-ops (`busy != 0`) and leaves the WAL in place.
+/// The fixture does not require a successful checkpoint for correctness —
+/// readers can proceed from the WAL — but a completed checkpoint settles
+/// the WAL index so measured `GetWorkTree` reads do not pay first-query
+/// checkpoint or index work. Time and status are reported separately from
+/// commit so fixture-phase evidence can tell a WAL copy from the commit.
+fn best_effort_wal_checkpoint(conn: &rusqlite::Connection) -> Result<SeedCheckpointTiming> {
+    let t_checkpoint = Instant::now();
+    let (busy, log, checkpointed): (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })?;
+    Ok(SeedCheckpointTiming {
+        checkpoint_ms: elapsed_ms(t_checkpoint),
+        busy,
+        log,
+        checkpointed,
+    })
+}
+
 /// Reference local-day timestamp: Wednesday 2026-04-08T12:00:00Z (UTC, Sun week start).
 const REFERENCE_NOW_EPOCH_SECS: i64 = 1_775_649_600;
 
@@ -109,7 +144,8 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
     let path = engine.db_path.clone();
     let product_id = product.id.clone();
     let t_seed = Instant::now();
-    let (seed_open_ms, seed_insert_ms, seed_commit_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (seed_open_ms, seed_insert_ms, seed_commit_ms, seed_checkpoint) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
         let t_open = Instant::now();
         let mut conn = open_bulk_seed_connection(&path)?;
         let tx = conn.transaction()?;
@@ -146,11 +182,9 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
             }
         }
         let insert_ms = elapsed_ms(t_insert);
-        let t_commit = Instant::now();
-        tx.commit()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
-        let commit_ms = elapsed_ms(t_commit);
-        Ok((open_ms, insert_ms, commit_ms))
+        let commit_ms = commit_seed_transaction(tx)?;
+        let checkpoint = best_effort_wal_checkpoint(&conn)?;
+        Ok((open_ms, insert_ms, commit_ms, checkpoint))
     })
     .await??;
     let fixture_seed_ms = elapsed_ms(t_seed);
@@ -252,16 +286,25 @@ async fn navigator_history_socket_scale_measurement() -> Result<()> {
     let harness_overhead_ms = (loop_total_ms - measured_work_ms).max(0.0);
     let t_teardown = Instant::now();
     drop(client);
-    drop(engine);
+    engine.shutdown().await;
     let teardown_ms = elapsed_ms(t_teardown);
     let case_total_ms = elapsed_ms(case_start);
+    let accounted_ms =
+        engine_spawn_ms + rpc_setup_ms + fixture_seed_ms + measured_work_ms + harness_overhead_ms + teardown_ms;
+    let unaccounted_ms = (case_total_ms - accounted_ms).max(0.0);
     eprintln!(
         "navigator_phases start_offset_ms={start_offset_ms:.1} engine_spawn_ms={engine_spawn_ms:.1} \
          rpc_setup_ms={rpc_setup_ms:.1} fixture_seed_ms={fixture_seed_ms:.1} \
-         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}) \
+         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}, \
+         checkpoint={checkpoint_ms:.1} busy={checkpoint_busy} log={checkpoint_log} \
+         checkpointed={checkpointed}) \
          measured_work_ms={measured_work_ms:.1} harness_overhead_ms={harness_overhead_ms:.1} \
          (connect={connect_ms:.1}, encode_len={encode_len_ms:.1}, repo_urls={repo_urls_ms:.1}) \
-         teardown_ms={teardown_ms:.1} case_total_ms={case_total_ms:.1}"
+         teardown_ms={teardown_ms:.1} unaccounted_ms={unaccounted_ms:.1} case_total_ms={case_total_ms:.1}",
+        checkpoint_ms = seed_checkpoint.checkpoint_ms,
+        checkpoint_busy = seed_checkpoint.busy,
+        checkpoint_log = seed_checkpoint.log,
+        checkpointed = seed_checkpoint.checkpointed,
     );
     Ok(())
 }
@@ -326,123 +369,128 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
     let product_id = product.id.clone();
     let proj_ids_clone = project_ids.clone();
     let t_seed = Instant::now();
-    let (open_ids, last_week_sample_id, earlier_prereq_id, seed_open_ms, seed_insert_ms, seed_commit_ms) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let t_open = Instant::now();
-            let mut conn = open_bulk_seed_connection(&db_path)?;
-            let tx = conn.transaction()?;
-            let open_ms = elapsed_ms(t_open);
-            let t_insert = Instant::now();
-            let body =
-                "Realistic task description with implementation notes, acceptance criteria, and context. ".repeat(7);
-            let mut next_short_id = 100i64;
-            let mut open_ids = Vec::new();
-            let mut last_week_sample_id = String::new();
-            let mut earlier_prereq_id = String::new();
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO tasks (
+    let (
+        open_ids,
+        last_week_sample_id,
+        earlier_prereq_id,
+        seed_open_ms,
+        seed_insert_ms,
+        seed_commit_ms,
+        seed_checkpoint,
+    ) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let t_open = Instant::now();
+        let mut conn = open_bulk_seed_connection(&db_path)?;
+        let tx = conn.transaction()?;
+        let open_ms = elapsed_ms(t_open);
+        let t_insert = Instant::now();
+        let body = "Realistic task description with implementation notes, acceptance criteria, and context. ".repeat(7);
+        let mut next_short_id = 100i64;
+        let mut open_ids = Vec::new();
+        let mut last_week_sample_id = String::new();
+        let mut earlier_prereq_id = String::new();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO tasks (
                         id, product_id, project_id, kind, name, description, status,
                         created_at, updated_at, autostart, last_status_actor, priority,
                         created_via, short_id, merge_queue_state, completed_at
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 'human', 'medium', 'manual', ?10, ?11, ?12)",
+            )?;
+            let mut insert_row = |id: &str,
+                                  project_id: Option<&str>,
+                                  kind: &str,
+                                  status: &str,
+                                  merge_queue_state: Option<&str>,
+                                  completed_at: Option<&str>,
+                                  updated_at: &str|
+             -> Result<()> {
+                next_short_id += 1;
+                stmt.execute(rusqlite::params![
+                    id,
+                    product_id,
+                    project_id,
+                    kind,
+                    format!("Card {id}"),
+                    &body,
+                    status,
+                    updated_at,
+                    updated_at,
+                    next_short_id,
+                    merge_queue_state,
+                    completed_at,
+                ])?;
+                Ok(())
+            };
+
+            for i in 0..20 {
+                let id = format!("task_open_{i:04}");
+                let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+                insert_row(
+                    &id,
+                    Some(pid),
+                    "project_task",
+                    "todo",
+                    None,
+                    None,
+                    "2026-04-08T10:00:00Z",
                 )?;
-                let mut insert_row = |id: &str,
-                                      project_id: Option<&str>,
-                                      kind: &str,
-                                      status: &str,
-                                      merge_queue_state: Option<&str>,
-                                      completed_at: Option<&str>,
-                                      updated_at: &str|
-                 -> Result<()> {
-                    next_short_id += 1;
-                    stmt.execute(rusqlite::params![
-                        id,
-                        product_id,
-                        project_id,
-                        kind,
-                        format!("Card {id}"),
-                        &body,
-                        status,
-                        updated_at,
-                        updated_at,
-                        next_short_id,
-                        merge_queue_state,
-                        completed_at,
-                    ])?;
-                    Ok(())
-                };
+                open_ids.push(id);
+            }
+            for i in 0..5 {
+                let id = format!("task_merging_{i:04}");
+                let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
+                insert_row(
+                    &id,
+                    Some(pid),
+                    "project_task",
+                    "in_review",
+                    Some("queued"),
+                    None,
+                    "2026-04-08T11:00:00Z",
+                )?;
+            }
 
-                for i in 0..20 {
-                    let id = format!("task_open_{i:04}");
-                    let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
-                    insert_row(
-                        &id,
-                        Some(pid),
-                        "project_task",
-                        "todo",
-                        None,
-                        None,
-                        "2026-04-08T10:00:00Z",
-                    )?;
-                    open_ids.push(id);
-                }
-                for i in 0..5 {
-                    let id = format!("task_merging_{i:04}");
-                    let pid = proj_ids_clone[i % proj_ids_clone.len()].as_str();
-                    insert_row(
-                        &id,
-                        Some(pid),
-                        "project_task",
-                        "in_review",
-                        Some("queued"),
-                        None,
-                        "2026-04-08T11:00:00Z",
-                    )?;
-                }
-
-                // 2,700 Done rows across recency buckets:
-                // 15 Today, 20 Yesterday, 40 weekday-2/3, 125 Last Week, 2,500 Earlier.
-                let buckets: &[(&str, usize, &str)] = &[
-                    ("today", 15, "2026-04-08T08:00:00Z"),
-                    ("yesterday", 20, "2026-04-07T15:00:00Z"),
-                    ("weekday", 40, "2026-04-06T15:00:00Z"),
-                    ("lastweek", 125, "2026-04-01T15:00:00Z"),
-                    ("earlier", 2500, "2026-02-15T15:00:00Z"),
-                ];
-                for &(tag, count, ts) in buckets {
-                    for i in 0..count {
-                        let id = format!("task_done_{tag}_{i:04}");
-                        let (pid, kind) = if i % 4 == 0 {
-                            (None, "chore")
-                        } else {
-                            (Some(proj_ids_clone[i % proj_ids_clone.len()].as_str()), "project_task")
-                        };
-                        insert_row(&id, pid, kind, "done", None, Some(ts), ts)?;
-                        if tag == "lastweek" && i == 0 {
-                            last_week_sample_id = id.clone();
-                        }
-                        if tag == "earlier" && i == 0 {
-                            earlier_prereq_id = id;
-                        }
+            // 2,700 Done rows across recency buckets:
+            // 15 Today, 20 Yesterday, 40 weekday-2/3, 125 Last Week, 2,500 Earlier.
+            let buckets: &[(&str, usize, &str)] = &[
+                ("today", 15, "2026-04-08T08:00:00Z"),
+                ("yesterday", 20, "2026-04-07T15:00:00Z"),
+                ("weekday", 40, "2026-04-06T15:00:00Z"),
+                ("lastweek", 125, "2026-04-01T15:00:00Z"),
+                ("earlier", 2500, "2026-02-15T15:00:00Z"),
+            ];
+            for &(tag, count, ts) in buckets {
+                for i in 0..count {
+                    let id = format!("task_done_{tag}_{i:04}");
+                    let (pid, kind) = if i % 4 == 0 {
+                        (None, "chore")
+                    } else {
+                        (Some(proj_ids_clone[i % proj_ids_clone.len()].as_str()), "project_task")
+                    };
+                    insert_row(&id, pid, kind, "done", None, Some(ts), ts)?;
+                    if tag == "lastweek" && i == 0 {
+                        last_week_sample_id = id.clone();
+                    }
+                    if tag == "earlier" && i == 0 {
+                        earlier_prereq_id = id;
                     }
                 }
             }
-            let insert_ms = elapsed_ms(t_insert);
-            let t_commit = Instant::now();
-            tx.commit()?;
-            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
-            let commit_ms = elapsed_ms(t_commit);
-            Ok((
-                open_ids,
-                last_week_sample_id,
-                earlier_prereq_id,
-                open_ms,
-                insert_ms,
-                commit_ms,
-            ))
-        })
-        .await??;
+        }
+        let insert_ms = elapsed_ms(t_insert);
+        let commit_ms = commit_seed_transaction(tx)?;
+        let checkpoint = best_effort_wal_checkpoint(&conn)?;
+        Ok((
+            open_ids,
+            last_week_sample_id,
+            earlier_prereq_id,
+            open_ms,
+            insert_ms,
+            commit_ms,
+            checkpoint,
+        ))
+    })
+    .await??;
 
     // Add a dependency from an open task to a hidden Earlier prerequisite.
     client
@@ -647,16 +695,39 @@ async fn measure_full_vs_selective_2700_done_row_board() -> Result<()> {
     let measured_work_ms = full_ms + sel_ms + delta_ms + exp_ms + extra_exp_ms;
     let harness_overhead_ms = (queries_total_ms - measured_work_ms).max(0.0);
     let t_teardown = Instant::now();
-    drop(client);
-    drop(engine);
+    drop((
+        full_tasks,
+        full_chores,
+        sel_tasks,
+        sel_chores,
+        done_sections,
+        dependency_refs,
+        _base,
+        update,
+        exp_tasks,
+        exp_chores,
+        expanded,
+        client,
+    ));
+    engine.shutdown().await;
     let teardown_ms = elapsed_ms(t_teardown);
     let case_total_ms = elapsed_ms(case_start);
+    let accounted_ms =
+        engine_spawn_ms + rpc_setup_ms + fixture_seed_ms + measured_work_ms + harness_overhead_ms + teardown_ms;
+    let unaccounted_ms = (case_total_ms - accounted_ms).max(0.0);
     eprintln!(
         "selective_done_board_phases start_offset_ms={start_offset_ms:.1} engine_spawn_ms={engine_spawn_ms:.1} \
          rpc_setup_ms={rpc_setup_ms:.1} fixture_seed_ms={fixture_seed_ms:.1} \
-         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}) \
+         (open={seed_open_ms:.1}, insert={seed_insert_ms:.1}, commit={seed_commit_ms:.1}, \
+         checkpoint={checkpoint_ms:.1} busy={checkpoint_busy} log={checkpoint_log} \
+         checkpointed={checkpointed}) \
          measured_work_ms={measured_work_ms:.1} harness_overhead_ms={harness_overhead_ms:.1} \
-         (encode_len={encode_len_ms:.1}) teardown_ms={teardown_ms:.1} case_total_ms={case_total_ms:.1}"
+         (encode_len={encode_len_ms:.1}) teardown_ms={teardown_ms:.1} \
+         unaccounted_ms={unaccounted_ms:.1} case_total_ms={case_total_ms:.1}",
+        checkpoint_ms = seed_checkpoint.checkpoint_ms,
+        checkpoint_busy = seed_checkpoint.busy,
+        checkpoint_log = seed_checkpoint.log,
+        checkpointed = seed_checkpoint.checkpointed,
     );
     Ok(())
 }
