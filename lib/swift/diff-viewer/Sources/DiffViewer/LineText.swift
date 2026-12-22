@@ -62,11 +62,23 @@ package struct LineText {
     /// Marks a run with its `SyntaxColor`, which is resolved when it is drawn.
     static let syntaxColorKey = "DiffViewerSyntaxColor"
 
-    /// Lays out and draws every printable ASCII character, then discards the
-    /// result. The first text a process draws loads fonts and rasterises
-    /// glyphs, which is better paid off the main thread before there is a
-    /// document to show.
-    static func warmUp(fontSize: CGFloat) {
+    /// Font sizes already warmed up in this process.
+    @MainActor
+    package private(set) static var warmedFontSizes: Set<CGFloat> = []
+
+    /// Internal observation seam for verifying completed drawing and actor isolation.
+    @MainActor
+    package static var onWarmUpCompleted: (@MainActor (CGFloat) -> Void)?
+
+    /// Lays out and draws every printable ASCII character once per font size,
+    /// then discards the result so later rows avoid first-draw font setup.
+    /// Runs on the main actor because `DiffMetrics` uses AppKit string drawing
+    /// (`NSString.size(withAttributes:)`), which can throw inside CoreText's
+    /// `TAttributes::ApplyFont` when invoked off the main thread concurrently
+    /// with main-thread layout.
+    @MainActor
+    package static func warmUp(fontSize: CGFloat) {
+        guard warmedFontSizes.insert(fontSize).inserted else { return }
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: 1600, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -78,6 +90,7 @@ package struct LineText {
             context.textPosition = CGPoint(x: 0, y: 10 + CGFloat(row) * 20)
             CTLineDraw(layOut(printable, font: font, tabInterval: metrics.tabInterval), context)
         }
+        onWarmUpCompleted?(fontSize)
     }
 
     /// A line that takes its colour from the context, so a cached line survives

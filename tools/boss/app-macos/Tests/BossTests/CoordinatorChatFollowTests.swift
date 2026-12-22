@@ -565,15 +565,28 @@ final class CoordinatorChatFollowTests: XCTestCase {
         probe.scrollCommands = 0
         let phasesBeforeTop = probe.nonIdleScrollPhases
         try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 100_000)
-        let topDeadline = Date().addingTimeInterval(2)
+        // A single oversized wheel event can be clamped before the
+        // clip view reaches the top; keep scrolling until it does.
+        let reachTopDeadline = Date().addingTimeInterval(2)
+        while scroll.documentVisibleRect.minY >= 20, Date() < reachTopDeadline {
+            try CoordinatorChatPerformanceFixture.scroll(scroll, delta: 2_000)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        let idleDeadline = Date().addingTimeInterval(2)
         repeat { settle(host) }
         while (probe.nonIdleScrollPhases == phasesBeforeTop || probe.scrollPhase != .idle)
-            && Date() < topDeadline
+            && Date() < idleDeadline
+        // Count only catch-up issued after the gesture has settled at the
+        // top. A clamped first wheel can schedule one follow command while
+        // still pinned; the invariant is that lazy measurement of the
+        // oversized handoff must not re-pin afterward.
+        probe.scrollCommands = 0
         for _ in 0..<3 { settle(host) }
         XCTAssertEqual(probe.scrollPhase, .idle)
         XCTAssertEqual(probe.isFollowing?(), false)
         XCTAssertEqual(probe.scrollCommands, 0)
-        XCTAssertLessThan(scroll.documentVisibleRect.minY, 20)
+        assertAtTop(scroll)
 
         let phasesBeforeTail = probe.nonIdleScrollPhases
         try CoordinatorChatPerformanceFixture.scroll(scroll, delta: -100_000)

@@ -138,6 +138,28 @@ final class PRDiffNativeViewTests: XCTestCase {
         }
     }
 
+    /// Opens batches of concurrent diff views to exercise font warm-up alongside
+    /// SwiftUI updates (`DiffMetrics.init(fontSize:)` → CoreText `TAttributes::ApplyFont`).
+    func testRepeatedConcurrentDiffSurfacesDoNotCrashDuringFontWarmUp() async throws {
+        let diff = snapshot([tallFile("tools/boss/app-macos/Sources/Greeting.swift")])
+        for _ in 0..<40 {
+            let windows = (0..<6).map { _ in
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 760),
+                                      styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = NSHostingView(rootView: PRDiffContent(
+                    url: diff.prUrl, state: .loaded(diff), nativeViewerEnabled: true, refresh: {}
+                ))
+                return window
+            }
+            defer { windows.forEach { $0.close() } }
+            try await waitUntil { windows.allSatisfy { self.nativeView($0.contentView) != nil } }
+            for window in windows {
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+
     func testLayoutPickerHidesTitleKeepsAccessibilityAndSwitchesLayout() async throws {
         let model = ComponentCaptureContext.makeDisconnectedModel()
         model.engine.simulateConnectedForTesting = true
