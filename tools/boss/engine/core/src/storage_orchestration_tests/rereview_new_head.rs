@@ -607,5 +607,3 @@ fn retry_after_materialization_does_not_write_superseding_head_into_pr_head_sha(
         (Some(HEAD_A.to_owned()), Some("success".to_owned()))
     );
 }
-
-
