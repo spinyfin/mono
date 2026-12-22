@@ -97,6 +97,7 @@ struct CoordinatorChatSegmentActions {
 /// `LazyVStack` or re-estimate its offscreen rows.
 struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
     let segmentID: String
+    let anchorAtEnd: Bool
     let rowSpacing: CGFloat
     let rows: [CoordinatorChatRenderedTimelineRow]
     let liveTail: CoordinatorChatLiveTailState?
@@ -104,25 +105,47 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.segmentID == rhs.segmentID
+            && lhs.anchorAtEnd == rhs.anchorAtEnd
             && lhs.rowSpacing == rhs.rowSpacing
             && lhs.rows == rhs.rows
             && lhs.liveTail == rhs.liveTail
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: rowSpacing) {
-            ForEach(rows) { row in
-                CoordinatorChatTimelineRowView(
-                    row: row,
-                    onAnswerPermission: actions.onAnswerPermission
-                )
+        // Keep a bounded set at the identity anchor measured. Tiny lazy runs
+        // otherwise change estimates when remounted during Jump to latest,
+        // shifting even a fully mounted reply by a few pixels on each pass.
+        // The anchor side never changes as a live run appends or history prepends.
+        let measuredCount = CoordinatorChatTimelineSegment.mountedRunLimit
+        VStack(alignment: .leading, spacing: rowSpacing) {
+            if !anchorAtEnd {
+                ForEach(rows.prefix(measuredCount)) { row in
+                    rowView(row)
+                }
             }
-            if let liveTail {
-                CoordinatorChatLiveTailView(state: liveTail, actions: actions)
+            if rows.count > measuredCount || liveTail != nil {
+                LazyVStack(alignment: .leading, spacing: rowSpacing) {
+                    ForEach(anchorAtEnd ? rows.dropLast(measuredCount) : rows.dropFirst(measuredCount)) { row in
+                        rowView(row)
+                    }
+                    if let liveTail {
+                        CoordinatorChatLiveTailView(state: liveTail, actions: actions)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            if anchorAtEnd {
+                ForEach(rows.suffix(measuredCount)) { row in
+                    rowView(row)
+                }
             }
         }
         .scrollTargetLayout()
         .modifier(CoordinatorChatRowFrameProbe(id: segmentID))
+    }
+
+    private func rowView(_ row: CoordinatorChatRenderedTimelineRow) -> some View {
+        CoordinatorChatTimelineRowView(row: row, onAnswerPermission: actions.onAnswerPermission)
     }
 }
 

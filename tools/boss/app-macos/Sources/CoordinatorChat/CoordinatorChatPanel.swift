@@ -113,9 +113,10 @@ struct CoordinatorChatPanel: View {
                                     onAnswerPermission: actions.onAnswerPermission
                                 )
                                 .equatable()
-                            case let .lazy(entries, _):
+                            case let .lazy(entries, anchorAtEnd):
                                 CoordinatorChatLazySegmentView(
                                     segmentID: segment.id,
+                                    anchorAtEnd: anchorAtEnd,
                                     rowSpacing: Self.rowSpacing,
                                     rows: entries.map { renderedRow(for: $0, waitingAgentIds: waitingAgentIds) },
                                     liveTail: segment.id == lazyTailID ? tailState : nil,

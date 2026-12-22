@@ -1571,7 +1571,9 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             if histReqIds.count >= 2 { break }
         }
         XCTAssertEqual(probe.isFollowing?(), false)
-        if histReqIds.count >= 2 {
+        XCTAssertGreaterThanOrEqual(histReqIds.count, 2, "Scrolling into history must request the older page")
+        let olderRequest = try XCTUnwrap(histReqIds.dropFirst().last)
+        do {
             let olderPage = (1...20).map { idx in
                 makeHistorical(
                     sessionId: "gen:gen-oldest",
@@ -1591,31 +1593,54 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
                     sessionDividers: [makeDivider(sessionId: "gen:gen-oldest", startedAtMs: startedMs - 310_000, generationId: "gen-oldest")],
                     nextCursor: nil
                 )),
-                requestId: histReqIds.last?.id
+                requestId: olderRequest.id
             )
         }
         settle(host)
 
+        // Observe both geometry notifications before the press, including every
+        // layout pass in settle(). Ignore only the intentional trip to bottom.
+        var reachedBottom = false
+        var returnOffsets: [CGFloat] = []
+        var returnDocHeights: [CGFloat] = []
+        var maxTransitionGap: CGFloat = 0
+        var postReturnOffsets: [CGFloat] = []
+        var maxReturnGap: CGFloat = 0
+        var returnSettled = false
+        func sampleReturn() {
+            let gap = max(0, document.frame.height - scroll.contentView.bounds.maxY)
+            if returnSettled {
+                postReturnOffsets.append(scroll.contentView.bounds.minY)
+                maxReturnGap = max(maxReturnGap, gap)
+            }
+            if gap <= 2 { reachedBottom = true }
+            if reachedBottom {
+                returnOffsets.append(scroll.contentView.bounds.minY)
+                returnDocHeights.append(document.frame.height)
+                maxTransitionGap = max(maxTransitionGap, gap)
+            }
+        }
+        let returnObservers = [
+            (NSView.boundsDidChangeNotification, scroll.contentView as NSView),
+            (NSView.frameDidChangeNotification, document),
+        ].map { name, view in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { _ in
+                MainActor.assumeIsolated { sampleReturn() }
+            }
+        }
+        defer { returnObservers.forEach(NotificationCenter.default.removeObserver) }
         try AccessibilityTestHelpers.withAccessibilityTree {
             let jump = try XCTUnwrap(AccessibilityTestHelpers.findIdentifier("coordinator-chat-jump-to-latest", in: host))
             XCTAssertTrue(AccessibilityTestHelpers.performPress(jump))
         }
         settle(host)
+        sampleReturn()
+        XCTAssertTrue(reachedBottom, "Jump to latest must reach the bottom")
         XCTAssertEqual(probe.isFollowing?(), true)
 
         let returnedMinY = scroll.contentView.bounds.minY
-        var postReturnOffsets: [CGFloat] = [returnedMinY]
-        var maxReturnGap: CGFloat = max(0, document.frame.height - scroll.contentView.bounds.maxY)
-        let returnObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: scroll.contentView,
-            queue: .main
-        ) { _ in
-            MainActor.assumeIsolated {
-                postReturnOffsets.append(scroll.contentView.bounds.minY)
-                maxReturnGap = max(maxReturnGap, max(0, document.frame.height - scroll.contentView.bounds.maxY))
-            }
-        }
+        returnSettled = true
+        sampleReturn()
         for tick in 1...10 {
             let sAgent = nextSeq()
             model.apply(CoordinatorChatTopicEvent(
@@ -1633,7 +1658,12 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.03))
             host.layoutSubtreeIfNeeded()
         }
-        NotificationCenter.default.removeObserver(returnObserver)
+        sampleReturn()
+        XCTAssertLessThanOrEqual(maxTransitionGap, 2, "After first reaching bottom, the return must never leave it")
+        XCTAssertLessThanOrEqual(
+            (returnOffsets.max() ?? returnedMinY) - (returnOffsets.min() ?? returnedMinY), 1,
+            "Return transition must not reverse or repeat movement after reaching bottom: \(returnOffsets), heights: \(returnDocHeights)"
+        )
 
         XCTAssertLessThanOrEqual(
             (postReturnOffsets.max() ?? returnedMinY) - (postReturnOffsets.min() ?? returnedMinY),

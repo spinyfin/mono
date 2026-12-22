@@ -222,12 +222,32 @@ final class CoordinatorChatModel: ObservableObject {
             return
         }
         var itemsById: [String: CoordinatorChatItem] = [:]
+        var agentsByItemId: [String: CoordinatorChatAgentItem] = [:]
+        var rootsByOwner: [String: Set<String>] = [:]
         itemsById.reserveCapacity(items.count)
         for item in items {
             itemsById[item.id] = item
+            if let agent = item.agent {
+                agentsByItemId[item.id] = agent
+                if liveAgentBoxesByItemId[item.id] != nil {
+                    rootsByOwner[agent.sessionId, default: []].insert(item.id)
+                }
+            }
+        }
+        // Propagate interested roots in transcript order, matching descendants'
+        // ordering and ownership rules without rescanning all items per box.
+        var descendantsByRoot: [String: [CoordinatorChatItem]] = [:]
+        for item in items {
+            guard let owner = item.owningAgentId, let roots = rootsByOwner[owner] else { continue }
+            for root in roots where root != item.id {
+                descendantsByRoot[root, default: []].append(item)
+                if let child = agentsByItemId[item.id] {
+                    rootsByOwner[child.sessionId, default: []].insert(root)
+                }
+            }
         }
         for (itemId, box) in liveAgentBoxesByItemId {
-            guard let current = itemsById[itemId], let currentAgent = current.agent else {
+            guard let current = itemsById[itemId], let currentAgent = agentsByItemId[itemId] else {
                 liveAgentBoxesByItemId.removeValue(forKey: itemId)
                 continue
             }
@@ -237,7 +257,7 @@ final class CoordinatorChatModel: ObservableObject {
             if box.agent != currentAgent {
                 box.agent = currentAgent
             }
-            let nextDescendants = agentDescendants(of: current)
+            let nextDescendants = descendantsByRoot[itemId] ?? []
             if box.descendants != nextDescendants {
                 box.descendants = nextDescendants
             }
@@ -1451,7 +1471,7 @@ final class CoordinatorChatModel: ObservableObject {
             )
             return
         }
-        if CoordinatorChatFollowState.isTracing {
+        if CoordinatorChatFollowState.traceEnabled {
             switch event.update {
             case let .item(item): CoordinatorChatFollowState.emitTrace("CHAT_MODEL item id=\(item.id) seq=\(item.updatedSeq) scrollVersion=\(scrollVersion)")
             case let .delta(delta): CoordinatorChatFollowState.emitTrace("CHAT_MODEL delta id=\(delta.itemId) seq=\(delta.seq) scrollVersion=\(scrollVersion)")

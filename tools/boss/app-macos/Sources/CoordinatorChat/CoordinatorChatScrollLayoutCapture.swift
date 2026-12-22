@@ -175,6 +175,10 @@ struct CoordinatorChatScrollLayoutCapture: NSViewRepresentable {
         }
 
         private func applyPinnedPrependCompensationIfNeeded() {
+            if follow.hasPendingPrePhaseScroll {
+                clearPrependAnchor()
+                return
+            }
             guard keepPinnedAtBottomDuringPrepend,
                   follow.shouldFollowLayout,
                   let scroll,

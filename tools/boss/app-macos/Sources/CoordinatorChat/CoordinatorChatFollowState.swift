@@ -41,26 +41,19 @@ final class CoordinatorChatFollowState {
     }
 
     func trace(_ event: @autoclosure () -> String) {
-        guard Self.isTracing else { return }
+        guard Self.traceEnabled else { return }
         let line = "CHAT_SCROLL \(event()) following=\(isFollowing) user=\(isUserScrolling) native=\(isNativeLiveScrolling) offset=\(geometry?.offsetY ?? -1) bottom=\(geometry?.bottomOffset ?? -1)"
         Self.emitTrace(line)
     }
 
     static let traceEnabled = ProcessInfo.processInfo.environment["BOSS_CHAT_SCROLL_TRACE"] == "1"
-    static var traceSink: (@MainActor (String) -> Void)?
-
-    static var isTracing: Bool {
-        traceEnabled || traceSink != nil
-    }
-
     static func emitTrace(_ line: @autoclosure () -> String) {
-        guard isTracing else { return }
-        let message = line()
-        if traceEnabled {
-            print(message)
-        }
-        traceSink?(message)
+        guard traceEnabled else { return }
+        print(line())
     }
+
+    /// AppKit can move the clip view before SwiftUI reports a wheel phase.
+    var hasPendingPrePhaseScroll: Bool { sawPrePhaseClipJump }
 
     func pinToBottom() {
         trace("pinToBottom")

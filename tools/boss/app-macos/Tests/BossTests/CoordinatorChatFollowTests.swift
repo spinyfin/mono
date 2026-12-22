@@ -407,6 +407,38 @@ final class CoordinatorChatFollowTests: XCTestCase {
         XCTAssertEqual(changes, 2, "Detached views must not request follow corrections")
     }
 
+    func testPendingWheelStepEndsPinnedPrependCompensationBeforePhaseArrives() {
+        final class FlippedDocumentView: NSView {
+            override var isFlipped: Bool { true }
+        }
+        let follow = CoordinatorChatFollowState()
+        let observer = CoordinatorChatScrollLayoutCapture.Coordinator(follow: follow)
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        let document = FlippedDocumentView(frame: NSRect(x: 0, y: 0, width: 200, height: 1000))
+        scroll.documentView = document
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+        observer.attach(scroll)
+        drainFollowActions()
+        observer.noteHistoryPrependVersion(1)
+        document.setFrameSize(NSSize(width: 200, height: 1100))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 1000, accuracy: 0.5)
+
+        // A discrete wheel tick posts bounds before SwiftUI's interacting phase.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 985))
+        XCTAssertTrue(follow.hasPendingPrePhaseScroll)
+        document.setFrameSize(NSSize(width: 200, height: 1110))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 985, accuracy: 0.5)
+        XCTAssertTrue(follow.hasPendingPrePhaseScroll, "Layout must preserve the pending wheel sample")
+        follow.phaseChanged(.interacting, geometry: CoordinatorChatScrollGeometry(
+            offsetY: 985, contentSize: document.frame.size,
+            containerSize: scroll.contentView.bounds.size, bottomInset: 0
+        ))
+        XCTAssertFalse(follow.isFollowing, "The delayed phase must still unpin the reader")
+        document.setFrameSize(NSSize(width: 200, height: 1120))
+        XCTAssertEqual(scroll.contentView.bounds.minY, 985, accuracy: 0.5)
+        observer.attach(nil)
+    }
+
     func testLiveScrollIgnoresLayoutBoundsClampWithoutDidLiveScroll() {
         final class FlippedDocumentView: NSView {
             override var isFlipped: Bool { true }
