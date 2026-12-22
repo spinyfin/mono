@@ -3,7 +3,7 @@
 use super::super::coordinator_thread_followup::{PendingTurn, Tracker, Work, run};
 use super::*;
 use boss_engine_coordinator_chat::{AttributionSnapshot, ImportedHistoryItem, ImportedHistoryTurn, TurnKind, TurnSpan};
-use boss_engine_utility_model::{UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
+use boss_engine_utility_model::{CallMeter, UtilityCall, UtilityModel, UtilityModelError, UtilityTask};
 use boss_protocol::{
     CoordinatorChatItem, CoordinatorChatItemKind, CoordinatorChatMessageItem, CoordinatorChatMessageRole,
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind, CoordinatorThreadStatus,
@@ -108,6 +108,7 @@ impl UtilityModel for LoopbackModel {
             endpoint: self.endpoint.clone(),
             model: task.default_model().to_owned(),
             api_key: "loopback-key".to_owned(),
+            meter: CallMeter::unmetered(task),
         })
     }
 }
