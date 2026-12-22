@@ -155,7 +155,9 @@ use std::collections::HashSet;
 use super::*;
 use crate::executions_runs::CancelExecutionOpts;
 use crate::parking_reconcile::{self, UnparkReport};
-use boss_protocol::{LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_HUMAN, PARKED_VIA_DIRECT, parked_via_project};
+use boss_protocol::{
+    LAST_STATUS_ACTOR_BOSS, LAST_STATUS_ACTOR_ENGINE, LAST_STATUS_ACTOR_HUMAN, PARKED_VIA_DIRECT, parked_via_project,
+};
 
 pub(super) const MIGRATION_ID: &str = "20261104_0145_task_parking";
 
@@ -843,6 +845,40 @@ pub(crate) fn set_task_parked(
         params![id, now, PARKED_VIA_DIRECT],
     )?;
     Ok(report)
+}
+
+/// Stamp `to_id` with the same effective parking as `from_id` when `from_id`
+/// is parked and `to_id` is not already. A parent-close replacement is a
+/// standalone chore outside the revision chain, so project/root parking would
+/// otherwise not apply.
+pub(crate) fn copy_effective_parking(conn: &Connection, from_id: &str, to_id: &str, now: &str) -> Result<()> {
+    if from_id == to_id || !is_parked(conn, from_id)? || is_parked(conn, to_id)? {
+        return Ok(());
+    }
+    let Some(from) = query_task(conn, from_id)? else {
+        return Ok(());
+    };
+    if let Some(at) = from.parked_at.as_deref() {
+        stamp_task(
+            conn,
+            to_id,
+            from.parked_by.as_deref().unwrap_or(LAST_STATUS_ACTOR_ENGINE),
+            from.parked_reason.as_deref(),
+            from.parked_via.as_deref().unwrap_or(PARKED_VIA_DIRECT),
+            at,
+            BASIS_PARKED,
+        )
+    } else {
+        stamp_task(
+            conn,
+            to_id,
+            LAST_STATUS_ACTOR_ENGINE,
+            None,
+            PARKED_VIA_DIRECT,
+            now,
+            BASIS_PARKED,
+        )
+    }
 }
 
 fn stamp_task(

@@ -19,15 +19,26 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+/// True when this row is an engine-auto split continuation that has not yet
+/// recorded a resume note.
+pub(crate) fn is_waiting_split_continuation(task: &Task) -> bool {
+    task.created_via == CREATED_VIA_ENGINE_AUTO
+        && task.description.contains(SPLIT_HEADING)
+        && !task.description.contains(RESUMED_HEADING)
+}
+
 /// Unsatisfied `blocks` edges on an engine-auto split continuation. Empty when
-/// this row is not a pre-resume waiting revision.
+/// this row is not a pre-resume waiting revision, or when every stored edge is
+/// already satisfied (done, archived, or otherwise non-gating).
 pub(crate) fn split_wait_prerequisites(conn: &Connection, task: &Task) -> Result<Vec<String>> {
-    if task.created_via != CREATED_VIA_ENGINE_AUTO || !task.description.contains(SPLIT_HEADING) {
+    if !is_waiting_split_continuation(task) {
         return Ok(Vec::new());
     }
+    let gating = deps::gating_prereqs_for(conn, &task.id)?;
     Ok(deps::prerequisites_of(conn, &task.id, Some(RELATION_BLOCKS))?
         .into_iter()
         .map(|edge| edge.prerequisite_id)
+        .filter(|id| gating.iter().any(|gating_id| gating_id == id))
         .collect())
 }
 
@@ -48,33 +59,60 @@ pub(crate) fn successor_description(rev: &Task, root: &Task) -> String {
 
 /// Move a split wait, and any durable resume request, from a tombstoned
 /// revision onto the chore that replaced it.
+///
+/// Gating (unsatisfied) edges go through new-edge validation. Already-satisfied
+/// edges are copied without that validation so an archived or soft-deleted
+/// prerequisite cannot roll back the surrounding transaction, while
+/// [`resume`]'s declared-edge check still matches.
+///
+/// `resume_inline` is set when the caller will invoke [`resume`] on `to_id` in
+/// this transaction: the wakeup event is then skipped. Otherwise a wakeup is
+/// emitted only when no gating prerequisites remain on the replacement.
 pub(crate) fn transfer_split_wait(
     pending: &mut PendingEvents,
     conn: &Connection,
     from_id: &str,
     to_id: &str,
     now: &str,
+    resume_inline: bool,
 ) -> Result<()> {
     if from_id == to_id {
         return Ok(());
     }
+    let gating = deps::gating_prereqs_for(conn, from_id)?;
     for edge in deps::prerequisites_of(conn, from_id, Some(RELATION_BLOCKS))? {
-        add_dependency_edge_in_tx(pending, conn, to_id, &edge.prerequisite_id, RELATION_BLOCKS, now)?;
+        if gating.iter().any(|id| id == &edge.prerequisite_id) {
+            add_dependency_edge_in_tx(pending, conn, to_id, &edge.prerequisite_id, RELATION_BLOCKS, now)?;
+        } else {
+            deps::insert_edge(conn, to_id, &edge.prerequisite_id, RELATION_BLOCKS, now)?;
+        }
         deps::delete_edge(conn, from_id, &edge.prerequisite_id, RELATION_BLOCKS)?;
     }
     let old_key = crate::split_prerequisite_requests::request_key(from_id);
     let new_key = crate::split_prerequisite_requests::request_key(to_id);
-    if let Some(value) = conn
+    let had_request = conn
         .query_row("SELECT value FROM metadata WHERE key = ?1", [old_key.as_str()], |row| {
             row.get::<_, String>(0)
         })
         .optional()?
-    {
+        .is_some();
+    if had_request {
+        conn.execute("DELETE FROM metadata WHERE key = ?1", [old_key])?;
+    }
+    let gated = !deps::gating_prereqs_for(conn, to_id)?.is_empty();
+    // Keep a request only when resume() will read it in this transaction, or
+    // when a wakeup should fire. A leftover request on a still-gated successor
+    // skips ordinary dependency repair and leaves WaitingDependency stranded.
+    if had_request && (resume_inline || !gated) {
+        let value = query_task(conn, to_id)?
+            .map(|task| task.description)
+            .unwrap_or_default();
         conn.execute(
             "INSERT INTO metadata (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![new_key, value],
         )?;
-        conn.execute("DELETE FROM metadata WHERE key = ?1", [old_key])?;
+    }
+    if had_request && !resume_inline && !gated {
         pending.push(boss_event_bus::Event::DependencyPrereqsSatisfied {
             task_id: to_id.to_owned(),
         });
@@ -105,17 +143,40 @@ fn resume_parent_close_successor(
     if successor.deleted_at.is_some() {
         return Ok(());
     }
-    transfer_split_wait(pending, conn, &task.id, successor_id, now)?;
+    if successor.status.is_terminal() {
+        drop_tombstone_split_wait(conn, &task.id)?;
+        return Ok(());
+    }
     if !successor.description.contains(ORIGINAL_SCOPE_HEADING)
         && let Some(root) = get_chain_root_task(conn, &task.id)?
     {
         conn.execute(
             "UPDATE tasks SET description = ?2 WHERE id = ?1",
-            params![successor_id, successor_description(task, &root)],
+            params![successor_id, append_original_scope(&successor.description, &root)],
         )?;
     }
+    transfer_split_wait(pending, conn, &task.id, successor_id, now, true)?;
     resume(pending, conn, successor_id, now, pr_state)?;
     maybe_engine_unblock_dependent(pending, conn, successor_id, now)?;
+    Ok(())
+}
+
+fn append_original_scope(description: &str, root: &Task) -> String {
+    if description.contains(ORIGINAL_SCOPE_HEADING) {
+        description.to_owned()
+    } else {
+        format!("{description}\n\n{ORIGINAL_SCOPE_HEADING}\n\n{}", root.description)
+    }
+}
+
+fn drop_tombstone_split_wait(conn: &Connection, from_id: &str) -> Result<()> {
+    for edge in deps::prerequisites_of(conn, from_id, Some(RELATION_BLOCKS))? {
+        deps::delete_edge(conn, from_id, &edge.prerequisite_id, RELATION_BLOCKS)?;
+    }
+    conn.execute(
+        "DELETE FROM metadata WHERE key = ?1",
+        [crate::split_prerequisite_requests::request_key(from_id)],
+    )?;
     Ok(())
 }
 
