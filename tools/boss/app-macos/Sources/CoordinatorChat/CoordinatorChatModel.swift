@@ -1253,7 +1253,9 @@ final class CoordinatorChatModel: ObservableObject {
     }
 
     private func publishOutgoing() {
-        outgoing = messageWithdrawals.decorate(sendLedger.messages) + [preparingMessage].compactMap { $0 }
+        let messages = messageWithdrawals.decorate(sendLedger.messages) + [preparingMessage].compactMap { $0 }
+        guard messages != outgoing else { return }
+        outgoing = messages
         bumpScrollVersion()
     }
 
@@ -1564,8 +1566,8 @@ final class CoordinatorChatModel: ObservableObject {
             return
         case let .sent(clientMessageId):
             sendLedger.markAccepted(clientMessageId: clientMessageId)
+            messageWithdrawals.markAccepted(clientMessageId: clientMessageId)
             publishOutgoing()
-            if messageWithdrawals.enabled || !hasCompletedInitialFetch { requestFetch(afterSeq: lastFetchedSeq) }
             return
         case let .attachmentsRejected(clientMessageId, rejections):
             applyAttachmentsRejected(clientMessageId: clientMessageId, rejections: rejections)

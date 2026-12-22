@@ -149,6 +149,24 @@ final class CoordinatorChatWithdrawalTests: XCTestCase {
         XCTAssertEqual(model.outgoing.map(\.id), ["pending", "failed"])
     }
 
+    func testAcceptedMessageOffersCancellationWithoutFetchingAnIntactStream() {
+        let model = model()
+        model.apply(.fetch(CoordinatorChatFetchOutcome(
+            generation: "generation", items: [], lastSeq: 100, state: model.connectionState, inProgress: nil,
+            messageQueue: CoordinatorChatMessageQueue(
+                withdrawalEnabled: true, queuedClientMessageIds: ["first", "middle", "last"], withdrawnClientMessageIds: []
+            )
+        )), requestId: nil)
+        model.fetch = { _ in XCTFail("Acknowledgement must not fetch an intact stream"); return nil }
+        model.sendMessage = { _, _, _ in "send" }
+        model.makeClientMessageId = { "new-message" }
+        XCTAssertTrue(model.send(text: "One more message"))
+        model.apply(.sent(clientMessageId: "new-message"), requestId: "send")
+        let accepted = model.outgoing.first { $0.id == "new-message" }
+        XCTAssertEqual(accepted?.status, .queued)
+        XCTAssertEqual(accepted?.cancellationAllowed, true)
+    }
+
     func testSnapshotConfirmsLostCancellationAndDisablesNewCancellations() {
         let model = model()
         model.withdrawMessage = { _, _ in "withdraw" }

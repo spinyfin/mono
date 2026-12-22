@@ -40,6 +40,10 @@ struct CoordinatorChatMessageWithdrawals {
         )
     }
 
+    mutating func markAccepted(clientMessageId: String) {
+        knownQueued?.insert(clientMessageId)
+    }
+
     mutating func connectionLost() {
         for id in entries.keys {
             entries[id]?.requestId = nil
