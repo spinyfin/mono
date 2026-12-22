@@ -4,6 +4,7 @@
 
 use super::helpers::*;
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Detect a conflict, returning `(attempt_id, revision_id)` of the
 /// engine-created merge-conflict revision.
@@ -84,7 +85,7 @@ async fn human_filed_revision_is_untouched() {
     park_blocked(&db, &conflict_revision);
 
     let human = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.clone())
                 .description("Please rename the helper")

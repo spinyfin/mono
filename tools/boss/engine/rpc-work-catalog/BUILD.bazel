@@ -35,6 +35,7 @@ _PROD_TEST_ALIASES = {
 _PROD_TEST_DEPS = [d for d in _DEPS if d != "//tools/boss/engine/rpc-handler-context"] + [
     "//tools/boss/engine/rpc-handler-context:rpc_handler_context_prod_test_support",
     "//tools/boss/engine/work-db-test-support",
+    "//tools/boss/engine/work-db-fixtures",
 ]
 
 _SRCS = glob(

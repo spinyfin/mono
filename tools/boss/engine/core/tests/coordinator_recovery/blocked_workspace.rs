@@ -1,6 +1,7 @@
 use super::helpers::*;
 use super::recovery_restage::bookmark_targets;
 use boss_engine_runtime::work::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 pub(super) fn blocked_pair(path: &std::path::Path) -> (Arc<WorkDb>, WorkExecution, WorkExecution) {
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(path.to_path_buf()).unwrap());
@@ -772,7 +773,7 @@ pub(super) async fn chain_harness(chain_root_pr: bool, origin: bool, conflict: b
             .unwrap();
     }
     let revision = if chain_root_pr {
-        db.create_revision(
+        db.fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Revise")

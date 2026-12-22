@@ -6,6 +6,7 @@
 use super::helpers::*;
 use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_engine_test_support::log_capture;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 /// Operators previously saw lease failures show up as a vague
 /// "no slot available" because the engine swallowed the cube
@@ -1607,7 +1608,7 @@ async fn pane_spawned_event_carries_spawn_config_details() {
     let db = Arc::new(boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(product.id.clone())
                 .name("Trivial chore")

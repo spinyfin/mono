@@ -7,6 +7,7 @@ use boss_protocol::{
     ProposalKind, ProposalState, ReviewBatchMemberRole, ReviewBatchMemberStatus, ReviewBatchPhase, ReviewBatchStatus,
     ReviewClassification, ReviewLanguageBucket, ReviewProfile, TaskKind, TaskStatus,
 };
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use super::{insert_revision_row, raw};
 use crate::test_support::*;
@@ -239,7 +240,7 @@ fn finding_verdict_payload_with_detail(
 fn make_held_revision(db: &WorkDb, cycle_root_id: &str, cycle_root_pr_url: &str, contributed_sha: &str) -> String {
     let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha("head-sha");
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(cycle_root_id)
                 .description("test revision ask")
@@ -2027,7 +2028,7 @@ fn assert_post_merge_followup_membership(in_project: bool) {
     let product = create_test_product(&db);
     let cycle_root = if in_project {
         let project = db
-            .create_project(CreateProjectInput {
+            .fixture_project(CreateProjectInput {
                 product_id: product.id.clone(),
                 name: "Origin project".to_owned(),
                 description: None,
@@ -2037,7 +2038,7 @@ fn assert_post_merge_followup_membership(in_project: bool) {
                 design_reasoning_effort_xhigh: false,
             })
             .unwrap();
-        db.create_task(
+        db.fixture_task(
             CreateTaskInput::builder()
                 .product_id(product.id.clone())
                 .project_id(project.id)
@@ -2108,7 +2109,7 @@ fn assert_post_merge_followup_membership(in_project: bool) {
         let listed = db.list_tasks(&product.id, Some(project_id), None, false).unwrap();
         assert!(listed.iter().any(|listed_task| listed_task.id == task.id));
         let next_task = db
-            .create_task(
+            .fixture_task(
                 CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project_id.clone())

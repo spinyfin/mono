@@ -1,5 +1,6 @@
 use super::helpers::*;
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[tokio::test]
 async fn stale_head_sha_supersedes_pending_crz() {
@@ -547,7 +548,7 @@ fn seed_pending_attempt_with_revision(
         .unwrap()
         .expect("pending attempt");
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(chore.to_owned())
                 .description("Resolve merge conflict against main")

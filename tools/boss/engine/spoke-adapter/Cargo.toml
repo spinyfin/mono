@@ -31,6 +31,7 @@ tracing = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+boss-work-db-fixtures = { path = "../work-db-fixtures" }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-host-enrollment = { path = "../host-enrollment" }
 rcgen = { workspace = true }

@@ -7,6 +7,7 @@
 use super::helpers::*;
 use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{CommentAnchor, CreateCommentInput, CreateInvestigationInput};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[test]
 fn slot_busy_occupant_walks_the_with_context_wrapped_chain() {
@@ -431,7 +432,7 @@ async fn scheduler_respects_worker_pool_capacity() {
         Arc::new(boss_engine_runtime::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap());
     let product = create_test_product(&db);
     let first_project = db
-        .create_project(CreateProjectInput {
+        .fixture_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: "Design A".to_owned(),
             description: None,
@@ -442,7 +443,7 @@ async fn scheduler_respects_worker_pool_capacity() {
         })
         .unwrap();
     let second_project = db
-        .create_project(CreateProjectInput {
+        .fixture_project(CreateProjectInput {
             product_id: product.id.clone(),
             name: "Design B".to_owned(),
             description: None,
@@ -452,7 +453,7 @@ async fn scheduler_respects_worker_pool_capacity() {
             design_reasoning_effort_xhigh: false,
         })
         .unwrap();
-    db.create_task(
+    db.fixture_task(
         CreateTaskInput::builder()
             .product_id(product.id.clone())
             .project_id(first_project.id.clone())
@@ -460,7 +461,7 @@ async fn scheduler_respects_worker_pool_capacity() {
             .build(),
     )
     .unwrap();
-    db.create_task(
+    db.fixture_task(
         CreateTaskInput::builder()
             .product_id(product.id.clone())
             .project_id(second_project.id.clone())

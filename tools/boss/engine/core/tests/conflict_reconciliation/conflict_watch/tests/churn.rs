@@ -1,5 +1,6 @@
 use super::helpers::*;
 use boss_work_db::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 // ----- Phase 6 #16: churn guard -----
 
@@ -418,7 +419,7 @@ async fn genuinely_dead_fourth_attempt_clears_in_progress_flag_and_surfaces_need
         .unwrap()
         .unwrap();
     let stray_rev = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&chore)
                 .description("Stray superseded conflict revision")

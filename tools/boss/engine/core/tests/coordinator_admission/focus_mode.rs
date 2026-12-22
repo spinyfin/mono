@@ -17,6 +17,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use boss_engine_runtime::work::WorkDbTestCreators;
+use boss_work_db_fixtures::WorkDbFixtures;
 use std::collections::HashSet;
 
 use super::helpers::*;
@@ -74,7 +75,7 @@ fn harness_with_review_head(head: &str) -> Harness {
 impl Harness {
     fn project(&self, name: &str) -> Project {
         self.db
-            .create_project(CreateProjectInput {
+            .fixture_project(CreateProjectInput {
                 product_id: self.product_id.clone(),
                 name: name.to_owned(),
                 description: None,
@@ -90,7 +91,7 @@ impl Harness {
     fn ready_project_task(&self, project: &Project, name: &str) -> (String, String) {
         let task = self
             .db
-            .create_task(
+            .fixture_task(
                 CreateTaskInput::builder()
                     .product_id(self.product_id.clone())
                     .project_id(project.id.clone())

@@ -6,6 +6,7 @@
 
 use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{DispatchFocus, DispatchFocusTargetKind, RequestExecutionInput};
+use boss_work_db_fixtures::WorkDbFixtures;
 
 use super::*;
 use crate::work::{PR_REVIEW_ADMISSION_DEFERRED_ATTENTION_KIND, ReviewBatchDispatch};
@@ -35,7 +36,7 @@ fn focus_elsewhere() -> DispatchFocus {
 fn hold_revision(db: &WorkDb, root_id: &str, launched: bool) -> String {
     let checker = FakePrStateChecker::always(PrOpenState::Open).with_head_sha(HEAD);
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(root_id)
                 .description("test revision ask")

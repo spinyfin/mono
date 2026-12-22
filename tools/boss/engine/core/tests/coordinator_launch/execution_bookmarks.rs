@@ -3,6 +3,7 @@ use boss_engine_recovery::execution_bookmark::LocalJj;
 use boss_engine_recovery_fixtures::create;
 use boss_engine_runtime::work::{FakePrStateChecker, PrOpenState, WorkDbTestCreators};
 use boss_engine_test_git::jj::JjRepo;
+use boss_work_db_fixtures::WorkDbFixtures;
 
 #[tokio::test]
 async fn fresh_dispatch_preserves_and_reports_work_without_legacy_bookmark_failures() {
@@ -186,7 +187,7 @@ async fn bound_pr_fixture(revision: bool) -> BoundPrFixture {
     let (_, chore_id) = make_pr_review_fixture(&db, Some("https://github.com/foo/bar/pull/99"));
     let (item, kind) = if revision {
         let task = db
-            .create_revision(
+            .fixture_revision(
                 boss_engine_runtime::work::CreateRevisionInput::builder()
                     .parent_task_id(chore_id)
                     .description("Review revision")
