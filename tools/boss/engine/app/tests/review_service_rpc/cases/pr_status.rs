@@ -1235,6 +1235,27 @@ fn parse_published_head_reads_cube_json_even_with_preamble() {
     assert!(pr_status::parse_published_head(r#"{"action":"created"}"#).is_none());
     assert!(pr_status::parse_published_head("head not-a-sha").is_none());
     assert!(pr_status::parse_published_head("head abcd").is_none());
+    let grok_combined = format!(
+        "exit: 0\ncheckleft: Found in post-merge review of https://github.com/spinyfin/mono/pull/9\n\
+         https://github.com/spinyfin/mono/pull/25\nhead {CHECKS_HEAD}\n\
+         github: head confirmed, mergeable (merge state clean), waited 0.4s\n"
+    );
+    assert_eq!(
+        pr_status::parse_published_announcement(&grok_combined),
+        Some(pr_status::PublishedAnnouncement {
+            sha: CHECKS_HEAD.to_owned(),
+            pr_url: Some("https://github.com/spinyfin/mono/pull/25".to_owned()),
+        })
+    );
+    assert_eq!(
+        pr_status::parse_published_announcement(
+            r#"{"action":"updated","url":"https://github.com/o/r/pull/1","github_head":"abc123"}"#
+        ),
+        Some(pr_status::PublishedAnnouncement {
+            sha: "abc123".to_owned(),
+            pr_url: Some("https://github.com/o/r/pull/1".to_owned()),
+        })
+    );
 }
 
 #[test]
@@ -1254,7 +1275,7 @@ fn announce_from_publication_output_requires_a_publication_command_and_verified_
 }
 
 #[test]
-fn announce_from_publication_output_does_not_attribute_a_head_to_an_unrelated_pr() {
+fn announce_from_publication_output_binds_two_line_head_to_the_published_pr() {
     let observations = boss_observation_contracts::ci_observations::CiObservations::default();
     let origin = "https://github.com/spinyfin/mono/pull/9";
     let published = "https://github.com/spinyfin/mono/pull/25";
@@ -1266,7 +1287,7 @@ fn announce_from_publication_output_does_not_attribute_a_head_to_an_unrelated_pr
         &[origin.to_owned(), published.to_owned()],
     );
     assert!(observations.announced_head(origin).is_none());
-    assert!(observations.announced_head(published).is_none());
+    assert_eq!(observations.announced_head(published).as_deref(), Some(CHECKS_HEAD));
 }
 
 #[test]
@@ -1746,6 +1767,87 @@ async fn checks_wait_without_announced_head_explains_how_to_publish() {
             .active(&fx.execution_id, boss_engine_utils::epoch_time::now_epoch_secs())
             .is_none()
     );
+}
+
+fn bind_pr_url(fx: &PrFixture, pr_url: Option<&str>) {
+    fx.server_state
+        .work_db
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?1 WHERE id = ?2",
+            rusqlite::params![pr_url, fx.task_id],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn checks_after_create_then_bind_observes_the_published_head() {
+    let fx = PrFixture::new();
+    let origin = "https://github.com/example/repo/pull/9";
+    bind_pr_url(&fx, None);
+    pr_status::announce_from_publication_output(
+        &fx.server_state.ci_observations,
+        "cube pr create --branch b --title t --body-file f",
+        &format!("checkleft: origin {origin}\n{}\nhead {CHECKS_HEAD}\n", fx.pr_url),
+        &[origin.to_owned(), fx.pr_url.clone()],
+    );
+    assert_eq!(
+        fx.server_state.ci_observations.announced_head(&fx.pr_url).as_deref(),
+        Some(CHECKS_HEAD)
+    );
+    assert!(fx.server_state.ci_observations.announced_head(origin).is_none());
+    bind_pr_url(&fx, Some(&fx.pr_url));
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD));
+    assert_eq!(view.pr_url.as_deref(), Some(fx.pr_url.as_str()));
+}
+
+#[tokio::test]
+async fn checks_after_update_observes_the_new_published_head() {
+    let fx = PrFixture::new();
+    let origin = "https://github.com/example/repo/pull/9";
+    fx.server_state.ci_observations.announce_head(&fx.pr_url, CHECKS_HEAD);
+    pr_status::announce_from_publication_output(
+        &fx.server_state.ci_observations,
+        "cube pr update --branch b",
+        &format!(
+            "exit: 0\ncheckleft: origin {origin}\n{}\nhead {CHECKS_HEAD_NEW}\n\
+             github: head confirmed, mergeable (merge state clean), waited 0.4s\n",
+            fx.pr_url
+        ),
+        &[origin.to_owned(), fx.pr_url.clone()],
+    );
+    assert_eq!(
+        fx.server_state.ci_observations.announced_head(&fx.pr_url).as_deref(),
+        Some(CHECKS_HEAD_NEW)
+    );
+    let _keep = fx.server_state.ci_observations.subscribe(&fx.pr_url);
+    publish_for(
+        &fx.server_state,
+        &fx.pr_url,
+        settled_probe(
+            &fx.pr_url,
+            CHECKS_HEAD_NEW,
+            OpenPrCiStatus::Clean,
+            vec![ci_leaf("build", CheckRole::Ci, LeafVerdict::Pass, true)],
+        ),
+    );
+    let view = checks_view(call_checks(&fx.server_state, Some(self_pid()), &fx.execution_id, false, None).await);
+    assert_eq!(view.outcome, PrChecksOutcome::Pass);
+    assert_eq!(view.head_sha.as_deref(), Some(CHECKS_HEAD_NEW));
 }
 
 #[tokio::test]

@@ -567,7 +567,7 @@ pub(super) async fn handle_get_pr_body(ctx: Dispatch, req: FrontendRequest) {
 /// A publication's verified GitHub head SHA, and the PR it belongs to when
 /// the command named one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PublishedAnnouncement {
+pub struct PublishedAnnouncement {
     pub sha: String,
     pub pr_url: Option<String>,
 }
@@ -580,7 +580,7 @@ pub fn parse_published_head(output: &str) -> Option<String> {
     parse_published_announcement(output).map(|published| published.sha)
 }
 
-pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncement> {
+pub fn parse_published_announcement(output: &str) -> Option<PublishedAnnouncement> {
     fn as_sha(value: &str) -> Option<String> {
         let sha = value.trim();
         (6..=64)
@@ -590,13 +590,19 @@ pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnno
             .map(str::to_owned)
     }
     fn from_value(value: &serde_json::Value) -> Option<PublishedAnnouncement> {
-        let sha = value.get("head").and_then(|head| head.as_str()).and_then(as_sha)?;
+        let sha = value
+            .get("head")
+            .and_then(|head| head.as_str())
+            .and_then(as_sha)
+            .or_else(|| value.get("github_head").and_then(|head| head.as_str()).and_then(as_sha))?;
         let pr_url = value
             .get("url")
             .and_then(|url| url.as_str())
             .map(str::trim)
             .filter(|url| !url.is_empty())
-            .map(str::to_owned);
+            .map(|url| {
+                boss_engine_completion::pr_url_capture::extract_pr_url_from_text(url).unwrap_or_else(|| url.to_owned())
+            });
         Some(PublishedAnnouncement { sha, pr_url })
     }
 
@@ -612,9 +618,19 @@ pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnno
         return Some(published);
     }
 
+    // Deployed `cube pr create|update` prints `{url}\nhead {sha}` (then an
+    // optional confirmation line). Grok's combined stdout+stderr and
+    // follow-up bodies that cite an origin PR put extra URLs in the same
+    // observation; the SHA still belongs to the URL on the preceding line,
+    // not to every URL in the text.
     let mut sha = None;
+    let mut url_before_head = None;
+    let mut last_url = None;
     for line in trimmed.lines() {
         let line = line.trim();
+        if let Some(url) = boss_engine_completion::pr_url_capture::extract_pr_url_from_text(line) {
+            last_url = Some(url);
+        }
         let rest = line
             .strip_prefix("head ")
             .or_else(|| line.strip_prefix("head: "))
@@ -623,11 +639,12 @@ pub(super) fn parse_published_announcement(output: &str) -> Option<PublishedAnno
             && let Some(parsed) = as_sha(rest)
         {
             sha = Some(parsed);
+            url_before_head = last_url.clone();
         }
     }
     let sha = sha?;
     let urls = boss_engine_completion::pr_url_capture::extract_all_pr_urls_from_text(output);
-    let pr_url = (urls.len() == 1).then(|| urls[0].clone());
+    let pr_url = url_before_head.or_else(|| (urls.len() == 1).then(|| urls[0].clone()));
     Some(PublishedAnnouncement { sha, pr_url })
 }
 
