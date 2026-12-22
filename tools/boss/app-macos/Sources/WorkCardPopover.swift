@@ -110,6 +110,7 @@ struct WorkCardPopoverView: View {
                     metadataRow("Phase", value: "\(ordinal)")
                 }
                 metadataPRRow(prURL: task.prURL)
+                metadataOriginPRRow
                 if let mergeIntent = task.mergeIntent {
                     metadataRow("Merge request", value: mergeIntent.popoverText)
                 }
@@ -470,6 +471,28 @@ struct WorkCardPopoverView: View {
                     .font(.body)
             }
         }
+    }
+
+    @ViewBuilder
+    private var metadataOriginPRRow: some View {
+        if let origin = originPRURL {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("From")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                PRURLLink(urlString: origin, font: .body)
+            }
+        }
+    }
+
+    private var originPRURL: String? {
+        let origin = model.originTask(for: task)
+        return resolveOriginPRURL(
+            for: task,
+            originRepoRemoteURL: origin?.repoRemoteURL,
+            originPRURL: origin?.prURL,
+            productRepoURL: model.product(withID: task.productID)?.repoRemoteURL
+        )
     }
 
     /// Doc affordance on the selected-card detail popover. Independent of

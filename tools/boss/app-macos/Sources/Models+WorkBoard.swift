@@ -414,6 +414,98 @@ func parseGitHubPRURL(_ urlString: String) -> (org: String, repo: String, number
     return (org: parts[0], repo: parts[1], number: parts[3])
 }
 
+/// Parse `owner/repo` from a github.com remote (HTTPS or SSH), matching
+/// `git_utils::repo_slug::parse_github_owner_repo`. Used to build an origin
+/// PR URL from `origin_pr_number` plus the product or task remote.
+func parseGitHubOwnerRepo(_ remoteURL: String) -> (org: String, repo: String)? {
+    var trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix("/") {
+        trimmed.removeLast()
+    }
+    if trimmed.hasSuffix(".git") {
+        trimmed = String(trimmed.dropLast(4))
+    }
+    guard let hostRange = trimmed.range(of: "github.com") else { return nil }
+    let afterHost = trimmed[hostRange.upperBound...]
+        .trimmingCharacters(in: CharacterSet(charactersIn: ":/"))
+    let parts = afterHost.split(separator: "/", omittingEmptySubsequences: true).prefix(2)
+    guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+    return (org: String(parts[0]), repo: String(parts[1]))
+}
+
+/// Canonical GitHub PR URL for `number` on `repoRemoteURL`. When the remote
+/// is missing or not github.com, falls back to the owner/repo of an already
+/// parseable PR URL on the same item (the item's own PR, never the title).
+func githubPullRequestURL(
+    number: Int?,
+    repoRemoteURL: String?,
+    fallbackPRURL: String? = nil
+) -> String? {
+    guard let number, number > 0 else { return nil }
+    if let remote = repoRemoteURL, let parsed = parseGitHubOwnerRepo(remote) {
+        return "https://github.com/\(parsed.org)/\(parsed.repo)/pull/\(number)"
+    }
+    if let fallback = fallbackPRURL, let parsed = parseGitHubPRURL(fallback) {
+        return "https://github.com/\(parsed.org)/\(parsed.repo)/pull/\(number)"
+    }
+    return nil
+}
+
+/// Resolves the origin PR URL for `task`, returning `nil` when there is no
+/// origin PR number, when the origin repo cannot be determined safely, or
+/// when the resolved URL points to the same PR as `task.prURL`.
+///
+/// When `task.originTaskShortId` is `nil` (for example a follow-up routed
+/// across products, where the engine drops `origin_task_short_id` but keeps
+/// `origin_pr_number`), we do not guess the repository from this item's own
+/// product remote or repo override.
+func resolveOriginPRURL(
+    for task: WorkTask,
+    originRepoRemoteURL: String? = nil,
+    originPRURL: String? = nil,
+    productRepoURL: String? = nil
+) -> String? {
+    guard let number = task.originPrNumber, number > 0 else { return nil }
+    guard task.originTaskShortId != nil else { return nil }
+
+    func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    let url: String?
+    if let originPRURL, let parsed = parseGitHubPRURL(originPRURL) {
+        url = "https://github.com/\(parsed.org)/\(parsed.repo)/pull/\(number)"
+    } else if let originRepoRemoteURL = nonEmptyTrimmed(originRepoRemoteURL) {
+        url = githubPullRequestURL(
+            number: number,
+            repoRemoteURL: originRepoRemoteURL,
+            fallbackPRURL: nil
+        )
+    } else {
+        let remote = nonEmptyTrimmed(task.repoRemoteURL) ?? nonEmptyTrimmed(productRepoURL)
+        url = githubPullRequestURL(
+            number: number,
+            repoRemoteURL: remote,
+            fallbackPRURL: task.prURL ?? task.revisionParentPrUrl
+        )
+    }
+
+    guard let url, !url.isEmpty else { return nil }
+    if let own = task.prURL, !own.isEmpty, sameGitHubPR(own, url) {
+        return nil
+    }
+    return url
+}
+
+/// Footer label for an origin PR: `from repo#n` (or `from org/repo#n` when
+/// the repo name is ambiguous on the board). Distinct from the item's own PR.
+func originPullRequestLinkTitle(url: String, ambiguousRepoNames: Set<String>?) -> String {
+    let label = pullRequestLinkLabel(for: url, ambiguousRepoNames: ambiguousRepoNames) ?? url
+    return "from \(label)"
+}
+
 /// Normalized identity shared by review lookups and PR link deduplication.
 enum ReviewPRIdentity: Hashable {
     case github(org: String, repo: String, number: String)
@@ -440,21 +532,32 @@ func sameGitHubPR(_ a: String, _ b: String) -> Bool {
 }
 
 /// Repo names (lowercased) that appear with two or more distinct orgs
-/// across the supplied card set's PR URLs. A name in this set means
-/// `repo#n` alone is ambiguous on the current board, so the kanban
-/// must fall back to the full `org/repo#n` label for that PR.
+/// across the supplied card set's PR URLs (including resolved origin PR
+/// URLs). A name in this set means `repo#n` alone is ambiguous on the
+/// current board, so the kanban must fall back to the full `org/repo#n`
+/// label for that PR.
 ///
 /// Non-GitHub PR URLs and cards without a PR URL are ignored — they
 /// can never collide on a repo-name basis.
-func ambiguousPRRepoNames(in cards: [WorkTask]) -> Set<String> {
+func ambiguousPRRepoNames(
+    in cards: [WorkTask],
+    productRepoURL: (WorkTask) -> String? = { _ in nil },
+    originTask: (WorkTask) -> WorkTask? = { _ in nil }
+) -> Set<String> {
     var orgsByRepo: [String: Set<String>] = [:]
+    func record(_ urlString: String?) {
+        guard let urlString, let parsed = parseGitHubPRURL(urlString) else { return }
+        orgsByRepo[parsed.repo.lowercased(), default: []].insert(parsed.org.lowercased())
+    }
     for task in cards {
-        guard let prURL = task.prURL,
-              let parsed = parseGitHubPRURL(prURL)
-        else { continue }
-        let repoKey = parsed.repo.lowercased()
-        let orgKey = parsed.org.lowercased()
-        orgsByRepo[repoKey, default: []].insert(orgKey)
+        record(task.prURL)
+        let origin = originTask(task)
+        record(resolveOriginPRURL(
+            for: task,
+            originRepoRemoteURL: origin?.repoRemoteURL,
+            originPRURL: origin?.prURL,
+            productRepoURL: productRepoURL(task)
+        ))
     }
     return Set(orgsByRepo.compactMap { $0.value.count > 1 ? $0.key : nil })
 }

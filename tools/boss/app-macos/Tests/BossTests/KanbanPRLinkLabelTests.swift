@@ -198,6 +198,100 @@ final class KanbanPRLinkLabelTests: XCTestCase {
         )
     }
 
+    func testParseGitHubOwnerRepoAcceptsSSHAndHTTPS() {
+        let ssh = parseGitHubOwnerRepo("git@github.com:spinyfin/mono.git")
+        XCTAssertEqual(ssh?.org, "spinyfin")
+        XCTAssertEqual(ssh?.repo, "mono")
+        let https = parseGitHubOwnerRepo("https://github.com/spinyfin/mono")
+        XCTAssertEqual(https?.org, "spinyfin")
+        XCTAssertEqual(https?.repo, "mono")
+        XCTAssertNil(parseGitHubOwnerRepo("https://gitlab.com/spinyfin/mono.git"))
+    }
+
+    func testGithubPullRequestURLBuildsFromRemoteAndFallback() {
+        XCTAssertEqual(
+            githubPullRequestURL(
+                number: 5313,
+                repoRemoteURL: "git@github.com:spinyfin/mono.git"
+            ),
+            "https://github.com/spinyfin/mono/pull/5313"
+        )
+        XCTAssertEqual(
+            githubPullRequestURL(
+                number: 5313,
+                repoRemoteURL: nil,
+                fallbackPRURL: "https://github.com/spinyfin/mono/pull/5401"
+            ),
+            "https://github.com/spinyfin/mono/pull/5313"
+        )
+        XCTAssertNil(githubPullRequestURL(number: 5313, repoRemoteURL: nil))
+        XCTAssertNil(githubPullRequestURL(number: 0, repoRemoteURL: "git@github.com:spinyfin/mono.git"))
+        XCTAssertEqual(
+            originPullRequestLinkTitle(
+                url: "https://github.com/spinyfin/mono/pull/5313",
+                ambiguousRepoNames: []
+            ),
+            "from mono#5313"
+        )
+    }
+
+    func testResolveOriginPRURLCrossProductAndOriginOverride() {
+        var crossProduct = makeTaskWithPR(nil)
+        crossProduct.originPrNumber = 5313
+        crossProduct.originTaskShortId = nil
+        crossProduct.repoRemoteURL = "git@github.com:other/target.git"
+        XCTAssertNil(resolveOriginPRURL(
+            for: crossProduct,
+            productRepoURL: "git@github.com:other/target.git"
+        ))
+
+        var followup = makeTaskWithPR("https://github.com/spinyfin/mono/pull/5401")
+        followup.originPrNumber = 5313
+        followup.originTaskShortId = 42
+        XCTAssertEqual(
+            resolveOriginPRURL(
+                for: followup,
+                originRepoRemoteURL: "git@github.com:spinyfin/mono.git",
+                originPRURL: "https://github.com/acme/custom-repo/pull/5313",
+                productRepoURL: "git@github.com:spinyfin/mono.git"
+            ),
+            "https://github.com/acme/custom-repo/pull/5313"
+        )
+        XCTAssertEqual(
+            resolveOriginPRURL(
+                for: followup,
+                originRepoRemoteURL: "git@github.com:acme/override-repo.git",
+                originPRURL: nil,
+                productRepoURL: "git@github.com:spinyfin/mono.git"
+            ),
+            "https://github.com/acme/override-repo/pull/5313"
+        )
+        var samePR = followup
+        samePR.prURL = "https://github.com/acme/override-repo/pull/5313"
+        XCTAssertNil(resolveOriginPRURL(
+            for: samePR,
+            originRepoRemoteURL: "git@github.com:acme/override-repo.git",
+            originPRURL: nil,
+            productRepoURL: "git@github.com:spinyfin/mono.git"
+        ))
+    }
+
+    func testAmbiguousPRRepoNamesIncludesResolvedOriginPRs() {
+        let own = makeTaskWithPR("https://github.com/linkedin-eng/foo/pull/1")
+        var followup = makeTaskWithPR(nil)
+        followup.originTaskShortId = 10
+        followup.originPrNumber = 99
+        let cards = [own, followup]
+
+        let result = ambiguousPRRepoNames(
+            in: cards,
+            productRepoURL: { task in
+                task.id == followup.id ? "git@github.com:linkedin-multiproduct/foo.git" : nil
+            }
+        )
+        XCTAssertEqual(result, ["foo"])
+    }
+
     // MARK: - ChatViewModel.ambiguousVisibleRepoNames
 
     /// End-to-end through `visibleWorkItems`: two cards on the board

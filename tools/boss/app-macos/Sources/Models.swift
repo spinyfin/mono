@@ -329,11 +329,12 @@ struct WorkTask: Identifiable, Hashable {
     var reviewGuideSkipReason: String? = nil
 
     /// Short id of the reviewed task that produced this follow-up.
-    /// `nil` for every task whose `kind` is not `"followup"`.
+    /// Set on follow-ups and on review-scope decision chores; `nil` otherwise.
     /// Mirrors `Task.origin_task_short_id` on the wire.
     var originTaskShortId: Int? = nil
-    /// GitHub PR number that was under review when the findings were filed.
-    /// `nil` for every task whose `kind` is not `"followup"`.
+    /// GitHub PR number this row refers back to. Set on follow-ups and on
+    /// review-scope decision chores; `nil` otherwise. Combined with the
+    /// product (or per-task) repo to build the origin PR link on the card.
     /// Mirrors `Task.origin_pr_number` on the wire.
     var originPrNumber: Int? = nil
 
