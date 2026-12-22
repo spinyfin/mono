@@ -1586,6 +1586,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::BEDROCK_USAGE_CAPTURE_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG)
+                .to_string(),
+        )?;
         work_db.record_driver_cli_admission(boss_protocol::DRIVER_SLUG_BEDROCK, None)?;
         work_db
             .set_review_driver_recovery(feature_flags.is_enabled(boss_feature_flags::REVIEW_DRIVER_RECOVERY_FLAG))?;

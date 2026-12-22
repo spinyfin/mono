@@ -6,7 +6,7 @@ enum ExperimentReadoutComponentScene {
         name: "experiment-readout",
         summary: "Experiment treatment and outcome comparison",
         defaultSize: CGSize(width: 1100, height: 1700),
-        states: ["populated", "qualifying", "empty", "withheld", "error"],
+        states: ["populated", "left-out-note", "qualifying", "empty", "withheld", "error"],
         makeView: { context in
             let report = try ExperimentReadoutFixtures.report(state: context.state ?? "populated")
             let snapshot = context.state == "error" ? nil : ExperimentComparisonBuilder.buildExperiment(
@@ -68,6 +68,12 @@ enum ExperimentReadoutFixtures {
                 report.outcomes.wholeFamilyReadout = nil
                 report.outcomes.timing = ExperimentTiming(running: false, stateChangedInWindow: false)
             }
+        }
+        if state == "left-out-note" {
+            report.outcomes.notes = [
+                "treatment: 12 credit-billed runs (4 merged families) have no dollar price and 3 runs never launched; neither counts as unpriced.",
+                "control: 8 credit-billed runs (3 merged families) have no dollar price and 2 runs never launched; neither counts as unpriced.",
+            ]
         }
         if state == "withheld" {
             report.outcomes.timing?.switchedOnEpochS = nil

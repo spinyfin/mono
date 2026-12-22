@@ -1013,14 +1013,25 @@ pub struct FamilyOutcomeMetrics {
     /// Merged families left out of `tokens_per_merged_family` because at least
     /// one of their launched, token-billed runs has no token measurement.
     /// Families left out only because they used a credit-billed driver are in
-    /// [`Self::merged_families_credit_billed`].
+    /// [`Self::merged_families_tokens_credit_billed`].
     #[serde(default)]
     #[builder(default)]
     pub merged_families_tokens_unmeasured: u64,
-    /// Merged families whose only obstacle to a token total and a dollar cost
-    /// is a run billed in provider credits (Kiro). Credits are never converted,
-    /// so these families are in no token or cost mean, and they count neither
-    /// for nor against the priced share.
+    /// Merged families left out of `tokens_per_merged_family` and the per-class
+    /// token means only because they included a credit-billed (Kiro) run while
+    /// every launched, token-billed run was measured. Together with the
+    /// measured and unmeasured (and cache-creation not-provided) counts, this
+    /// partitions `merged_families` even when a family also has a measured,
+    /// unpriced run that keeps it in [`Self::merged_families_cost_unpriced`].
+    #[serde(default)]
+    #[builder(default)]
+    pub merged_families_tokens_credit_billed: u64,
+    /// Merged families whose only obstacle to a dollar cost is a run billed in
+    /// provider credits (Kiro). Credits are never converted, so these families
+    /// are in no cost mean, and they count neither for nor against the priced
+    /// share. A family that also has an unpriced run counts in
+    /// [`Self::merged_families_cost_unpriced`] instead; token-side credit
+    /// exclusions are in [`Self::merged_families_tokens_credit_billed`].
     #[serde(default)]
     #[builder(default)]
     pub merged_families_credit_billed: u64,

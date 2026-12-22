@@ -1304,6 +1304,13 @@ async fn reap_and_release_lease(
     }
     ctx.breaker.forget(&execution.id);
 
+    crate::run_cost::capture_reconcile_final_run_cost_for_execution(
+        ctx.work_db,
+        &execution.id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
+
     // `mark_execution_orphaned` preserves `workspace_path`, so the pre-call
     // `execution` snapshot is still current.
     crate::driver_teardown::teardown_driver_workspace(

@@ -28,6 +28,25 @@ async fn bedrock_usage_capture_toggle_and_unset_reach_the_capture_reader() {
 }
 
 #[tokio::test]
+async fn reconcile_final_cost_capture_toggle_and_unset_reach_the_capture_reader() {
+    let (state, _dir) = test_server_state();
+    let sink = make_session_sink();
+    let flag = boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+    set(&state, &sink, "reconcile-capture-off", flag, false, Some("bossctl")).await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("false"));
+    crate::app::engine_meta::handle_unset_feature_flag(
+        dispatch(&state, &sink, "reconcile-capture-default"),
+        FrontendRequest::UnsetFeatureFlag {
+            name: flag.to_owned(),
+            source: Some("bossctl".to_owned()),
+        },
+    )
+    .await;
+    assert_eq!(state.work_db.get_metadata(flag).unwrap().as_deref(), Some("true"));
+}
+
+#[tokio::test]
 async fn bedrock_startup_loads_the_persisted_harness_switch() {
     let _switch = boss_engine_driver::test_support::bedrock_opencode_override(true);
     let (state, dir) = test_server_state();

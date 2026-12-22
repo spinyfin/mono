@@ -663,6 +663,15 @@ async fn reap_dead_execution(
     // cannot strand an attention item after the slot is gone.
     crate::stale_worker_sweep::resolve_stale_worker_attention_for_execution(work_db, execution);
 
+    // Capture any remaining on-disk transcript usage before driver teardown
+    // removes per-run state outside the workspace.
+    crate::run_cost::capture_reconcile_final_run_cost_for_execution(
+        work_db,
+        execution_id,
+        crate::run_cost::process_run_cost_capture(),
+    )
+    .await;
+
     // Reap termination path (dead-pid reconcile): tear down any
     // driver-owned state outside the workspace. `mark_execution_orphaned`
     // preserves `workspace_path`, so the pre-call `execution` snapshot is

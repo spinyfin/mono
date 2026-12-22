@@ -235,6 +235,11 @@ impl RunCostCapture {
             .await
     }
 
+    /// Whether this instance still holds an incremental tail for `execution_id`.
+    pub fn has_tail(&self, execution_id: &str) -> bool {
+        self.core.has_tail(execution_id)
+    }
+
     pub fn forget(&self, execution_id: &str) {
         if let Some(handles) = self
             .delayed
@@ -500,6 +505,35 @@ pub async fn capture_final_run_cost_for_execution(
     }
 }
 
+/// Best-effort final transcript cost capture for orphan/reconcile recovery
+/// sweeps before driver teardown.
+///
+/// Gated by the default-ON `reconcile_final_cost_capture` runtime kill switch
+/// (mirrored into `work_db` metadata). When off, returns immediately so
+/// recovery teardown and release continue unaffected. When on, captures final
+/// usage and then calls [`RunCostCapture::forget`] so terminal paths that run
+/// after pane release do not re-retain a dead `RunCostTail` entry until engine
+/// restart.
+pub async fn capture_reconcile_final_run_cost_for_execution(
+    work_db: &crate::work::WorkDb,
+    execution_id: &str,
+    capture: &RunCostCapture,
+) {
+    match work_db.get_metadata(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG) {
+        Ok(Some(value)) if value == "false" => return,
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                execution_id,
+                %error,
+                "failed to read reconcile_final_cost_capture flag; proceeding with default-on final capture",
+            );
+        }
+    }
+    capture_final_run_cost_for_execution(work_db, execution_id, capture).await;
+    capture.forget(execution_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +640,65 @@ mod tests {
         assert!(
             discover_codex_transcript_in_root(&db, &execution.id, &root).is_none(),
             "several validated rollouts stay unbound"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_final_run_cost_capture_honours_kill_switch_and_evicts_tail() {
+        let (dir, db) = open_db();
+        let product = create_product(&db);
+        let task = create_test_chore(&db, &product, "reconcile final cost capture");
+        let execution = create_ready_chore_execution(&db, &task.id);
+        db.create_run(
+            boss_protocol::CreateRunInput::builder()
+                .execution_id(&execution.id)
+                .agent_id("worker")
+                .status("running")
+                .build(),
+        )
+        .unwrap();
+
+        let transcript_path = dir.path().join("reconcile-transcript.jsonl");
+        std::fs::write(
+            &transcript_path,
+            concat!(
+                r#"{"type":"assistant","message":{"id":"msg-1","model":"claude-sonnet-5-5","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        db.set_run_transcript_path(&execution.id, transcript_path.to_str().unwrap())
+            .unwrap();
+
+        let capture = RunCostCapture::new();
+
+        // Kill switch OFF: skips capture (run stays unmeasured) and does not
+        // insert a tail entry.
+        db.set_metadata(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG, "false")
+            .unwrap();
+        capture_reconcile_final_run_cost_for_execution(&db, &execution.id, &capture).await;
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens, None);
+        assert_eq!(records[0].output_tokens, None);
+        assert_eq!(records[0].model, None);
+        assert!(!capture.has_tail(&execution.id));
+
+        // Kill switch ON (explicit or unset): captures usage and forgets the
+        // tail entry so post-release sweeps do not retain it until restart.
+        db.set_metadata(boss_feature_flags::RECONCILE_FINAL_COST_CAPTURE_FLAG, "true")
+            .unwrap();
+        // Simulate release_pane having already evicted any prior tail entry.
+        capture.forget(&execution.id);
+        capture_reconcile_final_run_cost_for_execution(&db, &execution.id, &capture).await;
+
+        let records = db.cost_records_for_window(0, i64::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_tokens, Some(80));
+        assert_eq!(records[0].output_tokens, Some(20));
+        assert!(
+            !capture.has_tail(&execution.id),
+            "reconcile final capture must evict the execution's RunCostTail after persisting"
         );
     }
 }
