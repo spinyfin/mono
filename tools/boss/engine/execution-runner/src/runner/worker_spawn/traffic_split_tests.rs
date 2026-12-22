@@ -1,5 +1,6 @@
 use super::*;
 use boss_protocol::{CreateChoreInput, CreateExecutionInput, DriverTrafficSplit, ExecutionStatus, ReasoningMode};
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 #[tokio::test]
 async fn launch_rechecks_shares_changed_after_claim_for_implementations_revisions_and_reviews() {
@@ -31,7 +32,7 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
             ] {
                 db.set_driver_traffic_split(old_split).unwrap();
                 let chore = db
-                    .create_chore(
+                    .fixture_chore(
                         CreateChoreInput::builder()
                             .product_id(&product.id)
                             .name(format!("queued large worker {kind} {old_split:?}"))
@@ -114,7 +115,7 @@ async fn launch_surfaces_allocation_errors_instead_of_using_engine_default() {
     let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let chore = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("no launchable share")
@@ -183,7 +184,7 @@ async fn tier_row_with_grok_product_default_spawns_on_the_allocated_driver() {
             ReasoningMode::Investigation
         };
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name("tier row under a grok product default")
@@ -280,7 +281,7 @@ async fn agy_uses_row_effort_and_execution_role_at_composition() {
         ),
     ] {
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name(format!(
@@ -369,7 +370,7 @@ async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments()
         ),
     ] {
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 CreateChoreInput::builder()
                     .product_id(&product.id)
                     .name(format!("Kiro pinned at zero share: {model}"))

@@ -459,6 +459,7 @@ fn deferred_declarations_for(work_db: &WorkDb, work_item_id: &str) -> Vec<String
 mod tests {
     use crate::supersession_scan::{hit_lines, scan_supersession_language};
     use boss_pr_review::render_supersession_flag_block;
+    use boss_work_db_test_support::WorkDbFixtures as _;
     #[test]
     fn render_block_empty_when_no_hits() {
         assert_eq!(render_supersession_flag_block(&[]), "");
@@ -518,7 +519,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Run durable Astra-high guide jobs")
@@ -544,7 +545,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Run durable Astra-high guide jobs")
@@ -563,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Restore the broker the first pass inlined away.")
@@ -604,7 +605,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Fix the findings.")
@@ -667,7 +668,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -684,7 +685,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -716,7 +717,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -733,7 +734,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -774,7 +775,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -791,7 +792,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -850,7 +851,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -867,7 +868,7 @@ mod tests {
         })
         .unwrap();
         let chore = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -887,7 +888,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Restore the broker the first pass inlined away.")
@@ -952,7 +953,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Run durable Astra-high guide jobs")
@@ -971,7 +972,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Restore the broker the first pass inlined away.")
@@ -1021,7 +1022,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1040,7 +1041,7 @@ mod tests {
         )
         .unwrap();
         let rev1 = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description(
@@ -1060,7 +1061,7 @@ mod tests {
         )
         .unwrap();
         let rev2 = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Address the second round of review findings.")
@@ -1090,7 +1091,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1112,7 +1113,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Address the review findings.")
@@ -1144,7 +1145,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -1161,7 +1162,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -1181,7 +1182,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(task.id.clone())
                     .description("Restore the broker the first pass inlined away.")
@@ -1211,7 +1212,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -1228,7 +1229,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -1286,7 +1287,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1407,7 +1408,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1451,7 +1452,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1470,7 +1471,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description(
@@ -1504,7 +1505,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1546,7 +1547,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let chore = db
-            .create_chore(
+            .fixture_chore(
                 boss_protocol::CreateChoreInput::builder()
                     .product_id(product.id.clone())
                     .name("Importer")
@@ -1565,7 +1566,7 @@ mod tests {
         )
         .unwrap();
         let revision = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(chore.id.clone())
                     .description("Address the review findings.")
@@ -1605,7 +1606,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -1622,7 +1623,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())
@@ -1667,7 +1668,7 @@ mod tests {
         insert_host(&db);
         let product = create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -1684,7 +1685,7 @@ mod tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())

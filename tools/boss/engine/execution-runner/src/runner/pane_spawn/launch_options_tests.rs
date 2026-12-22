@@ -7,6 +7,7 @@ use crate::feature_flags::{
 };
 use crate::runner::worker_spawn::application;
 use crate::work::TreatmentApplication;
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 fn arms_for(key: &str, arm: ExperimentArm) -> ExperimentArmSet {
     let mut set = ExperimentArmSet::new();
@@ -545,7 +546,7 @@ fn retired_instruction_treatment_is_absent_from_launch_lines_and_persisted_paylo
 
         for (treated, arms) in [(true, &treated_arms), (false, &control_arms)] {
             let chore = db
-                .create_chore(
+                .fixture_chore(
                     CreateChoreInput::builder()
                         .product_id(&product_id)
                         .name(format!("{slug} treated={treated}"))

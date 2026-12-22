@@ -2231,6 +2231,7 @@ mod review_guide_profile_tests {
     //! Review-guide spawn profile tests: the fixed Astra profile.
 
     use super::*;
+    use boss_work_db_test_support::WorkDbFixtures as _;
 
     #[test]
     fn resolve_review_guide_spawn_config_pins_codex_astra_medium() {
@@ -2278,7 +2279,7 @@ mod review_guide_profile_tests {
         let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         let project = db
-            .create_project(
+            .fixture_project(
                 boss_protocol::CreateProjectInput::builder()
                     .product_id(product.id.clone())
                     .name("review-guides")
@@ -2295,7 +2296,7 @@ mod review_guide_profile_tests {
         })
         .unwrap();
         let task = db
-            .create_task(
+            .fixture_task(
                 boss_protocol::CreateTaskInput::builder()
                     .product_id(product.id.clone())
                     .project_id(project.id.clone())

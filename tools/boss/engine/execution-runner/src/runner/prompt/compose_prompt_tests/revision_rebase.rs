@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 #[test]
 fn conflict_prompt_uses_the_diagnosed_tip_independently_of_the_recorded_base() {
@@ -81,7 +82,7 @@ fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
     )
     .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             boss_protocol::CreateRevisionInput::builder()
                 .parent_task_id(&parent.id)
                 .description("Address review")

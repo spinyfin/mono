@@ -3,6 +3,7 @@
 
 use super::*;
 use boss_protocol::ExecutionKind;
+use boss_work_db_test_support::WorkDbFixtures as _;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -28,7 +29,7 @@ async fn worker_prompt_lists_sibling_open_questions_but_not_unrelated_prs() {
                 continue;
             }
             let revision = db
-                .create_revision(
+                .fixture_revision(
                     boss_protocol::CreateRevisionInput::builder()
                         .parent_task_id(&root.id)
                         .description(format!("Fix {ask}"))

@@ -21,6 +21,7 @@ mod pr_state;
 mod review_guide;
 mod sqlite_vm_steps;
 
+pub use boss_work_db_fixtures::WorkDbFixtures;
 pub use db_template::open_db;
 pub use fixtures::{
     TEST_REPO_REMOTE_URL, create_active_chore, create_product, create_ready_chore_execution, create_test_chore,

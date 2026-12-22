@@ -8,6 +8,7 @@ use crate::feature_flags::{
 };
 use crate::work::Task;
 use boss_protocol::{ExecutionStatus, TaskStatus};
+use boss_work_db_test_support::WorkDbFixtures as _;
 
 const RULE: &str = "**Batch independent tool calls.**";
 const LONG_COMMAND_RULE: &str = "**Long commands.**";
@@ -373,7 +374,7 @@ fn mint_evidence_ci_fix(db: &WorkDb, workspace: &Path, effort: boss_protocol::Ef
         )
         .unwrap();
     let revision = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(parent.id.clone())
                 .description("Fix failing unit test.")
@@ -1126,7 +1127,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     let product = crate::test_support::create_test_product(&db);
 
     let grok_task = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Grok work")
@@ -1164,7 +1165,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     );
 
     let claude_task = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Claude work")
@@ -1223,7 +1224,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     )
     .unwrap();
     let project = db
-        .create_project(
+        .fixture_project(
             CreateProjectInput::builder()
                 .product_id(&product.id)
                 .name("CI fix project")
@@ -1243,7 +1244,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     flags.set(CI_FIX_STANDARD_TIER_V2_AB_SPLIT_FLAG, false).unwrap();
 
     let task_yielded = db
-        .create_task(
+        .fixture_task(
             CreateTaskInput::builder()
                 .product_id(&product.id)
                 .project_id(&project.id)
@@ -1288,7 +1289,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     // Case 2: Standard CI-fix revision keeps the `grok` driver, steps effort down
     // from `Medium` to `Small`, and records `claude_lean_environment_v2` as `not_applicable`.
     let task_standard = db
-        .create_task(
+        .fixture_task(
             CreateTaskInput::builder()
                 .product_id(&product.id)
                 .project_id(&project.id)
@@ -1349,7 +1350,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
 
     let product = crate::test_support::create_test_product(&db);
     let task = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Unknown driver")
@@ -1540,7 +1541,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
                 db.set_ci_remediation_failure_detail(&attempt.id, detail).unwrap();
             }
             let revision = db
-                .create_revision(
+                .fixture_revision(
                     CreateRevisionInput::builder()
                         .parent_task_id(parent.id.clone())
                         .description("Fix CI failure.")
@@ -2014,7 +2015,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     // 1. Filed work (TaskImplementation, Medium, Standard, Codex) -> effort_value "medium" (down from "high"),
     //    model unchanged ("gpt-6-astra"), arm + effort recorded, CLI passes `-c model_reasoning_effort=medium`.
     let root_task = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Codex standard implementation")
@@ -2149,7 +2150,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     ];
     for (label, exec_kind, created_via, level, expected_effort) in family_stages {
         let rev = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(&root_task.id)
                     .description(format!("Revision {label}"))
@@ -2230,7 +2231,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
         ),
     ] {
         let rev = db
-            .create_revision(
+            .fixture_revision(
                 CreateRevisionInput::builder()
                     .parent_task_id(&root_task.id)
                     .description(format!("Revision {label}"))
@@ -2285,7 +2286,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     // 3. An investigation-reasoning revision in that same Standard PR family records the family's arm
     //    (never mixing the family) but is NOT treated and does not match the run predicate.
     let inv_rev = db
-        .create_revision(
+        .fixture_revision(
             CreateRevisionInput::builder()
                 .parent_task_id(&root_task.id)
                 .description("No-evidence CI fix")
@@ -2339,7 +2340,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
 
     // 4. An investigation-reasoning Codex root family records not_applicable and is never treated.
     let inv_root = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Codex investigation root")
@@ -2381,7 +2382,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
 
     // 5. A Claude standard-reasoning root family records not_applicable and is never treated.
     let claude_root = db
-        .create_chore(
+        .fixture_chore(
             CreateChoreInput::builder()
                 .product_id(&product.id)
                 .name("Claude standard root")
