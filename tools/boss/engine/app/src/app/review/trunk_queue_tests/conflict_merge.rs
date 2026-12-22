@@ -84,6 +84,7 @@ async fn press_merge(state: &Arc<ServerState>, work_item_id: &str) -> FrontendEv
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: work_item_id.to_owned(),
+            design_plan_consent: None,
         },
     )
     .await;

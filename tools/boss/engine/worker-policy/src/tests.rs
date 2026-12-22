@@ -392,6 +392,7 @@ fn coordinator_verbs_stay_closed() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: "task_1".into(),
+            design_plan_consent: None,
         },
         FrontendRequest::RecreateCoordinator {
             force_without_handoff: false,

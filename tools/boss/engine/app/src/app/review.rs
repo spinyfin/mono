@@ -87,6 +87,7 @@ pub(super) async fn handle_merge_when_ready(ctx: Dispatch, req: FrontendRequest)
     let FrontendRequest::MergeWhenReady {
         work_item_id,
         confirmed_revisions,
+        design_plan_consent: _,
     } = req
     else {
         unreachable!()

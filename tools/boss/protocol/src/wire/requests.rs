@@ -1939,6 +1939,10 @@ remaining_requests! {
         /// or changed statuses require another confirmation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         confirmed_revisions: Vec<crate::OpenMergeRevision>,
+        /// Design plan the person reviewed when they clicked Merge, when known.
+        /// JSON that omits the key deserializes as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_plan_consent: Option<crate::DesignPlanMergeConsent>,
     },
 
     /// Bulk snapshot of every registered counter and gauge, bypassing

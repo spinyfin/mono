@@ -64,6 +64,7 @@ async fn disabled_auto_merge_accepts_a_durable_waiting_request() {
             FrontendRequest::MergeWhenReady {
                 confirmed_revisions: vec![],
                 work_item_id: chore.id.clone(),
+                design_plan_consent: None,
             },
         )
         .await;
@@ -127,6 +128,7 @@ async fn typed_push_restriction_creates_attention_item() {
         FrontendRequest::MergeWhenReady {
             confirmed_revisions: vec![],
             work_item_id: chore.id.clone(),
+            design_plan_consent: None,
         },
     )
     .await;
