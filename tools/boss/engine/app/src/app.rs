@@ -1513,17 +1513,16 @@ impl ServerState {
                 "feature-flags: load failed; falling back to registry defaults",
             );
         }
-        // Resolve the engine's own inference provider once, here, and install
-        // it process-wide so paths too deep to thread a handle through (the
-        // attentions backstop, reached from the completion handler with only a
-        // `&WorkDb`) reach the same one. `utility_model()` logs which provider
-        // it picked and why, including the fall-back-to-default case.
-        // Every call it resolves is recorded in the utility-call usage ledger,
-        // which is why this waits for the feature flags.
+        // Resolve the engine's own inference provider once, here. Every call
+        // it resolves is recorded in the utility-call usage ledger, which is
+        // why this waits for the feature flags. Process-wide installation
+        // (`boss_engine_utility_model::install`) happens in
+        // `server::serve_with_overrides` rather than here so throwaway test
+        // `ServerState` instances do not permanently pin their `Arc<WorkDb>`
+        // inside the global `OnceLock`.
         let utility_model = cfg.install_utility_model(utility_model_override, |provider| {
             boss_engine_utility_usage::metered(provider, work_db.clone(), feature_flags.clone())
         });
-        boss_engine_utility_model::install(utility_model.clone());
         // One-time startup signal so the missing-credential case is
         // immediately visible in engine stderr — the chore calls out
         // that the summarizer used to drop this silently and the user

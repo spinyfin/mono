@@ -662,6 +662,7 @@ async fn serve_scoped(
 
     pre_bind.mark("server_state");
     super::panic_hook::install(&server_state);
+    boss_engine_utility_model::install(server_state.utility_model.clone());
 
     // Local host capability discovery (`uname`, `gh auth status`, one login
     // shell per registered driver — seconds of subprocess time). It runs in
