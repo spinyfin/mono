@@ -69,6 +69,17 @@ struct TestEngineProcess {
     join: tokio::task::JoinHandle<Result<()>>,
 }
 
+impl TestEngineProcess {
+    /// Abort the serve task and wait until cancellation is polled to
+    /// completion. [`JoinHandle::abort`] alone does not run the cancelled
+    /// future; on the current-thread runtime integration tests use, that
+    /// work only happens at the next yield.
+    async fn abort_and_join(&mut self) {
+        self.join.abort();
+        let _ = (&mut self.join).await;
+    }
+}
+
 /// An in-process engine bound to a temp socket, torn down on drop.
 pub struct TestEngine {
     pub socket_path: PathBuf,
@@ -153,8 +164,7 @@ impl TestEngine {
     /// probe and fresh in-memory state. Existing client connections are closed.
     pub async fn restart(&mut self) -> Result<()> {
         assert_ne!(self.db_path, PathBuf::from(":memory:"));
-        self.process.join.abort();
-        let _ = (&mut self.process.join).await;
+        self.process.abort_and_join().await;
         std::fs::remove_file(&self.socket_path)?;
         let config = Self::runtime_config(self.process.temp.path(), self.db_path.clone());
         let socket = self.socket_path.clone();
@@ -195,6 +205,17 @@ impl TestEngine {
         let raw = std::fs::read_to_string(path)?;
         let parsed: ControlTokenFile = serde_json::from_str(&raw)?;
         Ok(parsed)
+    }
+
+    /// Abort the in-process engine task and wait for cancellation, then drop
+    /// the temp state directory.
+    ///
+    /// [`Drop`] only calls [`JoinHandle::abort`] and does not await, so a
+    /// timed `drop(engine)` on these current-thread tests would exclude
+    /// engine-future cancellation from teardown accounting.
+    pub async fn shutdown(self) {
+        let mut this = self;
+        this.process.abort_and_join().await;
     }
 }
 
