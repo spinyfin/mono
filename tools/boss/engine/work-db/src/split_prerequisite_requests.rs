@@ -68,18 +68,17 @@ impl WorkDb {
         }
         // Keep edits made while GitHub was being read: retry from the fresh
         // brief rather than dropping the promised continuation.
-        if let Some(task) = query_task(&tx, id)? {
-            if task.description.contains("## Over-limit change split automatically (")
-                && !task.description.contains("## Split prerequisite continuation")
-                && task.deleted_at.is_none()
-            {
-                tx.execute(
-                    "UPDATE metadata SET value = ?2 WHERE key = ?1",
-                    params![request_key(id), task.description],
-                )?;
-                tx.commit()?;
-                anyhow::bail!("split brief changed during lookup");
-            }
+        if let Some(task) = query_task(&tx, id)?
+            && task.description.contains("## Over-limit change split automatically (")
+            && !task.description.contains("## Split prerequisite continuation")
+            && task.deleted_at.is_none()
+        {
+            tx.execute(
+                "UPDATE metadata SET value = ?2 WHERE key = ?1",
+                params![request_key(id), task.description],
+            )?;
+            tx.commit()?;
+            anyhow::bail!("split brief changed during lookup");
         }
         tx.execute("DELETE FROM metadata WHERE key = ?1", [request_key(id)])?;
         tx.commit()?;
