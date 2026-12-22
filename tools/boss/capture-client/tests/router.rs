@@ -1,3 +1,5 @@
+mod replay;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -77,6 +79,10 @@ impl Client {
     /// before `SubmitJob` reached the host.
     fn pin_unsubmitted(&self, host: &Endpoint, submission: &SubmitJobRequest) {
         drop(self.open());
+        self.pin_unsubmitted_row(host, submission);
+    }
+
+    fn pin_unsubmitted_row(&self, host: &Endpoint, submission: &SubmitJobRequest) {
         let mut destination = host.clone();
         destination.repositories.clear();
         rusqlite::Connection::open(self.journal_dir().join("requests.sqlite"))
@@ -591,7 +597,7 @@ async fn read_only_status_works_while_a_writer_owns_the_journal() {
     let client = Client::new(&pki, &[&host]);
     let writer = client.open();
     let job = writer.submit(request(1), None, deadline()).await.unwrap();
-    let reader = Router::open_read_only(client.config.clone(), &client.journal_dir()).unwrap();
+    let reader = Router::open_diagnostic(client.config.clone(), &client.journal_dir()).unwrap();
     reader.status(&job.request_uuid, deadline()).await.unwrap();
     writer
         .watch(&job.request_uuid, 0, deadline(), |_| Ok(()))
@@ -869,4 +875,84 @@ async fn a_quarantined_host_does_not_permanently_refuse_the_request() {
     assert_eq!(sick.script.launches(), 1);
     quarantined.stop().await;
     healthy.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_observation_records_completion_for_a_fresh_archive() {
+    let pki = Pki::new();
+    let root = Root::new();
+    root.script.pause_at("build");
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let router = client.open();
+    let job = router.submit(request(1), None, deadline()).await.unwrap();
+    root.script.wait_paused();
+    assert!(!matches!(job.state(), JobState::Succeeded | JobState::Failed));
+    client.pin_unsubmitted_row(&Client::endpoint(&host, 0), &request(2));
+    drop(router);
+    let observer = Router::open_diagnostic(client.config.clone(), &client.journal_dir()).unwrap();
+    root.script.release();
+    observer
+        .watch(&job.request_uuid, 0, deadline(), |_| Ok(()))
+        .await
+        .unwrap();
+    drop(observer);
+    let archiver = client.open();
+    assert_eq!(archiver.archive_completed(Duration::ZERO).unwrap(), 1);
+    assert!(
+        archiver
+            .status(&job.request_uuid, deadline())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unknown capture request")
+    );
+    assert_eq!(archiver.archive_completed(Duration::ZERO).unwrap(), 0);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_not_found_replay_never_contacts_a_host() {
+    let pki = Pki::new();
+    let root = Root::new();
+    let host = Host::start(&pki, Some(root.open(Limits::default()))).await;
+    let client = Client::new(&pki, &[&host]);
+    let submission = request(1);
+    client.pin_unsubmitted(&Client::endpoint(&host, 0), &submission);
+    rusqlite::Connection::open(client.journal_dir().join("requests.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE requests SET refusal=?, completed_unix_ms=1 WHERE id=?",
+            rusqlite::params![tonic::Code::NotFound as i32, submission.request_uuid],
+        )
+        .unwrap();
+    // Missing credentials make any accidental host contact observable.
+    fs::remove_file(&client.config.certificate).unwrap();
+    let router = client.open();
+    let error = router.submit(submission, None, deadline()).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<tonic::Status>().unwrap().code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(root.script.launches(), 0);
+    assert_eq!(router.archive_completed(Duration::ZERO).unwrap(), 1);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn read_only_submit_fails_before_credentials_or_host_probes() {
+    let pki = Pki::new();
+    let client = Client::new(&pki, &[]);
+    drop(client.open());
+    fs::remove_file(&client.config.certificate).unwrap();
+    let router = Router::open_read_only(client.config.clone(), &client.journal_dir()).unwrap();
+    assert!(
+        router
+            .submit(request(1), None, deadline())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("read-only")
+    );
+    assert_eq!(router.telemetry().routing.health_probes, 0);
 }

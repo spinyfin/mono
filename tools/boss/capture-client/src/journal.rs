@@ -35,6 +35,14 @@ pub(crate) fn unix_ms() -> Result<u64> {
 
 impl Journal {
     pub fn open(directory: &Path) -> Result<Self> {
+        Self::open_with_inspection(directory, false)
+    }
+
+    pub fn open_diagnostic(directory: &Path) -> Result<Self> {
+        Self::open_with_inspection(directory, true)
+    }
+
+    fn open_with_inspection(directory: &Path, inspect_if_locked: bool) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
         let directory = std::fs::canonicalize(directory)?;
         #[cfg(unix)]
@@ -50,7 +58,13 @@ impl Journal {
             .truncate(false)
             .write(true)
             .open(directory.join("router.lock"))?;
-        lock.try_lock().context("another capture router owns this journal")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if inspect_if_locked => {
+                return Self::open_read_only(&directory);
+            }
+            Err(error) => return Err(error).context("another capture router owns this journal"),
+        }
         let db = Connection::open(directory.join("requests.sqlite"))?;
         db.execute_batch(
             "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
@@ -100,7 +114,7 @@ impl Journal {
         .transpose()
     }
 
-    fn writable(&self) -> Result<()> {
+    pub(crate) fn writable(&self) -> Result<()> {
         ensure!(self.writable, "capture journal is read-only");
         Ok(())
     }

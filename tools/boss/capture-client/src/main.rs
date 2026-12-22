@@ -46,21 +46,21 @@ enum Action {
         #[arg(long)]
         deadline_unix_ms: Option<u64>,
     },
-    /// Query the pinned host. Opens the journal read-only, so it can inspect a
+    /// Query the pinned host. Uses read-only access when inspecting a
     /// live consumer's journal.
     Status { request_id: String },
-    /// Cancel the pinned job. Opens the journal read-only, so it can inspect a
+    /// Cancel the pinned job. Uses read-only access when inspecting a
     /// live consumer's journal.
     Cancel { request_id: String },
-    /// Stream events from the pinned host. Opens the journal read-only, so it
-    /// can inspect a live consumer's journal.
+    /// Stream events from the pinned host. Uses read-only access when it
+    /// inspects a live consumer's journal.
     Watch {
         request_id: String,
         #[arg(long, default_value_t = 0)]
         cursor: u64,
     },
     /// Resume into a caller-selected partial file, verifying size and digest.
-    /// Opens the journal read-only, so it can inspect a live consumer's journal.
+    /// Uses read-only access when inspecting a live consumer's journal.
     Download {
         request_id: String,
         artifact: String,
@@ -87,7 +87,7 @@ async fn main() -> Result<()> {
     };
     let router = match &args.action {
         Action::Submit { .. } | Action::Archive { .. } => Router::open(config, &args.journal)?,
-        _ => Router::open_read_only(config, &args.journal)?,
+        _ => Router::open_diagnostic(config, &args.journal)?,
     };
     let deadline = Instant::now() + Duration::from_secs(args.timeout_seconds);
     match args.action {

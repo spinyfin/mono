@@ -80,24 +80,28 @@ pub(crate) fn terminal(job: &Job) -> bool {
 
 impl Router {
     pub fn open(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
-        Ok(Self {
-            config,
-            journal: Journal::open(journal_directory)?,
-            enabled: Arc::new(AtomicBool::new(true)),
-            rotation: AtomicUsize::new(0),
-            telemetry: Mutex::default(),
-        })
+        Ok(Self::with_journal(config, Journal::open(journal_directory)?))
+    }
+
+    /// Record standalone completions, or inspect read-only when a live consumer
+    /// already owns the journal. Only lock contention permits the fallback.
+    pub fn open_diagnostic(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
+        Ok(Self::with_journal(config, Journal::open_diagnostic(journal_directory)?))
     }
 
     /// Status, watch, cancel and download against a journal a live consumer owns.
     pub fn open_read_only(config: ConfigFiles, journal_directory: &Path) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::with_journal(config, Journal::open_read_only(journal_directory)?))
+    }
+
+    fn with_journal(config: ConfigFiles, journal: Journal) -> Self {
+        Self {
             config,
-            journal: Journal::open_read_only(journal_directory)?,
+            journal,
             enabled: Arc::new(AtomicBool::new(true)),
             rotation: AtomicUsize::new(0),
             telemetry: Mutex::default(),
-        })
+        }
     }
 
     /// The consumer's runtime kill switch: off stops new admissions and probes.
@@ -133,11 +137,7 @@ impl Router {
             .get(&id)?
             .ok_or_else(|| anyhow::anyhow!("unknown capture request {id}"))?;
         if let Some(code) = mapping.refusal {
-            return Err(tonic::Status::new(
-                Code::from_i32(code),
-                "capture request was rejected; correct it and use a new request UUID",
-            )
-            .into());
+            return Err(refusal_status(code).into());
         }
         Ok((id, mapping.host))
     }
@@ -189,6 +189,7 @@ impl Router {
         upload: Option<&Upload>,
         deadline: Instant,
     ) -> Result<Job> {
+        self.journal.writable()?;
         let queued_at = Instant::now();
         request.request_uuid = request_uuid(&request.request_uuid)?;
         let plan = CapturePlan::decode(&request.plan_json)?;
@@ -211,9 +212,13 @@ impl Router {
                 mapping.hash == hash,
                 "request UUID was already used for different content"
             );
-            match self.status(&request.request_uuid, deadline).await {
+            if let Some(code) = mapping.refusal {
+                return Err(refusal_status(code).into());
+            }
+            match self.lookup_job(&request.request_uuid, &mapping.host, deadline).await {
                 Ok(job) => {
                     self.count(|t| t.routing.reconciled = t.routing.reconciled.saturating_add(1));
+                    self.note_terminal(&request.request_uuid, &job)?;
                     return Ok(job);
                 }
                 Err(error) if not_found(&error) => {
@@ -221,7 +226,7 @@ impl Router {
                         .submit_journaled(&request, upload, &mapping.host, deadline, queued_at)
                         .await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(unknown(&request.request_uuid, &mapping.host, error)),
             }
         }
         let required: Vec<String> = required_modes(&plan)
@@ -318,25 +323,12 @@ impl Router {
                     let limits = health
                         .limits
                         .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?;
-                    let handle = match self.upload(&host, upload, &limits, &tls, deadline).await {
+                    let handle = match self.upload_attempt(&host, upload, &limits, &tls, deadline).await? {
                         Ok(handle) => handle,
-                        Err(error)
-                            if error
-                                .downcast_ref::<tonic::Status>()
-                                .is_some_and(|s| s.code() == Code::ResourceExhausted) =>
-                        {
-                            self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
-                            cooling.insert(
-                                host.endpoint,
-                                Instant::now() + try_another_host(&error).unwrap_or(std::time::Duration::from_secs(1)),
-                            );
+                        Err(delay) => {
+                            cooling.insert(host.endpoint, Instant::now() + delay);
                             continue;
                         }
-                        Err(error) if retryable(&error) => {
-                            cooling.insert(host.endpoint, Instant::now() + std::time::Duration::from_secs(1));
-                            continue;
-                        }
-                        Err(error) => return Err(error),
                     };
                     let source = submission.source.as_mut().expect("validated source");
                     source.upload_handle = handle.handle;
@@ -402,6 +394,26 @@ impl Router {
         }
     }
 
+    /// Return a cooling delay for host pushback or a transient upload failure.
+    async fn upload_attempt(
+        &self,
+        host: &Host,
+        upload: &Upload,
+        limits: &Limits,
+        tls: &crate::config::TlsMaterial,
+        deadline: Instant,
+    ) -> Result<std::result::Result<SourceHandle, std::time::Duration>> {
+        match self.upload(host, upload, limits, tls, deadline).await {
+            Ok(handle) => Ok(Ok(handle)),
+            Err(error) if try_another_host(&error).is_some() => {
+                self.count(|t| t.routing.busy_rejections = t.routing.busy_rejections.saturating_add(1));
+                Ok(Err(try_another_host(&error).expect("matched host-level rejection")))
+            }
+            Err(error) if retryable(&error) => Ok(Err(DEFAULT_BUSY_PUSHBACK)),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn lookup_job(&self, id: &str, host: &Host, deadline: Instant) -> Result<Job> {
         let mut client = self.config.connect(host, deadline).await?;
         bounded(deadline, async {
@@ -450,9 +462,16 @@ impl Router {
                 })
                 .await;
                 let limits = match health {
-                    Ok(health) => health
-                        .limits
-                        .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?,
+                    Ok(health) => {
+                        if !health.ready || !health.compatible || health.slot() != SlotState::Idle {
+                            backoff(attempt, deadline).await?;
+                            attempt += 1;
+                            continue;
+                        }
+                        health
+                            .limits
+                            .ok_or_else(|| anyhow::anyhow!("host omitted transfer limits"))?
+                    }
                     Err(error) if retryable(&error) => {
                         backoff(attempt, deadline).await?;
                         attempt += 1;
@@ -463,21 +482,15 @@ impl Router {
                         return Err(unknown(&request.request_uuid, host, cause));
                     }
                 };
-                match self.upload(host, upload, &limits, &tls, deadline).await {
+                match self.upload_attempt(host, upload, &limits, &tls, deadline).await? {
                     Ok(handle) => {
                         submission.source.as_mut().expect("validated source").upload_handle = handle.handle;
                     }
-                    Err(error)
-                        if error
-                            .downcast_ref::<tonic::Status>()
-                            .is_some_and(|s| s.code() == Code::ResourceExhausted)
-                            || retryable(&error) =>
-                    {
-                        backoff(attempt, deadline).await?;
+                    Err(delay) => {
+                        tokio::time::sleep_until(deadline.min(Instant::now() + delay)).await;
                         attempt += 1;
                         continue;
                     }
-                    Err(error) => return Err(error),
                 }
             }
             ensure!(self.enabled.load(Ordering::Acquire), "remote capture is disabled");
@@ -528,6 +541,13 @@ impl Router {
             }
         }
     }
+}
+
+fn refusal_status(code: i32) -> tonic::Status {
+    tonic::Status::new(
+        Code::from_i32(code),
+        "capture request was rejected; correct it and use a new request UUID",
+    )
 }
 
 fn unknown(id: &str, host: &Host, cause: anyhow::Error) -> anyhow::Error {
