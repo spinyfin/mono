@@ -124,6 +124,7 @@ rust_test(
     ],
     crate = ":driver",
     data = [
+        "test-shard-weights.json",
         ":codex_test_binary",
         "//tools/boss/engine/recovery:jj_test_binary",
         "@driver_signature_test_tools//:runtime",
@@ -132,6 +133,9 @@ rust_test(
     env = {
         "BOSS_JJ_BIN": "$(rootpath //tools/boss/engine/recovery:jj_test_binary)",
         "BOSS_TEST_CODEX": "$(rootpath :codex_test_binary)",
+        # Measured case costs balance work, while libtest still enumerates every
+        # case. New cases receive the profile's default weight automatically.
+        "RUST_TEST_SHARD_WEIGHTS": "$(rootpath test-shard-weights.json)",
     },
     experimental_enable_sharding = True,
     rustc_env = {
