@@ -97,6 +97,30 @@ fn latest(db: &WorkDb, item: &str) -> WorkExecution {
         .unwrap()
 }
 
+fn successor_of(db: &WorkDb, revision_id: &str) -> Task {
+    let revision = query_task(&db.connect().unwrap(), revision_id).unwrap().unwrap();
+    let chore_id = chore_id_from_parent_close_reason(revision.archived_reason.as_deref().unwrap())
+        .expect("parent-close conversion records the replacement chore");
+    query_task(&db.connect().unwrap(), chore_id).unwrap().unwrap()
+}
+
+fn legacy_waiting_revision(db: &WorkDb) -> (String, String, Task) {
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
+        .unwrap();
+    let (root, prerequisite) = split(db, Some(PR));
+    let revision = revisions(db, &root).pop().unwrap();
+    crate::prerequisite_question::queue_continuation_for_execution(
+        &db.connect().unwrap(),
+        &revision,
+        "",
+        ExecutionStatus::WaitingDependency,
+    )
+    .unwrap();
+    db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
+        .unwrap();
+    (root, prerequisite, revision)
+}
+
 #[test]
 fn no_pr_promotes_the_existing_continuation() {
     let (_dir, db) = open_db();
@@ -366,25 +390,108 @@ fn parked_no_pr_split_advances_only_the_dependency_lifecycle() {
 fn legacy_waiting_revision_on_an_ended_pr_is_retired() {
     for state in [PrOpenState::Merged, PrOpenState::ClosedUnmerged] {
         let (_dir, db) = open_db();
-        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "false")
-            .unwrap();
-        let (root, prerequisite) = split(&db, Some(PR));
-        let old = revisions(&db, &root).pop().unwrap();
-        crate::prerequisite_question::queue_continuation_for_execution(
-            &db.connect().unwrap(),
-            &old,
-            "",
-            ExecutionStatus::WaitingDependency,
-        )
-        .unwrap();
-        db.set_metadata(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG, "true")
-            .unwrap();
+        let (_, prerequisite, old) = legacy_waiting_revision(&db);
         complete(&db, &prerequisite, &FakePrStateChecker::always(state)).unwrap();
         let old = query_task(&db.connect().unwrap(), &old.id).unwrap().unwrap();
         assert_eq!(old.status, TaskStatus::Archived);
         assert!(old.description.contains("continue in chore"));
         assert_eq!(latest(&db, &old.id).status, ExecutionStatus::Abandoned);
     }
+}
+
+#[test]
+fn legacy_waiting_revision_keeps_its_wait_when_the_parent_pr_ends_first() {
+    for close in ["merged", "closed"] {
+        let (_dir, db) = open_db();
+        let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+        match close {
+            "merged" => {
+                db.mark_chore_pr_merged(&root, PR).unwrap();
+            }
+            _ => {
+                db.mark_chore_pr_closed_unmerged(&root, PR).unwrap();
+            }
+        }
+        let old = query_task(&db.connect().unwrap(), &revision.id).unwrap().unwrap();
+        assert_eq!(old.status, TaskStatus::Archived, "{close}");
+        assert!(old.deleted_at.is_some(), "{close}");
+        let chore = successor_of(&db, &revision.id);
+        assert!(chore.description.contains(REMAINDER), "{close}");
+        assert!(chore.description.contains("## Original scope"), "{close}");
+        assert!(chore.autostart, "{close}");
+        assert_eq!(chore.status, TaskStatus::Blocked, "{close}");
+        assert_eq!(chore.blocked_reason.as_deref(), Some("dependency"), "{close}");
+        assert!(
+            db.gating_prereqs_for(&chore.id).unwrap().contains(&prerequisite),
+            "{close}"
+        );
+        assert!(
+            deps::prerequisites_of(&db.connect().unwrap(), &revision.id, Some(RELATION_BLOCKS))
+                .unwrap()
+                .is_empty(),
+            "the tombstone must not keep the wait: {close}"
+        );
+        assert_eq!(
+            latest(&db, &chore.id).status,
+            ExecutionStatus::WaitingDependency,
+            "{close}"
+        );
+
+        complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+        let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+        assert!(
+            chore.description.contains("## Split prerequisite continuation"),
+            "{close}"
+        );
+        assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready, "{close}");
+        let finish_split: i64 = db
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE name LIKE 'Finish split work:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(finish_split, 0, "resume must keep the converted chore: {close}");
+    }
+}
+
+#[test]
+fn parent_close_successor_without_a_copied_edge_still_resumes() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+    let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product_id)
+                .name(revision.name.clone())
+                .description(revision.description.clone())
+                .autostart(false)
+                .force_duplicate(true)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        archive_revision_task(
+            &conn,
+            &revision.id,
+            &now_string(),
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
+                &parent_close_superseded_reason(&chore.id),
+            ),
+        )
+        .unwrap();
+    }
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(chore.description.contains(REMAINDER));
+    assert!(chore.description.contains("## Original scope"));
+    assert!(chore.description.contains("## Split prerequisite continuation"));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
 }
 
 #[test]

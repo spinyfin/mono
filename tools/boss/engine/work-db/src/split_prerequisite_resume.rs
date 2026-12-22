@@ -9,6 +9,7 @@ use boss_protocol::LAST_STATUS_ACTOR_ENGINE;
 
 const SPLIT_HEADING: &str = "## Over-limit change split automatically (";
 const RESUMED_HEADING: &str = "## Split prerequisite continuation";
+const ORIGINAL_SCOPE_HEADING: &str = "## Original scope";
 
 pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
@@ -16,6 +17,106 @@ pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
         [boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG],
         |row| row.get(0),
     )?)
+}
+
+/// Unsatisfied `blocks` edges on an engine-auto split continuation. Empty when
+/// this row is not a pre-resume waiting revision.
+pub(crate) fn split_wait_prerequisites(conn: &Connection, task: &Task) -> Result<Vec<String>> {
+    if task.created_via != CREATED_VIA_ENGINE_AUTO || !task.description.contains(SPLIT_HEADING) {
+        return Ok(Vec::new());
+    }
+    Ok(deps::prerequisites_of(conn, &task.id, Some(RELATION_BLOCKS))?
+        .into_iter()
+        .map(|edge| edge.prerequisite_id)
+        .collect())
+}
+
+/// Remaining split scope for a chore that replaces a waiting revision after
+/// its parent PR ends.
+pub(crate) fn successor_description(rev: &Task, root: &Task) -> String {
+    let lifecycle = match root.pr_url.as_deref().filter(|url| !url.is_empty()) {
+        Some(url) => format!("The original PR {url} merged or closed. Continue on a new PR from main.\n\n"),
+        None => String::new(),
+    };
+    format!(
+        "{lifecycle}Rebase onto the repository default branch (main) with the completed prerequisite's changes. \
+         Finish the remaining scope and measurements recorded below; do not redo the prerequisite's work.\n\n{}\n\n\
+         {ORIGINAL_SCOPE_HEADING}\n\n{}",
+        rev.description, root.description
+    )
+}
+
+/// Move a split wait, and any durable resume request, from a tombstoned
+/// revision onto the chore that replaced it.
+pub(crate) fn transfer_split_wait(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    from_id: &str,
+    to_id: &str,
+    now: &str,
+) -> Result<()> {
+    if from_id == to_id {
+        return Ok(());
+    }
+    for edge in deps::prerequisites_of(conn, from_id, Some(RELATION_BLOCKS))? {
+        add_dependency_edge_in_tx(pending, conn, to_id, &edge.prerequisite_id, RELATION_BLOCKS, now)?;
+        deps::delete_edge(conn, from_id, &edge.prerequisite_id, RELATION_BLOCKS)?;
+    }
+    let old_key = crate::split_prerequisite_requests::request_key(from_id);
+    let new_key = crate::split_prerequisite_requests::request_key(to_id);
+    if let Some(value) = conn
+        .query_row("SELECT value FROM metadata WHERE key = ?1", [old_key.as_str()], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![new_key, value],
+        )?;
+        conn.execute("DELETE FROM metadata WHERE key = ?1", [old_key])?;
+        pending.push(boss_event_bus::Event::DependencyPrereqsSatisfied {
+            task_id: to_id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn resume_parent_close_successor(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    task: &Task,
+    now: &str,
+    pr_state: Option<PrOpenState>,
+) -> Result<()> {
+    let Some(successor_id) = task
+        .archived_reason
+        .as_deref()
+        .and_then(chore_id_from_parent_close_reason)
+    else {
+        return Ok(());
+    };
+    if successor_id == task.id {
+        return Ok(());
+    }
+    let Some(successor) = query_task(conn, successor_id)? else {
+        return Ok(());
+    };
+    if successor.deleted_at.is_some() {
+        return Ok(());
+    }
+    transfer_split_wait(pending, conn, &task.id, successor_id, now)?;
+    if !successor.description.contains(ORIGINAL_SCOPE_HEADING)
+        && let Some(root) = get_chain_root_task(conn, &task.id)?
+    {
+        conn.execute(
+            "UPDATE tasks SET description = ?2 WHERE id = ?1",
+            params![successor_id, successor_description(task, &root)],
+        )?;
+    }
+    resume(pending, conn, successor_id, now, pr_state)?;
+    maybe_engine_unblock_dependent(pending, conn, successor_id, now)?;
+    Ok(())
 }
 
 /// Called only by the prerequisite status-change cascade, before its ordinary
@@ -38,7 +139,16 @@ pub(crate) fn resume(
     let Some((_, split)) = task.description.rsplit_once(SPLIT_HEADING) else {
         return Ok(());
     };
-    if split.contains(RESUMED_HEADING) || !deps::gating_prereqs_for(conn, dependent_id)?.is_empty() {
+    if split.contains(RESUMED_HEADING) {
+        return Ok(());
+    }
+    // Parent-close conversion tombstones the waiting revision and used to
+    // drop its wait. Follow the replacement before gating so remaining
+    // prerequisites still park the successor.
+    if task.deleted_at.is_some() {
+        return resume_parent_close_successor(pending, conn, &task, now, pr_state);
+    }
+    if !deps::gating_prereqs_for(conn, dependent_id)?.is_empty() {
         return Ok(());
     }
     // A description alone is not a dependency declaration. Require the exact
@@ -58,7 +168,7 @@ pub(crate) fn resume(
         tracing::info!(%dependent_id, "split prerequisite completed; continuation remains parked");
         return Ok(());
     }
-    if (!declared && !recorded) || task.deleted_at.is_some() {
+    if !declared && !recorded {
         return Ok(());
     }
     let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
@@ -68,7 +178,7 @@ pub(crate) fn resume(
         task.description
     );
     if task.kind == TaskKind::Revision {
-        brief.push_str(&format!("\n\n## Original scope\n\n{}", root.description));
+        brief.push_str(&format!("\n\n{ORIGINAL_SCOPE_HEADING}\n\n{}", root.description));
     }
     let continuation = if let Some(pr_url) = root.pr_url.as_deref().filter(|url| !url.is_empty()) {
         let Some(state) = pr_state else {
