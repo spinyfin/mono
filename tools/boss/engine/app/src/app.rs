@@ -6,8 +6,6 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
 
 use anyhow::{Context, Result, bail};
 use boss_event_bus::{Event, EventBus, EventKind, TopicFilter};

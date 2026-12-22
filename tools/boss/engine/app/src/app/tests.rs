@@ -1,4 +1,4 @@
-pub(super) use super::test_api::{engine_request_envelope, make_session_sink, topic_envelope};
+pub(super) use super::test_api::{engine_request_envelope, make_session_sink};
 use super::*;
 use boss_engine_runtime::test_support::request_manual_execution;
 
