@@ -553,6 +553,8 @@ rust_test(
     },
     experimental_enable_sharding = True,
     proc_macro_deps = ["@mono_crates_rs//bon"],
+    # These tests previously ran inside the 12-shard engine_lib_test; keep
+    # them spread across processes rather than packing the suite into one.
     shard_count = 4,
     visibility = ["//visibility:private"],
     deps = _COMPLETION_MERGE_DEPS + all_crate_deps(
