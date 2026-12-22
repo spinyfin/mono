@@ -12,7 +12,9 @@ use boss_engine_storage_values::work_item_history::{
 use boss_protocol::{WorkItemHistoryEvent, WorkItemHistoryEventKind, WorkItemHistoryLinkKind};
 use serde_json::{Value, json};
 
-use crate::{NormalizedTimestamp, format_duration, human_execution_kind, humanize_code, parse_timestamp};
+use crate::{
+    NormalizedTimestamp, format_duration, human_execution_kind, humanize_code, parse_timestamp, truncate_inline,
+};
 
 /// Include last-activity when it lags the recorded end by at least this long.
 const MATERIAL_LAST_ACTIVITY_SECS: i64 = 60;
@@ -111,7 +113,7 @@ fn number_attempts(snapshot: &WorkItemHistorySnapshot) -> HashMap<String, Attemp
                 label,
                 outcome: AttemptOutcomeRecord {
                     status: outcome.clone(),
-                    cause: outcome_cause(exec, &outcome),
+                    cause: outcome_cause(exec, &snapshot.runs, &outcome),
                     last_activity: last_activity(exec, &snapshot.runs),
                     predecessor_number: predecessor.as_ref().map(|(n, _, _)| *n),
                     predecessor_outcome: predecessor.as_ref().map(|(_, o, _)| o.clone()),
@@ -274,12 +276,29 @@ fn retry_clause(prev_number: u32, prev_outcome: &str, prev_stale: bool) -> Optio
     Some(format!("retry after attempt {prev_number} {what}"))
 }
 
-fn outcome_cause(exec: &HistoryExecutionRecord, outcome: &str) -> String {
+fn recorded_error_reason(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> Option<String> {
+    let raw = runs
+        .iter()
+        .filter(|run| run.execution_id == exec.id)
+        .rfind(|run| run.error_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .and_then(|run| run.error_text.as_deref())
+        .or_else(|| exec.last_error.as_deref().filter(|s| !s.trim().is_empty()))?;
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        return None;
+    }
+    Some(truncate_inline(&single_line, 80))
+}
+
+fn outcome_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord], outcome: &str) -> String {
     match outcome {
-        "orphaned" => orphaned_cause(exec),
+        "orphaned" => orphaned_cause(exec, runs),
         "failed" | "error" => match exec.terminal_cause.as_deref().filter(|s| !s.is_empty()) {
             Some(cause) => format!("failed ({})", humanize_code(cause)),
-            None => "failed".to_owned(),
+            None => match recorded_error_reason(exec, runs) {
+                Some(reason) => format!("failed ({reason})"),
+                None => "failed".to_owned(),
+            },
         },
         "cancelled" => "cancelled".to_owned(),
         "abandoned" => "abandoned".to_owned(),
@@ -289,7 +308,7 @@ fn outcome_cause(exec: &HistoryExecutionRecord, outcome: &str) -> String {
     }
 }
 
-fn orphaned_cause(exec: &HistoryExecutionRecord) -> String {
+fn orphaned_cause(exec: &HistoryExecutionRecord, runs: &[HistoryRunRecord]) -> String {
     let idle = exec
         .stale_reap_threshold_secs
         .filter(|secs| *secs > 0)
@@ -298,7 +317,10 @@ fn orphaned_cause(exec: &HistoryExecutionRecord) -> String {
     match (idle, reaped) {
         (Some(idle), Some(reaped)) => format!("orphaned ({idle}, {reaped})"),
         (None, Some(reaped)) => format!("orphaned ({reaped})"),
-        _ => "orphaned".to_owned(),
+        _ => match recorded_error_reason(exec, runs) {
+            Some(reason) => format!("orphaned ({reason})"),
+            None => "orphaned".to_owned(),
+        },
     }
 }
 
@@ -528,9 +550,108 @@ mod tests {
     fn idle_threshold_formats_as_greater_than_duration() {
         let mut exec = exec("e", "orphaned", "1", "1", Some("2"));
         exec.stale_reap_threshold_secs = Some(7200);
-        assert_eq!(orphaned_cause(&exec), "orphaned (idle >2h, reaped as stale)");
+        assert_eq!(orphaned_cause(&exec, &[]), "orphaned (idle >2h, reaped as stale)");
         exec.stale_reap_threshold_secs = None;
         exec.stale_reap_path = Some("cadence_fallback".into());
-        assert_eq!(orphaned_cause(&exec), "orphaned (reaped as stale)");
+        assert_eq!(orphaned_cause(&exec, &[]), "orphaned (reaped as stale)");
+    }
+
+    #[test]
+    fn failed_and_non_stale_orphaned_attempts_include_recorded_error_reason() {
+        let mut failed_exec = exec("exec_fail", "failed", "100", "100", Some("200"));
+        failed_exec.last_error = Some("build failed on missing crate".into());
+        let failed_run = run("run_fail", "exec_fail", "failed", "100", Some("200"), None);
+
+        let mut orphaned_exec = exec("exec_orph", "orphaned", "300", "300", Some("400"));
+        orphaned_exec.last_error = Some("pane disappeared\nwhile idle".into());
+        let mut orphaned_run = run("run_orph", "exec_orph", "orphaned", "300", Some("400"), None);
+        orphaned_run.result_summary = Some("worker exited".into());
+
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![failed_exec, orphaned_exec])
+            .runs(vec![failed_run, orphaned_run])
+            .build();
+        let history = crate::build_work_item_history(&snapshot, false, 500);
+
+        let fail_ev = history.events.iter().find(|e| e.id == "run_finished:run_fail").unwrap();
+        assert_eq!(
+            fail_ev.title,
+            "codex implementation run finished (failed (build failed on missing crate), 1m 40s)"
+        );
+        assert_eq!(fail_ev.detail.as_deref(), Some("build failed on missing crate"));
+
+        let orph_ev = history.events.iter().find(|e| e.id == "run_finished:run_orph").unwrap();
+        assert_eq!(
+            orph_ev.title,
+            "codex implementation run finished (orphaned (pane disappeared while idle), 1m 40s)"
+        );
+        assert_eq!(
+            orph_ev.detail.as_deref(),
+            Some("worker exited\npane disappeared\nwhile idle")
+        );
+    }
+
+    #[test]
+    fn resolved_attention_and_question_events_keep_execution_attribution() {
+        let first = exec("exec_1", "completed", "100", "100", Some("200"));
+        let snapshot = WorkItemHistorySnapshot::builder()
+            .requested_work_item_id("wrk_root")
+            .root(root())
+            .executions(vec![first])
+            .attention_items(vec![
+                boss_engine_storage_values::work_item_history::HistoryAttentionItemRecord::builder()
+                    .id("att_1")
+                    .work_item_id("wrk_root")
+                    .execution_id("exec_1")
+                    .kind("hung_worker")
+                    .status("resolved")
+                    .title("Worker hung; inspect or restart")
+                    .created_at("150")
+                    .resolved_at("180")
+                    .build(),
+                boss_engine_storage_values::work_item_history::HistoryAttentionItemRecord::builder()
+                    .id("att_legacy")
+                    .work_item_id("wrk_root")
+                    .kind("hung_worker")
+                    .status("open")
+                    .title("Legacy hung")
+                    .created_at("120")
+                    .build(),
+            ])
+            .operator_questions(vec![
+                boss_engine_storage_values::work_item_history::HistoryOperatorQuestionRecord::builder()
+                    .id("q_1")
+                    .work_item_id("wrk_root")
+                    .execution_id("exec_1")
+                    .status("answered")
+                    .question_json(r#"{"question":"Proceed?"}"#)
+                    .answer_json(r#"{"answer":"yes"}"#)
+                    .created_at("140")
+                    .answered_at("160")
+                    .build(),
+            ])
+            .build();
+        let history = crate::build_work_item_history(&snapshot, false, 500);
+        let att_resolved = history
+            .events
+            .iter()
+            .find(|e| e.id == "attention_item_resolved:att_1")
+            .unwrap();
+        assert_eq!(att_resolved.metadata.get("execution_id"), Some(&json!("exec_1")));
+        assert_eq!(att_resolved.metadata.get("attempt_number"), Some(&json!(1)));
+
+        let att_legacy = history
+            .events
+            .iter()
+            .find(|e| e.id == "attention_item_raised:att_legacy")
+            .unwrap();
+        assert!(!att_legacy.metadata.contains_key("execution_id"));
+        assert!(!att_legacy.metadata.contains_key("attempt_number"));
+
+        let q_resolved = history.events.iter().find(|e| e.id == "question_resolved:q_1").unwrap();
+        assert_eq!(q_resolved.metadata.get("execution_id"), Some(&json!("exec_1")));
+        assert_eq!(q_resolved.metadata.get("attempt_number"), Some(&json!(1)));
     }
 }

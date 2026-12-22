@@ -54,6 +54,34 @@ final class WorkItemHistoryTests: XCTestCase {
         )
     }
 
+    func testExpandedMetadataFormatsLastActivityWithFriendlyDateAndOmitsRawEpoch() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let components = DateComponents(calendar: calendar, timeZone: calendar.timeZone,
+                                        year: 2026, month: 12, day: 14, hour: 12, minute: 3)
+        let last = try XCTUnwrap(calendar.date(from: components))
+        let epoch = Int64(last.timeIntervalSince1970)
+        let finished = WorkItemHistoryEvent(
+            id: "end", workItemId: "root", kind: "run_finished",
+            title: "codex implementation run finished",
+            metadata: [
+                "execution_id": .string("exec-1"),
+                "last_activity_epoch_s": .number(Double(epoch)),
+                "last_activity_rfc3339": .string("2026-12-14T18:03:00Z"),
+                "outcome_cause": .string("orphaned (idle >2h, reaped as stale)")
+            ],
+            actor: "codex", occurredAtEpochS: epoch + 7200, outcome: "orphaned"
+        )
+        let fields = WorkHistoryEventRow.metadataFields(for: finished, calendar: calendar)
+        let labels = fields.map(\.label)
+        XCTAssertTrue(labels.contains("Last activity"))
+        XCTAssertFalse(labels.contains("Last Activity Epoch S"))
+        XCTAssertFalse(labels.contains("Last Activity Rfc3339"))
+        let expected = try XCTUnwrap(FriendlyDate.format(epochSeconds: epoch, calendar: calendar, includeTodayLabel: true))
+        XCTAssertEqual(fields.first { $0.label == "Last activity" }?.value, expected)
+        XCTAssertFalse(fields.contains { $0.value == String(epoch) })
+    }
+
     func testRunFoldingPreservesBothRecordsAndSeparatesRetries() {
         let first = runEvent("first-start", kind: "run_started", runID: "first", at: 100)
         let retry = runEvent("retry-start", kind: "run_started", runID: "retry", at: 120)

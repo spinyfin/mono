@@ -1293,10 +1293,13 @@ async fn upsert_attention_and_emit(
     // A review-guide execution's work item is a comparison id; raise the
     // attention against the series root task so it surfaces on the board.
     let attention_item_id = ctx.work_db.owning_work_item_id(&ctx.execution.work_item_id);
-    if let Err(err) =
-        ctx.work_db
-            .upsert_external_tracker_attention(&attention_item_id, STALE_WORKER_ATTENTION_KIND, title, body)
-    {
+    if let Err(err) = ctx.work_db.upsert_refreshing_work_item_attention_for_execution(
+        &attention_item_id,
+        &ctx.execution.id,
+        STALE_WORKER_ATTENTION_KIND,
+        title,
+        body,
+    ) {
         tracing::warn!(
             execution_id = %ctx.state.run_id,
             ?err,

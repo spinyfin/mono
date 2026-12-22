@@ -56,12 +56,24 @@ fn validate_owner(conn: &Connection, proof: &VerifiedPublishedPr) -> Result<Task
     Ok(task)
 }
 
-fn bind_in_tx(tx: &Transaction<'_>, pending: &mut PendingEvents, proof: &VerifiedPublishedPr) -> Result<WorkItem> {
+fn bind_in_tx(
+    tx: &Transaction<'_>,
+    pending: &mut PendingEvents,
+    proof: &VerifiedPublishedPr,
+    execution_id: Option<&str>,
+) -> Result<WorkItem> {
     validate_owner(tx, proof)?;
     tx.execute(
         "UPDATE tasks SET pr_url = ?2, updated_at = ?3 WHERE id = ?1 AND (pr_url IS NULL OR pr_url = '')",
         params![proof.task_id, proof.pr_url, now_string()],
     )?;
+    if let Some(exec_id) = execution_id {
+        tx.execute(
+            "UPDATE work_executions SET pr_url = ?2 \
+             WHERE id = ?1 AND work_item_id = ?3 AND (pr_url IS NULL OR pr_url = '')",
+            params![exec_id, proof.pr_url, proof.task_id],
+        )?;
+    }
     crate::board_notifications::stage_task_board_change(pending, tx, &proof.task_id)?;
     Ok(task_to_item(
         query_task(tx, &proof.task_id)?.context("PR owner disappeared")?,
@@ -104,10 +116,18 @@ impl WorkDb {
     }
 
     pub fn bind_published_pr(&self, proof: &VerifiedPublishedPr) -> Result<WorkItem> {
+        self.bind_published_pr_inner(proof, None)
+    }
+
+    pub fn bind_published_pr_for_execution(&self, proof: &VerifiedPublishedPr, execution_id: &str) -> Result<WorkItem> {
+        self.bind_published_pr_inner(proof, Some(execution_id))
+    }
+
+    fn bind_published_pr_inner(&self, proof: &VerifiedPublishedPr, execution_id: Option<&str>) -> Result<WorkItem> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut pending = PendingEvents::new();
-        let item = bind_in_tx(&tx, &mut pending, proof)?;
+        let item = bind_in_tx(&tx, &mut pending, proof, execution_id)?;
         commit_and_publish(tx, pending, self.event_bus())?;
         Ok(item)
     }
@@ -122,7 +142,7 @@ impl WorkDb {
                 "CI judgement events cannot bind PRs"
             );
             scoped_task(tx, event, &proof.task_id)?;
-            let item = bind_in_tx(tx, pending, proof)?;
+            let item = bind_in_tx(tx, pending, proof, None)?;
             Ok((
                 item,
                 boss_protocol::GatekeeperActionKind::BindPr,
@@ -264,5 +284,19 @@ mod tests {
                 .as_deref(),
             Some("https://github.com/spinyfin/mono/pull/99")
         );
+    }
+
+    #[tokio::test]
+    async fn bind_published_pr_for_execution_records_execution_pr_url() {
+        let (_dir, db) = open_db();
+        let product = create_test_product(&db);
+        let task = create_test_chore(&db, &product.id, "Publication");
+        let execution = create_ready_chore_execution(&db, &task.id);
+        let checker = Arc::new(
+            FakePrStateChecker::always(PrOpenState::Open).with_head_ref_name(format!("boss/{}", execution.id)),
+        );
+        let proof = db.verify_published_pr(&task.id, URL, true, checker).await.unwrap();
+        db.bind_published_pr_for_execution(&proof, &execution.id).unwrap();
+        assert_eq!(db.get_execution(&execution.id).unwrap().pr_url.as_deref(), Some(URL));
     }
 }

@@ -447,7 +447,8 @@ fn load_attention_items(
     };
     let sql = format!(
         "SELECT wai.id, COALESCE(wai.work_item_id, we.owner_task_id, we.work_item_id),
-                wai.execution_id, wai.kind, wai.status, wai.title, wai.converted_task_id,
+                COALESCE(wai.execution_id, wai.source_execution_id),
+                wai.kind, wai.status, wai.title, wai.converted_task_id,
                 wai.created_at, wai.resolved_at
          FROM work_attention_items wai
          LEFT JOIN work_executions we ON we.id = wai.execution_id

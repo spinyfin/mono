@@ -63,9 +63,8 @@ struct WorkHistoryEventRow: View {
                     if let duration = event.durationSecs {
                         field("Duration", WorkItemHistoryPresentation.duration(duration))
                     }
-                    ForEach(event.metadata.keys.sorted(), id: \.self) { key in
-                        field(key.replacingOccurrences(of: "_", with: " ").capitalized,
-                              event.metadata[key]?.text ?? "")
+                    ForEach(Array(Self.metadataFields(for: event).enumerated()), id: \.offset) { _, item in
+                        field(item.label, item.value)
                     }
                     field("Event", event.id)
                 }
@@ -75,6 +74,42 @@ struct WorkHistoryEventRow: View {
         }
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static func metadataFields(
+        for event: WorkItemHistoryEvent,
+        calendar: Calendar = .current
+    ) -> [(label: String, value: String)] {
+        let hasLastActivityEpoch: Int64? = {
+            if case .number(let raw) = event.metadata["last_activity_epoch_s"] {
+                return Int64(raw)
+            }
+            return nil
+        }()
+        let lastActivityFallback: Int64? = {
+            guard hasLastActivityEpoch == nil,
+                  case .string(let rfc) = event.metadata["last_activity_rfc3339"],
+                  let date = ISO8601DateFormatter().date(from: rfc) else { return nil }
+            return Int64(date.timeIntervalSince1970)
+        }()
+        let lastActivityEpoch = hasLastActivityEpoch ?? lastActivityFallback
+        let suppressRawLastActivity = lastActivityEpoch != nil
+
+        var fields: [(label: String, value: String)] = []
+        if let epoch = lastActivityEpoch,
+           let formatted = FriendlyDate.format(epochSeconds: epoch, calendar: calendar, includeTodayLabel: true) {
+            fields.append((label: "Last activity", value: formatted))
+        }
+        for key in event.metadata.keys.sorted() {
+            if suppressRawLastActivity && (key == "last_activity_epoch_s" || key == "last_activity_rfc3339") {
+                continue
+            }
+            fields.append((
+                label: key.replacingOccurrences(of: "_", with: " ").capitalized,
+                value: event.metadata[key]?.text ?? ""
+            ))
+        }
+        return fields
     }
 
     private func field(_ key: String, _ value: String) -> some View {

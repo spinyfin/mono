@@ -259,3 +259,35 @@ fn confirmed_live_retry_clears_spawn_failure_attention() {
             .is_none()
     );
 }
+
+#[test]
+fn refreshing_attention_for_execution_persists_execution_id_in_history_snapshot() {
+    let (db, execution, _run) = spawned_run();
+    db.upsert_refreshing_work_item_attention_for_execution(
+        &execution.work_item_id,
+        &execution.id,
+        "hung_worker",
+        "Worker hung; inspect or restart",
+        "initial body",
+    )
+    .unwrap();
+    // Refresh without overwriting execution_id.
+    db.upsert_refreshing_work_item_attention(
+        &execution.work_item_id,
+        "hung_worker",
+        "Worker hung; inspect or restart",
+        "refreshed body",
+    )
+    .unwrap();
+    db.resolve_work_item_attention_kind(&execution.work_item_id, "hung_worker")
+        .unwrap();
+
+    let snapshot = db.work_item_history_snapshot(&execution.work_item_id).unwrap();
+    let item = snapshot
+        .attention_items
+        .iter()
+        .find(|i| i.kind == "hung_worker")
+        .expect("hung_worker attention must appear in snapshot");
+    assert_eq!(item.execution_id.as_deref(), Some(execution.id.as_str()));
+    assert_eq!(item.status, "resolved");
+}

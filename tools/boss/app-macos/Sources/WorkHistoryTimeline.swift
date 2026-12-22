@@ -25,7 +25,7 @@ struct WorkHistoryTimeline: View {
                                     .padding(.bottom, 6)
                                 let groups = WorkItemHistoryPresentation.attemptGroups(day.events, rowsByID: byID)
                                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                                    let previousLabeled = index > 0 && groups[index - 1].label != nil
+                                    let previousLabeled = index > 0 && (groups[index - 1].label.map { !$0.isEmpty } ?? false)
                                     let labeled = group.label.map { !$0.isEmpty } ?? false
                                     VStack(alignment: .leading, spacing: 0) {
                                         if labeled, let label = group.label {
