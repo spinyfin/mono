@@ -1,10 +1,7 @@
 //! Test-only forwarding to the production server.
 
 use super::TestServer;
-use crate::app::probes::{
-    InFlightProbe, PendingProbe, ProbeOrigin, ProbeRecord, ProbeRequeueOutcome, ReleasedReservation, TaskUpdateQueued,
-};
-use crate::app::task_update_notice::TaskEdit;
+use crate::app::probes::{InFlightProbe, PendingProbe, ProbeRecord, ProbeRequeueOutcome};
 use crate::app::*;
 
 impl TestServer {
@@ -19,7 +16,6 @@ impl TestServer {
     pub async fn retry_native_boundary(&self, run: &str) {
         self.inner.retry_native_boundary(run).await
     }
-
 
     pub async fn expire_probe_delivery(&self, run_id: &str, probe_id: &str) -> bool {
         self.inner.expire_probe_delivery(run_id, probe_id).await
@@ -92,9 +88,6 @@ impl TestServer {
             .consume_pre_probe_interrupt_boundary(run_id, fanout_seq, stale_boundary, boundary_ingress_seq)
     }
 
-
-
-
     pub fn worker_requeue_probe_front(&self, run_id: String, probe: PendingProbe) -> ProbeRequeueOutcome {
         self.inner.requeue_probe_front(run_id, probe)
     }
@@ -102,7 +95,6 @@ impl TestServer {
     pub fn worker_pop_pending_probe(&self, run_id: &str) -> Option<PendingProbe> {
         self.inner.pop_pending_probe(run_id)
     }
-
 
     pub fn worker_try_reserve_probe_for_delivery(
         &self,
@@ -135,8 +127,6 @@ impl TestServer {
         self.inner
             .update_in_flight_probe_snapshot(run_id, probe_id, transcript_path, offset_bytes)
     }
-
-
 
     pub fn has_pending_probe(&self, run_id: &str) -> bool {
         self.inner.has_pending_probe(run_id)
@@ -174,6 +164,4 @@ impl TestServer {
     pub fn finish_previous_probe_reply(&self, run_id: &str, probe_id: &str, replied: bool) {
         self.inner.finish_previous_probe_reply(run_id, probe_id, replied)
     }
-
-
 }

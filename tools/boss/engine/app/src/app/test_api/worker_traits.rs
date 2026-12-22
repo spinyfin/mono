@@ -4,25 +4,6 @@ use super::TestServer;
 use crate::app::*;
 
 #[async_trait::async_trait]
-impl boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper for TestServer {
-    async fn reap_worker(&self, execution_id: &str) {
-        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker(self.inner.as_ref(), execution_id)
-            .await;
-    }
-
-    async fn reap_worker_with_outcome(
-        &self,
-        execution_id: &str,
-    ) -> boss_engine_runtime::stale_worker_sweep::StaleReapCleanupOutcome {
-        boss_engine_runtime::stale_worker_sweep::StaleWorkerReaper::reap_worker_with_outcome(
-            self.inner.as_ref(),
-            execution_id,
-        )
-        .await
-    }
-}
-
-#[async_trait::async_trait]
 impl boss_engine_runtime::spawn_flow::WorkerSpawner for TestServer {
     async fn send_to_app_request(
         &self,
@@ -233,13 +214,6 @@ impl boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach for TestServer {
             run_ids,
         )
         .await
-    }
-}
-
-#[async_trait::async_trait]
-impl boss_engine_runtime::terminal_work_sweep::WorkerReaper for TestServer {
-    async fn reap_terminal_worker(&self, run_id: &str) {
-        boss_engine_runtime::terminal_work_sweep::WorkerReaper::reap_terminal_worker(self.inner.as_ref(), run_id).await
     }
 }
 

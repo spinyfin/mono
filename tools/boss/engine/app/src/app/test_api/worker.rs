@@ -1,13 +1,12 @@
 //! Test-only forwarding to the production server.
 
 use super::TestServer;
-use crate::app::pane_ops::{FocusPaneError, InterruptPaneError, OpenDocumentError, SendInputError};
+use crate::app::pane_ops::{FocusPaneError, OpenDocumentError, SendInputError};
 use crate::app::readoption::IngressReadoption;
 use crate::app::tmux_teardown::TmuxTeardownOutcome;
 use crate::app::*;
 use boss_engine_runtime::husk_pane_sweep::HuskPaneSweepSource;
 use boss_engine_runtime::pool_claim_sweep::WorkerViewerDetach;
-use boss_engine_runtime::spawn_ack_sweep::SpawnAckReaper;
 use boss_engine_runtime::spawn_flow::WorkerSpawner;
 use boss_engine_runtime::transient_recovery::ResumeTurnError;
 use boss_engine_runtime::transient_recovery::WorkerNudger;
@@ -16,7 +15,6 @@ use boss_tmux::Tmux;
 use boss_work_db::TmuxIdentity;
 
 impl TestServer {
-
     pub async fn abort_worker_spawn(&self, run_id: &str) -> Result<(), String> {
         self.inner.abort_worker_spawn(run_id).await
     }
@@ -24,7 +22,6 @@ impl TestServer {
     pub fn tmux_for_run(&self, socket_tmux: &boss_tmux::Tmux, server_label: &str) -> anyhow::Result<boss_tmux::Tmux> {
         self.inner.tmux_for_run(socket_tmux, server_label)
     }
-
 
     pub fn next_fanout_seq(&self) -> u64 {
         self.inner.next_fanout_seq()
@@ -42,7 +39,6 @@ impl TestServer {
     ) -> Result<(), boss_engine_runtime::transient_recovery::ResumeTurnError> {
         self.inner.resume_failed_turn_worker(run_id, text, skip_interrupt).await
     }
-
 
     pub async fn refresh_worker_liveness(&self) -> Result<bool, tokio::task::JoinError> {
         self.inner.refresh_worker_liveness().await
@@ -92,11 +88,9 @@ impl TestServer {
         self.inner.pane_write_transport_ready(run_id)
     }
 
-
     pub async fn focus_worker_pane(&self, run_id: &str) -> Result<u8, FocusPaneError> {
         self.inner.focus_worker_pane(run_id).await
     }
-
 
     pub async fn send_input_to_worker_with_receipt(
         &self,
@@ -105,7 +99,6 @@ impl TestServer {
     ) -> Result<(u8, Option<String>), SendInputError> {
         self.inner.send_input_to_worker_with_receipt(run_id, text).await
     }
-
 
     pub fn boundary_control_for_run(&self, run_id: &str) -> Option<Box<dyn boss_engine_driver::BoundaryControl>> {
         self.inner.boundary_control_for_run(run_id)
@@ -155,7 +148,6 @@ impl TestServer {
         self.inner.list_husk_candidates().await
     }
 
-
     pub fn set_grok_teardown_settle_window_for_test(&self, window: Duration) {
         self.inner.set_grok_teardown_settle_window_for_test(window)
     }
@@ -171,7 +163,6 @@ impl TestServer {
     pub async fn reap_tmux_worker(&self, execution_id: &str) -> TmuxTeardownOutcome {
         self.inner.reap_tmux_worker(execution_id).await
     }
-
 
     pub async fn reap_tmux_worker_with(
         &self,
@@ -190,10 +181,6 @@ impl TestServer {
     ) -> Option<WorkerTierDenial> {
         self.inner.progression_scope_denial(peer_class, verb, target)
     }
-
-
-
-
 
     pub fn worker_tier_denial(&self, peer_class: &PeerClass, request: &FrontendRequest) -> Option<WorkerTierDenial> {
         self.inner.worker_tier_denial(peer_class, request)
