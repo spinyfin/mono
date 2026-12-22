@@ -703,10 +703,11 @@ pub fn resolve_revision_on_parent_close(
     // Human-filed and engine-auto revisions: convert to a standalone chore.
     // Only non-moot, non-pr_review revisions reach here — the pr_review case
     // always returns above. A pre-resume split continuation also carries its
-    // wait and remaining scope onto that chore so the replacement starts when
-    // the prerequisite completes. That transfer and autostart path is the
-    // `split_prerequisite_resume` flag: off keeps the previous conversion
-    // (non-autostart chore, wait dropped).
+    // wait, remaining scope, project membership, and parking onto that chore
+    // so the replacement starts when the prerequisite completes. That transfer
+    // is the `split_prerequisite_resume` flag: off keeps the previous
+    // conversion (standalone non-autostart chore, wait dropped, no project,
+    // not parked).
     let waiting_split = crate::split_prerequisite_resume::enabled(conn)?
         && crate::split_prerequisite_resume::is_waiting_split_continuation(rev);
     let split_wait =
@@ -719,10 +720,13 @@ pub fn resolve_revision_on_parent_close(
     } else {
         rev.description.clone()
     };
-    let project_id = rev
-        .project_id
-        .as_deref()
-        .or(root.as_ref().and_then(|root| root.project_id.as_deref()));
+    let project_id = if waiting_split {
+        rev.project_id
+            .as_deref()
+            .or(root.as_ref().and_then(|root| root.project_id.as_deref()))
+    } else {
+        None
+    };
     let new_chore = insert_chore_with_project_in_tx(
         conn,
         CreateChoreInput::builder()
@@ -740,8 +744,8 @@ pub fn resolve_revision_on_parent_close(
             .build(),
         project_id,
     )?;
-    crate::parking::copy_effective_parking(conn, &rev.id, &new_chore.id, now)?;
     if waiting_split {
+        crate::parking::copy_effective_parking(conn, &rev.id, &new_chore.id, now)?;
         crate::split_prerequisite_resume::transfer_split_wait(pending, conn, &rev.id, &new_chore.id, now, false)?;
         if split_wait && crate::parking::upkeep_eligible(conn, &new_chore.id)? {
             crate::prerequisite_question::queue_continuation_for_execution(

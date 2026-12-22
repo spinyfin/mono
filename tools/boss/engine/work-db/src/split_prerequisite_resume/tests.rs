@@ -568,6 +568,40 @@ fn runnable(db: &WorkDb, item: &str) -> bool {
         .is_some_and(|execution| execution.status == ExecutionStatus::Ready)
 }
 
+fn request_present(db: &WorkDb, id: &str) -> bool {
+    db.connect()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = ?1)",
+            [crate::split_prerequisite_requests::request_key(id)],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn attach_parked_project(db: &WorkDb, root: &str, revision: &str) {
+    let product_id = query_task(&db.connect().unwrap(), root).unwrap().unwrap().product_id;
+    let project = db
+        .create_project(
+            CreateProjectInput::builder()
+                .product_id(product_id)
+                .name("Parked adapter")
+                .no_design_task(true)
+                .autostart(false)
+                .build(),
+        )
+        .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET project_id = ?2 WHERE id IN (?1, ?3)",
+            params![root, project.id, revision],
+        )
+        .unwrap();
+    db.park_work_item_as_actor(&project.id, true, Some("later"), "human")
+        .unwrap();
+}
+
 #[test]
 fn archiving_the_prerequisite_of_a_pre_converted_tombstone_transfers_the_satisfied_edge() {
     let (_dir, db) = open_db();
@@ -622,9 +656,18 @@ fn parent_close_with_the_resume_flag_off_keeps_the_previous_conversion() {
         .unwrap();
         (root, prerequisite, revision)
     };
+    attach_parked_project(&db, &root, &revision.id);
     db.mark_chore_pr_merged(&root, PR).unwrap();
     let chore = successor_of(&db, &revision.id);
     assert!(!chore.autostart);
+    assert!(
+        chore.project_id.is_none(),
+        "flag off must not join the replacement to the root's project"
+    );
+    assert!(
+        !db.is_parked(&chore.id).unwrap(),
+        "flag off must not copy parking onto the replacement"
+    );
     assert!(
         db.gating_prereqs_for(&chore.id).unwrap().is_empty(),
         "flag off must drop the wait instead of transferring it"
@@ -632,6 +675,41 @@ fn parent_close_with_the_resume_flag_off_keeps_the_previous_conversion() {
     complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
     assert!(!runnable(&db, &chore.id));
     assert!(!chore.description.contains("## Original scope"));
+}
+
+#[test]
+fn ordinary_parent_close_conversion_does_not_join_the_root_project_or_park() {
+    let (_dir, db) = open_db();
+    let product = create_test_product(&db);
+    let root = create_test_chore(&db, &product.id, "Complete adapter");
+    db.connect()
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET pr_url = ?2, status = 'in_review' WHERE id = ?1",
+            params![root.id, PR],
+        )
+        .unwrap();
+    let revision = db
+        .create_revision(
+            CreateRevisionInput::builder()
+                .parent_task_id(&root.id)
+                .description("Ordinary correction")
+                .build(),
+            &FakePrStateChecker::always(PrOpenState::Open),
+        )
+        .unwrap();
+    attach_parked_project(&db, &root.id, &revision.id);
+    db.mark_chore_pr_merged(&root.id, PR).unwrap();
+    let chore = successor_of(&db, &revision.id);
+    assert!(
+        chore.project_id.is_none(),
+        "ordinary conversion must stay a standalone chore"
+    );
+    assert!(
+        !db.is_parked(&chore.id).unwrap(),
+        "ordinary conversion must not copy parking"
+    );
+    assert!(!chore.autostart);
 }
 
 #[test]
@@ -725,6 +803,75 @@ fn parent_close_successor_appends_original_scope_without_overwriting() {
     assert!(chore.description.contains("## Original scope"));
     assert!(chore.description.contains(&root.description));
     assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
+}
+
+#[test]
+fn inline_resume_does_not_leave_a_request_on_a_still_gated_successor() {
+    let (_dir, db) = open_db();
+    let (root, prerequisite, revision) = legacy_waiting_revision(&db);
+    let product_id = query_task(&db.connect().unwrap(), &root).unwrap().unwrap().product_id;
+    let other = create_test_chore(&db, &product_id, "Other required work");
+    deps::insert_edge(
+        &db.connect().unwrap(),
+        &revision.id,
+        &other.id,
+        RELATION_BLOCKS,
+        &now_string(),
+    )
+    .unwrap();
+    db.connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+            params![
+                crate::split_prerequisite_requests::request_key(&revision.id),
+                revision.description
+            ],
+        )
+        .unwrap();
+    let chore = db
+        .create_chore(
+            CreateChoreInput::builder()
+                .product_id(product_id)
+                .name(revision.name.clone())
+                .description(revision.description.clone())
+                .autostart(false)
+                .force_duplicate(true)
+                .build(),
+        )
+        .unwrap();
+    {
+        let conn = db.connect().unwrap();
+        archive_revision_task(
+            &conn,
+            &revision.id,
+            &now_string(),
+            ArchiveProvenance::new(
+                ARCHIVE_MECHANISM_PARENT_CLOSE_SWEEP,
+                &parent_close_superseded_reason(&chore.id),
+            ),
+        )
+        .unwrap();
+    }
+    complete(&db, &prerequisite, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(
+        db.gating_prereqs_for(&chore.id).unwrap().contains(&other.id),
+        "the extra prerequisite must still gate the successor"
+    );
+    assert!(
+        !request_present(&db, &chore.id),
+        "inline resume must not leave a request on a still-gated successor"
+    );
+    assert!(
+        !chore.description.contains(RESUMED_HEADING),
+        "gated successor must not be resumed yet"
+    );
+    complete(&db, &other.id, &FakePrStateChecker::always(PrOpenState::Open)).unwrap();
+    let chore = query_task(&db.connect().unwrap(), &chore.id).unwrap().unwrap();
+    assert!(chore.description.contains(RESUMED_HEADING));
+    assert_eq!(latest(&db, &chore.id).status, ExecutionStatus::Ready);
+    assert!(!request_present(&db, &chore.id));
 }
 
 #[test]

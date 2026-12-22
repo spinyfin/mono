@@ -100,10 +100,11 @@ pub(crate) fn transfer_split_wait(
         conn.execute("DELETE FROM metadata WHERE key = ?1", [old_key])?;
     }
     let gated = !deps::gating_prereqs_for(conn, to_id)?.is_empty();
-    // Keep a request only when resume() will read it in this transaction, or
-    // when a wakeup should fire. A leftover request on a still-gated successor
-    // skips ordinary dependency repair and leaves WaitingDependency stranded.
-    if had_request && (resume_inline || !gated) {
+    // Keep a request only when a wakeup should fire. A leftover request on a
+    // still-gated successor skips ordinary dependency repair and leaves
+    // WaitingDependency stranded. Inline resume() sees transferred edges as
+    // the declared wait and returns early while other prerequisites remain.
+    if had_request && !gated {
         let value = query_task(conn, to_id)?
             .map(|task| task.description)
             .unwrap_or_default();
@@ -158,6 +159,16 @@ fn resume_parent_close_successor(
     transfer_split_wait(pending, conn, &task.id, successor_id, now, true)?;
     resume(pending, conn, successor_id, now, pr_state)?;
     maybe_engine_unblock_dependent(pending, conn, successor_id, now)?;
+    // Drop a transferred request unless resume() just enqueued a GitHub lookup
+    // (ungated, no continuation note yet). A gated leftover skips graph repair.
+    let successor = query_task(conn, successor_id)?.unwrap_or(successor);
+    let gated = !deps::gating_prereqs_for(conn, successor_id)?.is_empty();
+    if gated || successor.description.contains(RESUMED_HEADING) {
+        conn.execute(
+            "DELETE FROM metadata WHERE key = ?1",
+            [crate::split_prerequisite_requests::request_key(successor_id)],
+        )?;
+    }
     Ok(())
 }
 
