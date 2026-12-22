@@ -1,0 +1,192 @@
+//! Event-driven continuation of a recorded over-limit split.
+//!
+//! Ordinary dependency unblocking only visits `blocked` rows and does not
+//! restart an implementation that already delivered a PR. A split is an
+//! explicit promise of more work, even if its owner is already in review.
+
+use super::*;
+use boss_protocol::LAST_STATUS_ACTOR_ENGINE;
+
+const SPLIT_HEADING: &str = "## Over-limit change split automatically (";
+const RESUMED_HEADING: &str = "## Split prerequisite continuation";
+
+pub(crate) fn enabled(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COALESCE((SELECT value != 'false' FROM metadata WHERE key = ?1), 1)",
+        [boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG],
+        |row| row.get(0),
+    )?)
+}
+
+/// Called only by the prerequisite status-change cascade, before its ordinary
+/// blocked-row handling. The description is the durable split record, including
+/// splits written before this hook existed. A continuation note in the same
+/// transaction makes duplicate completion events harmless.
+pub(crate) fn resume(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    dependent_id: &str,
+    now: &str,
+    checker: &dyn PrStateChecker,
+) -> Result<()> {
+    if !enabled(conn)? {
+        return Ok(());
+    }
+    let Some(task) = query_task(conn, dependent_id)? else {
+        return Ok(());
+    };
+    let Some((_, split)) = task.description.rsplit_once(SPLIT_HEADING) else {
+        return Ok(());
+    };
+    if split.contains(RESUMED_HEADING) || !deps::gating_prereqs_for(conn, dependent_id)?.is_empty() {
+        return Ok(());
+    }
+    // A description alone is not a dependency declaration. Require the exact
+    // prerequisite named in the split note to have a satisfied blocks edge.
+    let declared = deps::prerequisites_of(conn, dependent_id, Some(RELATION_BLOCKS))?
+        .iter()
+        .any(|edge| split.contains(&format!("(`{}`)", edge.prerequisite_id)));
+    if !declared || task.deleted_at.is_some() {
+        return Ok(());
+    }
+    let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
+    let brief = format!(
+        "Rebase onto the repository default branch (main) with the completed prerequisite's changes. \
+         Finish the remaining scope and measurements recorded below; do not redo the prerequisite's work.\n\n{}",
+        task.description
+    );
+    let continuation = if let Some(pr_url) = root.pr_url.as_deref().filter(|url| !url.is_empty()) {
+        // Use the existing bounded PR checker. A failed read fails the enclosing
+        // status-change transaction, leaving the dependency and split intact for
+        // that producer to retry; never turn an unknown lifecycle into "open".
+        match checker.check(pr_url)? {
+            PrOpenState::Open => {
+                if root.status.is_terminal() {
+                    crate::task_status_audit::execute(
+                        conn,
+                        "split_prerequisite_resume",
+                        LAST_STATUS_ACTOR_ENGINE,
+                        "UPDATE tasks SET status = 'in_review', completed_at = NULL, updated_at = ?2,
+                         last_status_actor = 'engine' WHERE id = ?1",
+                        params![root.id, now],
+                    )?;
+                }
+                if task.kind == TaskKind::Revision {
+                    // Older split producers already created a waiting revision.
+                    // Resume that row, carrying its root's remaining scope too.
+                    let description = format!("{brief}\n\n## Original scope\n\n{}", root.description);
+                    conn.execute(
+                        "UPDATE tasks SET description = ?2 WHERE id = ?1",
+                        params![task.id, description],
+                    )?;
+                    format!("The prerequisite completed. Continuing this revision on {pr_url}.")
+                } else {
+                    let revision = crate::revision_helpers::assert_parent_revisable_and_insert_as_actor(
+                        pending,
+                        conn,
+                        CreateRevisionInput::builder()
+                            .parent_task_id(&root.id)
+                            .name(format!("Finish split work: {}", task.name))
+                            .description(brief)
+                            .created_via(CREATED_VIA_ENGINE_AUTO)
+                            .maybe_effort_level(task.effort_level)
+                            .maybe_model_override(task.model_override.clone())
+                            .build(),
+                        &StaticPrStateChecker(PrOpenState::Open),
+                        LAST_STATUS_ACTOR_ENGINE,
+                    )?;
+                    stage_task_board_change(pending, conn, &revision.id)?;
+                    format!(
+                        "The prerequisite completed. Remaining scope and measurements continue in revision `{}` on {pr_url}.",
+                        revision.id
+                    )
+                }
+            }
+            state @ (PrOpenState::Merged | PrOpenState::ClosedUnmerged) => {
+                let lifecycle = if state == PrOpenState::Merged {
+                    "merged"
+                } else {
+                    "closed without merging"
+                };
+                let chore = insert_chore_in_tx(
+                    conn,
+                    CreateChoreInput::builder()
+                        .product_id(&task.product_id)
+                        .name(format!("Finish split work: {}", task.name))
+                        .description(format!(
+                            "The original PR {pr_url} is {lifecycle}. Continue on a new PR from main.\n\n{brief}"
+                        ))
+                        .autostart(true)
+                        .force_duplicate(true)
+                        .created_via(CREATED_VIA_ENGINE_AUTO)
+                        .maybe_repo_remote_url(root.repo_remote_url.clone())
+                        .maybe_effort_level(task.effort_level)
+                        .maybe_model_override(task.model_override.clone())
+                        .priority(super::critical_priority::inherited_priority(&task.priority))
+                        .build(),
+                )?;
+                reconcile_work_item_execution(
+                    conn,
+                    &mut ExecutionReconcileResult::default(),
+                    &chore.id,
+                    ExecutionKind::ChoreImplementation,
+                    ExecutionStatus::Ready,
+                )?;
+                stage_task_board_change(pending, conn, &chore.id)?;
+                if task.kind == TaskKind::Revision {
+                    abandon_pending_executions(
+                        pending,
+                        conn,
+                        &task.id,
+                        now,
+                        crate::task_status_audit::abandon_cause::PARENT_CLOSED_REVISION,
+                    )?;
+                    archive_revision_task(
+                        conn,
+                        &task.id,
+                        now,
+                        ArchiveProvenance::new(
+                            ARCHIVE_MECHANISM_PARENT_CLOSE_DISPATCH_RECONCILIATION,
+                            &format!("Original PR {lifecycle}; split work continues in chore {}", chore.id),
+                        ),
+                    )?;
+                }
+                format!(
+                    "The prerequisite completed, but {pr_url} is {lifecycle}. Remaining scope and measurements continue in chore `{}` on a new PR.",
+                    chore.id
+                )
+            }
+        }
+    } else {
+        // Keep the existing no-PR continuation and workspace preference, even
+        // when a lifecycle reconciliation moved the item out of blocked.
+        if query_live_execution_for_work_item(conn, &task.id)?.is_none() {
+            crate::task_status_audit::execute(
+                conn,
+                "split_prerequisite_resume",
+                LAST_STATUS_ACTOR_ENGINE,
+                "UPDATE tasks SET status = 'blocked', blocked_reason = 'dependency',
+                 autostart = 1, completed_at = NULL, last_status_actor = 'engine', updated_at = ?2 WHERE id = ?1",
+                params![task.id, now],
+            )?;
+            let previous = query_latest_execution_for_work_item(conn, &task.id)?;
+            crate::prerequisite_question::queue_continuation_for_execution(
+                conn,
+                &task,
+                previous.as_ref().map(|e| e.id.as_str()).unwrap_or(""),
+                ExecutionStatus::Ready,
+            )?;
+        }
+        "The prerequisite completed. Remaining scope and measurements continue in this item's implementation."
+            .to_owned()
+    };
+    conn.execute(
+        "UPDATE tasks SET description = description || ?2, updated_at = ?3 WHERE id = ?1",
+        params![task.id, format!("\n\n{RESUMED_HEADING}\n\n{continuation}\n"), now],
+    )?;
+    stage_task_board_change(pending, conn, &task.id)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

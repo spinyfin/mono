@@ -1658,6 +1658,12 @@ impl ServerState {
                 .is_enabled(boss_feature_flags::RESOLVE_COMMENTS_ON_REVIEW_RELEASE_FLAG)
                 .to_string(),
         )?;
+        work_db.set_metadata(
+            boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG,
+            &feature_flags
+                .is_enabled(boss_feature_flags::SPLIT_PREREQUISITE_RESUME_FLAG)
+                .to_string(),
+        )?;
         work_db.set_cross_product_dependencies_enabled(
             feature_flags.is_enabled(boss_feature_flags::CROSS_PRODUCT_DEPENDENCIES_FLAG),
         )?;

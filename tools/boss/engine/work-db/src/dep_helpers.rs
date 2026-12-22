@@ -1116,6 +1116,24 @@ pub fn cascade_dependents_after_prereq_status_change(
     new_prereq_status: &str,
     now_epoch: &str,
 ) -> Result<()> {
+    cascade_dependents_with_pr_checker(
+        pending,
+        conn,
+        prereq_id,
+        new_prereq_status,
+        now_epoch,
+        &GhPrStateChecker,
+    )
+}
+
+pub(crate) fn cascade_dependents_with_pr_checker(
+    pending: &mut PendingEvents,
+    conn: &Connection,
+    prereq_id: &str,
+    new_prereq_status: &str,
+    now_epoch: &str,
+    checker: &dyn PrStateChecker,
+) -> Result<()> {
     // A conflict fix parks same-chain writers whose tasks are not `blocked`
     // (restarted `in_review`, released `active`), so the dependents walk below
     // never visits them; wake them directly.
@@ -1148,6 +1166,9 @@ pub fn cascade_dependents_after_prereq_status_change(
         deps::drop_stale_blocks_edges(conn, prereq_id)?;
     }
     for edge in dependents {
+        if deps::status_satisfies(new_prereq_status) {
+            crate::split_prerequisite_resume::resume(pending, conn, &edge.dependent_id, now_epoch, checker)?;
+        }
         repair_stale_dependency_graph(pending, conn, &edge.dependent_id, now_epoch)?;
     }
     Ok(())

@@ -1284,8 +1284,9 @@ fn retire_questions_and_triage_for_auto_split_except(
 ///
 /// Terminal rows are left untouched (do not reopen them). Domain-blocked rows
 /// get the prerequisite and a note without changing status. In-review parents
-/// with an open PR keep their review lifecycle; a continuation revision waits
-/// on the prerequisite.
+/// with an open PR keep their review lifecycle. The completion hook creates a
+/// sequenced revision once the prerequisite settles; with that hook disabled,
+/// the legacy path creates a waiting continuation here.
 pub(super) fn auto_apply_over_limit_split_in_tx(
     pending: &mut PendingEvents,
     conn: &Connection,
@@ -1334,7 +1335,11 @@ pub(super) fn auto_apply_over_limit_split_in_tx(
             .build(),
         attribution,
     )?;
-    if !park && task.status == TaskStatus::InReview && task.pr_url.as_deref().is_some_and(|url| !url.is_empty()) {
+    if !park
+        && !crate::split_prerequisite_resume::enabled(conn)?
+        && task.status == TaskStatus::InReview
+        && task.pr_url.as_deref().is_some_and(|url| !url.is_empty())
+    {
         let root = get_chain_root_task(conn, &task.id)?.unwrap_or_else(|| task.clone());
         let continuation = crate::revision_helpers::insert_revision_in_tx(
             conn,
@@ -1819,7 +1824,11 @@ pub(crate) fn enact_coordinator_over_limit_split_in_tx(
         attribution,
     )?;
 
-    if !park && task.status == TaskStatus::InReview && task.pr_url.as_deref().is_some_and(|url| !url.is_empty()) {
+    if !park
+        && !crate::split_prerequisite_resume::enabled(tx)?
+        && task.status == TaskStatus::InReview
+        && task.pr_url.as_deref().is_some_and(|url| !url.is_empty())
+    {
         let root = get_chain_root_task(tx, &task.id)?.unwrap_or_else(|| task.clone());
         let continuation = crate::revision_helpers::insert_revision_in_tx(
             tx,
