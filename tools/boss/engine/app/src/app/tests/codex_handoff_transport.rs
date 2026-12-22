@@ -7,21 +7,11 @@ use boss_engine_runtime::coordinator_tmux::{
 use std::path::{Path, PathBuf};
 
 fn server_state() -> (Arc<ServerState>, tempfile::TempDir) {
-    let temp = tempfile::tempdir().unwrap();
-    let cfg = Arc::new(RuntimeConfig::from_parts(
-        boss_engine_runtime::config::WorkConfig::builder()
-            .cwd(temp.path().to_path_buf())
-            .db_path(temp.path().join("state.db"))
-            .build(),
-        None,
-    ));
+    let (cfg, temp) = boss_engine_test_support::frontend::handoff_config();
     let state =
         ServerState::new_arc_with_app_pid_and_merge_probe(cfg, None, None, ServerStateOverrides::default()).unwrap();
     state.set_boss_pid(std::process::id() as libc::pid_t);
-    state
-        .work_db
-        .record_coordinator_tmux_spawn_intent("boss-coordinator", "test-token", "opus", None)
-        .unwrap();
+    boss_engine_test_support::frontend::seed_handoff(&state.work_db);
     (state, temp)
 }
 

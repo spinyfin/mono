@@ -1,64 +1,18 @@
 //! Automatic attribution through the real chat service and frontend socket.
 use super::*;
 use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig};
+use boss_engine_test_support::frontend::{seed_thread, thread_socket_request};
 use boss_protocol::{CreateProductInput, WorkItemPatch};
 use boss_work_db::WorkDbTestCreators;
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
-fn seed_thread(state: &ServerState) -> boss_protocol::CoordinatorThreadSummary {
-    let product = state
-        .work_db
-        .create_product(
-            boss_protocol::CreateProductInput::builder()
-                .name("Thread product")
-                .build(),
-        )
-        .unwrap();
-    state
-        .work_db
-        .save_coordinator_thread(
-            &boss_protocol::CoordinatorThreadSummary::builder()
-                .id("thr_test")
-                .primary_product_id(product.id)
-                .title("Cache rollout")
-                .creation_trigger(boss_protocol::CoordinatorThreadCreationTrigger::Manual)
-                .created_at(1)
-                .updated_at(1)
-                .last_activity_at(1)
-                .build(),
-        )
-        .unwrap()
-}
-
-async fn thread_socket_request(
-    reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
-    id: &str,
-    payload: serde_json::Value,
-) -> (serde_json::Value, Vec<serde_json::Value>) {
-    let request = serde_json::json!({"request_id": id, "payload": payload});
-    writer.write_all(format!("{request}\n").as_bytes()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut pushes = Vec::new();
-        loop {
-            let frame: serde_json::Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
-            if frame["request_id"] == id {
-                return (frame["payload"].clone(), pushes);
-            }
-            pushes.push(frame["payload"].clone());
-        }
-    })
-    .await
-    .unwrap_or_else(|error| panic!("thread RPC {id} response: {error}"))
-}
+use tokio::io::AsyncBufReadExt;
 
 mod native_completion;
 
 #[tokio::test]
 async fn detached_notice_flushes_when_an_empty_chat_is_attached() {
     let (state, _dir) = test_server_state();
-    let thread = seed_thread(&state);
+    let thread = seed_thread(&state.work_db);
     state
         .work_db
         .queue_coordinator_thread_notice(

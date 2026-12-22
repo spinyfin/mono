@@ -12,3 +12,5 @@ pub mod coordinator;
 pub use boss_engine_runtime::test_support::storage;
 
 pub use boss_engine_runtime::test_support::*;
+
+pub mod frontend;
