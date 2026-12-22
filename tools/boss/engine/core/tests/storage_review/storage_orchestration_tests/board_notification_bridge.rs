@@ -24,7 +24,7 @@ fn task_from_item(item: WorkItem) -> Task {
 
 #[tokio::test]
 async fn committed_dependency_change_reaches_board_publisher() {
-    let db = boss_work_db::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(PathBuf::from(":memory:")).unwrap();
     let product = create_test_product(&db);
     let prerequisite = create_test_chore(&db, product.id.clone(), "Prerequisite");
     let dependent = create_test_chore(&db, product.id.clone(), "Dependent");

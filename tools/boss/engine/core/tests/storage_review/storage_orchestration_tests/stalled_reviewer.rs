@@ -68,7 +68,7 @@ fn task_of(item: WorkItem) -> Task {
 #[tokio::test]
 async fn stalled_reviewer_fallback_refires_and_restores_reviewing_state() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1766";
     let product = create_test_product_with_repo(&db, "review-recovery", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "failed-review");
@@ -168,7 +168,7 @@ async fn stalled_reviewer_fallback_refires_and_restores_reviewing_state() {
 #[tokio::test]
 async fn stalled_running_reviewer_stays_doing_without_double_dispatch() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1767";
     let product = create_test_product_with_repo(&db, "timed-out-review", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "timed-out-review");
@@ -223,7 +223,7 @@ async fn stalled_running_reviewer_stays_doing_without_double_dispatch() {
 #[tokio::test]
 async fn stalled_reviewer_churn_guard_parks_without_refire() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1768";
     let product = create_test_product_with_repo(&db, "churn-park-review", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "churn-park-review");
@@ -283,7 +283,7 @@ async fn stalled_reviewer_churn_guard_parks_without_refire() {
 #[tokio::test]
 async fn stalled_reviewer_churn_guard_below_threshold_still_refires() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1769";
     let product = create_test_product_with_repo(&db, "churn-below-review", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "churn-below-review");
@@ -335,7 +335,7 @@ async fn stalled_reviewer_churn_guard_below_threshold_still_refires() {
 #[tokio::test]
 async fn stale_queued_reviewer_is_not_refired_on_repeated_sweeps() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1770";
     let product = create_test_product_with_repo(&db, "queued-review", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "queued-review");
@@ -401,7 +401,7 @@ async fn stale_queued_reviewer_is_not_refired_on_repeated_sweeps() {
 #[tokio::test]
 async fn stalled_reviewer_does_not_skip_a_new_head_when_fanout_owns_the_hold() {
     let dir = tempdir().unwrap();
-    let db = boss_work_db::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
+    let db = crate::work::test_support::open_with_cached_schema(dir.path().join("boss.db")).unwrap();
     let pr = "https://github.com/foo/bar/pull/1771";
     let product = create_test_product_with_repo(&db, "prior-cycle-hold", Some("https://github.com/foo/bar"));
     let chore = create_test_chore_manual(&db, product.id.clone(), "prior-cycle-hold");
