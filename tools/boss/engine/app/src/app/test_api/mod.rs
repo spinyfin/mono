@@ -6,6 +6,12 @@
 //! (`feature = "test-support"`) and into remaining in-crate `app_test`.
 
 mod board_dispatch;
+mod probe;
+mod worker;
+pub mod worker_prelude;
+pub mod worker_routes;
+mod worker_state;
+mod worker_traits;
 pub use board_dispatch::*;
 pub(crate) mod fixtures;
 mod handlers;
@@ -156,6 +162,8 @@ pub struct TestServer {
     pub utility_model: Arc<dyn boss_engine_utility_model::UtilityModel>,
     pub staged_unobserved_commands: Arc<boss_engine_completion::codex_unobserved_command::UnobservedCommandTracker>,
     pub hold_registry: Arc<boss_engine_completion::hold_registry::HoldRegistry>,
+    pub agent_jsonl_progress_manager: Arc<boss_engine_runtime::agent_jsonl_progress::AgentJsonlProgressManager>,
+    pub accepted_hook_seq: Arc<AtomicU64>,
     pub(in crate::app) inner: Arc<ServerState>,
 }
 
@@ -267,6 +275,8 @@ fn wrap_state(state: Arc<ServerState>) -> TestServer {
         utility_model: state.utility_model.clone(),
         staged_unobserved_commands: state.background.staged_unobserved_commands.clone(),
         hold_registry: state.hold_registry.clone(),
+        agent_jsonl_progress_manager: state.agent_jsonl_progress_manager.clone(),
+        accepted_hook_seq: state.accepted_hook_seq.clone(),
         inner: state,
     }
 }

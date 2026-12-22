@@ -124,6 +124,7 @@ rust_library(
     edition = "2024",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/core:__pkg__",
     ],
     deps = [d for d in COMPLETION_DEPS if d not in TEST_SUPPORT_SWAPS] + TEST_SUPPORT_DEPS + FIXTURE_LIBRARY_DEPS + all_crate_deps(

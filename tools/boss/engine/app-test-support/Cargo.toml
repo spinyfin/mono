@@ -6,16 +6,22 @@ workspace = "../../../.."
 
 [dependencies]
 anyhow = { workspace = true }
-boss-engine-app = { path = "../app", features = ["test-support"] }
 boss-engine-dispatch = { path = "../dispatch", features = ["test-support"] }
 boss-engine-runtime = { path = "../core/runtime", features = ["test-support"] }
 boss-engine-test-support = { path = "../engine-test-support" }
 boss-event-bus = { path = "../event-bus" }
-boss-execution-contracts = { path = "../execution-contracts", features = ["test-support"] }
 boss-protocol = { path = "../../protocol" }
-boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-session-queue = { path = "../rpc-session-queue", features = ["test-support"] }
 boss-rpc-work-catalog = { path = "../rpc-work-catalog", features = ["test-support"] }
-boss-work-db = { path = "../work-db" }
+boss-work-db = { path = "../work-db", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+async-trait = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+boss-engine-completion = { path = "../completion", features = ["test-support"] }
+boss-engine-effort = { path = "../effort" }
+boss-engine-live-worker-state = { path = "../live-worker-state", features = ["test-support"] }
+boss-tmux = { path = "../../tmux" }
+boss-worker-processes = { path = "../../worker-processes" }

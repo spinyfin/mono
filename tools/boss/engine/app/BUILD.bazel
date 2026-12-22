@@ -91,7 +91,10 @@ APP_DEPS = [
 
 _APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
 
-APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + ["//tools/boss/worker-processes"]
+APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS + [
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/worker-processes",
+]
 
 rust_library(
     name = "app",
@@ -123,14 +126,15 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
-    visibility = ["//tools/boss/engine/app-test-support:__pkg__"],
-    deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
+    visibility = ["//visibility:private"],
+    deps = APP_FIXTURE_LIB_DEPS + ["@mono_crates_rs//tempfile"] + all_crate_deps(
         cargo_only = True,
         normal = True,
     ),
 )
 
 _FRONTEND_SESSION_DEPS = [
+    "//tools/boss/engine/app:app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
@@ -166,6 +170,7 @@ rust_test(
 )
 
 _PROPOSAL_COMMON_DEPS = [
+    ":app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/driver",
@@ -251,6 +256,7 @@ rust_test(
 )
 
 _BOARD_DISPATCH_DEPS = [
+    ":app_test_support",
     "//tools/boss/engine/app-test-support",
     "//tools/boss/engine/core:runtime_test_support",
     "//tools/boss/engine/dispatch:dispatch_test_support",
@@ -408,6 +414,7 @@ rust_test(
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
     deps = APP_TEST_DEPS + [
+        "//tools/boss/engine/app-test-support",
         "//tools/boss/engine/coordinator-chat:mock_host",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
@@ -428,4 +435,123 @@ rust_binary(
     srcs = ["tests/socket_peer.rs"],
     edition = "2024",
     deps = ["@mono_crates_rs//serde_json"],
+)
+
+_WORKER_PANE_LIFECYCLE_DEPS = [
+    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/dispatch-events",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/transient-error",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/tmux",
+    "//tools/boss/engine/dispatch-reader",
+    "//tools/boss/engine/merge-poller:merge_poller_test_support",
+    "//tools/boss/engine/worker-policy",
+]
+
+rust_test(
+    name = "worker_pane_lifecycle_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/worker_pane_lifecycle/**/*.rs"]),
+    aliases = app_fixture_aliases(_WORKER_PANE_LIFECYCLE_DEPS),
+    crate_root = "tests/worker_pane_lifecycle/main.rs",
+    data = [
+        ":socket_peer",
+        "//tools/boss/bossctl",
+        "//tools/boss/cli:boss",
+        "//tools/cube",
+        "@jj_test_tools//:jj",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
+        "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
+        "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
+        "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "HOME": "/tmp",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _WORKER_PANE_LIFECYCLE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+_PROBE_PROGRESS_DEPS = [
+    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/completion:completion_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/dispatch-events",
+    "//tools/boss/engine/driver",
+    "//tools/boss/engine/live-worker-state:live_worker_state_test_support",
+    "//tools/boss/engine/storage-values",
+    "//tools/boss/engine/transient-error",
+    "//tools/boss/engine/utils",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+    "//tools/boss/tmux",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/execution-runner:runner_test_support",
+    "//tools/boss/engine/feature-flags",
+    "//tools/boss/engine/observation-contracts:observation_contracts_test_support",
+    "//tools/boss/engine/prose-vocabulary",
+    "//tools/boss/engine/recovery",
+    "//tools/boss/engine/recovery-fixtures",
+    "//tools/boss/engine/test-git",
+]
+
+rust_test(
+    name = "probe_progress_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/probe_progress/**/*.rs"]),
+    aliases = app_fixture_aliases(_PROBE_PROGRESS_DEPS),
+    compile_data = [
+        "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
+        "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
+    ],
+    crate_root = "tests/probe_progress/main.rs",
+    data = [
+        ":socket_peer",
+        "//tools/boss/bossctl",
+        "//tools/boss/cli:boss",
+        "//tools/cube",
+        "@jj_test_tools//:jj",
+    ],
+    edition = "2024",
+    env = {
+        "BOSS_PROTOCOL_TEST_BINARY": "$(rootpath //tools/boss/cli:boss)",
+        "SOCKET_PEER_TEST_BINARY": "$(rootpath :socket_peer)",
+        "BOSSCTL_TEST_BINARY": "$(rootpath //tools/boss/bossctl)",
+        "BOSS_EVENT_BIN": "/opt/boss/bin/boss-event",
+        "BOSS_JJ_BIN": "$(rootpath @jj_test_tools//:jj)",
+        "HOME": "/tmp",
+    },
+    experimental_enable_sharding = True,
+    rustc_env = {
+        "KIRO_THROTTLE_TURN_END_CREDITS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_credits)",
+        "KIRO_THROTTLE_TURN_END_REQUESTS": "$(execpath //tools/boss/engine/driver:kiro_throttle_turn_end_requests)",
+    },
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _PROBE_PROGRESS_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
 )

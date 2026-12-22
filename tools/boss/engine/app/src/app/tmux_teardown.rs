@@ -23,9 +23,9 @@ use boss_work_db::TmuxIdentity;
 
 mod active_time;
 mod grok;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use boss_engine_driver::grok::GROK_TEARDOWN_USAGE_UNAVAILABLE_REASON;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use grok::GROK_TEARDOWN_INGEST_FAILED_REASON;
 
 /// `WorkerPaneReleaser` implementation backed by a `Weak<ServerState>`.
@@ -85,7 +85,7 @@ const TMUX_SPAWN_TOKEN_ENV: &str = "BOSS_SPAWN_TOKEN";
 
 /// What [`ServerState::reap_tmux_worker`] did for one execution's teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TmuxTeardownOutcome {
+pub enum TmuxTeardownOutcome {
     /// The session's live token matched (or the session was already gone),
     /// owned processes exited, the session was destroyed, and the identity
     /// columns were cleared.

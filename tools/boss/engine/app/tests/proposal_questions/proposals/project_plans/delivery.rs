@@ -487,7 +487,7 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
                 ProbeDeliveryState::Abandoned
             }
         );
-        boss_engine_app_test_support::server::proposal_probes::handle_undelivered_project_plan_review_probe(
+        boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
             fx.server_state.clone(),
             fx.execution_id.clone(),
             probe,
@@ -517,7 +517,7 @@ async fn pane_release_preserves_execution_with_queued_or_in_flight_review() {
         fx.server_state
             .abandon_pending_probes_for_terminated_run(&fx.execution_id, "worker pane released");
         let record = fx.server_state.probe_record(&late).unwrap();
-        boss_engine_app_test_support::server::proposal_probes::handle_undelivered_project_plan_review_probe(
+        boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
             fx.server_state.clone(),
             fx.execution_id.clone(),
             late,
@@ -562,7 +562,7 @@ async fn consumed_review_interrupted_by_human_preserves_execution() {
         vec![review.clone()]
     );
     let record = fx.server_state.probe_record(&review).unwrap();
-    boss_engine_app_test_support::server::proposal_probes::handle_undelivered_project_plan_review_probe(
+    boss_engine_app::app::test_api::proposal_probes::handle_undelivered_project_plan_review_probe(
         fx.server_state.clone(),
         fx.execution_id.clone(),
         review,

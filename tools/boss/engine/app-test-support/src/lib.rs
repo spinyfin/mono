@@ -1,12 +1,12 @@
-//! Shared test-only fixtures for independent Boss app test suites.
+//! Shared test-only worker fixtures for Boss app suites and private app tests.
 //!
-//! Re-exports the opaque [`TestServer`] API compiled into the app fixture
-//! rlib so every suite shares one server-state type identity, plus the
-//! engine fixture vocabulary suites already use for WorkDb helpers.
+//! The fixtures depend on narrow service traits, so an in-crate app test can
+//! reuse them without linking a second copy of the app. The opaque test server
+//! implements these traits in the app fixture library.
 
 pub mod prelude;
-pub mod server;
-
-pub use server::*;
-
-pub use boss_engine_app::app::test_api::proposal_prelude;
+pub mod probe_helpers;
+pub mod tmux_stub;
+pub mod worker_fixture;
+pub mod worker_helpers;
+pub mod worker_shared;

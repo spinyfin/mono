@@ -610,7 +610,7 @@ fn take_matching_in_flight_claim(
 }
 
 impl ProbeDispatchOutcome {
-    pub(super) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::NotADeliveryBoundary => "not_a_delivery_boundary",
             Self::NoRunId => "no_run_id",
@@ -682,13 +682,13 @@ impl ProbeOrigin {
 pub struct PendingProbe {
     pub probe_id: String,
     pub text: String,
-    pub(super) origin: ProbeOrigin,
+    pub origin: ProbeOrigin,
     /// Preserve the caller's delivery contract across competing dispatchers.
-    pub(super) interrupt: bool,
-    pub(super) deadline: tokio::time::Instant,
+    pub interrupt: bool,
+    pub deadline: tokio::time::Instant,
     /// The probe is a completion question that waits for a real turn boundary.
     #[builder(default)]
-    pub(super) requires_turn_boundary: bool,
+    pub requires_turn_boundary: bool,
 }
 
 /// What [`ServerState::queue_task_update_probe`] did with an edit.
@@ -710,7 +710,7 @@ pub enum TaskUpdateQueued {
 /// landed in the transcript afterwards.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct InFlightProbe {
+pub struct InFlightProbe {
     /// A delivered declaration ask may yield its reply slot to the next
     /// bounded ask while the worker remains at Stop, retaining its reply.
     #[builder(default)]
@@ -719,23 +719,23 @@ pub(super) struct InFlightProbe {
     #[builder(default)]
     reply_reading: bool,
     /// Earlier submitted reply contract retained across a new delivery claim.
-    pub(super) previous_reply: Option<Box<InFlightProbe>>,
-    pub(super) probe_id: String,
+    pub previous_reply: Option<Box<InFlightProbe>>,
+    pub probe_id: String,
     /// Transcript path captured at dispatch time. Stashing it here
     /// (rather than re-querying `WorkRun` on the follow-up Stop)
     /// keeps reply extraction tied to the file the worker was
     /// actually writing when the probe landed, even if the run row
     /// is later updated to point elsewhere.
-    pub(super) transcript_path: Option<String>,
+    pub transcript_path: Option<String>,
     /// Bytes-on-disk size of the transcript at dispatch time. The
     /// follow-up Stop reads `[offset_bytes..len]` and parses each
     /// new JSONL line — anything earlier already pre-dated the probe
     /// and isn't part of the reply.
-    pub(super) offset_bytes: u64,
+    pub offset_bytes: u64,
     /// Exclusive upper bound of this probe's reply window. Set when a
     /// replacement probe displaces it: anything the transcript gains from the
     /// replacement's own snapshot onward answers the replacement, not this probe.
-    pub(super) end_offset: Option<u64>,
+    pub end_offset: Option<u64>,
     /// The probe was written into a pane the worker was parked at, and the
     /// engine has not yet seen the driver start a turn on it. Cleared by the
     /// first main-session turn start for the run; see
@@ -745,34 +745,34 @@ pub(super) struct InFlightProbe {
     /// A turn boundary arrived while the claim still awaited evidence, so the
     /// reply reader refused it; confirmation must finish that boundary's work.
     #[builder(default)]
-    pub(super) stop_seen_while_awaiting: bool,
+    pub stop_seen_while_awaiting: bool,
     /// Text whose submission must be proved before releasing verification.
-    pub(super) awaiting_turn_text: Option<String>,
+    pub awaiting_turn_text: Option<String>,
     /// A Stop decision is waiting for this write to settle.
     #[builder(default)]
-    pub(super) deferred_completion: bool,
+    pub deferred_completion: bool,
     /// Claimed by [`super::probe_interrupt::deliver_probe_interrupting`].
     #[builder(default)]
-    pub(super) interrupt_delivery: bool,
+    pub interrupt_delivery: bool,
     /// An `Escape` interrupt was issued while the worker was `Working` and its
     /// turn-ending boundary has not yet been accounted for.
     #[builder(default)]
-    pub(super) interrupt_boundary_pending: bool,
+    pub interrupt_boundary_pending: bool,
     /// Set while `inject_after_interrupt` is actively writing and verifying the
     /// post-interrupt prompt, before it settles to `Consumed` / `Buffered` /
     /// `awaiting_turn_start`.
     #[builder(default)]
-    pub(super) writing_after_interrupt: bool,
+    pub writing_after_interrupt: bool,
     /// `ServerState::current_fanout_seq` captured immediately before the
     /// post-interrupt write begins; any `Stop` fan-out with `fanout_seq <=`
     /// this value started before the probe was written and belongs to the
     /// interrupted turn, not this probe's reply turn.
-    pub(super) submitted_after_fanout_seq: Option<u64>,
+    pub submitted_after_fanout_seq: Option<u64>,
     /// Ingress sequence of the `UserPromptSubmit` that confirmed this
     /// interrupting probe's write, when the event carried one. A turn boundary
     /// the worker emitted after it ends the probe's own reply turn, however
     /// late the engine applies it.
-    pub(super) turn_started_ingress_seq: Option<u64>,
+    pub turn_started_ingress_seq: Option<u64>,
 }
 
 /// Everything the engine knows about one probe id after it was accepted:
@@ -784,40 +784,40 @@ pub(super) struct InFlightProbe {
 /// recorded, with no second vocabulary to keep in sync.
 #[derive(Debug, Clone, bon::Builder)]
 #[builder(on(String, into))]
-pub(super) struct ProbeRecord {
-    pub(super) run_id: String,
-    pub(super) urgent: bool,
-    pub(super) state: ProbeDeliveryState,
-    pub(super) detail: Option<String>,
+pub struct ProbeRecord {
+    pub run_id: String,
+    pub urgent: bool,
+    pub state: ProbeDeliveryState,
+    pub detail: Option<String>,
     /// Structured evidence from the interrupting path: whether the text was
     /// written into the pane. `None` for probes that never went through it.
-    pub(super) submitted: Option<bool>,
+    pub submitted: Option<bool>,
     /// Whether the worker was seen resuming on the submitted text.
-    pub(super) resumed: Option<ProbeResumeEvidence>,
+    pub resumed: Option<ProbeResumeEvidence>,
     /// When this probe's reply turn was cut short by a later interrupting
     /// probe, the displacing probe id. Distinguishes engine-initiated
     /// displacement from an unreachable pane in [`ServerStateProbeQueuer::nudge_delivery`].
-    pub(super) displaced_by_probe: Option<String>,
+    pub displaced_by_probe: Option<String>,
     /// Copied from the queued probe so hung-wait terminal transitions can emit
     /// a durable dispatch event after the in-memory record would otherwise be
     /// the only place that knew the outcome.
     #[builder(default = ProbeOrigin::Requested)]
-    pub(super) origin: ProbeOrigin,
+    pub origin: ProbeOrigin,
     /// A settle path recorded `Unconfirmed` as this probe's final outcome and
     /// gave up its claim, so the delivery deadline has nothing left to expire.
     /// An `Unconfirmed` probe without this is still awaiting receipt.
     #[builder(default)]
-    pub(super) settled_unconfirmed: bool,
+    pub settled_unconfirmed: bool,
     /// Pane release settles bookkeeping without declaring a delivery failure.
     #[builder(default)]
-    pub(super) settled_by_pane_release: bool,
+    pub settled_by_pane_release: bool,
     /// Current delivery deadline (refreshed when reserved after waiting behind
     /// another in-flight probe, bounded by `max_deadline`).
-    pub(super) deadline: Option<tokio::time::Instant>,
+    pub deadline: Option<tokio::time::Instant>,
     /// Hard upper bound on delivery lifetime from acceptance.
-    pub(super) max_deadline: Option<tokio::time::Instant>,
+    pub max_deadline: Option<tokio::time::Instant>,
     /// Active budget duration reported if the deadline expires.
-    pub(super) deadline_budget: Option<Duration>,
+    pub deadline_budget: Option<Duration>,
 }
 
 /// States of a probe whose text was written into the pane and which only
@@ -2719,7 +2719,7 @@ impl ServerState {
     /// Take and return the in-flight probe for `run_id`, restoring any
     /// earlier reply contract. Production teardown walks the chain itself in
     /// [`Self::orphan_in_flight_probe_for_terminated_run`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn take_in_flight_probe(&self, run_id: &str) -> Option<InFlightProbe> {
         let mut claims = self
             .pane

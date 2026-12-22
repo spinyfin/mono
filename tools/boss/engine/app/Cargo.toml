@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 boss-worker-processes = { path = "../../worker-processes", optional = true }
+boss-engine-app-test-support = { path = "../app-test-support", optional = true }
 tempfile = { workspace = true, optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
@@ -93,6 +94,7 @@ sha2 = { workspace = true }
 
 [features]
 test-support = [
+  "dep:boss-engine-app-test-support",
   "dep:tempfile",
   "dep:boss-worker-processes",
   "boss-engine-completion/test-support",
@@ -102,6 +104,7 @@ test-support = [
 ]
 
 [dev-dependencies]
+boss-engine-app-test-support = { path = "../app-test-support" }
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }
 boss-rpc-read-admission = { path = "../rpc-read-admission", features = ["test-support"] }
 boss-rpc-reporting = { path = "../rpc-reporting", features = ["test-support"] }
