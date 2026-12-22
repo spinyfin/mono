@@ -145,3 +145,17 @@ async fn turning_the_flag_off_stops_recording_without_a_restart() {
     fixture.call("msg_3", UtilityAttribution::unattributed()).await;
     assert_eq!(fixture.recorded(), 2);
 }
+
+#[test]
+fn dropping_the_database_does_not_keep_it_alive_through_the_metered_wrapper() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(WorkDb::open(dir.path().join("state.db")).unwrap());
+    let flags = Arc::new(FeatureFlagsStore::new(dir.path().join("flags.toml")));
+    flags.load().unwrap();
+    let provider = AnthropicUtilityModel::from_lookup(Some("test-key".to_owned()), |_| None);
+    let utility = metered(Arc::new(provider), db.clone(), flags);
+    let weak = Arc::downgrade(&db);
+    drop(db);
+    assert_eq!(weak.strong_count(), 0);
+    let _held = utility;
+}
