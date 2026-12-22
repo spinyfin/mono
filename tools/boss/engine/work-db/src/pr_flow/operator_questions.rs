@@ -140,26 +140,8 @@ pub(crate) fn withdraw_questions(conn: &Connection, work_item_id: &str, reason: 
     Ok(())
 }
 
-/// Insert a question without host observations in storage-only tests.
-#[cfg(any(test, feature = "test-support"))]
-pub fn insert_question(
-    conn: &Connection,
-    execution_id: &str,
-    proposal_id: &str,
-    question: &OperatorQuestion,
-) -> Result<()> {
-    let mut ignored = Vec::new();
-    let _ = insert_question_with_liveness(
-        conn,
-        execution_id,
-        proposal_id,
-        question,
-        None,
-        Some(&crate::question_dedup::proposal_payload(conn, proposal_id)?),
-        &mut ignored,
-    )?;
-    Ok(())
-}
+#[doc(hidden)]
+pub use test_support::insert_question;
 
 /// Whether this work item can park on a question or an auto-applied split.
 ///
@@ -734,3 +716,29 @@ pub use crate::operator_answer_outcome::OperatorAnswerOutcome;
 pub(crate) use crate::proposals::{
     authorization_block, choice_block, declined_block, file_count_bypass_authorization_block,
 };
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    /// Insert a question without host observations in storage-only tests.
+    #[doc(hidden)]
+    pub fn insert_question(
+        conn: &Connection,
+        execution_id: &str,
+        proposal_id: &str,
+        question: &OperatorQuestion,
+    ) -> Result<()> {
+        let mut ignored = Vec::new();
+        let _ = insert_question_with_liveness(
+            conn,
+            execution_id,
+            proposal_id,
+            question,
+            None,
+            Some(&crate::question_dedup::proposal_payload(conn, proposal_id)?),
+            &mut ignored,
+        )?;
+        Ok(())
+    }
+}

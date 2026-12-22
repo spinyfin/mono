@@ -888,25 +888,6 @@ impl WorkDb {
         Ok(())
     }
 
-    /// Stamp a task's `source_automation_id` (and status) directly. Used by
-    /// scheduler tests to drive the open-task-limit gate without the
-    /// `boss task create --automation` path (Maint task 6).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn stamp_task_source_automation_for_test(
-        &self,
-        task_id: &str,
-        automation_id: &str,
-        status: &str,
-    ) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "UPDATE tasks SET source_automation_id = ?2, status = ?3
-              WHERE id = ?1 AND deleted_at IS NULL",
-            params![task_id, automation_id, status],
-        )?;
-        Ok(())
-    }
-
     /// Return the `source_automation_id` for `work_item_id`, or `None` if the
     /// task is not automation-produced (or the id is not a task at all).
     /// Used by the dispatcher to route automation-produced task executions to
@@ -1467,6 +1448,33 @@ pub(crate) fn source_automation_id_on(conn: &Connection, work_item_id: &str) -> 
     .optional()
     .map(|opt| opt.flatten())
     .map_err(Into::into)
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        /// Stamp a task's `source_automation_id` (and status) directly. Used by
+        /// scheduler tests to drive the open-task-limit gate without the
+        /// `boss task create --automation` path (Maint task 6).
+        pub fn stamp_task_source_automation_for_test(
+            &self,
+            task_id: &str,
+            automation_id: &str,
+            status: &str,
+        ) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "UPDATE tasks SET source_automation_id = ?2, status = ?3
+                  WHERE id = ?1 AND deleted_at IS NULL",
+                params![task_id, automation_id, status],
+            )?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

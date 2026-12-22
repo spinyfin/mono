@@ -2,19 +2,17 @@
 //! library.
 //!
 //! Downstream test targets that depend on this crate share the production
-//! `WorkDb` type instead of compiling a second `work_db_test_support` variant
-//! of `boss_work_db` with `feature = "test-support"`.
+//! `WorkDb` type, including consumers of the legacy `work_db_test_support`
+//! Bazel alias.
 //!
 //! # Temporary compatibility duplication
 //!
 //! Legacy `boss_work_db::test_support` and `boss_work_db::FakePrStateChecker`
-//! remain inside `tools/boss/engine/work-db` (gated behind `test-support`)
-//! while unmigrated downstream crates and their `*_test_support` compatibility
-//! libraries still link against `//tools/boss/engine/work-db:work_db_test_support`.
-//! The helpers here intentionally mirror that subset against the production
-//! `WorkDb` type so migrated and unmigrated targets never mix incompatible
-//! `WorkDb` types. Once all consumers migrate off `work_db_test_support`, the
-//! legacy duplicate helpers and `work_db_test_support` target can be removed.
+//! remain inside `tools/boss/engine/work-db` as hidden, unconditionally compiled
+//! support. The helpers here intentionally retain their existing API for
+//! migrated consumers. Both support paths now use the same `WorkDb` type;
+//! consolidating these duplicate helpers no longer requires a staged type
+//! migration.
 
 mod db_template;
 mod fixtures;

@@ -288,84 +288,6 @@ impl WorkDb {
         find_by_idempotency_key(&conn, execution_id, idempotency_key)
     }
 
-    /// Insert a proposal row, or return the existing one when this
-    /// `(execution_id, idempotency_key)` has already been submitted.
-    ///
-    /// Ordering inside the transaction is load-bearing:
-    ///
-    /// 1. **Replay lookup first.** A resubmission returns the stored row and
-    ///    is *not* charged against the rate caps. Charging it would let a
-    ///    worker whose connection dropped mid-reply retry itself out of its
-    ///    own budget for work it already did.
-    /// 2. **Then the caps**, counted from this execution's committed rows.
-    /// 3. **Then the insert.**
-    ///
-    /// `Immediate` behaviour takes the write lock up front, so two
-    /// concurrent submissions from the same run serialise rather than both
-    /// reading a pre-insert count and both landing over the cap.
-    ///
-    /// Returns `Err` for a genuine storage failure and
-    /// `Ok(Err(ProposalSubmissionError))` for a rate-cap refusal, or for a
-    /// review guide the engine declined (no running attempt, comparison
-    /// moved, body invalid — [`ProposalErrorCode::NotAccepted`]) — each a
-    /// normal, typed outcome the worker is meant to see, not an engine
-    /// fault, and none of them stores a row.
-    ///
-    /// Because a refused review guide stores no row, it is not counted by the
-    /// per-execution rate caps: those count stored rows. That exemption is
-    /// deliberate — the refusal is a state judgement about a single running
-    /// attempt (one per execution), and persisting refusals to count them is
-    /// the very replay behaviour the refusal avoids.
-    ///
-    /// A [`ProposalKind::ReviewGuide`] needs its body validated against the
-    /// pinned workspace, which spawns `git` and so happens above storage; use
-    /// [`Self::submit_worker_proposal_with_guide`] for that kind. Submitting
-    /// one here is an error and stores nothing.
-    ///
-    /// Equivalent to [`Self::submit_worker_proposal_with_flags`] with
-    /// `pr_created_proposals_seam_enabled: false` — the pre-migration apply
-    /// behaviour (see [`proposal_apply::apply_pr_created`]'s doc). Test-only
-    /// convenience; production submits go through the guide+liveness variant
-    /// with the live flag value.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn submit_worker_proposal(
-        &self,
-        input: SubmitWorkerProposalInput<'_>,
-    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_flags(input, false)
-    }
-
-    /// See [`Self::submit_worker_proposal`]. `pr_created_proposals_seam_enabled`
-    /// is the caller's already-composed `worker_proposals && pr_created_proposals_seam`
-    /// value; only [`proposal_apply::apply_pr_created`] reads it, and every
-    /// other proposal kind ignores it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn submit_worker_proposal_with_flags(
-        &self,
-        input: SubmitWorkerProposalInput<'_>,
-        pr_created_proposals_seam_enabled: bool,
-    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_apply_flags(
-            input,
-            ProposalApplyFlags {
-                pr_created_proposals_seam: pr_created_proposals_seam_enabled,
-                ..ProposalApplyFlags::default()
-            },
-        )
-    }
-
-    /// Test convenience passing full [`ProposalApplyFlags`] (including
-    /// `background_coordinator`) without needing a review-guide or host-pid probe.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn submit_worker_proposal_with_apply_flags(
-        &self,
-        input: SubmitWorkerProposalInput<'_>,
-        flags: ProposalApplyFlags,
-    ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
-        self.submit_worker_proposal_with_guide_liveness_and_flags(input, None, &|_| false, flags)
-    }
-
     /// Submit a non-guide proposal with an injected worker-liveness observation.
     pub fn submit_worker_proposal_with_liveness(
         &self,
@@ -1298,6 +1220,91 @@ pub(crate) use crate::answer_blocks::{
 };
 
 // ---- tests ----
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        /// Insert a proposal row, or return the existing one when this
+        /// `(execution_id, idempotency_key)` has already been submitted.
+        ///
+        /// Ordering inside the transaction is load-bearing:
+        ///
+        /// 1. **Replay lookup first.** A resubmission returns the stored row and
+        ///    is *not* charged against the rate caps. Charging it would let a
+        ///    worker whose connection dropped mid-reply retry itself out of its
+        ///    own budget for work it already did.
+        /// 2. **Then the caps**, counted from this execution's committed rows.
+        /// 3. **Then the insert.**
+        ///
+        /// `Immediate` behaviour takes the write lock up front, so two
+        /// concurrent submissions from the same run serialise rather than both
+        /// reading a pre-insert count and both landing over the cap.
+        ///
+        /// Returns `Err` for a genuine storage failure and
+        /// `Ok(Err(ProposalSubmissionError))` for a rate-cap refusal, or for a
+        /// review guide the engine declined (no running attempt, comparison
+        /// moved, body invalid — [`ProposalErrorCode::NotAccepted`]) — each a
+        /// normal, typed outcome the worker is meant to see, not an engine
+        /// fault, and none of them stores a row.
+        ///
+        /// Because a refused review guide stores no row, it is not counted by the
+        /// per-execution rate caps: those count stored rows. That exemption is
+        /// deliberate — the refusal is a state judgement about a single running
+        /// attempt (one per execution), and persisting refusals to count them is
+        /// the very replay behaviour the refusal avoids.
+        ///
+        /// A [`ProposalKind::ReviewGuide`] needs its body validated against the
+        /// pinned workspace, which spawns `git` and so happens above storage; use
+        /// [`Self::submit_worker_proposal_with_guide`] for that kind. Submitting
+        /// one here is an error and stores nothing.
+        ///
+        /// Equivalent to [`Self::submit_worker_proposal_with_flags`] with
+        /// `pr_created_proposals_seam_enabled: false` — the pre-migration apply
+        /// behaviour (see [`proposal_apply::apply_pr_created`]'s doc). Test-only
+        /// convenience; production submits go through the guide+liveness variant
+        /// with the live flag value.
+        #[doc(hidden)]
+        pub fn submit_worker_proposal(
+            &self,
+            input: SubmitWorkerProposalInput<'_>,
+        ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+            self.submit_worker_proposal_with_flags(input, false)
+        }
+
+        #[doc(hidden)]
+        /// See [`Self::submit_worker_proposal`]. `pr_created_proposals_seam_enabled`
+        /// is the caller's already-composed `worker_proposals && pr_created_proposals_seam`
+        /// value; only [`proposal_apply::apply_pr_created`] reads it, and every
+        /// other proposal kind ignores it.
+        pub fn submit_worker_proposal_with_flags(
+            &self,
+            input: SubmitWorkerProposalInput<'_>,
+            pr_created_proposals_seam_enabled: bool,
+        ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+            self.submit_worker_proposal_with_apply_flags(
+                input,
+                ProposalApplyFlags {
+                    pr_created_proposals_seam: pr_created_proposals_seam_enabled,
+                    ..ProposalApplyFlags::default()
+                },
+            )
+        }
+
+        #[doc(hidden)]
+        /// Test convenience passing full [`ProposalApplyFlags`] (including
+        /// `background_coordinator`) without needing a review-guide or host-pid probe.
+        pub fn submit_worker_proposal_with_apply_flags(
+            &self,
+            input: SubmitWorkerProposalInput<'_>,
+            flags: ProposalApplyFlags,
+        ) -> Result<std::result::Result<SubmitWorkerProposalOutcome, ProposalSubmissionError>> {
+            self.submit_worker_proposal_with_guide_liveness_and_flags(input, None, &|_| false, flags)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

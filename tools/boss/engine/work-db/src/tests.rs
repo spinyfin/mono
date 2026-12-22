@@ -20,9 +20,9 @@ fn temp_db_path(_label: &str) -> PathBuf {
 /// re-open via `WorkDb::open`). All other tests should use
 /// `temp_db_path` so the database stays in RAM.
 ///
-/// A fresh path opened with `WorkDb::open` is seeded from the migrated test
-/// template. Opening an existing file runs startup, including the migration
-/// ledger check; migration tests must populate that file before opening it.
+/// `WorkDb::open` runs production startup, including migrations, for both new
+/// and existing files. Fixtures that want the migrated template explicitly
+/// call `test_support::open_with_cached_schema` instead.
 ///
 /// The returned `TempDir` must be kept alive for as long as the path
 /// is in use — dropping it deletes the backing file.

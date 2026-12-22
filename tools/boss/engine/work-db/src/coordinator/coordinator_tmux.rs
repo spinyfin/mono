@@ -239,16 +239,6 @@ impl WorkDb {
         Ok(true)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_coordinator_handoff_authorization(&self) -> Result<()> {
-        let conn = self.connect()?;
-        conn.execute(
-            "DELETE FROM metadata WHERE key IN (?1, ?2)",
-            params![HANDOFF_AUTHORIZATION_KEY, HANDOFF_AUTHORIZATION_DELIVERED_KEY],
-        )?;
-        Ok(())
-    }
-
     pub fn coordinator_tmux_record(&self) -> Result<Option<CoordinatorTmuxRecord>> {
         let conn = self.connect()?;
         let value_for = |key: &str| {
@@ -602,6 +592,24 @@ impl WorkDb {
             params![CLAUDE_VERSION_KEY, claude_version.unwrap_or_default()],
         )?;
         Ok(inserted == 1)
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        pub fn clear_coordinator_handoff_authorization(&self) -> Result<()> {
+            let conn = self.connect()?;
+            conn.execute(
+                "DELETE FROM metadata WHERE key IN (?1, ?2)",
+                params![HANDOFF_AUTHORIZATION_KEY, HANDOFF_AUTHORIZATION_DELIVERED_KEY],
+            )?;
+            Ok(())
+        }
     }
 }
 

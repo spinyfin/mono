@@ -776,14 +776,6 @@ impl WorkDb {
             })
     }
 
-    /// [`Self::gc_unreferenced_pr_review_guide_source_artifacts_with`] with no
-    /// process observation: no other process's staging file is provably
-    /// orphaned, so none is removed. Production sweeps supply an observer.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn gc_unreferenced_pr_review_guide_source_artifacts(&self) -> Result<()> {
-        self.gc_unreferenced_pr_review_guide_source_artifacts_with(&|_| false)
-    }
-
     /// Belt-and-braces sweep for packet blobs orphaned by a crash between
     /// publish and commit. Collects the live path set under `connect()`,
     /// then walks the store after dropping that guard so the process-wide
@@ -1058,18 +1050,41 @@ fn map_capture(row: &Row<'_>, artifact_root: &Path) -> rusqlite::Result<PrReview
     Ok(metadata.with_packet(packet))
 }
 
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    pub(crate) static BEFORE_PACKET_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+#[doc(hidden)]
+pub(crate) use test_support::set_before_packet_read_hook;
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    thread_local! {
+        pub(crate) static BEFORE_PACKET_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Install a one-shot hook on this thread. Production never installs one.
+    pub(crate) fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
+        BEFORE_PACKET_READ.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn run_before_packet_read_hook() {
+        if let Some(hook) = BEFORE_PACKET_READ.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        /// [`Self::gc_unreferenced_pr_review_guide_source_artifacts_with`] with no
+        /// process observation: no other process's staging file is provably
+        /// orphaned, so none is removed. Production sweeps supply an observer.
+        pub fn gc_unreferenced_pr_review_guide_source_artifacts(&self) -> Result<()> {
+            self.gc_unreferenced_pr_review_guide_source_artifacts_with(&|_| false)
+        }
+    }
 }
 
-/// Install a one-shot hook that runs inside the next packet-artifact read on
-/// this thread, so a test outside storage can hold an artifact validation open
-/// while it drives other work.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn set_before_packet_read_hook(hook: Box<dyn FnOnce()>) {
-    BEFORE_PACKET_READ.with(|slot| *slot.borrow_mut() = Some(hook));
-}
+#[cfg(test)]
+pub(crate) use test_support::BEFORE_PACKET_READ;
 
 #[derive(Debug)]
 pub(crate) enum LoadPacketError {
@@ -1111,10 +1126,7 @@ pub(crate) fn load_packet(
     packet_path: Option<&str>,
     expected_hash: &str,
 ) -> std::result::Result<SourcePacket, LoadPacketError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(hook) = BEFORE_PACKET_READ.with(|slot| slot.borrow_mut().take()) {
-        hook();
-    }
+    test_support::run_before_packet_read_hook();
     let Some(packet_path) = packet_path.filter(|path| !path.is_empty()) else {
         return Err(LoadPacketError::Missing { path: None });
     };

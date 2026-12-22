@@ -2,7 +2,7 @@ mod merge_queue;
 mod operator_questions;
 mod poll;
 pub use merge_queue::QueuedMergeQueueMember;
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use operator_questions::insert_question;
 pub use operator_questions::{AnswerFlags, OperatorAnswerOutcome};
 pub(crate) use operator_questions::{
@@ -13,6 +13,80 @@ pub(crate) use operator_questions::{
     question_restart, withdraw_questions,
 };
 use poll::{read_pr_observation_columns, retain_known_poll_value, stage_merge_flow_poll_events};
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        /// Record that a primary-implementation worker (`chore_implementation`
+        /// / `task_implementation`) verified its assigned work is **already
+        /// done** — the change is already present on `main`, the working-copy
+        /// diff is empty, and there is genuinely nothing to commit, push, or
+        /// open a PR for. This is the sanctioned no-op terminal (the
+        /// worker's `boss propose done --outcome no-changes-needed` declaration).
+        /// In a single transaction:
+        ///   - the linked task/chore moves to `done`, unless already terminal.
+        ///     A nonterminal PR owner instead stays in `in_review` with a
+        ///     contradiction attention; revisions do not own their stamped PR;
+        ///   - the execution transitions from `waiting_human` (or `running`)
+        ///     to `completed`, the cube workspace lease columns are cleared,
+        ///     and `finished_at` is stamped;
+        ///   - the most-recent run captures `detail` as its result summary if
+        ///     it does not already have one.
+        ///
+        /// Mirrors [`Self::record_worker_pr_completion`] — including the
+        /// dependent-cascade on a real status change and the returned
+        /// lease/workspace ids for out-of-band cube release — but preserves any existing
+        /// `pr_url` without fabricating a new one.
+        ///
+        /// Returns `Ok(None)` if the execution has already been finalised
+        /// (terminal status), making this safe to call from a hook handler
+        /// that may fire repeatedly.
+        ///
+        /// `attention`, when given, is filed as an execution-scoped attention
+        /// item in this SAME transaction as the terminal transition below —
+        /// both commit together or neither does. This is what keeps a
+        /// human-visible "this was closed and its slot released" record from
+        /// ever being written for a completion that didn't actually happen: if
+        /// the attention insert fails (e.g. a store-level guard rejects it),
+        /// the whole transaction rolls back and the execution is left live,
+        /// exactly as if this call had never been made. The caller reads the
+        /// filed item back from [`WorkerPrCompletion::filed_attention_item`].
+        #[doc(hidden)]
+        pub fn record_worker_no_op_completion(
+            &self,
+            execution_id: &str,
+            detail: &str,
+            attention: Option<CreateAttentionItemInput>,
+        ) -> Result<Option<WorkerPrCompletion>> {
+            self.record_worker_no_op_completion_inner(
+                execution_id,
+                detail,
+                attention,
+                WorkerNoOpCompletionOpts {
+                    declaration_id: None,
+                    confirmed_merged_pr: None,
+                    completion_source: None,
+                    skip_review_outcomes: false,
+                    accept_delivered_declaration: false,
+                },
+            )
+        }
+
+        #[doc(hidden)]
+        /// Test-only shorthand recording [`WorkerFailureBasis::DeclaredBlocked`];
+        /// production callers must name the producing basis.
+        pub fn record_worker_failure(
+            &self,
+            execution_id: &str,
+            detail: &str,
+        ) -> Result<Option<WorkerFailureCompletion>> {
+            self.record_worker_failure_with_basis(execution_id, detail, WorkerFailureBasis::DeclaredBlocked)
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) use question_restart::restart_after_answer;
 pub(crate) use question_restart::restart_after_answer_from;
@@ -557,62 +631,6 @@ impl WorkDb {
         }))
     }
 
-    /// Record that a primary-implementation worker (`chore_implementation`
-    /// / `task_implementation`) verified its assigned work is **already
-    /// done** — the change is already present on `main`, the working-copy
-    /// diff is empty, and there is genuinely nothing to commit, push, or
-    /// open a PR for. This is the sanctioned no-op terminal (the
-    /// worker's `boss propose done --outcome no-changes-needed` declaration).
-    /// In a single transaction:
-    ///   - the linked task/chore moves to `done`, unless already terminal.
-    ///     A nonterminal PR owner instead stays in `in_review` with a
-    ///     contradiction attention; revisions do not own their stamped PR;
-    ///   - the execution transitions from `waiting_human` (or `running`)
-    ///     to `completed`, the cube workspace lease columns are cleared,
-    ///     and `finished_at` is stamped;
-    ///   - the most-recent run captures `detail` as its result summary if
-    ///     it does not already have one.
-    ///
-    /// Mirrors [`Self::record_worker_pr_completion`] — including the
-    /// dependent-cascade on a real status change and the returned
-    /// lease/workspace ids for out-of-band cube release — but preserves any existing
-    /// `pr_url` without fabricating a new one.
-    ///
-    /// Returns `Ok(None)` if the execution has already been finalised
-    /// (terminal status), making this safe to call from a hook handler
-    /// that may fire repeatedly.
-    ///
-    /// `attention`, when given, is filed as an execution-scoped attention
-    /// item in this SAME transaction as the terminal transition below —
-    /// both commit together or neither does. This is what keeps a
-    /// human-visible "this was closed and its slot released" record from
-    /// ever being written for a completion that didn't actually happen: if
-    /// the attention insert fails (e.g. a store-level guard rejects it),
-    /// the whole transaction rolls back and the execution is left live,
-    /// exactly as if this call had never been made. The caller reads the
-    /// filed item back from [`WorkerPrCompletion::filed_attention_item`].
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn record_worker_no_op_completion(
-        &self,
-        execution_id: &str,
-        detail: &str,
-        attention: Option<CreateAttentionItemInput>,
-    ) -> Result<Option<WorkerPrCompletion>> {
-        self.record_worker_no_op_completion_inner(
-            execution_id,
-            detail,
-            attention,
-            WorkerNoOpCompletionOpts {
-                declaration_id: None,
-                confirmed_merged_pr: None,
-                completion_source: None,
-                skip_review_outcomes: false,
-                accept_delivered_declaration: false,
-            },
-        )
-    }
-
     /// Complete only while this exact proposal remains the applied no-op
     /// declaration. The authorization check and terminal write share one
     /// transaction, so a cleared or superseded declaration cannot close a run.
@@ -915,13 +933,6 @@ impl WorkDb {
         route_bare_blocked_to_gatekeeper: bool,
     ) -> Result<Option<WorkerFailureCompletion>> {
         self.record_worker_failure_or_question(execution_id, detail, None, basis, route_bare_blocked_to_gatekeeper)
-    }
-
-    /// Test-only shorthand recording [`WorkerFailureBasis::DeclaredBlocked`];
-    /// production callers must name the producing basis.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn record_worker_failure(&self, execution_id: &str, detail: &str) -> Result<Option<WorkerFailureCompletion>> {
-        self.record_worker_failure_with_basis(execution_id, detail, WorkerFailureBasis::DeclaredBlocked)
     }
 
     pub fn record_worker_awaiting_operator_answer(

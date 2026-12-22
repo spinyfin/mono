@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, backup};
 use tempfile::TempDir;
 
@@ -17,11 +17,27 @@ static TEMPLATE: LazyLock<TempDir> = LazyLock::new(|| {
     let directory = TempDir::new().unwrap();
     // Use production startup, including every migration and runtime seed.
     // Closing the only connection checkpoints WAL before anyone copies it.
-    // Not `WorkDb::open`: that would seed this new file from this template.
     let db = WorkDb::open_and_migrate(directory.path().join("schema.db")).unwrap();
     drop(db);
     directory
 });
+
+/// Open a fixture using the migrated schema template for new files and memory.
+/// Existing databases and journal files always take the normal migration path.
+#[doc(hidden)]
+pub fn open_with_cached_schema(path: PathBuf) -> Result<WorkDb> {
+    if path == Path::new(":memory:") {
+        return open_memory_db();
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create work db directory {}", parent.display()))?;
+    }
+    if seed_new_file_db(&path) {
+        return WorkDb::open_writer(path);
+    }
+    WorkDb::open_and_migrate(path)
+}
 
 pub(super) fn copy_to(path: &Path) {
     std::fs::copy(TEMPLATE.path().join("schema.db"), path).unwrap();
@@ -75,6 +91,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn production_open_and_cached_fixtures_share_schema_and_reopen_data() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("production/state.db");
+        let production = WorkDb::open(path.clone()).unwrap();
+        let memory = WorkDb::open(":memory:".into()).unwrap();
+        let cached = open_with_cached_schema(":memory:".into()).unwrap();
+        let schema = schema_and_ledger(&production.connect().unwrap());
+        assert_eq!(schema, schema_and_ledger(&memory.connect().unwrap()));
+        assert_eq!(schema, schema_and_ledger(&cached.connect().unwrap()));
+        production.set_metadata("retained-on-startup", "yes").unwrap();
+        drop(production);
+        let reopened = WorkDb::open(path).unwrap();
+        assert_eq!(
+            reopened.get_metadata("retained-on-startup").unwrap().as_deref(),
+            Some("yes")
+        );
+    }
+
+    #[test]
     fn file_fixtures_keep_wal_constraints_and_independent_state() {
         let (first_dir, first) = crate::test_support::open_db();
         let (_second_dir, second) = crate::test_support::open_db();
@@ -126,8 +161,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // A parent that does not exist yet is still created by `open`.
         let path = dir.path().join("nested/state.db");
-        let first = crate::test_support::open_with_cached_schema(path.clone()).unwrap();
-        let second = crate::test_support::open_with_cached_schema(dir.path().join("other.db")).unwrap();
+        let first = open_with_cached_schema(path.clone()).unwrap();
+        let second = open_with_cached_schema(dir.path().join("other.db")).unwrap();
         assert_eq!(first.path(), path);
         first.set_metadata("fixture-only", "first").unwrap();
         assert_eq!(second.get_metadata("fixture-only").unwrap(), None);
@@ -156,7 +191,7 @@ mod tests {
             "no staging copy is left beside it"
         );
         // The file exists now, so this open is real startup over the same data.
-        let reopened = crate::test_support::open_with_cached_schema(path).unwrap();
+        let reopened = open_with_cached_schema(path).unwrap();
         assert_eq!(reopened.get_metadata("fixture-only").unwrap().as_deref(), Some("first"));
     }
 
@@ -168,7 +203,7 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(!seed_new_file_db(&empty));
         assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0, "the file is not replaced");
-        let db = crate::test_support::open_with_cached_schema(empty).unwrap();
+        let db = open_with_cached_schema(empty).unwrap();
         assert!(!schema_and_ledger(&db.connect().unwrap()).is_empty());
         // A journal without its database is startup's to interpret, too.
         for suffix in ["-wal", "-shm", "-journal"] {
@@ -203,7 +238,7 @@ mod tests {
                 .map(|n| {
                     let shared = &shared;
                     scope.spawn(move || {
-                        let db = crate::test_support::open_with_cached_schema(shared.clone()).unwrap();
+                        let db = open_with_cached_schema(shared.clone()).unwrap();
                         db.set_metadata(&format!("opener-{n}"), "seen").unwrap();
                     })
                 })
@@ -212,7 +247,7 @@ mod tests {
                 opener.join().unwrap();
             }
         });
-        let db = crate::test_support::open_with_cached_schema(shared).unwrap();
+        let db = open_with_cached_schema(shared).unwrap();
         for n in 0..4 {
             assert_eq!(
                 db.get_metadata(&format!("opener-{n}")).unwrap().as_deref(),
@@ -223,8 +258,8 @@ mod tests {
 
     #[test]
     fn memory_fixtures_keep_shared_connections_without_sharing_test_state() {
-        let first = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
-        let second = crate::test_support::open_with_cached_schema(":memory:".into()).unwrap();
+        let first = open_with_cached_schema(":memory:".into()).unwrap();
+        let second = open_with_cached_schema(":memory:".into()).unwrap();
         assert!(first.is_in_memory());
         first.set_metadata("fixture-only", "first").unwrap();
         assert_eq!(second.get_metadata("fixture-only").unwrap(), None);

@@ -428,56 +428,6 @@ impl WorkDb {
         Ok((attempt, true))
     }
 
-    /// Create the `work_executions` row for an attempt, following the
-    /// `create_answer_agent_execution` precedent exactly: a raw insert with
-    /// `work_item_id = comparison_id` (not a task), so
-    /// `get_live_execution_for_work_item`-style per-comparison dedup and the
-    /// generic execution machinery both work for free. Every omitted column
-    /// carries its schema default.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn create_pr_review_guide_execution(
-        &self,
-        comparison_id: &str,
-        repo_remote_url: &str,
-    ) -> Result<WorkExecution> {
-        let conn = self.connect()?;
-        insert_review_guide_execution(&conn, comparison_id, repo_remote_url)
-    }
-
-    /// Non-terminal generation attempts for this series, newest epoch first.
-    /// Used to enforce "at most one active attempt per series": a duplicate
-    /// observation of the same comparison is a no-op, and a newer comparison
-    /// must cancel these before admitting a replacement.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn live_pr_review_guide_attempts_for_series(&self, series_id: &str) -> Result<Vec<PrReviewGuideAttempt>> {
-        let conn = self.connect()?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
-             WHERE series_id = ?1
-               AND status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')
-             ORDER BY request_epoch DESC, created_at DESC, id DESC"
-        ))?;
-        let rows = stmt.query_map([series_id], map_pr_review_guide_attempt)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-    }
-
-    /// Bind an attempt to the execution generating it, mark it running, and
-    /// advance the series to `generating` when this attempt is still the
-    /// current desired comparison. A stale bind (series already moved on)
-    /// still records the execution on the attempt but leaves card lifecycle
-    /// untouched.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn bind_pr_review_guide_attempt_execution(&self, attempt_id: &str, execution_id: &str) -> Result<()> {
-        let now = now_string();
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        bind_review_guide_execution(&tx, attempt_id, execution_id, &now)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Record the resolved spawn configuration on the attempt once the
     /// engine has pinned it, before spawning. Recovery uses this configuration
     /// if the execution launch stamp was not written; does not change status.
@@ -1952,6 +1902,62 @@ pub fn to_wire_review_guide_summary(summary: PrReviewGuideSummary) -> boss_proto
         .maybe_readable_version_id(summary.readable_version_id)
         .maybe_error(summary.error)
         .build()
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        /// Create the `work_executions` row for an attempt, following the
+        /// `create_answer_agent_execution` precedent exactly: a raw insert with
+        /// `work_item_id = comparison_id` (not a task), so
+        /// `get_live_execution_for_work_item`-style per-comparison dedup and the
+        /// generic execution machinery both work for free. Every omitted column
+        /// carries its schema default.
+        #[doc(hidden)]
+        pub fn create_pr_review_guide_execution(
+            &self,
+            comparison_id: &str,
+            repo_remote_url: &str,
+        ) -> Result<WorkExecution> {
+            let conn = self.connect()?;
+            insert_review_guide_execution(&conn, comparison_id, repo_remote_url)
+        }
+
+        #[doc(hidden)]
+        /// Non-terminal generation attempts for this series, newest epoch first.
+        /// Used to enforce "at most one active attempt per series": a duplicate
+        /// observation of the same comparison is a no-op, and a newer comparison
+        /// must cancel these before admitting a replacement.
+        pub fn live_pr_review_guide_attempts_for_series(&self, series_id: &str) -> Result<Vec<PrReviewGuideAttempt>> {
+            let conn = self.connect()?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {PR_REVIEW_GUIDE_ATTEMPT_COLUMNS} FROM pr_review_guide_attempts
+                 WHERE series_id = ?1
+                   AND status NOT IN ('succeeded', 'failed', 'cancelled', 'superseded')
+                 ORDER BY request_epoch DESC, created_at DESC, id DESC"
+            ))?;
+            let rows = stmt.query_map([series_id], map_pr_review_guide_attempt)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        }
+
+        /// Bind an attempt to the execution generating it, mark it running, and
+        /// advance the series to `generating` when this attempt is still the
+        /// current desired comparison. A stale bind (series already moved on)
+        /// still records the execution on the attempt but leaves card lifecycle
+        /// untouched.
+        #[doc(hidden)]
+        pub fn bind_pr_review_guide_attempt_execution(&self, attempt_id: &str, execution_id: &str) -> Result<()> {
+            let now = now_string();
+            let mut conn = self.connect()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            bind_review_guide_execution(&tx, attempt_id, execution_id, &now)?;
+            tx.commit()?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

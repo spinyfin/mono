@@ -1177,25 +1177,6 @@ impl WorkDb {
         self.assemble_work_tree(product_id, &mut trace, None, now)
     }
 
-    /// [`get_work_tree_instrumented`] reusing per-item runtimes and
-    /// per-owner review projections from `caches` instead of rebuilding
-    /// them from point queries. Returns exactly the tree the uncached path
-    /// would for the same snapshot.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn get_work_tree_cached(
-        &self,
-        product_id: &str,
-        trace: &mut PopulationTrace,
-        caches: &BoardCaches,
-    ) -> Result<WorkTree> {
-        self.get_work_tree_cached_at(
-            product_id,
-            trace,
-            caches,
-            boss_engine_utils::epoch_time::now_epoch_secs(),
-        )
-    }
-
     /// `get_work_tree_cached` evaluated at the caller's `now`.
     pub(crate) fn get_work_tree_cached_at(
         &self,
@@ -2561,5 +2542,32 @@ impl WorkDb {
             prerequisites,
             dependents,
         })
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        /// [`get_work_tree_instrumented`] reusing per-item runtimes and
+        /// per-owner review projections from `caches` instead of rebuilding
+        /// them from point queries. Returns exactly the tree the uncached path
+        /// would for the same snapshot.
+        pub fn get_work_tree_cached(
+            &self,
+            product_id: &str,
+            trace: &mut PopulationTrace,
+            caches: &BoardCaches,
+        ) -> Result<WorkTree> {
+            self.get_work_tree_cached_at(
+                product_id,
+                trace,
+                caches,
+                boss_engine_utils::epoch_time::now_epoch_secs(),
+            )
+        }
     }
 }

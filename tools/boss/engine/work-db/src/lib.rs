@@ -1186,14 +1186,12 @@ pub(crate) use query_ensure::{parse_epoch_opt, read_metadata_epoch};
 
 // ---- test support and unit tests ----
 
-#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 #[cfg(test)]
 use boss_prose_vocabulary as prose_vocabulary;
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use pr_flow::insert_question;
-#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use pr_state::FakePrStateChecker;
 // Only the unit-test suite (and the resolver itself) call this directly; production

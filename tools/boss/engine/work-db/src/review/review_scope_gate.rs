@@ -1205,20 +1205,6 @@ impl WorkDb {
         Ok((parked, attentions))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn test_raise_review_scope_gate_decision(
-        &self,
-        origin: &Task,
-        cycle_root_id: &str,
-        proposal_id: &str,
-        pr_number: i64,
-        pr_url: &str,
-        findings: &[ConsolidatedFinding],
-    ) -> Result<Task> {
-        self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, pr_url, findings)
-            .map(|(task, _)| task)
-    }
-
     pub(crate) fn answer_review_scope_gate_in_tx(
         &self,
         ctx: &mut ScopeGateTx<'_, '_>,
@@ -1435,6 +1421,28 @@ fn instructions_for_closed_origin(
             boss_pr_review::render_post_merge_followup_brief(review_result, origin, url, metadata_followup_completion)
         }
         None => boss_pr_review::render_revision_instructions(review_result, origin),
+    }
+}
+
+#[doc(hidden)]
+mod test_support {
+    use super::*;
+
+    #[work_db_boundary::instrument]
+    impl WorkDb {
+        #[doc(hidden)]
+        pub fn test_raise_review_scope_gate_decision(
+            &self,
+            origin: &Task,
+            cycle_root_id: &str,
+            proposal_id: &str,
+            pr_number: i64,
+            pr_url: &str,
+            findings: &[ConsolidatedFinding],
+        ) -> Result<Task> {
+            self.raise_review_scope_gate_decision(origin, cycle_root_id, proposal_id, pr_number, pr_url, findings)
+                .map(|(task, _)| task)
+        }
     }
 }
 

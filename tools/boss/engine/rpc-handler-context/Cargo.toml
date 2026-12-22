@@ -12,4 +12,4 @@ bon = { workspace = true }
 tokio = { workspace = true, optional = true }
 
 [features]
-test-support = ["boss-work-db/test-support", "dep:tokio"]
+test-support = ["dep:tokio"]
