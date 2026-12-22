@@ -16,6 +16,11 @@ async fn cli_merge_click_history_switch_reaches_the_registered_app_without_recon
     assert_cli_switch_reaches_app(boss_feature_flags::MERGE_CLICK_HISTORY_FLAG).await;
 }
 
+#[tokio::test]
+async fn cli_chat_bottom_visibility_switch_reaches_open_chat_without_reconnect() {
+    assert_cli_switch_reaches_app(boss_feature_flags::COORDINATOR_CHAT_BOTTOM_VISIBILITY_FLAG).await;
+}
+
 async fn assert_cli_switch_reaches_app(name: &str) {
     let (state, _dir) = test_server_state();
     let app = make_session_sink();

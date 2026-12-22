@@ -90,6 +90,8 @@ enum CoordinatorChatMarkdownSplitter {
 @MainActor
 final class CoordinatorChatModel: ObservableObject {
     static let topic = "coordinator.chat"
+    /// Runtime engine kill switch; changing it preserves the open transcript.
+    @Published var reconcilesBottomVisibility = true
     /// Default engine answer when no chat service and no recorded startup error
     /// exist (`NOT_RUNNING` in `engine/app/src/app/coordinator_chat.rs`).
     static let defaultNotRunningReason = "the chat backend is not running"

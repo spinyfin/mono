@@ -377,6 +377,7 @@ _COORDINATOR_CHAT_ROW_LAYOUT_SRCS = [
 ]
 
 _COORDINATOR_CHAT_FOLLOW_SHARD_SRCS = [
+    "Tests/BossTests/CoordinatorChatBottomVisibilityTests.swift",
     "Tests/BossTests/CoordinatorChatFollowTests.swift",
     "Tests/BossTests/CoordinatorChatLiveTraceTests.swift",
     "Tests/BossTests/CoordinatorChatResizeTests.swift",

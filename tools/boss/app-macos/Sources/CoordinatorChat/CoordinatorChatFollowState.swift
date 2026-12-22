@@ -12,8 +12,10 @@ import SwiftUI
 @MainActor
 @Observable
 final class CoordinatorChatFollowState {
+    static let bottomVisibilityFlag = "coordinator_chat_bottom_visibility"
     private(set) var pinVersion = 0
     private(set) var isFollowing = true
+    private(set) var isBottomVisible = true
     private(set) var isUserScrolling = false
     @ObservationIgnored private(set) var repinnedFromUnpinned = false
     /// Distance from the top of the scroll document (`offsetY == 0`) within
@@ -38,6 +40,15 @@ final class CoordinatorChatFollowState {
 
     var shouldFollowLayout: Bool {
         isFollowing && !isUserScrolling && !isNativeLiveScrolling
+    }
+
+    /// Visibility is a layout fact, not permission to move the viewport.
+    /// In particular, a resize or a finished row shrinking can reveal the end
+    /// while the reader still intends to stay put when more content arrives.
+    func reconcileBottomVisibility(_ sample: CoordinatorChatScrollGeometry) {
+        guard sample.containerSize.height > 0 else { return }
+        let visible = sample.isAtBottom
+        if isBottomVisible != visible { isBottomVisible = visible }
     }
 
     func trace(_ event: @autoclosure () -> String) {
