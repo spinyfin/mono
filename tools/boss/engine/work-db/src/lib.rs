@@ -698,7 +698,8 @@ pub struct PrStatusSnapshot {
 }
 
 /// Outcome of [`crate::WorkDb::update_task_pr_poll_state`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, bon::Builder)]
+#[builder(on(String, into))]
 pub struct PrPollStateOutcome {
     /// `true` when the CI, review, or merge-queue state actually changed
     /// (so the caller should emit a `pr_poll_state_updated` event).
@@ -719,6 +720,14 @@ pub struct PrPollStateOutcome {
     /// conflict or has just been stopped. Report lane changes from this, not
     /// from the probe, or a preserved lane reads as a change on every poll.
     pub merge_queue_state: Option<String>,
+    /// `true` when the caller supplied an expected `pr_head_observation_generation`
+    /// that no longer matched the row (another head observation or review batch
+    /// admission committed while the probe was in flight), so the stale probe was
+    /// ignored.
+    pub head_observation_stale: bool,
+    /// The task's `pr_head_observation_generation` after this call (or the
+    /// current generation when rejected as stale), `None` when the row is absent.
+    pub head_observation_generation: Option<i64>,
 }
 
 /// True when a work-database error should be retried rather than treated as a

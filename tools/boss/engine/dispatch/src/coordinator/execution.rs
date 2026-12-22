@@ -2032,6 +2032,38 @@ impl ExecutionCoordinator {
             }
         }
 
+        if execution.kind == ExecutionKind::PrReview {
+            match self.work_db.check_review_batch_head_before_start(&execution.id).await {
+                Ok(boss_work_db::ReviewHeadCheck::Proceed) => {}
+                Ok(boss_work_db::ReviewHeadCheck::Retired { reason }) => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        work_item_id = %execution.work_item_id,
+                        reason = %reason,
+                        "review batch retired during pre-start head check; skipping launch"
+                    );
+                    self.release_pre_start_workspace(execution, &lease, &adapter).await;
+                    return Err(anyhow!("review batch retired before start: {reason}"));
+                }
+                Err(err) => {
+                    self.release_pre_start_workspace(execution, &lease, &adapter).await;
+                    self.record_start_failure(
+                        Arc::clone(self),
+                        execution,
+                        worker_id,
+                        Some(repo.repo_id.as_str()),
+                        (
+                            boss_engine_storage_values::attention_kinds::REVIEW_HEAD_CHECK_FAILED_ATTENTION_KIND,
+                            "Review PR head check failed",
+                        ),
+                        &err,
+                    )
+                    .await?;
+                    return Err(err);
+                }
+            }
+        }
+
         let tmux_hosted = selected_host.id == "local";
         match self.work_db.start_execution_run_on_host_with_tmux_hosting(
             &execution.id,

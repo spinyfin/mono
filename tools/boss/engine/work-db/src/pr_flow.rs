@@ -2364,10 +2364,65 @@ impl WorkDb {
         input: PrPollStateInput,
         raw_pr_head_ci_state: Option<&str>,
     ) -> Result<PrPollStateOutcome> {
+        self.update_task_pr_poll_state_with_raw_ci_and_generation(work_item_id, input, raw_pr_head_ci_state, None)
+    }
+
+    /// Variant of [`Self::update_task_pr_poll_state_with_raw_ci`] that validates
+    /// `expected_head_observation_generation` against `tasks.pr_head_observation_generation`
+    /// before writing. When the generation has moved since the probe started,
+    /// the write is skipped and `PrPollStateOutcome::head_observation_stale` is
+    /// returned as `true` so an older poll cannot overwrite a newer head or
+    /// supersede a newer review batch.
+    pub fn update_task_pr_poll_state_with_raw_ci_and_generation(
+        &self,
+        work_item_id: &str,
+        input: PrPollStateInput,
+        raw_pr_head_ci_state: Option<&str>,
+        expected_head_observation_generation: Option<i64>,
+    ) -> Result<PrPollStateOutcome> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_string();
         let before = read_pr_observation_columns(&tx, work_item_id)?;
+        let current_generation: Option<i64> = tx
+            .query_row(
+                "SELECT pr_head_observation_generation FROM tasks
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![work_item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let freshness_enabled: Option<String> = tx
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'review_batch_head_freshness'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let expected_head_observation_generation =
+            expected_head_observation_generation.filter(|_| freshness_enabled.as_deref() != Some("false"));
+        if let (Some(expected), Some(current)) = (expected_head_observation_generation, current_generation)
+            && current != expected
+        {
+            let prior_ci_state = before.as_ref().and_then(|row| row.ci_required_state.clone());
+            let prior_merge_queue_state: Option<String> = tx
+                .query_row(
+                    "SELECT merge_queue_state FROM tasks
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    params![work_item_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            return Ok(PrPollStateOutcome {
+                changed: false,
+                prior_ci_state,
+                merge_queue_state: prior_merge_queue_state.clone(),
+                prior_merge_queue_state,
+                head_observation_stale: true,
+                head_observation_generation: Some(current),
+            });
+        }
         if before.is_some() {
             driver_allocation::sol_selection::observe_ci(
                 &tx,
@@ -2517,6 +2572,14 @@ impl WorkDb {
                 input.pr_head_sha,
             )?;
         }
+        let post_generation: Option<i64> = tx
+            .query_row(
+                "SELECT pr_head_observation_generation FROM tasks
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![work_item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         commit_and_publish(tx, pending, self.event_bus())?;
         if changed > 0
             && (prior_ci_state.as_deref() != Some(input.ci_required_state)
@@ -2548,6 +2611,8 @@ impl WorkDb {
             prior_ci_state,
             prior_merge_queue_state,
             merge_queue_state,
+            head_observation_stale: false,
+            head_observation_generation: post_generation,
         })
     }
 

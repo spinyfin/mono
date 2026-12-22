@@ -497,6 +497,25 @@ fn create_review_batch_in_tx(
         members.push(insert_batch_member_in_tx(tx, &batch_id, input_member, &now)?);
     }
 
+    let freshness_enabled: Option<String> = tx
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'review_batch_head_freshness'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if input.phase == ReviewBatchPhase::PreMerge && freshness_enabled.as_deref() != Some("false") {
+        // Advance the cycle root's head-observation generation so any in-flight
+        // poll probe that predates this admission is recognised as stale and
+        // cannot overwrite `pr_head_sha` or supersede this newer batch.
+        tx.execute(
+            "UPDATE tasks
+             SET pr_head_observation_generation = pr_head_observation_generation + 1
+             WHERE id = ?1",
+            params![input.cycle_root_id],
+        )?;
+    }
+
     Ok((
         ReviewBatch::builder()
             .id(batch_id)
@@ -887,58 +906,7 @@ pub(crate) fn file_admission_deferred_attention_in_tx(
     )
 }
 
-/// Record, on a revision held for review, the PR head that review is for.
-///
-/// A held revision is released by the batch that settles the head it pushed,
-/// matched on `work_executions.revision_stop_contributed_head` (see
-/// [`release_held_revision_after_terminal_batch_in_tx`] and
-/// `review_verdict_apply::advance_held_revision_after_verdict_in_tx`). Both
-/// completion paths stamp that column with the head the run finished at: a
-/// worker's Stop boundary, and a declared delivery. That is the head at the
-/// end of the run, which is not always the head a review is admitted at: the
-/// pull request can move again before admission reads it, and a deferred
-/// admission creates no batch to take the head from. Without this the column
-/// would name a head no batch reviews, and no batch, however it was later
-/// started, could find the revision again.
-///
-/// Admission knows both halves: the revision it is asked to review for and
-/// the head it was handed, which contains everything that revision pushed.
-/// So it records that head here, on the same row the release reads (the
-/// revision's latest completed `revision_implementation` run). A retry after
-/// the PR has moved re-points it: the batch that will settle this revision's
-/// push is the one admitted at the head the PR has now, not at the head it
-/// had when the revision finished. Several revisions of one cycle can
-/// therefore be held for the same head, and the release takes all of them.
-///
-/// Nothing is written while the revision has a run that has not finished:
-/// that run stamps its own head at its Stop, and the older run before it is
-/// not the push under review. The column's other readers gate a live run on
-/// it and never read a finished one.
-fn record_awaited_review_head_in_tx(tx: &Transaction<'_>, revision_id: &str, target_sha: &str) -> Result<()> {
-    let changed = tx.execute(
-        "UPDATE work_executions
-         SET revision_stop_contributed_head = ?2
-         WHERE id = (
-                 SELECT latest.id FROM work_executions latest
-                 WHERE latest.work_item_id = ?1
-                   AND latest.kind = 'revision_implementation'
-                   AND latest.status = 'completed'
-                 ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
-               )
-           AND NOT EXISTS (
-                 SELECT 1 FROM work_executions unfinished
-                 WHERE unfinished.work_item_id = ?1
-                   AND unfinished.kind = 'revision_implementation'
-                   AND unfinished.status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')
-               )",
-        params![revision_id, target_sha],
-    )?;
-    if changed > 0 && !target_sha.is_empty() {
-        // The head is recorded now, so a review can find the revision.
-        crate::held_revision_release::resolve_unplaceable_attention_in_tx(tx, revision_id)?;
-    }
-    Ok(())
-}
+pub(crate) use super::review_batch_supersession::record_awaited_review_head_in_tx;
 
 /// Resolve the review-admission-deferred marker on `cycle_root_id` and on the
 /// revisions of its chain that the batch at `target_sha` covers.
@@ -2936,6 +2904,23 @@ impl WorkDb {
                  WHERE id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
                    AND status NOT IN ('completed', 'abandoned', 'failed', 'cancelled', 'orphaned')",
                 params![batch_id, now],
+            )?;
+            tx.execute(
+                "UPDATE work_runs
+                 SET status = 'cancelled',
+                     finished_at = COALESCE(finished_at, ?2),
+                     result_summary = COALESCE(result_summary, ?3)
+                 WHERE execution_id IN (SELECT execution_id FROM pr_review_batch_members WHERE batch_id = ?1)
+                   AND (status = 'active' OR finished_at IS NULL)",
+                params![
+                    batch_id,
+                    now,
+                    if pr_ended {
+                        "PR merged or closed before review completed"
+                    } else {
+                        "Review batch reaped"
+                    }
+                ],
             )?;
             for execution_id in &member_execution_ids {
                 stage_execution_terminal(&mut pending, &tx, execution_id, &cycle_root_id)?;

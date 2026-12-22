@@ -1699,6 +1699,53 @@ impl ExecutionCoordinator {
                 .await?
         };
 
+        if execution.kind == ExecutionKind::PrReview {
+            match self.work_db.check_review_batch_head_before_start(&execution.id).await {
+                Ok(boss_work_db::ReviewHeadCheck::Proceed) => {}
+                Ok(boss_work_db::ReviewHeadCheck::Retired { reason }) => {
+                    tracing::info!(
+                        execution_id = %execution.id,
+                        work_item_id = %execution.work_item_id,
+                        reason = %reason,
+                        "review batch retired during resumed head check; releasing lease and skipping pane spawn"
+                    );
+                    if !leaseless {
+                        let _ = self
+                            .lifecycle
+                            .apply_proven_workspace_release(
+                                execution,
+                                lease_id,
+                                TerminalCause::ProvenCompleted,
+                                adapter.as_ref(),
+                            )
+                            .await;
+                    }
+                    pool.release_worker_if_execution(&worker_id, &execution.id, execution.cube_workspace_id.as_deref())
+                        .await;
+                    self.dispatch_events
+                        .emit(
+                            DispatchEvent::new(Stage::PaneSpawned, DispatchOutcome::Skipped, &execution.id)
+                                .with_work_item(&execution.work_item_id)
+                                .with_worker(&worker_id)
+                                .with_cube_lease(lease_id)
+                                .with_cube_workspace(workspace_id)
+                                .with_details(serde_json::json!({
+                                    "run_id": run.id,
+                                    "terminal_during_spawn": true,
+                                    "reason": reason,
+                                })),
+                        )
+                        .await;
+                    return Ok(());
+                }
+                Err(err) => {
+                    pool.release_worker_if_execution(&worker_id, &execution.id, execution.cube_workspace_id.as_deref())
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+
         if leaseless {
             // A checkout-free run re-enters its own spawn path: the scratch
             // directory is recreated (it lives in the temp dir) and nothing

@@ -6,6 +6,65 @@ use crate::work::ReviewVerdictInput;
 const PR: &str = "https://github.com/spinyfin/mono/pull/4381";
 
 #[tokio::test]
+async fn observed_head_replaces_parked_batch_unless_kill_switch_is_off() {
+    for enabled in [true, false] {
+        let (_dir, db, root, _) = setup(None, 1);
+        db.set_metadata("review_batch_head_freshness", &enabled.to_string())
+            .unwrap();
+        let mut input = crate::review_batch_input_from_metadata(
+            &db,
+            &root,
+            PR,
+            serde_json::json!({
+                "baseRefOid": "base", "headRefOid": "parked-head",
+                "files": [{"path": "src/lib.rs"}], "additions": 10, "deletions": 1,
+            }),
+        )
+        .unwrap();
+        input.single_reviewer_light = true;
+        let crate::work::ReviewBatchDispatch::Created { batch, executions } = db
+            .create_pre_merge_review_batch(input, "https://github.com/spinyfin/mono")
+            .unwrap()
+        else {
+            panic!("old head must have a batch")
+        };
+        db.connect().unwrap().execute(
+            "UPDATE pr_review_batches SET quota_parked_reason = 'quota exhausted', quota_parked_until = 9999999999 WHERE id = ?1",
+            [&batch.id],
+        ).unwrap();
+        let handler = integration_handler(db.clone(), PR)
+            .with_enable_revision_triggered_reviews(true)
+            .with_max_review_cycles(3)
+            .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
+        handler.reconcile_observed_head_review(&root, PR, "new", None).await;
+        let current = db
+            .review_batch_for_target(&root, boss_protocol::ReviewBatchPhase::PreMerge, "new")
+            .unwrap();
+        if enabled {
+            assert_eq!(
+                db.review_batch(&batch.id).unwrap().unwrap().status,
+                boss_protocol::ReviewBatchStatus::Failed
+            );
+            assert_eq!(
+                db.get_execution(&executions[0].id).unwrap().status,
+                ExecutionStatus::Abandoned
+            );
+            assert_eq!(current.unwrap().status, boss_protocol::ReviewBatchStatus::Collecting);
+        } else {
+            assert!(current.is_none());
+            assert!(
+                db.review_batch(&batch.id)
+                    .unwrap()
+                    .unwrap()
+                    .quota_parked_reason
+                    .is_some()
+            );
+            assert!(!db.get_execution(&executions[0].id).unwrap().status.is_terminal());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_equivalent_patch_skips_review_before_the_cycle_limit() {
     let (_dir, db, root, _) = setup(None, 3);
     db.connect()
@@ -24,7 +83,7 @@ async fn an_equivalent_patch_skips_review_before_the_cycle_limit() {
         .with_branch_verifier(verifier)
         .with_max_review_cycles(3)
         .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
-    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    handler.reconcile_observed_head_review(&root, PR, "new", None).await;
     assert!(db.review_batches_for_cycle_root(&root).unwrap().is_empty());
     let outcome: String = db
         .connect()
@@ -126,8 +185,8 @@ async fn moved_heads_from_each_push_source_get_one_review_and_respect_the_cycle_
                 .with_enable_revision_triggered_reviews(true)
                 .with_max_review_cycles(3)
                 .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
-            handler.reconcile_observed_head_review(&root, PR, "new").await;
-            handler.reconcile_observed_head_review(&root, PR, "new").await;
+            handler.reconcile_observed_head_review(&root, PR, "new", None).await;
+            handler.reconcile_observed_head_review(&root, PR, "new", None).await;
             let batches = db.review_batches_for_cycle_root(&root).unwrap();
             if cycle < 3 {
                 assert_eq!(batches.len(), 1, "source: {source:?}");
@@ -162,7 +221,7 @@ async fn reconciliation_waits_for_writers_and_recovers_on_a_later_probe() {
     let handler = integration_handler(db.clone(), PR)
         .with_enable_revision_triggered_reviews(true)
         .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
-    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    handler.reconcile_observed_head_review(&root, PR, "new", None).await;
     assert!(db.review_batches_for_cycle_root(&root).unwrap().is_empty());
     db.connect()
         .unwrap()
@@ -171,7 +230,7 @@ async fn reconciliation_waits_for_writers_and_recovers_on_a_later_probe() {
             [&producer],
         )
         .unwrap();
-    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    handler.reconcile_observed_head_review(&root, PR, "new", None).await;
     assert_eq!(db.review_batches_for_cycle_root(&root).unwrap().len(), 1);
 }
 
@@ -296,7 +355,7 @@ async fn only_a_review_fix_head_goes_unreviewed_under_a_single_review_pass() {
             .with_branch_verifier(verifier)
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
-        handler.reconcile_observed_head_review(&root, PR, "new").await;
+        handler.reconcile_observed_head_review(&root, PR, "new", None).await;
 
         let case = format!("treatment={treatment} created_via={created_via}");
         let batches = db.review_batches_for_cycle_root(&root).unwrap();
@@ -339,7 +398,7 @@ async fn a_later_push_is_compared_with_the_review_fix_head() {
             .with_branch_verifier(verifier)
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new(pushed));
 
-        handler.reconcile_observed_head_review(&root, PR, pushed).await;
+        handler.reconcile_observed_head_review(&root, PR, pushed, None).await;
 
         let case = format!("treatment={treatment} pushed={pushed}");
         let batches = db.review_batches_for_cycle_root(&root).unwrap();
@@ -446,7 +505,7 @@ async fn active_merge_request_admits_review_at_cycle_cap_for_observed_head_and_d
             .with_branch_verifier(verifier)
             .with_review_batch_enqueuer(ModeAwareStubEnqueuer::new("new"));
 
-        handler.reconcile_observed_head_review(&root, PR, "new").await;
+        handler.reconcile_observed_head_review(&root, PR, "new", None).await;
 
         let case = format!("has_merge_request={has_merge_request} flag_enabled={flag_enabled}");
         let batches = db.review_batches_for_cycle_root(&root).unwrap();
@@ -555,7 +614,7 @@ async fn observed_clean_rebase_approves_waiting_review_fix_and_requests_reconcil
         .with_feature_flags(flags)
         .with_enable_revision_triggered_reviews(true)
         .with_branch_verifier(verifier);
-    handler.reconcile_observed_head_review(&root, PR, "new").await;
+    handler.reconcile_observed_head_review(&root, PR, "new", None).await;
     let intent = db.active_merge_intent(&root, PR).unwrap().unwrap();
     assert_eq!(intent.approved_head_sha.as_deref(), Some("new"));
     assert_eq!(intent.reason, None);
