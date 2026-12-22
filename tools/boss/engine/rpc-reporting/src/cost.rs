@@ -1615,6 +1615,13 @@ mod tests {
 
         // The listing names every registered experiment and its state, from the flags.
         assert!(report.master_switch_on);
+        let compact = report
+            .experiments
+            .iter()
+            .find(|entry| entry.key == boss_feature_flags::COMPACT_BUILD_OUTPUT_EXPERIMENT)
+            .unwrap();
+        assert_eq!(compact.primary_stage.as_deref(), Some("filed_work"));
+        assert_eq!(compact.applicable_drivers, ["claude", "codex"]);
         assert!(
             report.experiments.iter().all(|entry| entry.key != "batched_search"),
             "batched_search is retired and must not hold a lane"
@@ -1627,12 +1634,11 @@ mod tests {
             .collect();
         assert_eq!(
             worker_prompt_holders,
-            [
-                "blocking_waits",
-                "ci_fix_detailed_brief",
-                "ci_as_checkleft",
-                boss_feature_flags::CONTAINING_PROJECT_SLIM_EXPERIMENT
-            ],
+            boss_feature_flags::EXPERIMENTS
+                .iter()
+                .filter(|spec| spec.lane == Some(boss_feature_flags::ExperimentLane::WorkerPrompt))
+                .map(|spec| spec.key)
+                .collect::<Vec<_>>(),
             "worker_prompt must list its registered experiments, got {:?}",
             report.experiments
         );

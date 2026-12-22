@@ -72,6 +72,7 @@ const TREATMENT: &str = "treatment";
 const CONTROL: &str = "control";
 
 use boss_engine_storage_values::{Enrolment, experiment_enrolment};
+mod compact_build;
 
 fn enrolment<'a>(family: &'a FamilyOutcomeRecord, applicable_drivers: Option<&[&str]>) -> Enrolment<'a> {
     experiment_enrolment(&family.launch_arms, family.first_driver.as_deref(), applicable_drivers)
@@ -341,6 +342,9 @@ pub fn build_experiment_outcomes_with_options(
         options.since_epoch_s.is_some() || options.until_epoch_s.is_some(),
         qualification_recorded_since,
     );
+    if experiment == Some(boss_feature_flags::flags::compact_build_output_v1::COMPACT_BUILD_OUTPUT_EXPERIMENT) {
+        report_notes.extend(compact_build::notes(&cohorts));
+    }
     for ((reason, arm, driver), count) in excluded {
         report_notes.push(format!(
             "Left out before PR outcomes: {reason}, arm={arm}, first_driver={driver}: {count} families."
@@ -1098,6 +1102,8 @@ fn notes(
 mod tests {
     use super::*;
     use boss_engine_storage_values::CostRunRecord;
+
+    mod compact_build;
 
     fn run(tokens: Option<i64>) -> CostRunRecord {
         CostRunRecord::builder()

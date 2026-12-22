@@ -12,6 +12,53 @@ use serde_json::json;
 const GROK: &str = include_str!("testdata/grok_turns.jsonl");
 const AGY: &str = include_str!("testdata/agy_planner.jsonl");
 
+#[test]
+fn compact_build_records_actual_tool_results_for_both_supported_drivers() {
+    let receipt = format!(
+        "BOSS_COMPACT_BUILD_V1 {}",
+        json!({"id": "a".repeat(32), "event": "started"})
+    );
+    let claude = claude_call(
+        "",
+        "message",
+        "build",
+        "Bash",
+        json!({"command": "python3 /private/compact_build.py bazel test //demo"}),
+    );
+    let codex = codex_custom_call(
+        "",
+        "build",
+        "exec",
+        "await tools.exec_command({cmd: 'python3 /private/compact_build.py bazel test //demo'})",
+    );
+    for (call, result) in [
+        (
+            claude,
+            claude_result("", "build", json!([{"type": "text", "text": receipt}])),
+        ),
+        (
+            codex,
+            codex_output(
+                "",
+                "custom_tool_call_output",
+                "build",
+                json!(json!({"output": receipt}).to_string()),
+            ),
+        ),
+    ] {
+        assert!(
+            tool_calls_of(&call).unwrap().compact_build.is_none(),
+            "issuing a command is not observed use"
+        );
+        let captured = tool_calls_of(&format!("{call}{result}"))
+            .unwrap()
+            .compact_build
+            .unwrap();
+        assert_eq!(captured.invocations, 1, "replayed output must not count twice");
+        assert_eq!(captured.summaries, 0, "an interrupted start is not a completed summary");
+    }
+}
+
 /// Replay every line twice to prove counts, result bytes, and poll sums are
 /// idempotent across restart replays.
 fn tool_calls_of(text: &str) -> Option<RunToolCalls> {

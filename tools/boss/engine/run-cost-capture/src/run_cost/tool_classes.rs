@@ -67,7 +67,8 @@ struct AgyTranscripts {
 
 /// Accumulates deduplicated tool calls and results from Claude, Codex or
 /// Antigravity transcript lines.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, bon::Builder)]
+#[builder(on(String, into), builder_type(vis = "pub(self)"), start_fn(vis = "pub(self)"))]
 pub(super) struct ToolCallAccumulator {
     /// Set once a real (non-synthetic) model call or tool call of a captured
     /// dialect is observed. Remains `false` for Grok and Kiro so
@@ -77,6 +78,7 @@ pub(super) struct ToolCallAccumulator {
     results: BTreeMap<String, ObservedToolResult>,
     agy: AgyTranscripts,
     rounds: RoundAttribution,
+    compact_build: Option<super::compact_build::Receipts>,
 }
 
 impl ToolCallAccumulator {
@@ -118,6 +120,9 @@ impl ToolCallAccumulator {
         self.saw_supported_dialect |= other.saw_supported_dialect;
         self.agy.seen |= other.agy.seen;
         self.rounds.merge_from(&other.rounds);
+        if let Some(receipts) = &other.compact_build {
+            self.compact_build.get_or_insert_default().merge(receipts);
+        }
         for (id, call) in &other.calls {
             self.calls
                 .entry(id.clone())
@@ -190,6 +195,7 @@ impl ToolCallAccumulator {
         summary.poll_wall_gap_ms = poll_wall_gap_sum;
         summary.wait_wall_gap_ms = wait_wall_gap_sum;
         summary.round_tokens = self.rounds.summarize();
+        summary.compact_build = self.compact_build.as_ref().map(super::compact_build::Receipts::summary);
         Some(summary)
     }
 
@@ -325,6 +331,9 @@ impl ToolCallAccumulator {
                 continue;
             };
             let bytes = claude_tool_result_bytes(block.get("content"));
+            self.compact_build
+                .get_or_insert_default()
+                .observe(block.get("content").unwrap_or(&Value::Null));
             self.record_result(
                 format!("claude:{tool_use_id}"),
                 ObservedToolResult {
@@ -348,6 +357,9 @@ impl ToolCallAccumulator {
         };
         let timestamp_ms = parse_timestamp_ms(value.get("timestamp").and_then(Value::as_str));
         let bytes = claude_tool_result_bytes(value.get("content"));
+        self.compact_build
+            .get_or_insert_default()
+            .observe(value.get("content").unwrap_or(&Value::Null));
         self.record_result(
             format!("claude:{tool_use_id}"),
             ObservedToolResult {
@@ -410,6 +422,7 @@ impl ToolCallAccumulator {
                 return;
             };
             let output = payload.get("output").unwrap_or(&Value::Null);
+            self.compact_build.get_or_insert_default().observe(output);
             let flattened = boss_engine_codex_rollout::flatten_tool_output_text(output);
             let bytes = codex_tool_output_bytes(output, &flattened);
             let harness_wall_time_ms = cell::cell_output_wall_time_ms(&flattened);

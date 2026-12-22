@@ -7,15 +7,26 @@ enum ExperimentReadoutComponentScene {
         summary: "Experiment treatment and outcome comparison",
         defaultSize: CGSize(width: 1100, height: 1700),
         states: ["populated", "left-out-note", "qualifying", "empty", "withheld", "error"],
+        prepareCapture: { view, context in
+            if context.arguments.contains("--scroll-bottom"), let scroll = scrollView(in: view),
+               let document = scroll.documentView {
+                let bottom = max(0, document.bounds.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: CGPoint(x: 0, y: document.isFlipped ? bottom : 0))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        },
         makeView: { context in
-            let report = try ExperimentReadoutFixtures.report(state: context.state ?? "populated")
+            let compact = context.arguments.contains("--compact-build")
+            let key = compact ? "compact_build_output_v1" : "investigation_routing"
+            var report = try ExperimentReadoutFixtures.report(state: context.state ?? "populated")
+            if compact { ExperimentReadoutFixtures.compactBuild(&report, empty: context.state == "empty") }
             let snapshot = context.state == "error" ? nil : ExperimentComparisonBuilder.buildExperiment(
-                key: "investigation_routing", usageReport: nil, outcomesReport: report, estimateUsd: true
+                key: key, usageReport: nil, outcomesReport: report, estimateUsd: true
             )
             return AnyView(VStack(alignment: .leading) {
                 ExperimentComparisonPicker(
                     options: ExperimentComparisonBuilder.pickerOptions(registered: report.experiments, observed: []),
-                    selection: .constant(.experiment("investigation_routing"))
+                    selection: .constant(.experiment(key))
                 )
                 TokenUsageExperimentsView(
                     snapshot: snapshot, loading: false, connected: context.state != "error",
@@ -24,10 +35,35 @@ enum ExperimentReadoutComponentScene {
             }.padding().background(Color(nsColor: .windowBackgroundColor)))
         }
     )
+
+    private static func scrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
 }
 
 /// Invented engine replies for display tests; these are not statistical calculations.
 enum ExperimentReadoutFixtures {
+    static func compactBuild(_ report: inout ExperimentOutcomesReport, empty: Bool) {
+        let key = "compact_build_output_v1"
+        let description = "Explicit compact Bazel output with private full logs on demand."
+        var entry = ExperimentListEntry(key: key, state: "off", lane: "worker_prompt", splits: true,
+            applicableDrivers: ["claude", "codex"], primaryStage: "filed_work")
+        entry.description = description
+        report.experiments = [entry]
+        report.outcomes.experiment = key
+        report.outcomes.experimentDescription = description
+        report.outcomes.primaryStage = "filed_work"
+        report.outcomes.applicableDrivers = ["claude", "codex"]
+        report.outcomes.timing = ExperimentTiming(running: false, stateChangedInWindow: false)
+        if empty { report.outcomes.arms = [] }
+        report.outcomes.notes = [
+            "The experiment's primary stage is `filed_work`; its tokens delta is listed first.",
+            "Compact build actual use (treatment, filed_work): \(empty ? 0 : 12) runs used the command; \(empty ? 0 : 18) invocations, \(empty ? 0 : 16) summaries, \(empty ? 0 : 2) original-output fallbacks, \(empty ? 0 : 3) full-log reads. Counts come from deduplicated tool-result receipts, not assignment; direct file reads have no receipt.",
+            "Primary stage tokens include all retries, tool outputs, diagnostic reads and prompt overhead, whether or not a command was used.",
+        ]
+    }
+
     static func report(state: String) throws -> ExperimentOutcomesReport {
         let data = Data(wire.utf8)
         let decoder = JSONDecoder()

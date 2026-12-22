@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn compact_build_report_exposes_primary_stage_and_actual_use_notes() {
+    let key = "compact_build_output_v1";
+    let mut report = experiment_report(Some(key), true);
+    report.outcomes.primary_stage = Some("filed_work".to_owned());
+    report.outcomes.reached_stage = true;
+    let receipt_note = "Compact build actual use (treatment, filed_work): 2 invocations; 1 full-log read.";
+    report.outcomes.notes.push(receipt_note.to_owned());
+    let text = experiment_outcome_lines(&report, &resolve_display_tz(true)).join("\n");
+    assert!(text.contains(key));
+    assert!(text.contains("Cohort: families that reached filed_work"));
+    assert!(text.contains(receipt_note));
+}
+
+#[test]
 fn experiment_duration_table_labels_actual_drivers_coverage_and_old_instrumentation() {
     use boss_protocol::*;
     let mut report = experiment_report(Some("blocking_waits"), true);

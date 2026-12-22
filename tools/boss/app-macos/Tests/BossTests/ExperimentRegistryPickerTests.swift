@@ -35,6 +35,25 @@ final class ExperimentRegistryPickerTests: XCTestCase {
         try XCTUnwrap(ExperimentOutcomesReport.parse(data: Data(json.utf8)))
     }
 
+    func testCompactBuildReportKeepsStageAndActualUseSeparateFromAssignment() throws {
+        let report = try decodeWireReport(#"""
+        {
+          "master_switch_on": true,
+          "experiments": [{"key":"compact_build_output_v1","state":"off","splits":true,
+            "primary_stage":"filed_work","applicable_drivers":["claude","codex"]}],
+          "outcomes": {"experiment":"compact_build_output_v1","primary_stage":"filed_work",
+            "arms":[],"notes":["Compact build actual use: 2 invocations; 1 full-log read."]}
+        }
+        """#)
+        let options = ExperimentComparisonBuilder.pickerOptions(registered: report.experiments, observed: [])
+        XCTAssertTrue(options.contains { $0.target == .experiment("compact_build_output_v1") })
+        let snapshot = ExperimentComparisonBuilder.buildExperiment(
+            key: "compact_build_output_v1", usageReport: nil, outcomesReport: report, estimateUsd: false
+        )
+        XCTAssertEqual(snapshot.primaryStage, "filed_work")
+        XCTAssertTrue(snapshot.notes.contains("Compact build actual use: 2 invocations; 1 full-log read."))
+    }
+
     func testMissingRegistryDoesNotClassifyObservedLiveExperimentAsHistorical() throws {
         XCTAssertTrue(model.experimentPickerOptions(observed: observed).isEmpty)
         XCTAssertNil(model.experimentRegistry.error)
