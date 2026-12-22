@@ -336,6 +336,7 @@ fn redacts_credential_in_tool_input_output_permission_and_intent_prompt() {
             client_message_id: None,
             images: Vec::new(),
             thread_filter: None,
+            queue_only: false,
         },
     });
     reducer.apply_intent_record(&IntentRecord {
@@ -823,6 +824,7 @@ fn replay_with_intent_log_matches_live_interleaved_reduction() {
                 client_message_id: Some("cm-1".to_owned()),
                 images: Vec::new(),
                 thread_filter: None,
+                queue_only: false,
             },
         },
         IntentRecord {
@@ -1392,6 +1394,7 @@ mod restart_and_snapshot_tests {
                     client_message_id: None,
                     images: Vec::new(),
                     thread_filter: None,
+                    queue_only: false,
                 },
             },
             IntentRecord {
@@ -1413,6 +1416,7 @@ mod restart_and_snapshot_tests {
                     client_message_id: Some("cm-2".to_owned()),
                     images: Vec::new(),
                     thread_filter: None,
+                    queue_only: false,
                 },
             },
             IntentRecord {
@@ -1434,6 +1438,7 @@ mod restart_and_snapshot_tests {
                     client_message_id: Some("cm-3".to_owned()),
                     images: Vec::new(),
                     thread_filter: None,
+                    queue_only: false,
                 },
             },
             IntentRecord {
@@ -1611,6 +1616,7 @@ mod restart_and_snapshot_tests {
                     client_message_id: (origin == PromptOrigin::Operator).then(|| format!("cm-{turn}")),
                     images: Vec::new(),
                     thread_filter: None,
+                    queue_only: false,
                 },
             });
             intent_seq += 1;
@@ -2368,6 +2374,7 @@ mod restart_and_snapshot_tests {
                 client_message_id: None,
                 images: Vec::new(),
                 thread_filter: None,
+                queue_only: false,
             },
         )
     }

@@ -283,10 +283,10 @@ final class CoordinatorChatComposerNSTextView: NSTextView {
 // MARK: - Inline Send State
 
 /// One message the app has sent that the conversation does not show yet:
-/// pending, queued behind the running turn, or failed with a way back.
+/// pending, waiting for receipt, or failed with a way back.
 struct CoordinatorChatOutgoingRow: View {
     let message: CoordinatorChatOutgoingMessage
-    var queuedLabel = "Queued — sent when the coordinator finishes its current turn"
+    var queuedLabel = "Queued — waiting for the coordinator to receive this message"
     let onRetry: () -> Void
     let onEdit: () -> Void
     let onDismiss: () -> Void

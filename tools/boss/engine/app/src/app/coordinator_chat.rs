@@ -224,6 +224,10 @@ impl ServerState {
             ctx.service_live_timeout = overrides.service_live_timeout;
         }
         let flags = self.feature_flags.clone();
+        ctx.service_tuning.steering_gate = boss_engine_coordinator_chat::turns::RuntimeGate::new(move || {
+            flags.is_enabled(boss_feature_flags::COORDINATOR_CODEX_STEERING_FLAG)
+        });
+        let flags = self.feature_flags.clone();
         ctx.service_tuning.thread_filter_gate = boss_engine_coordinator_chat::ThreadFilterGate::new(move || {
             flags.is_enabled(boss_feature_flags::COORDINATOR_THREADS_FLAG)
                 && flags.is_enabled(boss_feature_flags::COORDINATOR_PERSISTENT_HISTORY_FLAG)

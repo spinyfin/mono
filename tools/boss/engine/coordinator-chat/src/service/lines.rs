@@ -13,6 +13,16 @@ use boss_acp_client::schema::{
 };
 use serde_json::{Value, json};
 
+/// Supported ACP steering extension with host-owned idle fallback and insertion acknowledgement.
+pub(super) fn steering_line(id: i64, session_id: &str, turn_id: &str, text: &str, images: Vec<ContentBlock>) -> String {
+    let mut request: Value = serde_json::from_str(&prompt_line(id, session_id, text, images)).expect("prompt JSON");
+    request["method"] = json!("_session/steering");
+    request["params"]["_meta"] = json!({"steering": {
+        "idleBehavior": "promptRequired", "expectedTurnId": turn_id, "acknowledgeInsertion": true
+    }});
+    request.to_string()
+}
+
 /// A `session/prompt` request carrying `text`.
 pub(super) fn prompt_line(id: i64, session_id: &str, text: &str, images: Vec<ContentBlock>) -> String {
     let mut content = Vec::new();

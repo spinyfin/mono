@@ -37,6 +37,24 @@ The default-on engine flag `codex_child_launch_mode` restores unknown Codex
 modes on subsequent chat fetches and pushes without changing execution,
 approval policy, or Claude reporting.
 
+The steering extension advertises `_meta.steering.acknowledgedInput`.
+Boss sends `_session/steering` with `expectedTurnId`,
+`acknowledgeInsertion: true`, and `idleBehavior: "promptRequired"`.
+The adapter forwards the expected identity to native `turn/steer` and
+acknowledges `injected` with that turn's ID only after the matching user
+input insertion event. If the turn ends first, it returns `promptRequired`
+without starting another turn. Root turn-start and turn-complete metadata
+keep the chat service's identity current; child events cannot change it.
+
+The engine's default-on `coordinator_codex_steering` runtime flag controls
+new steering attempts. Disabling it restores completion-time queuing;
+already dispatched input still settles through the acknowledgement path.
+Adapters without the acknowledgement capability, explicit `queue_only`
+input, slash commands, engine messages, and other drivers keep separate
+turns. Approval requests must be answered explicitly before queued input
+can steer. An ambiguous delivery remains pending and is never replayed
+automatically.
+
 The `adapter` target compiles upstream's `src/index.ts` with Bun, disabling
 project dotenv and bunfig autoload as upstream does. Compilation requires
 an executor matching the target OS and CPU; it never downloads a
@@ -61,6 +79,13 @@ bazel test //tools/boss/codex-agent-acp:adapter_test //tools/boss/codex-agent-ac
 ```
 
 The packaged executable tests run on macOS.
+
+`patch_test` exercises the production native steering and insertion tracker
+with controlled app-server events. The coordinator-chat `service_test`
+uses the real agent host with a scripted child to hold a tool wait across
+a service reconnect, accept and answer two inputs before the original
+work completes once, and verify rejection, Stop races, approval gating,
+runtime disablement, explicit queue intent, and replay.
 
 On upgrade, update the source URL/digest, CLI asset checksums, and Bun pins
 deliberately, rebase `boss.patch` against upstream, review lockfile

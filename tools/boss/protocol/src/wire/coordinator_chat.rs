@@ -30,6 +30,9 @@ pub enum CoordinatorChatOperation {
         attachments: Vec<CoordinatorChatSendAttachment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_thread_id: Option<String>,
+        /// Explicitly wait for the active turn to finish instead of steering it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_only: bool,
     },
     /// Cancel the in-flight coordinator turn (`session/cancel`).
     Cancel,

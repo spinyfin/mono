@@ -94,6 +94,7 @@ rust_test(
     srcs = [
         "tests/service.rs",
         "tests/service/attribution.rs",
+        "tests/service/steering.rs",
         "tests/service/turn_boundary.rs",
     ],
     crate_root = "tests/service.rs",

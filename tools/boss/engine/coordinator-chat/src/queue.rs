@@ -22,6 +22,9 @@ use boss_acp_client::schema::RequestId;
 use boss_protocol::{CoordinatorChatMessageRole, CoordinatorChatTurnOrigin};
 use serde::{Deserialize, Serialize};
 
+mod steering;
+use steering::SteeringAttempt;
+
 /// Who authored a prompt entering the coordinator's turn queue.
 ///
 /// Agent-started turns (background agent completion, peer inbox messages) do
@@ -124,6 +127,10 @@ pub struct QueuedPrompt {
     /// UI thread filter active at send time; only the wire prompt shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_filter: Option<crate::turns::ActiveThreadFilter>,
+    /// Explicitly wait for a separate turn even when active-turn input is supported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[builder(default)]
+    pub queue_only: bool,
 }
 
 impl QueuedPrompt {
@@ -186,10 +193,18 @@ struct UnqueuedTurns {
 }
 
 /// Single-flight coordinator turn queue state machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[builder(on(String, into))]
 pub struct TurnQueue {
+    #[builder(skip)]
+    #[serde(default)]
+    steering: Vec<SteeringAttempt>,
+    #[builder(skip)]
+    #[serde(default)]
+    rejected_steering: std::collections::BTreeSet<(u64, String)>,
     /// Queued prompts in exact dispatch order: all `Engine` prompts in FIFO
     /// order followed by all `Operator` prompts in FIFO order.
+    #[builder(default)]
     #[serde(default)]
     queued: Vec<QueuedPrompt>,
     /// The single prompt currently in flight on the wire.
@@ -201,12 +216,15 @@ pub struct TurnQueue {
     /// Kept as a FIFO list rather than a map so two prompts that happened to
     /// reuse a numeric `RequestId` across an engine restart still match their
     /// wire records in order during replay.
+    #[builder(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     dispatched_awaiting_wire: Vec<InFlightPrompt>,
     /// Turns the adapter is running that no queued prompt accounts for.
+    #[builder(skip)]
     #[serde(flatten)]
     unqueued_turns: UnqueuedTurns,
     /// True after Stop / `session/cancel` until the active turn closes.
+    #[builder(default)]
     #[serde(default)]
     cancel_requested: bool,
 }
@@ -255,7 +273,7 @@ impl TurnQueue {
     /// wire, open agent-started turn, or a prompt already dispatched awaiting
     /// wire confirmation).
     pub fn is_busy(&self) -> bool {
-        self.has_active_turn() || !self.dispatched_awaiting_wire.is_empty()
+        self.has_active_turn() || !self.dispatched_awaiting_wire.is_empty() || self.has_pending_steering()
     }
 
     /// True when the session is idle and at least one prompt is waiting to be
@@ -613,6 +631,7 @@ impl TurnQueue {
     /// `intent_id` order within their origin group (engine ahead of operator)
     /// so original FIFO order is preserved relative to prompts queued later.
     pub fn recover_unsent_dispatches(&mut self) -> Vec<QueuedPrompt> {
+        self.recover_unwritten_steering();
         if self.dispatched_awaiting_wire.is_empty() {
             return Vec::new();
         }

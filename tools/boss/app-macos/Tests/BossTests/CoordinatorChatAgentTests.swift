@@ -164,7 +164,7 @@ final class CoordinatorChatAgentTests: XCTestCase {
             model.loadFixture(items: [item], state: agentState(.working))
             XCTAssertEqual(model.waitingAgents.count, mode == .foreground ? 1 : 0)
             XCTAssertEqual(model.statusSummary.title, mode == .foreground ? "Working (waiting on agent)" : "Working")
-            let base = "Queued — sent when the coordinator finishes its current turn"
+            let base = "Queued — waiting for the coordinator to receive this message"
             XCTAssertEqual(model.queuedMessageLabel, mode == .foreground ? "\(base) (waiting on agent: Find quota notices)" : base)
             XCTAssertEqual(model.statusSummary.runningAgentsLabel, mode == .background ? "1 background agent running" :
                 mode == .unknown ? "1 agent running (launch mode unavailable)" : nil)

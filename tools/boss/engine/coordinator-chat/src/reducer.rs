@@ -13,6 +13,7 @@ mod api_retry;
 #[cfg(test)]
 mod api_retry_tests;
 mod codex;
+mod steering;
 pub use codex::{codex_auth_state, is_codex_agent};
 #[cfg(test)]
 mod usage_tests;
@@ -171,6 +172,9 @@ pub(crate) struct TurnOriginTracker {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[builder(on(String, into))]
 pub(crate) struct WireTracker {
+    #[builder(default)]
+    #[serde(default)]
+    steering: steering::SteeringState,
     #[serde(default)]
     codex: codex::CodexState,
     #[serde(default)]
@@ -360,6 +364,7 @@ impl ConversationReducer {
                 client_message_id,
                 images,
                 thread_filter,
+                queue_only,
             } => {
                 self.acknowledge_codex_wake(*origin, client_message_id.as_deref());
                 self.queue_state.queue.enqueue(QueuedPrompt {
@@ -372,7 +377,18 @@ impl ConversationReducer {
                     client_message_id: client_message_id.clone(),
                     queued_ts_ms: record.ts_ms,
                     thread_filter: thread_filter.clone(),
+                    queue_only: *queue_only,
                 });
+            }
+            IntentRecordKind::Steering {
+                intent_id,
+                request_id,
+                turn_id,
+            } => {
+                self.observe_client_request_id(request_id);
+                self.queue_state
+                    .queue
+                    .reserve_steering(*intent_id, request_id.clone(), turn_id.clone());
             }
             IntentRecordKind::Sent { intent_id, request_id } => {
                 self.observe_client_request_id(request_id);
@@ -589,6 +605,7 @@ impl ConversationReducer {
             },
         );
         match method {
+            "_session/steering" => self.queue_state.queue.observe_steering_write(id, record.seq),
             "initialize" => {
                 if self.state.phase == CoordinatorChatConnectionPhase::Starting {
                     self.state.phase = CoordinatorChatConnectionPhase::Initializing;
@@ -862,6 +879,7 @@ impl ConversationReducer {
             return;
         };
         match pending.method.as_str() {
+            "_session/steering" => self.handle_steering_response(record, id, message, delta),
             "initialize" => self.handle_initialize_response(record, message, delta),
             "session/new" | "session/resume" => self.handle_session_new_response(record, message, delta),
             "session/set_mode" => {
@@ -890,6 +908,8 @@ impl ConversationReducer {
         delta: &mut ReduceDelta,
     ) {
         if let Some(result) = message.get("result") {
+            self.wire.steering.supported =
+                result.pointer("/_meta/steering/acknowledgedInput") == Some(&Value::Bool(true));
             if let Some(info) = result.get("agentInfo") {
                 self.state.agent_name = info
                     .get("name")
@@ -983,6 +1003,7 @@ impl ConversationReducer {
                         .unwrap_or_else(|| "end_turn".to_owned())
                 });
             self.push_turn_boundary(record, false, origin, Some(stop_reason), None, delta);
+            self.resolve_uncertain_steering_if_turn_ended(record, delta);
             self.recompute_phase();
         } else if let Some(error) = message.get("error") {
             let code = error.get("code").and_then(Value::as_i64);
@@ -1002,6 +1023,7 @@ impl ConversationReducer {
                 Some(reason.clone()),
                 delta,
             );
+            self.resolve_uncertain_steering_if_turn_ended(record, delta);
             if is_session_fatal_error(code, &reason) {
                 self.state.phase = CoordinatorChatConnectionPhase::Failed { reason };
             } else {
