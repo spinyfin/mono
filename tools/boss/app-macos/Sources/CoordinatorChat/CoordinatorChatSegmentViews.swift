@@ -123,12 +123,12 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
                     rowView(row)
                 }
             }
-            if rows.count > measuredCount || liveTail != nil {
+            if rows.count > measuredCount || (!anchorAtEnd && liveTail != nil) {
                 LazyVStack(alignment: .leading, spacing: rowSpacing) {
                     ForEach(anchorAtEnd ? rows.dropLast(measuredCount) : rows.dropFirst(measuredCount)) { row in
                         rowView(row)
                     }
-                    if let liveTail {
+                    if !anchorAtEnd, let liveTail {
                         CoordinatorChatLiveTailView(state: liveTail, actions: actions)
                     }
                 }
@@ -137,6 +137,9 @@ struct CoordinatorChatLazySegmentView: View, @MainActor Equatable {
             if anchorAtEnd {
                 ForEach(rows.suffix(measuredCount)) { row in
                     rowView(row)
+                }
+                if let liveTail {
+                    CoordinatorChatLiveTailView(state: liveTail, actions: actions)
                 }
             }
         }
@@ -237,6 +240,7 @@ struct CoordinatorChatLiveTailView: View {
 
         if let failureCard = state.failureCard {
             CoordinatorChatFailureCardView(state: failureCard, actions: actions)
+                .modifier(CoordinatorChatRowFrameProbe(id: "coordinator-chat-failure"))
                 .id("coordinator-chat-failure")
         }
     }

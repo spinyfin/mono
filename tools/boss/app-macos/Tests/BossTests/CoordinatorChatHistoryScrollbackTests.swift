@@ -101,6 +101,41 @@ final class CoordinatorChatHistoryScrollbackTests: XCTestCase {
         }
     }
 
+    func testLiveTailFollowsLastHistoricalRowInHostedLazySegment() throws {
+        for count in [1, 16, 24] {
+            for anchorAtEnd in [true, false] {
+                for state in ["multiple", "streaming", "failure"] {
+                    let probe = CoordinatorChatRenderProbe()
+                    let host = NSHostingView(rootView:
+                        CoordinatorChatHistoricalTailComponentScene.fixture(
+                            state: state, count: count, anchorAtEnd: anchorAtEnd
+                        )
+                        .environment(\.coordinatorChatRenderProbe, probe)
+                    )
+                    host.sizingOptions = []
+                    let window = NSWindow(
+                        contentRect: NSRect(x: 0, y: 0, width: 460, height: 2200),
+                        styleMask: [.titled], backing: .buffered, defer: false
+                    )
+                    window.contentView = host
+                    defer { window.contentView = nil }
+                    settle(host)
+
+                    let lastRow = try XCTUnwrap(probe.rowFrames["history-\(count)"])
+                    let tailID = state == "streaming" ? "streaming-reply"
+                        : state == "failure" ? "coordinator-chat-failure" : "outgoing-new"
+                    let tail = try XCTUnwrap(probe.rowFrames[tailID])
+                    XCTAssertGreaterThan(lastRow.height, 0)
+                    XCTAssertGreaterThan(tail.height, 0)
+                    XCTAssertGreaterThanOrEqual(
+                        tail.minY, lastRow.maxY,
+                        "\(state), \(count) historical rows, anchorAtEnd=\(anchorAtEnd)"
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Wire Request & Parser
 
     func testFetchHistoryWireRequestAndOutcomeParsing() throws {
