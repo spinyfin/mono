@@ -125,6 +125,7 @@ pub(crate) fn stamp_create_provenance(conn: &Connection, task_id: &str, actor: &
 mod tests {
     use super::*;
     use crate::WorkDb;
+    use crate::WorkDbTestCreators;
     use crate::test_support::create_test_product;
     use boss_protocol::{
         CreateChoreInput, CreateInvestigationInput, LAST_STATUS_ACTOR_BOOTHBY, LAST_STATUS_ACTOR_BOSS,

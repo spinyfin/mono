@@ -3,6 +3,7 @@
 //! in the parent [`super`] module (`completion/tests.rs`).
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[test]
 fn tail_snippet_collapses_whitespace_and_keeps_tail() {

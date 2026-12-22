@@ -542,6 +542,7 @@ mod followup_prompt_tests {
     use crate::test_support::{create_active_chore, create_product, create_test_chore_manual, open_db};
     use crate::work::{ProposalApplyFlags, SubmitWorkerProposalInput};
     use boss_protocol::{GatekeeperTriggerKind, ProposalKind};
+    use boss_work_db::WorkDbTestCreators;
 
     #[test]
     fn deferred_scope_prompt_supplies_pr_evidence_and_shared_criteria() {

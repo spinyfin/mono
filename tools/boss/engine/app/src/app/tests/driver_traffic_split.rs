@@ -3,6 +3,7 @@ use boss_engine_runtime::test_support::create_test_product_with_repo;
 use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::CreateChoreInput;
 use boss_work_db::DispatchClaimOutcome;
+use boss_work_db::WorkDbTestCreators;
 
 #[test]
 fn credential_banner_requires_sign_in_and_clears_only_after_probe_recovery() {

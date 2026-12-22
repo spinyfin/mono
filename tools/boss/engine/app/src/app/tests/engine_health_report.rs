@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 #[tokio::test]
 async fn tmux_warning_is_in_the_health_wire_report_and_clears_when_fixed() {

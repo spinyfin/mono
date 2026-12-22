@@ -158,6 +158,7 @@ pub(crate) fn insert_task_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WorkDbTestCreators;
     use crate::test_support::{create_test_product_named, open_db};
     use crate::{
         CreateAttentionInput, CreateChoreInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput,

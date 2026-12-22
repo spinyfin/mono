@@ -9,6 +9,7 @@ use boss_protocol::{
     CoordinatorThreadCreationTrigger as Trigger, CoordinatorThreadLinkKind, CoordinatorThreadStatus,
     CoordinatorThreadSummary, CreateChoreInput, CreateProductInput,
 };
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{CoordinatorHistoryItemInput, CoordinatorHistorySessionInput, CoordinatorHistoryTurnInput};
 use serde_json::json;
 use std::sync::Mutex;

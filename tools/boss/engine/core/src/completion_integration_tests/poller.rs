@@ -3,6 +3,7 @@ use boss_engine_completion::test_support::pr_transition::{PR, lifecycle_probe};
 use boss_engine_completion::test_support::queue_ci_audit::{
     HEAD, input, rearm_and_notify, rearm_parent_failure_signal,
 };
+use boss_work_db::WorkDbTestCreators;
 
 #[derive(Default)]
 struct DeferredEnqueuer {

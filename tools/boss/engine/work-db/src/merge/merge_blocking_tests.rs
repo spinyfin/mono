@@ -1,6 +1,7 @@
 use super::*;
 use crate::TrunkMergeIntentInsertInput;
 use crate::WorkDb;
+use crate::WorkDbTestCreators;
 use crate::test_support::{create_test_chore_manual, create_test_product_named};
 use boss_protocol::{
     CreateExecutionInput, ExecutionKind, ExecutionStatus, MERGE_BLOCKING_KIND_CONFLICT,

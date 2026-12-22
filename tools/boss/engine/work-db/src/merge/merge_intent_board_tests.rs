@@ -1,5 +1,6 @@
 use super::merge_conflict_merging::tests::*;
 use super::merge_intent_board::REQUESTED;
+use crate::WorkDbTestCreators;
 use crate::{WorkDb, WorkItemPatch};
 use boss_protocol::{CreateRevisionInput, TaskStatus, WorkItem};
 

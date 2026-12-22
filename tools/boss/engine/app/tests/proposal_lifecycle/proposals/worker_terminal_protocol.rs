@@ -2,6 +2,7 @@
 //! Only external GitHub, workspace and pane collaborators are deterministic.
 use super::*;
 use boss_engine_runtime::worker_setup::{WorkerSetupInput, write_workspace_files};
+use boss_work_db::WorkDbTestCreators;
 
 const URL: &str = "https://github.com/spinyfin/mono/pull/42";
 

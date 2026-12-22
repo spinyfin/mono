@@ -6,6 +6,7 @@
 //! engine's own suite (`merge_poller_integration_tests`) drives the real
 //! conflict watch, design detector and Populator through the same sweeps.
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Mutex as StdMutex;
 
 use boss_observation_contracts::DesignDetection;

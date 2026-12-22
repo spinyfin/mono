@@ -17,6 +17,7 @@ use boss_protocol::{
     DispatchFocus, DispatchFocusTargetKind, ExecutionKind, ExecutionStatus, FrontendRequest, PauseReason, Task,
     TaskStatus, WorkExecution, WorkItem, WorkItemPatch,
 };
+use boss_work_db::WorkDbTestCreators;
 
 const TASK_NAME: &str = "Precompute panel figures";
 

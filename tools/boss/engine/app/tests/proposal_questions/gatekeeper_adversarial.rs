@@ -2,6 +2,7 @@
 use super::*;
 use boss_engine_app_test_support::server::background_confinement::{child_requests, snapshot};
 use boss_protocol::{GatekeeperDisposition, GatekeeperEventState, Task, WorkItemPatch};
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::gatekeeper_guard::GatekeeperBinding;
 use rusqlite::params;
 use serde_json::{Value, json};

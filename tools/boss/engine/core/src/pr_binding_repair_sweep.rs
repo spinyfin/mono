@@ -650,6 +650,7 @@ fn upsert_attention(work_db: &WorkDb, candidate: &PrBindingRepairCandidate, kind
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Mutex as StdMutex;
 
     use boss_protocol::{

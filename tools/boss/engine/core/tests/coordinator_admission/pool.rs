@@ -5,6 +5,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
+use boss_engine_runtime::work::WorkDbTestCreators;
 use boss_protocol::{CommentAnchor, CreateCommentInput, CreateInvestigationInput};
 
 #[test]

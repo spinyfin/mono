@@ -1,6 +1,7 @@
 // Multiple-choice questions: a blocked worker offers two to six options, one
 // is chosen, and the engine records exactly that string.
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 pub(super) fn multiple_choice_payload() -> Value {
     json!({"outcome":"blocked", "summary":"Two rollouts fit the brief", "question":{

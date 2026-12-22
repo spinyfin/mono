@@ -21,6 +21,7 @@ use boss_protocol::{
     AddDependencyInput, BoardColumn, BoardDropTarget, CreateProjectInput, CreateTaskInput, ExecutionStatus,
     FrontendRequest, PauseReason, Task, TaskKind, TaskStatus, WorkItem, WorkItemPatch,
 };
+use boss_work_db::WorkDbTestCreators;
 
 fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
     state.dispatch_ctx(sink, "session-test", "req-transition-dispatch-gap")

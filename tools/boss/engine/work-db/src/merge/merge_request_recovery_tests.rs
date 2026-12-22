@@ -1,4 +1,5 @@
 use super::*;
+use crate::WorkDbTestCreators;
 
 fn rejected(db: &WorkDb, id: &str, head: Option<&str>) {
     db.record_merge_intent(id, PR, Some("original")).unwrap();

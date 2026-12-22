@@ -2,6 +2,7 @@
 //! what each completion path records, and what it does when the review of
 //! that head has already been decided or the head cannot be read.
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;

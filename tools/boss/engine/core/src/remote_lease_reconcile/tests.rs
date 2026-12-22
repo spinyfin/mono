@@ -6,6 +6,7 @@ use crate::work::{CreateChoreInput, WorkDb};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use boss_protocol::{ExecutionStatus, FinishExecutionRunInput, RequestExecutionInput};
+use boss_work_db::WorkDbTestCreators;
 use std::sync::Arc;
 use std::sync::Mutex;
 

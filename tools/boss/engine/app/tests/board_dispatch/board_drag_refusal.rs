@@ -9,6 +9,7 @@ use boss_protocol::{
     BoardColumn, BoardDropTarget, BoardRefusalAction, BoardRefusalCode, FrontendRequest, TaskStatus, WorkItem,
     WorkItemPatch,
 };
+use boss_work_db::WorkDbTestCreators;
 
 /// Like `test_server_state_with_fakes`, with the PR open/merged/closed probe
 /// answering `pr_state` for every PR.

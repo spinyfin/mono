@@ -8,6 +8,7 @@
 //! declaration bound it without the branch check.
 
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 const ORIGIN_PR: &str = "https://github.com/spinyfin/mono/pull/1757";
 const OWN_PR: &str = "https://github.com/spinyfin/mono/pull/1764";

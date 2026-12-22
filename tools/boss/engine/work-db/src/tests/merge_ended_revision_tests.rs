@@ -1,3 +1,4 @@
+use crate::WorkDbTestCreators;
 use crate::merge_blocking::{ActiveRevisionSummary, MergeBlockingSignals, resolve};
 use crate::test_support::{create_test_chore_manual, create_test_product_named};
 use crate::{FakePrStateChecker, PrOpenState, WorkDb};

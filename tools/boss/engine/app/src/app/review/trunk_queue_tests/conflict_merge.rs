@@ -6,6 +6,7 @@ use boss_engine_merge_poller::{
     MergeProbe, OpenPrMergeability, OpenPrStatus, PrLifecycleProbe, PrLifecycleState, PrReviewState,
 };
 use boss_engine_runtime::merge_when_ready::MergeFailure;
+use boss_work_db::WorkDbTestCreators;
 
 use super::*;
 

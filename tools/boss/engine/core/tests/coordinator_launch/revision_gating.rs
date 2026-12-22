@@ -5,6 +5,7 @@
 //! Shared fixtures live in [`super::helpers`].
 
 use super::helpers::*;
+use boss_engine_runtime::work::WorkDbTestCreators;
 
 /// When a `revision_implementation` execution has a non-empty `pr_url`,
 /// `schedule_execution` must call `cube workspace goto` after the lease to

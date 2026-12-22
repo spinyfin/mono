@@ -2,6 +2,7 @@ use super::*;
 use crate::structured_output::StructuredOutputKind::PostmortemFollowups as PostmortemKind;
 use crate::test_support::{create_test_product_named, open_db};
 use crate::work::CreateProjectInput;
+use boss_work_db::WorkDbTestCreators;
 
 fn setup_postmortem(db: &WorkDb) -> (String, String, String) {
     let product = create_test_product_named(db, "Boss");

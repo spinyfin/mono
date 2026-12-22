@@ -3,6 +3,7 @@
 //! [`retire_moot_conflict_revisions`].
 
 use super::helpers::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// Detect a conflict, returning `(attempt_id, revision_id)` of the
 /// engine-created merge-conflict revision.

@@ -3,6 +3,7 @@ use super::coordinator_chat::{seed_thread, thread_socket_request};
 use super::*;
 use boss_engine_coordinator_chat::{ChatService, CredentialRedactor, GenerationStore, HostEndpoint, ServiceConfig};
 use boss_protocol::{CreateProductInput, WorkItemPatch};
+use boss_work_db::WorkDbTestCreators;
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
 

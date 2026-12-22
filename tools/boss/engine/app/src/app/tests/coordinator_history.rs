@@ -4,6 +4,7 @@
 //! import across surviving ACP generations, Claude transcripts, and Codex
 //! rollouts.
 
+use boss_work_db::WorkDbTestCreators;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;

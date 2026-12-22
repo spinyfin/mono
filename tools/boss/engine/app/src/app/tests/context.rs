@@ -11,6 +11,7 @@ use boss_protocol::{
     AddDependencyInput, CreateAttentionInput, CreateProjectInput, CreateTaskInput, ProposalErrorCode, ProposalKind,
     WorkerContextBundle,
 };
+use boss_work_db::WorkDbTestCreators;
 
 use crate::app::context;
 use boss_work_db::SubmitWorkerProposalInput;

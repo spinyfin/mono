@@ -2131,6 +2131,7 @@ mod main_red_finalize_tests {
         BLOCKED_REASON_WAITING_MAIN_CI, CREATED_VIA_CI_FIX_PREFIX, CreateChoreInput, CreateExecutionInput,
         CreateProductInput, CreateRevisionInput, ExecutionKind, ExecutionStatus, ProposalKind, TaskStatus,
     };
+    use boss_work_db::WorkDbTestCreators;
 
     struct StubMainCiProbe {
         result: std::sync::Mutex<Option<anyhow::Result<MainCheckSnapshot>>>,

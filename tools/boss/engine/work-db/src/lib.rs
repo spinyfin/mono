@@ -830,6 +830,7 @@ mod coordinator;
 mod cost_report_db;
 mod cost_waste_db;
 mod create_entities;
+pub use create_entities::WorkDbTestCreators;
 mod creation_triggers;
 mod critical_priority;
 mod critical_requests;

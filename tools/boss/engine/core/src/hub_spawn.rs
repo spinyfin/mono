@@ -506,6 +506,7 @@ fn env_allowed(name: &str) -> bool {
 mod tests {
     use super::*;
     use boss_protocol::ExecutionStatus;
+    use boss_work_db::WorkDbTestCreators;
     use std::path::PathBuf;
 
     fn chore_fixture(workspace: &Path) -> (WorkDb, WorkExecution, WorkItem) {

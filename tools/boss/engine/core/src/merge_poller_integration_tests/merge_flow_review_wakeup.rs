@@ -2,6 +2,7 @@
 //! completes clean, is skipped, or ends without a verdict, without waiting for
 //! another PR poll change or a periodic merge-poller sweep tick.
 
+use boss_work_db::WorkDbTestCreators;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

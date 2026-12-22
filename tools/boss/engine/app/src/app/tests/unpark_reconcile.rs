@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use boss_engine_merge_poller::{MergeProbe, PrLifecycleProbe, PrLifecycleState, PrReviewState};
 use boss_protocol::{WorkItem, WorkItemPatch};
+use boss_work_db::WorkDbTestCreators;
 
 use super::*;
 use crate::app::work_items::apply_work_item_patch;

@@ -269,6 +269,7 @@ const _: fn(&Project, &[(&str, &str)]) -> String = compose_postmortem_brief;
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
 
     use super::*;

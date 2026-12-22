@@ -5,6 +5,7 @@
 use super::*;
 use boss_engine_runtime::test_support::request_manual_execution;
 use boss_protocol::{CreateProjectInput, DispatchFocusAction, DispatchFocusState, DispatchFocusTargetKind};
+use boss_work_db::WorkDbTestCreators;
 
 fn dispatch(state: &TestServer, sink: &Arc<SessionSink>) -> Dispatch {
     state.dispatch_ctx(sink, "session-test", "req-1")

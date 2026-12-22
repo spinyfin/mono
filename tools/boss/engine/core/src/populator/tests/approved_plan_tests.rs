@@ -4,6 +4,7 @@ use boss_protocol::{
     AddDependencyInput, CreateInvestigationInput, DependencyDirection, GatekeeperOutcome, GatekeeperResolution,
     ListDependenciesInput, ProjectPlan, ProjectPlanReviewStatus, ProjectPlanReviewVerdict, WorkItem,
 };
+use boss_work_db::WorkDbTestCreators;
 
 struct OfflineSteps;
 

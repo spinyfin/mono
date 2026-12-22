@@ -1,6 +1,7 @@
 //! End-to-end storage, migration, trigger, hold, loop-cap, storm-cap, and
 //! fail-open passthrough tests for the background coordinator gatekeeper.
 
+use crate::WorkDbTestCreators;
 use boss_protocol::{
     BLOCKED_REASON_AWAITING_GATEKEEPER, BlockedProposalPayload, EffortEscalationProposalPayload, EffortLevel,
     FollowupTaskProposalPayload, GATEKEEPER_STORM_WINDOW_SECS, GatekeeperActionKind, GatekeeperDisposition,

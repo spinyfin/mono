@@ -76,6 +76,7 @@ fn short_sha(sha: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use crate::WorkDbTestCreators;
     use crate::test_support::{create_product, open_db, review_guide_source_packet};
     use crate::{CreateChoreInput, PrSourceCaptureTrigger};
 

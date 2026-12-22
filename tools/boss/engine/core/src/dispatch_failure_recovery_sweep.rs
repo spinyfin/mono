@@ -383,6 +383,7 @@ fn release_stranded_non_review_stamp(work_db: &WorkDb, work_item_id: &str) -> bo
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
 
     use super::*;

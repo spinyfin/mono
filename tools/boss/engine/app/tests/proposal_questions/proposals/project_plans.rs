@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 /// The design doc PR every design fixture starts bound to.
 const DESIGN_PR_URL: &str = "https://github.com/spinyfin/mono/pull/5058";

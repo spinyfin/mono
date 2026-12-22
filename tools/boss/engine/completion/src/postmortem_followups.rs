@@ -33,6 +33,7 @@
 //! never double-file the same entries, and unlike the 60-second duplicate
 //! window, a marker holds regardless of how much time passes between runs.
 
+use boss_work_db::WorkDbTestCreators;
 use std::path::Path;
 
 use serde::Deserialize;

@@ -10,6 +10,7 @@
 
 use anyhow::Result;
 use boss_protocol::{CreateChoreInput, CreateProjectInput, CreateRevisionInput, CreateTaskInput, Project, Task};
+use boss_work_db::WorkDbTestCreators;
 use boss_work_db::{PrStateChecker, WorkDb};
 
 /// Fixture creators on [`WorkDb`].

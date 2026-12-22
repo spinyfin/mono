@@ -27,6 +27,7 @@ use boss_protocol::{
     CreateManyTasksInput, CreateProjectInput, CreateTaskInput, Project, ProjectStatus, TopicEventPayload, WorkItem,
     WorkItemPatch, work_product_topic,
 };
+use boss_work_db::WorkDbTestCreators;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

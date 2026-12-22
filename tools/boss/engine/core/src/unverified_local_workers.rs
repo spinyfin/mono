@@ -307,6 +307,7 @@ fn classify_unverified_local_workers_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
     use boss_work_db::{CreateChoreInput, CreateProductInput, RequestExecutionInput};
 
     fn running_execution(db: &WorkDb, name: &str, pid: Option<i64>) -> String {

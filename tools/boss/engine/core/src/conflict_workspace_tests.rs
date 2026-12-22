@@ -2,6 +2,7 @@ use super::*;
 use crate::conflict_watch::{on_conflict_detected, on_resolved};
 use crate::merge_poller::PrLifecycleProbe;
 use crate::work::{CONFLICT_REMEDIATION_STOPPED_ATTENTION_KIND, PrOpenState, StaticPrStateChecker};
+use boss_work_db::WorkDbTestCreators;
 
 fn probe() -> PrLifecycleProbe {
     use crate::merge_poller::{OpenPrStatus, PrLifecycleState, PrReviewState};

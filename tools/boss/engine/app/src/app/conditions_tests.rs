@@ -2,6 +2,7 @@ use super::*;
 use boss_engine_runtime::pre_start_streak::StreakKey;
 use boss_protocol::{CreateChoreInput, DriverQuotaEntry, DriverQuotaReading, DriverQuotaWindow, ExecutionKind};
 use boss_work_db::CiFailureClassificationInsertInput;
+use boss_work_db::WorkDbTestCreators;
 
 #[tokio::test]
 async fn fleet_infrastructure_registry_requires_an_endpoint_outage_with_waiting_work() {

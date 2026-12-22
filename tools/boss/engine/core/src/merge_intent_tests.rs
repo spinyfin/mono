@@ -1,3 +1,4 @@
+use boss_work_db::WorkDbTestCreators;
 #[path = "merge_intent_tests/append_fixes.rs"]
 mod append_fixes;
 

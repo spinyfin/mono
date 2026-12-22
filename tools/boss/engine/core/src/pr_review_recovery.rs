@@ -647,6 +647,7 @@ fn file_dead_review_attention(work_db: &WorkDb, work_item_id: &str, dead_executi
 
 #[cfg(test)]
 mod tests {
+    use boss_work_db::WorkDbTestCreators;
     use std::sync::Arc;
 
     use boss_protocol::{

@@ -164,6 +164,7 @@ mod tests {
     use crate::work::CreateChoreInput;
     use boss_engine_driver::codex::CodexRuntimeState;
     use boss_protocol::DriverRuntimeState;
+    use boss_work_db::WorkDbTestCreators;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 

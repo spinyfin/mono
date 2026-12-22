@@ -7,6 +7,7 @@
 
 use crate::app::handler_helpers::{BoardRefusal, board_dispatch_refusal, send_refusal};
 use boss_engine_board_gesture::{BoardRow, DropResolution, resolve_drop};
+use boss_work_db::WorkDbTestCreators;
 
 use super::*;
 use std::future::Future;
@@ -2420,6 +2421,7 @@ pub(super) async fn handle_set_task_doc_pointer(ctx: Dispatch, req: FrontendRequ
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
+    use boss_work_db::WorkDbTestCreators;
 
     #[tokio::test]
     async fn coordinator_rpc_resolves_actor_session_and_creation_response() {

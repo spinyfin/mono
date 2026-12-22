@@ -14,6 +14,7 @@
 //! run, and the revision the verdict created waited on it until someone moved
 //! it by hand.
 
+use boss_work_db::WorkDbTestCreators;
 use std::time::Duration;
 
 use boss_protocol::{CreateRevisionInput, ReviewBatch};

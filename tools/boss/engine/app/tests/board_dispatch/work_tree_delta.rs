@@ -1,4 +1,5 @@
 use super::*;
+use boss_work_db::WorkDbTestCreators;
 
 async fn fetch(state: &TestServer, sink: &Arc<SessionSink>, product: &str, delta: bool) -> FrontendEvent {
     fetch_with_db(state, sink, product, delta, state.work_db.clone()).await
