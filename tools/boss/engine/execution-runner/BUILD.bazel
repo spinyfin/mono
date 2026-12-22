@@ -100,6 +100,8 @@ rust_test(
     crate = ":execution-runner",
     edition = "2024",
     env = {"HOME": "/tmp"},
+    experimental_enable_sharding = True,
+    shard_count = 4,
     deps = [
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/work-db-test-support",

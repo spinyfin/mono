@@ -3,8 +3,7 @@ use super::*;
 #[test]
 fn reconciliation_history_cannot_enter_worker_prompts() {
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
-    let dir = tempfile::tempdir().unwrap();
-    let db = crate::work::WorkDb::open(dir.path().join("test.db")).unwrap();
+    let (_dir, db) = crate::test_support::open_db();
     let product = create_test_product_named(&db, "prompt isolation");
     let chore = create_test_chore_manual(&db, product.id, "Brief");
     let brief = "Implement the widget importer.\nPreserve its public API.";

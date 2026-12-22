@@ -8,7 +8,7 @@ use tempfile::TempDir;
 #[tokio::test]
 async fn worker_prompt_lists_sibling_open_questions_but_not_unrelated_prs() {
     let workspace = TempDir::new().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let checker = crate::work::FakePrStateChecker::always(crate::work::PrOpenState::Open);
     let mut revisions = Vec::new();

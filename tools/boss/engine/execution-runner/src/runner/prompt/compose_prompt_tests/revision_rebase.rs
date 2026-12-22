@@ -66,9 +66,8 @@ fn every_revision_rebases_before_edits_and_preserves_the_existing_gate() {
 #[test]
 fn dispatch_notice_reads_the_revision_chain_roots_conflict_snapshot() {
     use crate::test_support::{create_test_chore_manual, create_test_product_named};
-    use crate::work::{FakePrStateChecker, PrOpenState, WorkDb};
-    let dir = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(dir.path().join("test.db")).unwrap();
+    use crate::work::{FakePrStateChecker, PrOpenState};
+    let (_dir, db) = crate::test_support::open_db();
     let product = create_test_product_named(&db, "revision prompt");
     let parent = create_test_chore_manual(&db, product.id.clone(), "Parent");
     let pr = "https://github.com/org/repo/pull/77";

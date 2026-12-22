@@ -14,7 +14,7 @@ const LONG_COMMAND_RULE: &str = "**Long commands.**";
 const SLIM_REBASE_POINTER: &str = "\"Before every PR branch push\" section in the worker rules";
 
 async fn compose_with(arms: Option<ExperimentArmSet>, workspace: &Path) -> ComposedWorkerSpawn {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_arms_01")
         .work_item_id("task-arms")
@@ -75,7 +75,7 @@ async fn compose_tiered(
     arm: Option<ExperimentArm>,
     workspace: &Path,
 ) -> crate::effort::SpawnConfig {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_route_01")
         .work_item_id("task-route")
@@ -231,7 +231,7 @@ async fn compose_ci_fix_revision_full(
     arms: ExperimentArmSet,
     workspace: &Path,
 ) -> ComposedWorkerSpawn {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_cifix_01")
         .work_item_id("rev-cifix")
@@ -409,7 +409,7 @@ async fn ci_fix_standard_tier_v2_matches_recorded_arm_when_flags_toggle_before_f
     use boss_protocol::{EffortLevel, ReasoningMode};
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
     flags.load().unwrap();
@@ -503,7 +503,7 @@ async fn ci_fix_standard_tier_v2_retry_after_stop_reverts_to_control_effort() {
 
     let workspace = tempfile::tempdir().unwrap();
     for stop_flag in [CI_FIX_STANDARD_TIER_V2_EXPERIMENT, TOKEN_EXPERIMENTS_FLAG] {
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let flags_dir = tempfile::tempdir().unwrap();
         let flags = FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml"));
         flags.load().unwrap();
@@ -707,7 +707,7 @@ async fn ci_fix_standard_tier_v2_lowers_effort_floored_at_small_and_filters_pred
     }
 
     // 4. `ci_remediation` retrigger executions are rejected even with ci-fix provenance & Standard reasoning.
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let retrigger_exec = WorkExecution::builder()
         .id("exec_retrigger_01")
         .work_item_id("task-retrigger")
@@ -851,7 +851,7 @@ async fn balanced_tier_reaches_batch_supervisor_launch_without_experiments() {
     };
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let task = crate::test_support::create_test_chore_manual(&db, product.id, "Review target");
     let execution = db
@@ -962,20 +962,21 @@ async fn blocking_waits_control_and_stopped_keep_todays_brief_and_are_recorded()
 const TERSE_RULE: &str = "**Do not narrate between tool calls.**";
 
 async fn compose_terse_for_driver(
+    db: &WorkDb,
     driver: &str,
     arms: Option<ExperimentArmSet>,
     workspace: &Path,
 ) -> ComposedWorkerSpawn {
-    compose_terse_kind(driver, arms, workspace, ExecutionKind::ChoreImplementation).await
+    compose_terse_kind(db, driver, arms, workspace, ExecutionKind::ChoreImplementation).await
 }
 
 async fn compose_terse_kind(
+    db: &WorkDb,
     driver: &str,
     arms: Option<ExperimentArmSet>,
     workspace: &Path,
     kind: ExecutionKind,
 ) -> ComposedWorkerSpawn {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
     let execution = WorkExecution::builder()
         .id(format!("exec_terse_{driver}"))
         .work_item_id(format!("task-terse-{driver}"))
@@ -1002,7 +1003,7 @@ async fn compose_terse_kind(
         None => opts.build(),
     };
     compose_worker_spawn(
-        &db,
+        db,
         "worker-terse",
         &execution,
         &WorkItem::Chore(task),
@@ -1018,10 +1019,11 @@ async fn compose_terse_kind(
 #[tokio::test]
 async fn retired_terse_arms_leave_every_driver_prompt_unchanged() {
     use crate::feature_flags::{TERSE_WORKER_OUTPUT_EXPERIMENT, TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT};
+    let (_db_dir, db) = crate::test_support::open_db();
     let workspace = tempfile::tempdir().unwrap();
     let registry = crate::driver::DriverRegistry::default();
     for slug in registry.slugs() {
-        let untreated = compose_terse_for_driver(slug, None, workspace.path()).await;
+        let untreated = compose_terse_for_driver(&db, slug, None, workspace.path()).await;
         assert!(!untreated.prompt_text.contains(TERSE_RULE));
         for (key, reason) in [
             (TERSE_WORKER_OUTPUT_EXPERIMENT, "retired_restarted"),
@@ -1029,7 +1031,7 @@ async fn retired_terse_arms_leave_every_driver_prompt_unchanged() {
         ] {
             for arm in [ExperimentArm::Treatment, ExperimentArm::Control, ExperimentArm::Stopped] {
                 let arms: ExperimentArmSet = [(key, arm)].into_iter().collect();
-                let composed = compose_terse_for_driver(slug, Some(arms.clone()), workspace.path()).await;
+                let composed = compose_terse_for_driver(&db, slug, Some(arms.clone()), workspace.path()).await;
                 assert_eq!(composed.prompt_text, untreated.prompt_text, "{slug} {key} {arm:?}");
                 assert_eq!(
                     composed.applications.get(key),
@@ -1114,7 +1116,7 @@ async fn compose_worker_spawn_records_not_applicable_for_driver_scoped_experimen
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
@@ -1212,7 +1214,7 @@ async fn ci_fix_standard_tier_v2_applicability_driver_matches_launched_driver() 
     };
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     db.update_product(
         &product.id,
@@ -1339,7 +1341,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
     use boss_protocol::{CreateChoreInput, CreateExecutionInput, ExecutionKind};
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));
     flags.load().unwrap();
@@ -1388,7 +1390,7 @@ async fn compose_worker_spawn_with_feature_flags_fails_closed_on_unknown_driver(
 const CI_AS_BUILD_HEADING: &str = "## CI is your build";
 
 async fn compose_ci_as_build(arms: Option<ExperimentArmSet>, workspace: &Path) -> ComposedWorkerSpawn {
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let execution = WorkExecution::builder()
         .id("exec_ci_as_build")
         .work_item_id("task-ci-as-build")
@@ -1448,19 +1450,21 @@ async fn ci_build_is_default_only_in_an_eligible_repo() {
             .prompt_text
             .contains("## Pre-push build gate (Bazel workspace)")
     );
-    let reviewer = compose_terse_kind("codex", None, eligible.path(), ExecutionKind::PrReview).await;
+    let (_db_dir, db) = crate::test_support::open_db();
+    let reviewer = compose_terse_kind(&db, "codex", None, eligible.path(), ExecutionKind::PrReview).await;
     assert!(!reviewer.ci_build);
     assert_eq!(reviewer.prompt_text.matches(CI_AS_BUILD_HEADING).count(), 0);
 }
 #[tokio::test]
 async fn retired_terse_reviewer_records_retirement_exclusion() {
+    let (_db_dir, db) = crate::test_support::open_db();
     let workspace = tempfile::tempdir().unwrap();
     let mut arms = ExperimentArmSet::new();
     arms.insert(
         crate::feature_flags::TERSE_WORKER_OUTPUT_INSTRUCTIONS_EXPERIMENT,
         ExperimentArm::Treatment,
     );
-    let composed = compose_terse_kind("codex", Some(arms), workspace.path(), ExecutionKind::PrReview).await;
+    let composed = compose_terse_kind(&db, "codex", Some(arms), workspace.path(), ExecutionKind::PrReview).await;
     assert!(!composed.prompt_text.contains(TERSE_RULE));
     assert_eq!(
         composed
@@ -1506,7 +1510,7 @@ async fn ci_fix_detailed_brief_records_applied_and_specific_exclusions() {
         let failure_kind = failure_kind.to_owned();
         let failure_detail = failure_detail.map(str::to_owned);
         async move {
-            let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+            let (_db_dir, db) = crate::test_support::open_db();
             let product_id = crate::test_support::create_product(&db);
             let parent = crate::test_support::create_test_chore(&db, product_id.clone(), "parent pr");
             db.connect()
@@ -1657,7 +1661,7 @@ async fn retired_delta_key_records_retirement_for_every_review_role() {
         let workspace_path = workspace.path().to_path_buf();
         let arms = treated_arms.clone();
         async move {
-            let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+            let (_db_dir, db) = crate::test_support::open_db();
             let product_id = crate::test_support::create_product(&db);
             let task = crate::test_support::create_test_chore(&db, product_id, "review target");
             db.connect()
@@ -1993,7 +1997,7 @@ async fn codex_reasoning_effort_applies_across_family_stages_records_arm_and_eff
     };
 
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let flags_dir = tempfile::tempdir().unwrap();
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(flags_dir.path().join("feature-flags.toml")));

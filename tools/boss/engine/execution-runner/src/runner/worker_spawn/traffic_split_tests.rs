@@ -6,7 +6,7 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
     for opencode in [false, true] {
         let _switch = boss_engine_driver::test_support::bedrock_opencode_override(opencode);
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         for kind in [
             ExecutionKind::TaskImplementation,
@@ -111,7 +111,7 @@ async fn launch_rechecks_shares_changed_after_claim_for_implementations_revision
 #[tokio::test]
 async fn launch_surfaces_allocation_errors_instead_of_using_engine_default() {
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let chore = db
         .create_chore(
@@ -167,7 +167,7 @@ async fn launch_surfaces_allocation_errors_instead_of_using_engine_default() {
 async fn tier_row_with_grok_product_default_spawns_on_the_allocated_driver() {
     for design in [true, false] {
         let workspace = tempfile::tempdir().unwrap();
-        let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+        let (_db_dir, db) = crate::test_support::open_db();
         let product = crate::test_support::create_test_product(&db);
         db.update_product(
             &product.id,
@@ -233,7 +233,7 @@ async fn tier_row_with_grok_product_default_spawns_on_the_allocated_driver() {
 #[tokio::test]
 async fn agy_uses_row_effort_and_execution_role_at_composition() {
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     db.set_driver_traffic_split(DriverTrafficSplit::new(0, 0, 0, 100))
         .unwrap();
@@ -342,7 +342,7 @@ async fn kiro_composition_uses_qualified_models_and_excludes_token_experiments()
         EXPERIMENT_REGISTRY, ExperimentArm, ExperimentArmSet, ExperimentLane, FeatureFlagsStore,
     };
     let workspace = tempfile::tempdir().unwrap();
-    let db = WorkDb::open(std::path::PathBuf::from(":memory:")).unwrap();
+    let (_db_dir, db) = crate::test_support::open_db();
     let product = crate::test_support::create_test_product(&db);
     let flags = std::sync::Arc::new(FeatureFlagsStore::new(workspace.path().join("flags.toml")));
     flags.load().unwrap();
