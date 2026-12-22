@@ -92,6 +92,7 @@ alias(
     actual = ":work-db",
     visibility = [
         "//tools/boss/engine/app:__pkg__",
+        "//tools/boss/engine/app-test-support:__pkg__",
         "//tools/boss/engine/completion:__pkg__",
         "//tools/boss/engine/coordinator-fixtures:__pkg__",
         "//tools/boss/engine/coordinator-thread-reconciler:__pkg__",

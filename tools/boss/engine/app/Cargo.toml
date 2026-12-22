@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 boss-rpc-handler-context = { path = "../rpc-handler-context" }
 boss-rpc-read-admission = { path = "../rpc-read-admission" }
 boss-rpc-reporting = { path = "../rpc-reporting" }
@@ -87,6 +88,14 @@ rusqlite = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 rustls = { workspace = true }
 sha2 = { workspace = true }
+
+[features]
+test-support = [
+  "dep:tempfile",
+  "boss-engine-runtime/test-support",
+  "boss-work-db/test-support",
+  "boss-rpc-session-queue/test-support",
+]
 
 [dev-dependencies]
 boss-rpc-handler-context = { path = "../rpc-handler-context", features = ["test-support"] }

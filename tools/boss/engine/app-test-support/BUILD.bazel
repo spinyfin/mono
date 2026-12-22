@@ -1,0 +1,36 @@
+load("@mono_crates_rs//boss-engine-app-test-support:data.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+load("//tools/boss/engine/core:runtime.bzl", "app_fixture_aliases")
+
+exports_files(["Cargo.toml"])
+
+_FIXTURE_DEPS = [
+    "//tools/boss/engine/app:app_test_support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+    "//tools/boss/engine/rpc-session-queue:test_support",
+    "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+rust_library(
+    name = "app-test-support",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = app_fixture_aliases(_FIXTURE_DEPS),
+    crate_name = "boss_engine_app_test_support",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = [
+        "//tools/boss/engine/app:__pkg__",
+    ],
+    deps = _FIXTURE_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)

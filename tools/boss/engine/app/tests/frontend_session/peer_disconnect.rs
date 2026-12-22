@@ -95,9 +95,7 @@ async fn client_closing_with_unread_frames_ends_the_session_cleanly() {
 async fn peer_eof_ends_the_session_as_peer_closed() {
     let (state, _dir) = test_server_state();
     let (mut client, server) = UnixStream::pair().unwrap();
-    let handler = tokio::spawn(super::super::frontend_connection::serve_frontend_connection(
-        server, state, None, None,
-    ));
+    let handler = tokio::spawn(serve_frontend_connection(server, state, None, None));
     // Half-close: the engine reads EOF while its writes still have a reader,
     // so the only possible end reason is the peer's close.
     tokio::io::AsyncWriteExt::shutdown(&mut client).await.unwrap();
@@ -105,6 +103,6 @@ async fn peer_eof_ends_the_session_as_peer_closed() {
         .await
         .expect("session did not end after the peer closed")
         .unwrap();
-    assert_eq!(reason, super::super::session_end::SessionEndReason::PeerClosed);
+    assert_eq!(reason, SessionEndReason::PeerClosed);
     assert!(result.is_ok());
 }

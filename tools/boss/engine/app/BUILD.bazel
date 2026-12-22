@@ -1,7 +1,13 @@
 load("@mono_crates_rs//boss-engine-app:data.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//tools/boss/engine/core:engine_binary.bzl", "ENGINE_BINARY_BAZEL_RUN_COMMAND")
-load("//tools/boss/engine/core:runtime.bzl", "TEST_ALIASES", "TEST_DEPS")
+load(
+    "//tools/boss/engine/core:runtime.bzl",
+    "APP_TEST_ALIASES",
+    "APP_TEST_DEPS",
+    "APP_TEST_SWAPS",
+    "app_fixture_aliases",
+)
 
 exports_files(["Cargo.toml"])
 
@@ -82,6 +88,10 @@ APP_DEPS = [
     "//tools/boss/engine/core:runtime",
 ]
 
+_APP_PRODUCTION_SWAPS = APP_TEST_SWAPS + ["//tools/boss/engine/core:runtime"]
+
+APP_FIXTURE_LIB_DEPS = [d for d in APP_DEPS if d not in _APP_PRODUCTION_SWAPS] + APP_TEST_DEPS
+
 rust_library(
     name = "app",
     srcs = glob(["src/**/*.rs"]),
@@ -96,6 +106,64 @@ rust_library(
     ),
 )
 
+rust_library(
+    name = "app_test_support",
+    testonly = True,
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/app/tests.rs",
+            "src/app/tests/**",
+        ],
+    ),
+    aliases = app_fixture_aliases(APP_FIXTURE_LIB_DEPS),
+    crate_features = ["test-support"],
+    crate_name = "boss_engine_app",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    rustc_env = {"BOSS_ENGINE_BAZEL_RUN_COMMAND": ENGINE_BINARY_BAZEL_RUN_COMMAND},
+    visibility = ["//tools/boss/engine/app-test-support:__pkg__"],
+    deps = APP_FIXTURE_LIB_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+    ),
+)
+
+_FRONTEND_SESSION_DEPS = [
+    "//tools/boss/engine/app-test-support",
+    "//tools/boss/engine/core:runtime_test_support",
+    "//tools/boss/engine/dispatch:dispatch_test_support",
+    "//tools/boss/engine/engine-test-support",
+    "//tools/boss/engine/event-bus",
+    "//tools/boss/engine/execution-contracts:execution_contracts_test_support",
+    "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
+    "//tools/boss/engine/rpc-session-queue:test_support",
+    "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
+    "//tools/boss/engine/work-db:work_db_test_support",
+    "//tools/boss/protocol",
+]
+
+rust_test(
+    name = "frontend_session_test",
+    size = "small",
+    timeout = "moderate",
+    srcs = glob(["tests/frontend_session/**/*.rs"]),
+    aliases = app_fixture_aliases(_FRONTEND_SESSION_DEPS),
+    crate_root = "tests/frontend_session/main.rs",
+    edition = "2024",
+    env = {
+        "HOME": "/tmp",
+    },
+    experimental_enable_sharding = True,
+    shard_count = 8,
+    visibility = ["//visibility:private"],
+    deps = _FRONTEND_SESSION_DEPS + all_crate_deps(
+        cargo_only = True,
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
 rust_test(
     name = "app_test",
     size = "small",
@@ -106,26 +174,7 @@ rust_test(
     # crate inheritance keeps the production dependency; compile this test
     # against the fixture variant under its usual Rust name instead. App also
     # depends on the runtime crate, so swap that too.
-    aliases = TEST_ALIASES | {
-        "//tools/boss/engine/rpc-handler-context": "boss_rpc_handler_context_production",
-        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support": "boss_rpc_handler_context",
-        "//tools/boss/engine/rpc-read-admission": "boss_rpc_read_admission_production",
-        "//tools/boss/engine/rpc-read-admission:test_support": "boss_rpc_read_admission",
-        "//tools/boss/engine/rpc-reporting": "boss_rpc_reporting_production",
-        "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support": "boss_rpc_reporting",
-        "//tools/boss/engine/rpc-session-queue": "boss_rpc_session_queue_production",
-        "//tools/boss/engine/rpc-session-queue:test_support": "boss_rpc_session_queue",
-        "//tools/boss/engine/coordinator-thread-reconciler": "boss_coordinator_thread_reconciler_production",
-        "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support": "boss_coordinator_thread_reconciler",
-        "//tools/boss/engine/rpc-work-catalog": "boss_rpc_work_catalog_production",
-        "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support": "boss_rpc_work_catalog",
-        "//tools/boss/engine/spoke-adapter": "boss_spoke_adapter_production",
-        "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support": "boss_spoke_adapter",
-        "//tools/boss/engine/core:runtime": "boss_engine_runtime_production",
-        "//tools/boss/engine/core:runtime_test_support": "boss_engine_runtime",
-        "//tools/boss/engine/utility-usage": "boss_engine_utility_usage_production",
-        "//tools/boss/engine/utility-usage:utility_usage_test_support": "boss_engine_utility_usage",
-    },
+    aliases = APP_TEST_ALIASES,
     compile_data = [
         "//tools/boss/engine/driver:kiro_throttle_turn_end_credits",
         "//tools/boss/engine/driver:kiro_throttle_turn_end_requests",
@@ -155,21 +204,12 @@ rust_test(
     },
     shard_count = 8,
     visibility = ["//tools/boss/engine/core:__pkg__"],
-    deps = TEST_DEPS + [
+    deps = APP_TEST_DEPS + [
         "//tools/boss/engine/coordinator-chat:mock_host",
-        "//tools/boss/engine/coordinator-thread-reconciler:reconciler_test_support",
-        "//tools/boss/engine/core:runtime_test_support",
         "//tools/boss/engine/prose-vocabulary",
         "//tools/boss/engine/recovery-fixtures",
-        "//tools/boss/engine/rpc-handler-context:rpc_handler_context_test_support",
-        "//tools/boss/engine/rpc-read-admission:test_support",
-        "//tools/boss/engine/rpc-reporting:rpc_reporting_test_support",
-        "//tools/boss/engine/rpc-session-queue:test_support",
-        "//tools/boss/engine/rpc-work-catalog:rpc_work_catalog_test_support",
-        "//tools/boss/engine/spoke-adapter:spoke_adapter_test_support",
         "//tools/boss/engine/task-scope",
         "//tools/boss/engine/test-git",
-        "//tools/boss/engine/utility-usage:utility_usage_test_support",
         "//tools/boss/protocol-spoke",
         "//tools/boss/worker-processes",
     ] + all_crate_deps(

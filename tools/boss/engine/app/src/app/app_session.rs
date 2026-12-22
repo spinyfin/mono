@@ -61,7 +61,7 @@ pub(super) const APP_CHANNEL_UNHEALTHY_STREAK: u64 = 2;
 /// and so a single wedged channel produces one visible health signal
 /// instead of a stream of per-call WARNs.
 #[derive(Default)]
-pub(super) struct AppChannelHealth {
+pub struct AppChannelHealth {
     /// Consecutive send failures (timeout or undeliverable enqueue) since
     /// the last successful round-trip. Reset to 0 on any success.
     consecutive_failures: AtomicU64,
@@ -72,26 +72,26 @@ pub(super) struct AppChannelHealth {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct AppChannelHealthSnapshot {
-    pub(super) consecutive_failures: u64,
-    pub(super) last_queue_depth: u64,
-    pub(super) last_oldest_age_ms: u64,
+pub struct AppChannelHealthSnapshot {
+    pub consecutive_failures: u64,
+    pub last_queue_depth: u64,
+    pub last_oldest_age_ms: u64,
 }
 
 impl AppChannelHealth {
-    pub(super) fn record_success(&self) {
+    pub fn record_success(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
     /// Record a failed send along with the queue stats observed at failure
     /// time. Returns the new consecutive-failure count.
-    pub(super) fn record_failure(&self, stats: &QueueStats) -> u64 {
+    pub fn record_failure(&self, stats: &QueueStats) -> u64 {
         self.last_queue_depth.store(stats.depth as u64, Ordering::Relaxed);
         self.last_oldest_age_ms.store(stats.oldest_age_ms, Ordering::Relaxed);
         self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    pub(super) fn snapshot(&self) -> AppChannelHealthSnapshot {
+    pub fn snapshot(&self) -> AppChannelHealthSnapshot {
         AppChannelHealthSnapshot {
             consecutive_failures: self.consecutive_failures.load(Ordering::Relaxed),
             last_queue_depth: self.last_queue_depth.load(Ordering::Relaxed),

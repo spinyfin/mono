@@ -14,7 +14,8 @@ use boss_work_db::WorkDb;
 use super::{DecisionNotifications, TopicBroker};
 
 #[derive(bon::Builder)]
-pub(super) struct BrokerExecutionPublisher {
+#[builder(builder_type(vis = "pub(in crate::app)"), start_fn(vis = "pub(in crate::app)"))]
+pub struct BrokerExecutionPublisher {
     work_db: Arc<WorkDb>,
     #[builder(default)]
     thread_state: std::sync::OnceLock<std::sync::Weak<super::ServerState>>,

@@ -2,7 +2,7 @@
 use super::*;
 use boss_engine_utils::heap_future::on_heap;
 
-pub(super) async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
+pub async fn dispatch_request(ctx: Dispatch, request: FrontendRequest, bulk_read: bool) {
     let attribution = boss_work_db::db_diagnostics::Attribution {
         verb: variant_name(&request),
         request_id: ctx.request_id.clone(),

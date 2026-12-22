@@ -79,6 +79,7 @@ members = [
   "tools/boss/engine/rpc-work-catalog",
   "tools/boss/engine/coordinator-fixtures",
   "tools/boss/engine/engine-test-support",
+  "tools/boss/engine/app-test-support",
   "tools/boss/engine/app",
   "tools/boss/engine/execution-runner",
   "tools/boss/engine/worker-settings",
