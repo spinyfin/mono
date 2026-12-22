@@ -1,6 +1,6 @@
 //! Shared worker/tmux fixture helpers for independent app suites.
 //!
-//! State-taking `*_state` helpers are `pub(crate)` so both the retained
+//! State-taking `*_state` helpers are `pub(in crate::app)` so both the retained
 //! in-crate `app::tests` modules and the public `TestServer` wrappers below
 //! share one implementation without exposing `ServerState` outside the crate.
 
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Register `run_id` → `slot_id` and seed live state at
 /// [`boss_protocol::WorkerActivity::Idle`] so typed-input helpers accept text.
-pub(crate) fn register_idle_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
+pub(in crate::app) fn register_idle_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
     server_state.worker_registry.register_run_slot(run_id, slot_id);
     server_state
         .live_worker_states
@@ -35,7 +35,7 @@ pub fn register_idle_worker(server: &TestServer, run_id: &str, slot_id: u8) {
     register_idle_worker_state(&server.inner, run_id, slot_id);
 }
 
-pub(crate) fn register_idle_worker_with_driver_state(
+pub(in crate::app) fn register_idle_worker_with_driver_state(
     server_state: &ServerState,
     slot_id: u8,
     driver: Option<&str>,
@@ -49,7 +49,7 @@ pub fn register_idle_worker_with_driver(server: &TestServer, slot_id: u8, driver
     register_idle_worker_with_driver_state(&server.inner, slot_id, driver)
 }
 
-pub(crate) fn register_tmux_identity_for_state(
+pub(in crate::app) fn register_tmux_identity_for_state(
     server_state: &ServerState,
     execution_id: &str,
     session_name: &str,
@@ -74,7 +74,7 @@ pub fn register_tmux_identity_for_test(server: &TestServer, execution_id: &str, 
     register_tmux_identity_for_state(&server.inner, execution_id, session_name, spawn_token);
 }
 
-pub(crate) fn install_live_tmux_delivery_for_state(
+pub(in crate::app) fn install_live_tmux_delivery_for_state(
     server_state: &ServerState,
     run_id: &str,
     slot_id: u8,
@@ -98,7 +98,7 @@ pub fn install_live_tmux_delivery(
     install_live_tmux_delivery_for_state(&server.inner, run_id, slot_id, session_name)
 }
 
-pub(crate) fn register_working_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
+pub(in crate::app) fn register_working_worker_state(server_state: &ServerState, run_id: &str, slot_id: u8) {
     server_state.worker_registry.register_run_slot(run_id, slot_id);
     server_state
         .live_worker_states
@@ -122,7 +122,7 @@ pub fn register_working_worker(server: &TestServer, run_id: &str, slot_id: u8) {
     register_working_worker_state(&server.inner, run_id, slot_id);
 }
 
-pub(crate) fn register_working_worker_with_driver_state(
+pub(in crate::app) fn register_working_worker_with_driver_state(
     server_state: &ServerState,
     slot_id: u8,
     driver: Option<&str>,
@@ -136,7 +136,7 @@ pub fn register_working_worker_with_driver(server: &TestServer, slot_id: u8, dri
     register_working_worker_with_driver_state(&server.inner, slot_id, driver)
 }
 
-pub(crate) fn register_spawning_worker_with_driver_state(
+pub(in crate::app) fn register_spawning_worker_with_driver_state(
     server_state: &ServerState,
     slot_id: u8,
     driver: Option<&str>,
@@ -158,7 +158,7 @@ pub fn register_spawning_worker_with_driver(server: &TestServer, slot_id: u8, dr
     register_spawning_worker_with_driver_state(&server.inner, slot_id, driver)
 }
 
-pub(crate) fn execution_id_with_driver_state(server_state: &ServerState, driver: Option<&str>) -> String {
+pub(in crate::app) fn execution_id_with_driver_state(server_state: &ServerState, driver: Option<&str>) -> String {
     let product = boss_engine_runtime::test_support::create_test_product_with_repo(
         &server_state.work_db,
         "probe-posture-product",
@@ -194,7 +194,7 @@ pub fn execution_id_with_driver(server: &TestServer, driver: Option<&str>) -> St
     execution_id_with_driver_state(&server.inner, driver)
 }
 
-pub(crate) fn resume_into_long_tool_call_state(server_state: &ServerState, slot_id: u8) {
+pub(in crate::app) fn resume_into_long_tool_call_state(server_state: &ServerState, slot_id: u8) {
     server_state.live_worker_states.apply_event(
         slot_id,
         &WorkerEvent::PreToolUse {
@@ -214,7 +214,7 @@ pub fn resume_into_long_tool_call(server: &TestServer, slot_id: u8) {
     resume_into_long_tool_call_state(&server.inner, slot_id);
 }
 
-pub(crate) fn park_once_interrupted_state(
+pub(in crate::app) fn park_once_interrupted_state(
     server_state: &ServerState,
     runner: &Arc<tmux_stub::RecordingPaneRunner>,
     slot_id: u8,
@@ -248,7 +248,7 @@ pub fn park_once_interrupted(
     park_once_interrupted_state(&server.inner, runner, slot_id)
 }
 
-pub(crate) async fn answer_list_hosted_panes_state(
+pub(in crate::app) async fn answer_list_hosted_panes_state(
     server_state: &ServerState,
     sink: &SessionSink,
     hosted: Vec<(String, u8)>,
@@ -354,7 +354,7 @@ impl boss_engine_completion::WorkspaceDiffVerifier for EmptyProposalWorkspace {
     }
 }
 
-pub(crate) fn new_execution_state(server_state: &ServerState, chore_name: &str) -> (String, String) {
+pub(in crate::app) fn new_execution_state(server_state: &ServerState, chore_name: &str) -> (String, String) {
     new_execution_with_repo_state(
         server_state,
         chore_name,
@@ -366,7 +366,7 @@ pub fn new_execution(server: &TestServer, chore_name: &str) -> (String, String) 
     new_execution_state(&server.inner, chore_name)
 }
 
-pub(crate) fn new_execution_with_repo_state(
+pub(in crate::app) fn new_execution_with_repo_state(
     server_state: &ServerState,
     chore_name: &str,
     repo: &str,
@@ -382,7 +382,7 @@ pub fn new_execution_with_repo(server: &TestServer, chore_name: &str, repo: &str
     new_execution_with_repo_state(&server.inner, chore_name, repo)
 }
 
-pub(crate) fn task_status_state(server_state: &ServerState, work_item_id: &str) -> boss_protocol::TaskStatus {
+pub(in crate::app) fn task_status_state(server_state: &ServerState, work_item_id: &str) -> boss_protocol::TaskStatus {
     match server_state.work_db.get_work_item(work_item_id).unwrap() {
         boss_work_db::WorkItem::Task(task) | boss_work_db::WorkItem::Chore(task) => task.status,
         other => panic!("expected a task/chore, got {other:?}"),
