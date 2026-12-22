@@ -8,8 +8,13 @@ import XCTest
 final class BoardGestureJournal: @unchecked Sendable {
     static let shared = BoardGestureJournal()
     private let lock = NSLock()
-    private var entries = [String](repeating: "", count: 256)
+    private static let ringCapacity = 256
+    private var entries = [String](repeating: "", count: ringCapacity)
     private var cursor = 0
+    private var lifecycleEntries = [String](repeating: "", count: ringCapacity)
+    private var lifecycleCursor = 0
+    private var preTeardownEntries: [String] = []
+    private var preTeardownLifecycle: [String] = []
     private var active = false
     private var operation = "setup"
     private var boardEvents: [String] = []
@@ -23,8 +28,12 @@ final class BoardGestureJournal: @unchecked Sendable {
     func begin() {
         lock.lock()
         defer { lock.unlock() }
-        entries = Array(repeating: "", count: entries.count)
+        entries = Array(repeating: "", count: Self.ringCapacity)
         cursor = 0
+        lifecycleEntries = Array(repeating: "", count: Self.ringCapacity)
+        lifecycleCursor = 0
+        preTeardownEntries = []
+        preTeardownLifecycle = []
         active = true
         operation = "setup"
         boardEvents = []
@@ -35,14 +44,56 @@ final class BoardGestureJournal: @unchecked Sendable {
         defer { lock.unlock() }
         guard active else { return }
         if let next { operation = next }
-        entries[cursor % entries.count] = "\(ProcessInfo.processInfo.systemUptime) operation=\(operation) \(event)"
+        let line = "\(ProcessInfo.processInfo.systemUptime) operation=\(operation) \(event)"
+        entries[cursor % entries.count] = line
         cursor += 1
+    }
+
+    func recordLifecycle(_ event: String, operation next: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active else { return }
+        if let next { operation = next }
+        let line = "\(ProcessInfo.processInfo.systemUptime) operation=\(operation) \(event)"
+        entries[cursor % entries.count] = line
+        cursor += 1
+        lifecycleEntries[lifecycleCursor % lifecycleEntries.count] = line
+        lifecycleCursor += 1
     }
 
     func snapshot() -> [String] {
         lock.lock()
         defer { lock.unlock() }
         return (max(0, cursor - entries.count)..<cursor).map { entries[$0 % entries.count] }
+    }
+
+    func lifecycleSnapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return (max(0, lifecycleCursor - lifecycleEntries.count)..<lifecycleCursor)
+            .map { lifecycleEntries[$0 % lifecycleEntries.count] }
+    }
+
+    func preservePreTeardownSnapshot() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active else { return }
+        preTeardownEntries = (max(0, cursor - entries.count)..<cursor)
+            .map { entries[$0 % entries.count] }
+        preTeardownLifecycle = (max(0, lifecycleCursor - lifecycleEntries.count)..<lifecycleCursor)
+            .map { lifecycleEntries[$0 % lifecycleEntries.count] }
+    }
+
+    func preTeardownSnapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return preTeardownEntries
+    }
+
+    func preTeardownLifecycleSnapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return preTeardownLifecycle
     }
 
     func saveBoardEvents(_ events: [String]) {
@@ -67,7 +118,7 @@ final class BoardGestureJournal: @unchecked Sendable {
 private final class GestureLifetime {
     let identity: String
     init(_ identity: String) { self.identity = identity }
-    deinit { BoardGestureJournal.shared.record("deallocated \(identity)") }
+    deinit { BoardGestureJournal.shared.recordLifecycle("deallocated \(identity)") }
 }
 
 @MainActor
@@ -119,14 +170,14 @@ extension NSView {
     @objc fileprivate func boardAddGesture(_ recognizer: NSGestureRecognizer) {
         BoardGestureHooks.track(self)
         BoardGestureHooks.track(recognizer)
-        BoardGestureJournal.shared.record("attach gesture=\(BoardGestureHooks.identity(recognizer)) owner=\(BoardGestureHooks.identity(self)) phase=\(recognizer.state.rawValue)")
+        BoardGestureJournal.shared.recordLifecycle("attach gesture=\(BoardGestureHooks.identity(recognizer)) owner=\(BoardGestureHooks.identity(self)) phase=\(recognizer.state.rawValue)")
         boardAddGesture(recognizer)
     }
 }
 
 extension NSGestureRecognizer {
     @objc fileprivate func boardSetState(_ next: Int) {
-        BoardGestureJournal.shared.record("phase gesture=\(BoardGestureHooks.identity(self)) owner=\(view.map(BoardGestureHooks.identity) ?? "nil") \(state.rawValue)->\(next)")
+        BoardGestureJournal.shared.recordLifecycle("phase gesture=\(BoardGestureHooks.identity(self)) owner=\(view.map(BoardGestureHooks.identity) ?? "nil") \(state.rawValue)->\(next)")
         boardSetState(next)
     }
 }
@@ -140,9 +191,10 @@ class BoardGestureDiagnosticTestCase: XCTestCase {
     /// Async XCTest may record the thrown error off-main, after local defers.
     /// Copy the bounded board trace at scope exit, outside the measured stream.
     func saveGestureBoardTrace() {
-        BoardGestureJournal.shared.saveBoardEvents(gestureBoardTrace?.exportEntries().map {
+        guard let gestureBoardTrace else { return }
+        BoardGestureJournal.shared.saveBoardEvents(gestureBoardTrace.exportEntries().map {
             "\($0.uptime) \($0.event) \($0.fields)"
-        } ?? [])
+        })
     }
 
     override func setUp() async throws {
@@ -163,6 +215,8 @@ class BoardGestureDiagnosticTestCase: XCTestCase {
             print("BOARD_GESTURE_INVALID_TRANSITION \(text)")
             print("BOARD_GESTURE_ERROR \(String(reflecting: issue.associatedError))")
             print("BOARD_GESTURE_PHASES AppKit raw states: possible=0 began=1 changed=2 ended=3 cancelled=4 failed=5; private Gestures phases are not exposed by AppKit")
+            BoardGestureJournal.shared.lifecycleSnapshot().forEach { print("BOARD_GESTURE_LIFECYCLE \($0)") }
+            BoardGestureJournal.shared.preTeardownSnapshot().forEach { print("BOARD_GESTURE_PRE_TEARDOWN \($0)") }
             BoardGestureJournal.shared.snapshot().forEach { print("BOARD_GESTURE_EVENT \($0)") }
             if Thread.isMainThread {
                 MainActor.assumeIsolated { saveGestureBoardTrace() }

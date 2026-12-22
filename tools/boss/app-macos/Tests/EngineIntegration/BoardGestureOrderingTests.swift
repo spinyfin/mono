@@ -35,6 +35,36 @@ final class BoardGestureOrderingTests: BoardGestureDiagnosticTestCase {
         XCTAssertTrue(journal.contains("deallocated \(gestureID)"), journal)
     }
 
+    func testSaveGestureBoardTracePreservesEventsWhenTraceCleared() {
+        BoardGestureJournal.shared.saveBoardEvents(["100.0 snapshot-apply [\"count\": \"2\"]"])
+        gestureBoardTrace = nil
+        saveGestureBoardTrace()
+        XCTAssertEqual(BoardGestureJournal.shared.boardSnapshot(), ["100.0 snapshot-apply [\"count\": \"2\"]"])
+    }
+
+    func testLifecycleEventsAndPreTeardownSnapshotSurviveChurn() {
+        var ownerID = ""
+        autoreleasepool {
+            let owner = NSView()
+            let gesture = PhaseProbe()
+            ownerID = BoardGestureHooks.identity(owner)
+            owner.addGestureRecognizer(gesture)
+            gesture.fail()
+        }
+        BoardGestureJournal.shared.preservePreTeardownSnapshot()
+        for index in 0..<320 {
+            BoardGestureJournal.shared.record("view inserted churn=\(index)")
+        }
+        let combined = BoardGestureJournal.shared.snapshot().joined(separator: "\n")
+        let lifecycle = BoardGestureJournal.shared.lifecycleSnapshot().joined(separator: "\n")
+        let preTeardown = BoardGestureJournal.shared.preTeardownSnapshot().joined(separator: "\n")
+        XCTAssertFalse(combined.contains("owner=\(ownerID)"), "combined ring should have rolled over under churn")
+        XCTAssertTrue(lifecycle.contains("attach gesture="), lifecycle)
+        XCTAssertTrue(lifecycle.contains("0->5"), lifecycle)
+        XCTAssertTrue(lifecycle.contains("deallocated \(ownerID)"), lifecycle)
+        XCTAssertTrue(preTeardown.contains("deallocated \(ownerID)"), preTeardown)
+    }
+
     func testSnapshotRemovalBetweenInputPhases() async throws {
         try await exercise(phase: "pressed", mutation: "control-click")
         for phase in ["idle", "pressed"] {
@@ -46,23 +76,42 @@ final class BoardGestureOrderingTests: BoardGestureDiagnosticTestCase {
 
     private func exercise(phase: String, mutation: String) async throws {
         let model = ChatViewModel(socketPath: "/tmp/board-gesture-unused-\(UUID().uuidString).sock")
+        let isRemoveSection = mutation == "remove-section"
         model.selectedWorkProductID = "gesture-product"
+        model.workBoardGrouping = isRemoveSection ? .project : .none
         model.setNavigationMode(.work, refreshWorkOnEntry: false)
         gestureBoardTrace = model.boardDiagnostics
         defer { saveGestureBoardTrace() }
         let product = WorkProduct(id: "gesture-product", name: "Gesture fixture", slug: "gesture-fixture",
             description: "", repoRemoteURL: nil, status: "active", createdAt: "100", updatedAt: "100")
-        func card(_ id: String) -> WorkTask {
-            WorkTask(id: id, productID: product.id, projectID: nil, kind: "task", name: id,
+        let removableProject = WorkProject(id: "removable-project", productID: product.id, name: "Removable",
+            slug: "removable", description: "", goal: "", status: "active", priority: "medium",
+            createdAt: "100", updatedAt: "100")
+        let survivorProject = WorkProject(id: "survivor-project", productID: product.id, name: "Survivor",
+            slug: "survivor", description: "", goal: "", status: "active", priority: "medium",
+            createdAt: "100", updatedAt: "100")
+        let projects = isRemoveSection ? [removableProject, survivorProject] : []
+        func card(_ id: String, projectID: String? = nil) -> WorkTask {
+            WorkTask(id: id, productID: product.id, projectID: projectID, kind: "task", name: id,
                 description: "", status: "todo", priority: "medium", ordinal: 0,
                 prURL: nil, deletedAt: nil, createdAt: "100", updatedAt: "100")
         }
         func apply(_ cards: [WorkTask]) {
-            model.applyEventForTest(.workTree(product: product, projects: [], tasks: cards, chores: [],
+            model.applyEventForTest(.workTree(product: product, projects: projects, tasks: cards, chores: [],
                 taskRuntimes: [], dependencies: [], ideas: []))
             model.presentationUpdates.flush()
         }
-        apply([card("gesture-card"), card("survivor")])
+        if isRemoveSection {
+            apply([card("gesture-card", projectID: removableProject.id),
+                   card("survivor", projectID: survivorProject.id)])
+            let beforeSections = model.workSections(in: .backlog)
+            XCTAssertTrue(beforeSections.contains { $0.id == "backlog-Removable" && $0.isCollapsible },
+                "expected removable collapsible section before apply: \(beforeSections.map(\.id))")
+            XCTAssertTrue(beforeSections.contains { $0.id == "backlog-Survivor" && $0.isCollapsible },
+                "expected sibling collapsible section before apply: \(beforeSections.map(\.id))")
+        } else {
+            apply([card("gesture-card"), card("survivor")])
+        }
         let host = NSHostingView(rootView: WorkBoardView(model: model, style: .classic).environmentObject(model))
         host.frame = NSRect(x: 0, y: 0, width: 1700, height: 900)
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
@@ -72,7 +121,11 @@ final class BoardGestureOrderingTests: BoardGestureDiagnosticTestCase {
         // test window invisible and behind other windows; never activate it.
         window.alphaValue = 0
         window.orderBack(nil)
-        defer { window.close() }
+        defer {
+            BoardGestureJournal.shared.preservePreTeardownSnapshot()
+            BoardGestureJournal.shared.record("window close", operation: "teardown")
+            window.close()
+        }
         for _ in 0..<10 {
             host.layoutSubtreeIfNeeded()
             await Task.yield()
@@ -106,7 +159,13 @@ final class BoardGestureOrderingTests: BoardGestureDiagnosticTestCase {
         switch mutation {
         case "remove-card": apply([card("survivor")])
         case "replace-card": apply([card("replacement"), card("survivor")])
-        default: apply([])
+        default:
+            apply([card("survivor", projectID: survivorProject.id)])
+            let afterSections = model.workSections(in: .backlog)
+            XCTAssertFalse(afterSections.contains { $0.id == "backlog-Removable" },
+                "removable section must be absent after apply: \(afterSections.map(\.id))")
+            XCTAssertTrue(afterSections.contains { $0.id == "backlog-Survivor" },
+                "sibling section must remain mounted after apply: \(afterSections.map(\.id))")
         }
         host.layoutSubtreeIfNeeded()
         XCTAssertNil(model.task(withID: "gesture-card"))

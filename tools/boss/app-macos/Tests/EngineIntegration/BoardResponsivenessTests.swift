@@ -91,6 +91,7 @@ final class BoardResponsivenessTests: BoardGestureDiagnosticTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = host
         defer {
+            BoardGestureJournal.shared.preservePreTeardownSnapshot()
             BoardGestureJournal.shared.record("window close", operation: "teardown")
             window.close()
         }
