@@ -152,6 +152,28 @@ fn module_name(line: &str) -> Option<&str> {
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(name)
 }
 
+/// Crate-root items that belong in the test-support tail: `#[cfg(test)]`
+/// items, the hidden `test_support` module, or a hidden re-export from that
+/// module / the crate-root hidden support symbols. `#[doc(hidden)]` alone is
+/// not membership — production API also uses it.
+fn is_test_support_item(line: &str, attributes: &[&str]) -> bool {
+    if attributes.contains(&"#[cfg(test)]") {
+        return true;
+    }
+    if !attributes.contains(&"#[doc(hidden)]") {
+        return false;
+    }
+    if module_name(line) == Some("test_support") {
+        return true;
+    }
+    line.strip_prefix("pub use ").is_some_and(|rest| {
+        let path = rest.trim_end_matches(';');
+        path.starts_with("test_support::")
+            || path == "pr_flow::insert_question"
+            || path == "pr_state::FakePrStateChecker"
+    })
+}
+
 fn validate_item_sections(src: &str) -> Result<(), String> {
     let lines: Vec<_> = src.lines().collect();
     let marker = |text| {
@@ -167,14 +189,13 @@ fn validate_item_sections(src: &str) -> Result<(), String> {
     assert!(modules < exports && exports < internal && internal < tests);
     let names: std::collections::HashSet<_> = lines.iter().filter_map(|line| module_name(line)).collect();
     for (index, line) in lines.iter().enumerate() {
-        // Attributes belong to the following item, including doc(hidden) on test support.
         let attributes: Vec<_> = lines[..index]
             .iter()
             .rev()
             .take_while(|line| line.starts_with("#["))
             .copied()
             .collect();
-        let test_item = attributes.contains(&"#[cfg(test)]") || attributes.contains(&"#[doc(hidden)]");
+        let test_item = is_test_support_item(line, &attributes);
         if module_name(line).is_some() {
             let in_module_tree = modules < index && index < exports && !test_item;
             let in_test_tail = index > tests
@@ -185,7 +206,7 @@ fn validate_item_sections(src: &str) -> Result<(), String> {
                 };
             if !in_module_tree && !in_test_tail {
                 return Err(format!(
-                    "module outside its expected section or missing test or hidden-support marker: {line}"
+                    "module outside its expected section or not a cfg(test) / named test-support item: {line}"
                 ));
             }
         }
@@ -196,7 +217,7 @@ fn validate_item_sections(src: &str) -> Result<(), String> {
             let in_test_tail = index > tests && test_item;
             if !in_exports && !in_test_tail {
                 return Err(format!(
-                    "local re-export outside its expected section or missing test or hidden-support marker: {line}"
+                    "local re-export outside its expected section or not a cfg(test) / named test-support item: {line}"
                 ));
             }
         }
@@ -258,4 +279,42 @@ fn section_guard_accepts_new_boundary_items() {
     lib_mod_declarations_are_contiguous_and_sorted_in(&src);
     lib_local_pub_uses_are_contiguous_and_sorted_in(&src);
     lib_test_mods_are_sorted_in(&src);
+}
+
+#[test]
+fn section_guard_rejects_hidden_production_items_in_the_test_tail() {
+    let src = include_str!("lib.rs");
+    for declaration in [
+        "#[doc(hidden)]\npub mod misplaced;",
+        "#[doc(hidden)]\npub use attentions::Example;",
+        "#[doc(hidden)]\nmod misplaced;",
+    ] {
+        let misplaced = format!("{src}\n{declaration}\n");
+        assert!(
+            validate_item_sections(&misplaced).is_err(),
+            "accepted hidden tail: {declaration}"
+        );
+    }
+}
+
+#[test]
+fn section_guard_accepts_hidden_production_items_in_production_sections() {
+    let src = include_str!("lib.rs")
+        .replace(
+            "// ---- module tree ----",
+            "// ---- module tree ----\n#[doc(hidden)]\nmod aaa_hidden;",
+        )
+        .replace(
+            "// ---- local re-exports ----",
+            "// ---- local re-exports ----\n#[doc(hidden)]\npub use aaa_hidden::Hidden;",
+        );
+    validate_item_sections(&src).unwrap();
+}
+
+#[test]
+fn section_guard_accepts_named_hidden_test_support_in_the_test_tail() {
+    let src = include_str!("lib.rs");
+    validate_item_sections(src).unwrap();
+    let extra = format!("{src}\n#[doc(hidden)]\npub use test_support::open_with_cached_schema;\n");
+    validate_item_sections(&extra).unwrap();
 }
